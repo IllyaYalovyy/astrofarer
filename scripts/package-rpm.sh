@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 
 command -v rpmbuild >/dev/null
 command -v just >/dev/null
-version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+command -v jq >/dev/null
+version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cosmic-files") | .version')
 revision=$(git rev-parse --short=12 HEAD)
 if [[ -n "$(git status --porcelain)" ]]; then
     echo "Commit changes before packaging so the RPM identifies reproducible source." >&2

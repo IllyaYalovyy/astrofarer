@@ -19,7 +19,7 @@ use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
 
 pub use self::controller::{Controller, ControllerState};
-pub mod controller;
+pub use wayfarer_core::controller;
 
 pub use notifiers::*;
 mod notifiers;

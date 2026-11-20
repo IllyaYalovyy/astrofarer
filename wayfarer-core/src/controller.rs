@@ -1,8 +1,8 @@
+use crate::runtime::sync::Notify;
+use crate::sync::Arc;
+use crate::sync::atomic::{self, AtomicU16};
 use atomic_float::AtomicF32;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use std::sync::Arc;
-use std::sync::atomic::{self, AtomicU16};
-use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
 #[repr(u16)]
@@ -42,6 +42,7 @@ impl Default for Controller {
 impl Controller {
     pub async fn check(&self) -> Result<(), ControllerState> {
         loop {
+            let notified = self.inner.notify.notified();
             match self.state() {
                 ControllerState::Cancelled => return Err(ControllerState::Cancelled),
                 ControllerState::Failed => return Err(ControllerState::Failed),
@@ -49,7 +50,7 @@ impl Controller {
                 ControllerState::Running => return Ok(()),
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
         }
     }
 
@@ -69,10 +70,22 @@ impl Controller {
     }
 
     pub fn set_state(&self, state: ControllerState) {
-        self.inner
+        // A pause or resume racing with cancellation must not revive the operation.
+        if self
+            .inner
             .state
-            .store(state.into(), atomic::Ordering::Relaxed);
-        self.inner.notify.notify_waiters();
+            .fetch_update(
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+                |current| match ControllerState::try_from(current) {
+                    Ok(ControllerState::Running | ControllerState::Paused) => Some(state.into()),
+                    _ => None,
+                },
+            )
+            .is_ok()
+        {
+            self.inner.notify.notify_waiters();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -100,34 +113,31 @@ impl Controller {
     /// Use this to pause futures.
     pub async fn until_paused(&self) {
         loop {
+            let notified = self.inner.notify.notified();
             if matches!(self.state(), ControllerState::Paused) {
                 return;
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
         }
     }
 
-    /// Returns when state is neither paused, cancelled, nor failed.
+    /// Returns when the operation resumes or terminates.
     ///
     /// Use this to resume futures.
     pub async fn until_unpaused(&self) {
         loop {
-            if !matches!(
-                self.state(),
-                ControllerState::Paused | ControllerState::Cancelled | ControllerState::Failed
-            ) {
+            let notified = self.inner.notify.notified();
+            if self.state() != ControllerState::Paused {
                 return;
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
         }
     }
 
     pub fn unpause(&self) {
-        if !self.is_cancelled() | !self.is_failed() {
-            self.set_state(ControllerState::Running);
-        }
+        self.set_state(ControllerState::Running);
     }
 }
 

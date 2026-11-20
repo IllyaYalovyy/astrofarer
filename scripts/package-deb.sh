@@ -8,14 +8,14 @@ if [[ "$VERSION_ID" != 24.04 || ( "$ID" != ubuntu && "$ID" != pop ) ]]; then
     echo 'Build this package on Pop!_OS/Ubuntu 24.04, or use the Debian build container.' >&2
     exit 1
 fi
-for tool in dpkg-deb dpkg-gencontrol dpkg-shlibdeps just; do
+for tool in cargo jq dpkg-deb dpkg-gencontrol dpkg-shlibdeps just; do
     command -v "$tool" >/dev/null
 done
 if [[ -n "$(git status --porcelain)" ]]; then
     echo 'Commit changes before packaging.' >&2
     exit 1
 fi
-version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cosmic-files") | .version')
 revision=$(git rev-parse --short=12 HEAD)
 version="$version+wayfarer.$(date -u +%Y%m%d%H%M%S).g$revision"
 architecture=$(dpkg --print-architecture)

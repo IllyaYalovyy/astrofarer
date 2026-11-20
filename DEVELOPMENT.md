@@ -1,13 +1,49 @@
 # Development
 
 `scripts/check.sh` is shared by local checks, CI, and ktask. It checks formatting,
-tests the main package with minimal, default, and all features, and checks all
-workspace targets with all features. GUI and filesystem integration evidence
-remains task-specific; see CONTRIBUTING.md and TESTING.md.
+Clippy, property tests, 5,000 Shuttle schedules, the application's three feature
+configurations, and all workspace targets. Core Clippy warnings fail the check;
+workspace-wide lock/RefCell guards held across await also fail it. Other existing
+application warnings remain visible.
+
+## Core safety
+
+`wayfarer-core` contains the production operation controller and channel. Its
+tests run without the GUI. `Core safety` CI runs Miri, AddressSanitizer,
+ThreadSanitizer, and both cargo-fuzz targets on every PR. Fuzzing runs for 30
+seconds per target, or 10 minutes in the weekly job. Failure artifacts preserve
+crashing inputs; add minimized regressions to the checked-in corpus.
+
+Analysis uses `nightly-2026-11-18` with `miri,rust-src` and cargo-fuzz `0.13.2`;
+the application keeps its stable toolchain. Reproduce with:
+
+```sh
+cargo +nightly-2026-11-18 miri test --locked -p wayfarer-core
+RUSTFLAGS=-Zsanitizer=thread CARGO_TARGET_DIR=target/tsan \
+  cargo +nightly-2026-11-18 test --locked -Zbuild-std \
+  --target x86_64-unknown-linux-gnu -p wayfarer-core --tests
+cargo +nightly-2026-11-18 fetch --locked --manifest-path fuzz/Cargo.toml
+CARGO_NET_OFFLINE=true cargo +nightly-2026-11-18 fuzz run controller -- \
+  -max_total_time=30 -timeout=5 -max_len=256
+```
+
+Use `address` and a separate target directory for ASan, and `channel` for the
+second fuzzer. cargo-fuzz lacks `--locked`; fetch with it first, run offline,
+and verify the lockfiles remain unchanged, as CI does.
+
+Shuttle instruments synchronization and Notify in these modules, not the
+application runtime or progress float. It treats atomics as sequentially
+consistent, so it cannot establish correctness under weaker memory orderings.
+It checks bounded schedules, not every possible execution.
+Miri and sanitizers cover executed core tests; fuzzers cover
+controller transitions and channel FIFO/close behavior. None prove the GUI,
+native libraries, or filesystem operations safe. Integration evidence remains
+task-specific; see CONTRIBUTING.md and TESTING.md. GitHub required-check rules
+must be configured separately to prevent merging a failed check.
 
 ## ktask
 
-From this checkout, with ktask installed:
+From this checkout, with ktask and jq installed:
 
 ```sh
 ./scripts/configure-ktask.sh

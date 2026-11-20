@@ -7,6 +7,7 @@ license = "GPL-3.0-only"
 rust-version = "1.95"
 
 [dependencies]
+wayfarer-core = { path = "wayfarer-core" }
 anyhow = "1"
 jiff = "0.2"
 jiff-icu = "0.2"
@@ -62,8 +63,6 @@ filetime = "0.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 thiserror = "2.0.21"
-atomic_float = "1.1.0"
-num_enum = "0.7.6"
 bstr = "1.13.1"
 
 # Completion-based IO runtime to enable io_uring / IOCP file IO support.
@@ -176,7 +175,7 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # smithay-clipboard = { path = "../smithay-clipboard" }
 
 [workspace]
-members = ["cosmic-files-applet", "cosmic-files-thumbnailer"]
+members = ["cosmic-files-applet", "cosmic-files-thumbnailer", "wayfarer-core"]
 
 [workspace.dependencies]
 image = "0.25"

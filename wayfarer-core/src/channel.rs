@@ -1,15 +1,15 @@
 // Copyright 2025 System76 <info@system76.com>
 // SPDX-License-Identifier: MPL-2.0
 
+use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::{Arc, Mutex};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Create a channel backed by `tokio::sync::Notify` and a sync mutex with a vec deque.
 pub fn channel<Message>() -> (Sender<Message>, Receiver<Message>) {
     let channel = Arc::new(Channel {
         queue: Mutex::new(VecDeque::default()),
-        notify: tokio::sync::Notify::const_new(),
+        notify: crate::runtime::sync::Notify::new(),
         closed: AtomicBool::new(false),
     });
 
@@ -20,8 +20,8 @@ pub fn channel<Message>() -> (Sender<Message>, Receiver<Message>) {
 struct Channel<Message> {
     pub(self) queue: Mutex<VecDeque<Message>>,
     /// Set when a new message has been stored.
-    pub(self) notify: tokio::sync::Notify,
-    /// Set when the receiver is dropped.
+    pub(self) notify: crate::runtime::sync::Notify,
+    /// Set when the sender is dropped.
     pub(self) closed: AtomicBool,
 }
 
@@ -57,10 +57,10 @@ impl<Message> Receiver<Message> {
                     drop(queue);
                     return Some(value);
                 }
-            }
-
-            if self.0.closed.load(Ordering::SeqCst) {
-                return None;
+                // Check closure while the queue is locked so a final send cannot be missed.
+                if self.0.closed.load(Ordering::SeqCst) {
+                    return None;
+                }
             }
 
             self.0.notify.notified().await;

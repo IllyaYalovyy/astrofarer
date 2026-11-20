@@ -19,6 +19,10 @@ their changes, must understand them, and must be able to address review findings
 - Performance claims need comparable before/after measurements.
 
 Run `./scripts/check.sh` and the affected cases in [TESTING.md](TESTING.md).
+All core safety CI jobs must pass before merge; see [DEVELOPMENT.md](DEVELOPMENT.md).
+Changes to coordination must extend the relevant property or schedule tests.
+Preserve minimized failing inputs and replay seeds. Do not suppress a finding
+without an explained, reviewed reason or claim these checks cover untested code.
 Documentation-only changes need link/content review rather than application tests.
 Keep evidence concise and remove secrets and personal paths from shared artifacts.
 

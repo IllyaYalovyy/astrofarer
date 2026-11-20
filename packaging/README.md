@@ -2,7 +2,7 @@
 
 ## Fedora RPM
 
-Requires Fedora's `rpm-build`, `just`, and the development dependencies in the
+Requires Fedora's `rpm-build`, `just`, `jq`, and the development dependencies in the
 root README. From a clean, committed checkout, run `./scripts/package-rpm.sh`.
 The RPM is written under `target/rpm/RPMS/`. It builds all three executables with
 their normal features and keeps package name `cosmic-files`. Its release suffix
@@ -37,7 +37,7 @@ code embedded in the COSMIC portal or other applications.
 
 ## Pop!_OS 24.04 DEB
 
-On Pop!_OS/Ubuntu 24.04, install `build-essential git rustup python3 dpkg-dev
+On Pop!_OS/Ubuntu 24.04, install `build-essential git rustup jq dpkg-dev
 debhelper libclang-dev libglib2.0-dev libxkbcommon-dev pkg-config`, install the
 repository Rust toolchain and `just` 1.59.0 (`cargo install just --locked
 --version 1.59.0`), then run

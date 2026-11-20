@@ -1,0 +1,29 @@
+[package]
+name = "wayfarer-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wayfarer-core = { path = "../wayfarer-core" }
+
+[[bin]]
+name = "controller"
+path = "fuzz_targets/controller.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "channel"
+path = "fuzz_targets/channel.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
