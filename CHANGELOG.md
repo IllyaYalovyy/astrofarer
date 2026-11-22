@@ -5,8 +5,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added Latvian translations and expanded Georgian and Vietnamese coverage.
+
 ### Changed
 
+- Updated translations in nine other languages from [COSMIC Files #2129](https://github.com/pop-os/cosmic-files/pull/2129).
 - Astrofarer has its own launcher, settings, and packages. Use `astrofarer`
   to start it. It can be installed alongside COSMIC Files and selected as the
   default file manager.
