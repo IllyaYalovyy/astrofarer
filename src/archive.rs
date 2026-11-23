@@ -106,6 +106,59 @@ pub fn extract(
     }
 }
 
+/// Upper bound for a symlink target stored in an archive (Linux PATH_MAX).
+const MAX_SYMLINK_TARGET_LEN: u64 = 4096;
+
+/// Fails if any existing component of `directory/relative` is a symlink.
+fn ensure_no_symlink_components(directory: &Path, relative: &Path) -> Result<(), ZipError> {
+    let mut current = directory.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ZipError::InvalidArchive(
+                    "Entry path passes through a symlink".into(),
+                ));
+            }
+            Ok(_) => {}
+            // Nothing below a missing component exists yet
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Fails if a symlink at `link` (relative to the destination) pointing to
+/// `target` could resolve outside of the destination.
+fn ensure_symlink_target_inside(link: &Path, target: &[u8]) -> Result<(), ZipError> {
+    use std::path::Component;
+
+    #[cfg(unix)]
+    let target = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(target))
+    };
+    #[cfg(not(unix))]
+    let target = Path::new(
+        std::str::from_utf8(target)
+            .map_err(|_| ZipError::InvalidArchive("Invalid UTF-8 as symlink target".into()))?,
+    );
+
+    let escapes = || ZipError::InvalidArchive("Symlink target outside of destination".into());
+    // Depth of the directory containing the link below the destination
+    let mut depth = link.components().count().saturating_sub(1);
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => depth = depth.checked_sub(1).ok_or_else(escapes)?,
+            Component::RootDir | Component::Prefix(_) => return Err(escapes()),
+        }
+    }
+    Ok(())
+}
+
 // From https://docs.rs/zip/latest/zip/read/struct.ZipArchive.html#method.extract, with cancellation and progress added
 fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     archive: &mut zip::ZipArchive<R>,
@@ -168,12 +221,16 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             .enclosed_name()
             .ok_or(ZipError::InvalidArchive("Invalid file path".into()))?;
 
-        let outpath = directory.as_ref().join(filepath);
+        let outpath = directory.as_ref().join(&filepath);
+
+        // Never write through a symlink, whether it came from this archive or
+        // already existed: it could lead outside of the destination.
+        ensure_no_symlink_components(directory.as_ref(), &filepath)?;
 
         if (file.is_dir() || file.is_symlink())
             && let Some(last_modified) = file.last_modified()
         {
-            files_by_last_modified.push((outpath.clone(), last_modified));
+            files_by_last_modified.push((outpath.clone(), last_modified, file.is_symlink()));
         }
 
         if file.is_dir() {
@@ -191,8 +248,18 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         }
 
         if file.is_symlink() && (cfg!(unix) || cfg!(windows)) {
+            // The declared size is untrusted: bound it before allocating anything
+            if file.size() > MAX_SYMLINK_TARGET_LEN {
+                return Err(ZipError::InvalidArchive("Symlink target too long".into()));
+            }
             let mut target = Vec::with_capacity(file.size() as usize);
-            file.read_to_end(&mut target)?;
+            (&mut file)
+                .take(MAX_SYMLINK_TARGET_LEN + 1)
+                .read_to_end(&mut target)?;
+            if target.len() as u64 > MAX_SYMLINK_TARGET_LEN {
+                return Err(ZipError::InvalidArchive("Symlink target too long".into()));
+            }
+            ensure_symlink_target_inside(&filepath, &target)?;
             // File no longer needed, drop to allow reading target on windows
             drop(file);
 
@@ -287,10 +354,15 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         }
     }
 
-    for (path, last_modified) in files_by_last_modified {
+    for (path, last_modified, is_symlink) in files_by_last_modified {
         if let Some(modified) = zip_date_time_to_system_time(last_modified) {
             let file_time = filetime::FileTime::from_system_time(modified);
-            filetime::set_file_mtime(&path, file_time)?;
+            if is_symlink {
+                // Do not follow the link when setting its time
+                filetime::set_symlink_file_times(&path, file_time, file_time)?;
+            } else {
+                filetime::set_file_mtime(&path, file_time)?;
+            }
         }
     }
 
@@ -334,4 +406,187 @@ pub fn system_time_to_zip_date_time(system_time: SystemTime) -> Option<zip::Date
         date_time.second() as u8,
     )
     .ok()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use zip::write::SimpleFileOptions;
+
+    fn build_zip(
+        build: impl FnOnce(&mut zip::ZipWriter<io::Cursor<Vec<u8>>>),
+    ) -> zip::ZipArchive<io::Cursor<Vec<u8>>> {
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        build(&mut writer);
+        zip::ZipArchive::new(io::Cursor::new(writer.finish().unwrap().into_inner())).unwrap()
+    }
+
+    /// Lists names and modes of everything below `dir`, without following links.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, u32)> {
+        let mut entries: Vec<_> = walkdir::WalkDir::new(dir)
+            .into_iter()
+            .map(|e| {
+                let e = e.unwrap();
+                let mode = e.path().symlink_metadata().unwrap().permissions().mode();
+                (e.path().to_path_buf(), mode)
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Extracts into `root/dest` with `root/outside` (mode 0o750) next to it.
+    fn extract_hostile(
+        archive: &mut zip::ZipArchive<io::Cursor<Vec<u8>>>,
+        outside: &Path,
+        dest: &Path,
+    ) -> zip::result::ZipResult<()> {
+        zip_extract(archive, dest, None, Controller::default())?;
+        assert_eq!(outside.read_dir().unwrap().count(), 0);
+        Ok(())
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        let dest = root.path().join("dest");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::create_dir(&dest).unwrap();
+        (root, outside, dest)
+    }
+
+    fn assert_untouched(root: &Path, before: &[(PathBuf, u32)], outside: &Path) {
+        assert_eq!(snapshot(outside), before);
+        assert_eq!(
+            outside.metadata().unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            2,
+            "nothing may appear next to the destination"
+        );
+    }
+
+    #[test]
+    fn symlink_then_file_below_it_does_not_escape() {
+        for target in ["{outside}", "../outside"] {
+            let (root, outside, dest) = setup();
+            let before = snapshot(&outside);
+            let target = target.replace("{outside}", outside.to_str().unwrap());
+            let mut archive = build_zip(|w| {
+                let options = SimpleFileOptions::default();
+                w.add_symlink("link", &target, options).unwrap();
+                w.start_file("link/evil", options.unix_permissions(0o777))
+                    .unwrap();
+                w.write_all(b"evil").unwrap();
+            });
+            assert!(extract_hostile(&mut archive, &outside, &dest).is_err());
+            assert_untouched(root.path(), &before, &outside);
+        }
+    }
+
+    #[test]
+    fn existing_symlink_in_destination_is_not_followed() {
+        let (root, outside, dest) = setup();
+        let before = snapshot(&outside);
+        std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+        let mut archive = build_zip(|w| {
+            let options = SimpleFileOptions::default().unix_permissions(0o777);
+            w.add_directory("link/", options).unwrap();
+        });
+        assert!(extract_hostile(&mut archive, &outside, &dest).is_err());
+        assert_untouched(root.path(), &before, &outside);
+    }
+
+    #[test]
+    fn dir_entry_below_symlink_is_not_chmodded() {
+        let (root, outside, dest) = setup();
+        let before = snapshot(&outside);
+        let mut archive = build_zip(|w| {
+            let options = SimpleFileOptions::default().unix_permissions(0o777);
+            w.add_symlink("link", "../outside", options).unwrap();
+            w.add_directory("link/", options).unwrap();
+        });
+        assert!(extract_hostile(&mut archive, &outside, &dest).is_err());
+        assert_untouched(root.path(), &before, &outside);
+    }
+
+    #[test]
+    fn symlink_with_parent_dir_target_nested_escape_is_rejected() {
+        let (root, outside, dest) = setup();
+        let before = snapshot(&outside);
+        let mut archive = build_zip(|w| {
+            let options = SimpleFileOptions::default();
+            w.add_directory("a/", options).unwrap();
+            w.add_symlink("a/link", "../../outside", options).unwrap();
+        });
+        assert!(extract_hostile(&mut archive, &outside, &dest).is_err());
+        assert_untouched(root.path(), &before, &outside);
+    }
+
+    #[test]
+    fn entry_name_with_parent_dir_does_not_escape() {
+        let (root, outside, dest) = setup();
+        let before = snapshot(&outside);
+        for name in ["../outside/evil", "a/../../outside/evil"] {
+            let mut archive = build_zip(|w| {
+                w.start_file(name, SimpleFileOptions::default()).unwrap();
+                w.write_all(b"evil").unwrap();
+            });
+            assert!(extract_hostile(&mut archive, &outside, &dest).is_err());
+            assert_untouched(root.path(), &before, &outside);
+        }
+    }
+
+    #[test]
+    fn internal_relative_symlink_is_preserved() {
+        let (_root, _outside, dest) = setup();
+        let mut archive = build_zip(|w| {
+            let options = SimpleFileOptions::default();
+            w.add_directory("a/", options).unwrap();
+            w.add_directory("b/", options).unwrap();
+            w.start_file("a/file", options).unwrap();
+            w.write_all(b"data").unwrap();
+            w.add_symlink("b/link", "../a/file", options).unwrap();
+        });
+        zip_extract(&mut archive, &dest, None, Controller::default()).unwrap();
+        let link = dest.join("b/link");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("../a/file"));
+        assert_eq!(fs::read_to_string(&link).unwrap(), "data");
+    }
+
+    #[test]
+    fn oversized_symlink_target_fails_cleanly() {
+        let (_root, _outside, dest) = setup();
+        let target = "a".repeat(MAX_SYMLINK_TARGET_LEN as usize + 1);
+        let mut archive = build_zip(|w| {
+            w.add_symlink("link", &target, SimpleFileOptions::default())
+                .unwrap();
+        });
+        assert!(zip_extract(&mut archive, &dest, None, Controller::default()).is_err());
+        assert!(dest.join("link").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn symlink_with_lying_declared_size_fails_cleanly() {
+        let (_root, _outside, dest) = setup();
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.add_symlink("link", "target1", options).unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        // Patch the declared uncompressed size in the central directory
+        let central = bytes
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        bytes[central + 24..central + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        assert!(zip_extract(&mut archive, &dest, None, Controller::default()).is_err());
+        assert!(dest.join("link").symlink_metadata().is_err());
+    }
 }
