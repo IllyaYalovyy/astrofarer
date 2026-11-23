@@ -7,6 +7,30 @@ targets. Core Clippy warnings fail the check;
 workspace-wide lock/RefCell guards held across await also fail it. Other existing
 application warnings remain visible.
 
+## Coverage
+
+`scripts/coverage.sh` measures line coverage of the whole workspace (all
+features, all tests) with cargo-llvm-cov 0.9.1 and the `llvm-tools-preview`
+component. It prints a per-file and total summary and writes `summary.txt`,
+`summary.md` and `summary.json` to `target/coverage`. It fails with install
+instructions if the tool is missing or has a different version. The `Coverage`
+CI workflow runs it on pull requests and publishes the table in the job summary;
+it is separate from `scripts/check.sh`.
+
+Baseline, measured on the tree at 535947f (Rust 1.95.0, cargo-llvm-cov 0.9.1,
+cold run; all tests passed). "Lines" counts instrumented lines.
+
+| File | Lines | Covered | Line coverage |
+| --- | ---: | ---: | ---: |
+| `src/app.rs` | 5135 | 142 | 2.77% |
+| `src/tab.rs` | 4242 | 593 | 13.98% |
+| `src/dialog.rs` | 1432 | 0 | 0% |
+| `src/operation/recursive.rs` | 530 | 262 | 49.43% |
+| `src/archive.rs` | 222 | 139 | 62.61% |
+| **Workspace total** | 18943 | 2988 | 15.77% |
+
+Later changes should compare against these numbers.
+
 ## Core safety
 
 `astrofarer-core` contains the production operation controller and channel. Its
