@@ -1,4 +1,4 @@
-# Astrofarer Files
+# Astrofarer
 
 An independent file manager for COSMIC, derived from
 [COSMIC Files](https://github.com/pop-os/cosmic-files). We focus on practical
@@ -16,8 +16,8 @@ or other applications; those require separate integration builds.
 ## Development
 
 ```sh
-git clone https://github.com/IllyaYalovyy/astrofarer-files.git
-cd astrofarer-files
+git clone https://github.com/IllyaYalovyy/astrofarer.git
+cd astrofarer
 cargo build --locked
 ./scripts/check.sh
 ```
@@ -29,7 +29,7 @@ disposable files and a separate test session; builds alone do not establish it.
 Contributions are welcome regardless of authoring tools. Read
 [CONTRIBUTING.md](CONTRIBUTING.md) for the quality bar and
 [DEVELOPMENT.md](DEVELOPMENT.md) for checks and ktask setup.
-Report this fork's problems in [our issue tracker](https://github.com/IllyaYalovyy/astrofarer-files/issues).
+Report this fork's problems in [our issue tracker](https://github.com/IllyaYalovyy/astrofarer/issues).
 
 ## Upstream and license
 

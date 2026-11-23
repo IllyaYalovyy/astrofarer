@@ -12,12 +12,12 @@ Build-Depends:
     pkg-config,
     rust-all,
 Standards-Version: 4.6.2
-Homepage: https://github.com/IllyaYalovyy/astrofarer-files
+Homepage: https://github.com/IllyaYalovyy/astrofarer
 
 Package: cosmic-files
 Architecture: amd64 arm64
 Depends: ${misc:Depends}, ${shlibs:Depends}, gvfs, gvfs-fuse, xdg-utils
 Recommends: gvfs-backends
-Description: Astrofarer Files, a drop-in COSMIC Files fork
+Description: Astrofarer, a drop-in COSMIC Files fork
  Independent fork retaining COSMIC executable names, application identifiers,
  configuration, desktop applet, and thumbnailer.

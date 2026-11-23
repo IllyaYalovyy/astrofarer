@@ -1,4 +1,4 @@
-# Working in Astrofarer Files
+# Working in Astrofarer
 
 Read README.md and CONTRIBUTING.md first, then only the relevant code and tests.
 This fork accepts AI-assisted work under its own contribution policy.
@@ -12,7 +12,10 @@ This fork accepts AI-assisted work under its own contribution policy.
 - Keep upstream history and notices. Inspect imported patches against current
   code; preserve original authorship when importing existing commits.
 - For every new commit you create here, use Illya Yalovyy
-  <1623643+IllyaYalovyy@users.noreply.github.com> as sole author. Never add
-  Co-authored-by trailers or bypass Git hooks.
+  <1623643+IllyaYalovyy@users.noreply.github.com> as author. In this repository
+  only, end each AI-written commit message with a Co-Authored-By trailer naming
+  the AI model, for example `Co-Authored-By: Claude <noreply@anthropic.com>`.
+  A clone needs `git config --local hooks.allowCoAuthoredBy true`. Never bypass
+  Git hooks.
 - Run scripts/check.sh for code changes. ktask owns commits during its attempts;
   do not start runners, publish releases, or push without task authorization.

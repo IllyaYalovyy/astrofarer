@@ -2399,7 +2399,7 @@ impl Application for App {
         });
 
         let about = About::default()
-            .name("Astrofarer Files")
+            .name("Astrofarer")
             .icon(icon::from_name(Self::APP_ID))
             .version(env!("CARGO_PKG_VERSION"))
             .author("Illya Yalovyy; based on COSMIC Files by System76")
@@ -2410,11 +2410,11 @@ impl Application for App {
             .links([
                 (
                     fl!("repository"),
-                    "https://github.com/IllyaYalovyy/astrofarer-files",
+                    "https://github.com/IllyaYalovyy/astrofarer",
                 ),
                 (
                     fl!("support"),
-                    "https://github.com/IllyaYalovyy/astrofarer-files/issues",
+                    "https://github.com/IllyaYalovyy/astrofarer/issues",
                 ),
             ]);
 
