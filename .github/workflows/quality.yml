@@ -1,0 +1,65 @@
+name: Quality
+
+# One job per stage of scripts/check.sh (plus coverage) so that each job name
+# can be a required status check on main. Job names are listed in DEVELOPMENT.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/check.sh fmt
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install libclang-dev libglib2.0-dev libxkbcommon-dev
+      - run: ./scripts/check.sh clippy
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install libclang-dev libglib2.0-dev libxkbcommon-dev
+      - run: ./scripts/check.sh test
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install libclang-dev libglib2.0-dev libxkbcommon-dev
+      - run: rustup component add llvm-tools-preview
+      - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+      - run: ./scripts/coverage.sh
+      - if: always()
+        run: |
+          if [ -f target/coverage/summary.md ]; then
+            cat target/coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-summary
+          path: target/coverage/summary.*
+          if-no-files-found: ignore

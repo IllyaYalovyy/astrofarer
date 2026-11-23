@@ -1,6 +1,8 @@
 # Development
 
-`scripts/check.sh` is shared by local checks, CI, and ktask. It checks formatting,
+`scripts/check.sh` is shared by local checks, CI, and ktask. With no argument it
+runs every stage; `fmt`, `clippy` and `test` run one stage, which is how CI
+runs them. It checks formatting,
 Clippy, property tests, 5,000 Shuttle schedules, the application's three feature
 configurations, the tests of the thumbnailer and applet crates, and all workspace
 targets. Core Clippy warnings fail the check;
@@ -33,8 +35,8 @@ features, all tests) with cargo-llvm-cov 0.9.1 and the `llvm-tools-preview`
 component. It prints a per-file and total summary and writes `summary.txt`,
 `summary.md` and `summary.json` to `target/coverage`. It fails with install
 instructions if the tool is missing or has a different version. The `Coverage`
-CI workflow runs it on pull requests and publishes the table in the job summary;
-it is separate from `scripts/check.sh`.
+job in `.github/workflows/quality.yml` runs it on pull requests and publishes the
+table in the job summary; it is separate from `scripts/check.sh`.
 
 Baseline, measured on the tree at 535947f (Rust 1.95.0, cargo-llvm-cov 0.9.1,
 cold run; all tests passed). "Lines" counts instrumented lines.
@@ -82,8 +84,29 @@ It checks bounded schedules, not every possible execution.
 Miri and sanitizers cover executed core tests; fuzzers cover
 controller transitions and channel FIFO/close behavior. None prove the GUI,
 native libraries, or filesystem operations safe. Integration evidence remains
-task-specific; see CONTRIBUTING.md and TESTING.md. GitHub required-check rules
-must be configured separately to prevent merging a failed check.
+task-specific; see CONTRIBUTING.md and TESTING.md.
+
+## Branch protection and review
+
+`.github/workflows/quality.yml` runs on pull requests to `main` and on pushes to
+`main`, with one job per stage of `scripts/check.sh` plus coverage. Together
+`Format`, `Clippy` and `Test` cover everything `scripts/check.sh` runs.
+Repository settings are not managed by the repository; the owner configures
+them. In Settings > Branches, protect `main` with:
+
+- Require a pull request before merging, with these status checks required
+  (exact job names): `Format`, `Clippy`, `Test`, `Coverage`. Optionally also
+  require the Core safety jobs: `miri`, `address sanitizer`, `thread sanitizer`,
+  `Fuzz controller`, `Fuzz channel`.
+- Require branches to be up to date before merging.
+- Required approving reviews: 1.
+- Require review from Code Owners. `.github/CODEOWNERS` names `@IllyaYalovyy` as
+  owner of every path.
+- Dismiss stale pull request approvals when new commits are pushed.
+- Apply to administrators, and block force pushes and deletions.
+
+An approval from the owner, a human, is required for every merge; AI review
+never substitutes for it.
 
 ## ktask
 
@@ -97,7 +120,11 @@ ktask --json list
 ```
 
 Setup inherits your model defaults, enables baseline checks, and uses local-only
-delivery. It does not start a runner or change global defaults. New code tasks
+delivery for the first local pass. To deliver through pull requests once branch
+protection is in place, run `ktask --json delivery --mode pr --remote origin
+--base main --if-version <current version from ktask --json delivery>`. ktask
+then opens a pull request instead of committing locally, and the owner's
+approval still gates the merge. It does not start a runner or change global defaults. New code tasks
 receive independent correctness/evidence and simplicity reviews. Task evidence
 belongs in `KTASK_ARTIFACT_DIR`; do not put large logs in Git.
 
