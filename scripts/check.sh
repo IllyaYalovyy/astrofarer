@@ -13,4 +13,6 @@ RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg shuttle" \
 cargo test --locked --package cosmic-files --no-default-features
 cargo test --locked --package cosmic-files
 cargo test --locked --package cosmic-files --all-features
+cargo test --locked --package cosmic-files-thumbnailer
+cargo test --locked --package cosmic-files-applet
 cargo check --locked --workspace --all-targets --all-features

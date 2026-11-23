@@ -2,7 +2,8 @@
 
 `scripts/check.sh` is shared by local checks, CI, and ktask. It checks formatting,
 Clippy, property tests, 5,000 Shuttle schedules, the application's three feature
-configurations, and all workspace targets. Core Clippy warnings fail the check;
+configurations, the tests of the thumbnailer and applet crates, and all workspace
+targets. Core Clippy warnings fail the check;
 workspace-wide lock/RefCell guards held across await also fail it. Other existing
 application warnings remain visible.
 
