@@ -1,10 +1,10 @@
-# Wayfarer Files
+# Astrofarer Files
 
 An independent file manager for COSMIC, derived from
 [COSMIC Files](https://github.com/pop-os/cosmic-files). We focus on practical
 usability improvements, reliable file operations, and reproducible evidence.
 
-**Installation model:** Wayfarer is a drop-in replacement for COSMIC Files.
+**Installation model:** Astrofarer is a drop-in replacement for COSMIC Files.
 It keeps the executable names, application/configuration IDs, desktop entry,
 applet, and thumbnailer so existing settings and desktop integration continue
 working. About and package metadata identify the fork. It is not installed
@@ -16,8 +16,8 @@ or other applications; those require separate integration builds.
 ## Development
 
 ```sh
-git clone https://github.com/IllyaYalovyy/wayfarer-files.git
-cd wayfarer-files
+git clone https://github.com/IllyaYalovyy/astrofarer-files.git
+cd astrofarer-files
 cargo build --locked
 ./scripts/check.sh
 ```
@@ -29,7 +29,7 @@ disposable files and a separate test session; builds alone do not establish it.
 Contributions are welcome regardless of authoring tools. Read
 [CONTRIBUTING.md](CONTRIBUTING.md) for the quality bar and
 [DEVELOPMENT.md](DEVELOPMENT.md) for checks and ktask setup.
-Report this fork's problems in [our issue tracker](https://github.com/IllyaYalovyy/wayfarer-files/issues).
+Report this fork's problems in [our issue tracker](https://github.com/IllyaYalovyy/astrofarer-files/issues).
 
 ## Upstream and license
 

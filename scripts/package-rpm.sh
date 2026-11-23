@@ -15,13 +15,13 @@ installed_version=$(rpm -q --qf '%{VERSION}' cosmic-files 2>/dev/null || true)
 release_base=1
 if [[ "$installed_version" == "$version" ]]; then
     release_base=$(rpm -q --qf '%{RELEASE}' cosmic-files)
-    release_base=${release_base%%.wayfarer.*}
+    release_base=${release_base%%.astrofarer.*}
     release_base=${release_base%%.fc*}
 fi
-release="${release_base}.wayfarer.$(date -u +%Y%m%d%H%M%S).g${revision}"
+release="${release_base}.astrofarer.$(date -u +%Y%m%d%H%M%S).g${revision}"
 build_root="$PWD/target/rpm"
 mkdir -p "$PWD/target"
-payload=$(mktemp -d "$PWD/target/wayfarer-payload.XXXXXX")
+payload=$(mktemp -d "$PWD/target/astrofarer-payload.XXXXXX")
 trap 'rm -rf "$payload"' EXIT
 
 just build-release --locked
@@ -32,5 +32,5 @@ mkdir -p "$build_root"
 rpmbuild -bb packaging/cosmic-files.spec \
     --define "_topdir $build_root" \
     --define "upstream_version $version" \
-    --define "wayfarer_release $release" \
+    --define "astrofarer_release $release" \
     --define "payload $payload"

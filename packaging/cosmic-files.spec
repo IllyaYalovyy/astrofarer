@@ -3,11 +3,11 @@
 
 Name:           cosmic-files
 Version:        %{upstream_version}
-Release:        %{wayfarer_release}%{?dist}
-Summary:        Wayfarer Files, a drop-in COSMIC Files fork
+Release:        %{astrofarer_release}%{?dist}
+Summary:        Astrofarer Files, a drop-in COSMIC Files fork
 License:        GPL-3.0-only
-URL:            https://github.com/IllyaYalovyy/wayfarer-files
-Vendor:         Wayfarer Files
+URL:            https://github.com/IllyaYalovyy/astrofarer-files
+Vendor:         Astrofarer Files
 Requires:       cosmic-icon-theme >= %{version}
 Requires:       gvfs
 Requires:       gvfs-fuse

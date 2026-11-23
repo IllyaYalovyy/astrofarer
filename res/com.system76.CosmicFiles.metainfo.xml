@@ -5,8 +5,8 @@
   <project_license>GPL-3.0-only</project_license>
   <project_group>COSMIC</project_group>
   <developer_name>Illya Yalovyy; based on COSMIC Files by System76</developer_name>
-  <url type="homepage">https://github.com/IllyaYalovyy/wayfarer-files</url>
-  <url type="bugtracker">https://github.com/IllyaYalovyy/wayfarer-files/issues</url>
+  <url type="homepage">https://github.com/IllyaYalovyy/astrofarer-files</url>
+  <url type="bugtracker">https://github.com/IllyaYalovyy/astrofarer-files/issues</url>
   <name>COSMIC Files</name>
   <summary>File manager for the COSMIC desktop</summary>
   <description>

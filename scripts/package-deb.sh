@@ -17,10 +17,10 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cosmic-files") | .version')
 revision=$(git rev-parse --short=12 HEAD)
-version="$version+wayfarer.$(date -u +%Y%m%d%H%M%S).g$revision"
+version="$version+astrofarer.$(date -u +%Y%m%d%H%M%S).g$revision"
 architecture=$(dpkg --print-architecture)
 mkdir -p target
-stage=$(mktemp -d "$PWD/target/wayfarer-deb.XXXXXX")
+stage=$(mktemp -d "$PWD/target/astrofarer-deb.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 just build-release --locked

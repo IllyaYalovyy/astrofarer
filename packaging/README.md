@@ -6,7 +6,7 @@ Requires Fedora's `rpm-build`, `just`, `jq`, and the development dependencies in
 root README. From a clean, committed checkout, run `./scripts/package-rpm.sh`.
 The RPM is written under `target/rpm/RPMS/`. It builds all three executables with
 their normal features and keeps package name `cosmic-files`. Its release suffix
-identifies Wayfarer, a UTC build time, and the source commit. This is a local
+identifies Astrofarer, a UTC build time, and the source commit. This is a local
 package recipe, not a Fedora distribution build or a signed public release.
 
 Before switching, download the currently installed Fedora package for rollback:
@@ -47,12 +47,12 @@ system and derives library dependencies with `dpkg-shlibdeps`.
 On Fedora, use a separate source copy and container build directory:
 
 ```sh
-podman build -t wayfarer-deb -f packaging/debian.Containerfile packaging
+podman build -t astrofarer-deb -f packaging/debian.Containerfile packaging
 git clone --no-hardlinks . target/deb-source
 mkdir -p target/deb
 podman run --rm -e CARGO_BUILD_JOBS=4 -v "$PWD/target/deb-source:/src:Z" \
-  -v wayfarer-deb-build:/build -v wayfarer-deb-cargo:/root/.cargo \
-  -v "$PWD/target/deb:/out:Z" wayfarer-deb
+  -v astrofarer-deb-build:/build -v astrofarer-deb-cargo:/root/.cargo \
+  -v "$PWD/target/deb:/out:Z" astrofarer-deb
 ```
 
 Do not package Fedora executables as a DEB. Save the installed Pop!_OS package

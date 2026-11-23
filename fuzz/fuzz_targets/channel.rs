@@ -1,5 +1,6 @@
 #![no_main]
 
+use astrofarer_core::channel::channel;
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::VecDeque,
@@ -7,7 +8,6 @@ use std::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use wayfarer_core::channel::channel;
 
 fuzz_target!(|actions: &[u8]| {
     let (sender, receiver) = channel();

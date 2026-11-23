@@ -390,6 +390,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
+name = "astrofarer-core"
+version = "0.1.0"
+dependencies = [
+ "atomic_float",
+ "num_enum",
+ "proptest",
+ "shuttle",
+ "shuttle-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1481,6 +1493,7 @@ name = "cosmic-files"
 version = "1.11.0"
 dependencies = [
  "anyhow",
+ "astrofarer-core",
  "bstr",
  "bzip2",
  "compio",
@@ -1535,7 +1548,6 @@ dependencies = [
  "url",
  "uzers",
  "walkdir",
- "wayfarer-core",
  "wayland-client",
  "xdg",
  "xdg-mime",
@@ -8120,18 +8132,6 @@ dependencies = [
  "pin-project-lite",
  "slab",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "wayfarer-core"
-version = "0.1.0"
-dependencies = [
- "atomic_float",
- "num_enum",
- "proptest",
- "shuttle",
- "shuttle-tokio",
- "tokio",
 ]
 
 [[package]]

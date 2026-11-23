@@ -8,7 +8,7 @@ application warnings remain visible.
 
 ## Core safety
 
-`wayfarer-core` contains the production operation controller and channel. Its
+`astrofarer-core` contains the production operation controller and channel. Its
 tests run without the GUI. `Core safety` CI runs Miri, AddressSanitizer,
 ThreadSanitizer, and both cargo-fuzz targets on every PR. Fuzzing runs for 30
 seconds per target, or 10 minutes in the weekly job. Failure artifacts preserve
@@ -18,10 +18,10 @@ Analysis uses `nightly-2026-11-18` with `miri,rust-src` and cargo-fuzz `0.13.2`;
 the application keeps its stable toolchain. Reproduce with:
 
 ```sh
-cargo +nightly-2026-11-18 miri test --locked -p wayfarer-core
+cargo +nightly-2026-11-18 miri test --locked -p astrofarer-core
 RUSTFLAGS=-Zsanitizer=thread CARGO_TARGET_DIR=target/tsan \
   cargo +nightly-2026-11-18 test --locked -Zbuild-std \
-  --target x86_64-unknown-linux-gnu -p wayfarer-core --tests
+  --target x86_64-unknown-linux-gnu -p astrofarer-core --tests
 cargo +nightly-2026-11-18 fetch --locked --manifest-path fuzz/Cargo.toml
 CARGO_NET_OFFLINE=true cargo +nightly-2026-11-18 fuzz run controller -- \
   -max_total_time=30 -timeout=5 -max_len=256

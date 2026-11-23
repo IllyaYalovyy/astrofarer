@@ -1,5 +1,5 @@
 [package]
-name = "wayfarer-fuzz"
+name = "astrofarer-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-wayfarer-core = { path = "../wayfarer-core" }
+astrofarer-core = { path = "../astrofarer-core" }
 
 [[bin]]
 name = "controller"

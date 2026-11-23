@@ -1,4 +1,4 @@
-# Working in Wayfarer Files
+# Working in Astrofarer Files
 
 Read README.md and CONTRIBUTING.md first, then only the relevant code and tests.
 This fork accepts AI-assisted work under its own contribution policy.

@@ -15,7 +15,7 @@ use crate::location::Location;
 
 pub mod app;
 mod archive;
-pub use wayfarer_core::channel;
+pub use astrofarer_core::channel;
 pub mod clipboard;
 pub mod config;
 mod context_action;

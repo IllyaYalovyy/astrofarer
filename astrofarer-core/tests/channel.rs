@@ -1,12 +1,12 @@
 #![cfg(not(shuttle))]
 
+use astrofarer_core::channel::channel;
 use std::{
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
     thread,
 };
-use wayfarer_core::channel::channel;
 
 #[tokio::test]
 async fn concurrent_producer_is_drained_before_close() {

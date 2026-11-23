@@ -45,6 +45,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
+name = "astrofarer-core"
+version = "0.1.0"
+dependencies = [
+ "atomic_float",
+ "num_enum",
+ "shuttle",
+ "shuttle-tokio",
+ "tokio",
+]
+
+[[package]]
+name = "astrofarer-fuzz"
+version = "0.0.0"
+dependencies = [
+ "astrofarer-core",
+ "libfuzzer-sys",
+]
+
+[[package]]
 name = "atomic_float"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1210,25 +1229,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wayfarer-core"
-version = "0.1.0"
-dependencies = [
- "atomic_float",
- "num_enum",
- "shuttle",
- "shuttle-tokio",
- "tokio",
-]
-
-[[package]]
-name = "wayfarer-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "wayfarer-core",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 #![no_main]
 
+use astrofarer_core::controller::{Controller, ControllerState};
 use libfuzzer_sys::fuzz_target;
-use wayfarer_core::controller::{Controller, ControllerState};
 
 fuzz_target!(|actions: &[u8]| {
     let controller = Controller::default();

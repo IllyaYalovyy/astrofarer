@@ -1,10 +1,10 @@
 #![cfg(shuttle)]
 
-use shuttle::{check_random, check_random_with_seed, future, sync::Arc, thread};
-use wayfarer_core::{
+use astrofarer_core::{
     channel::channel,
     controller::{Controller, ControllerState},
 };
+use shuttle::{check_random, check_random_with_seed, future, sync::Arc, thread};
 
 #[test]
 fn receiver_drains_messages_before_close() {

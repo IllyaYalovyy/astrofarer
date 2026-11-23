@@ -1,5 +1,6 @@
 #![cfg(not(shuttle))]
 
+use astrofarer_core::controller::{Controller, ControllerState};
 use proptest::prelude::*;
 use std::{
     future::Future,
@@ -8,7 +9,6 @@ use std::{
     task::{Context, Poll, Waker},
     thread,
 };
-use wayfarer_core::controller::{Controller, ControllerState};
 
 proptest! {
     #![proptest_config(ProptestConfig {
