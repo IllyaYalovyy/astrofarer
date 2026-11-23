@@ -17,10 +17,11 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 #[cfg(feature = "gvfs")]
@@ -38,6 +39,41 @@ pub enum GioCopyError {
 #[cfg(feature = "gvfs")]
 fn is_gvfs_fuse_path(path: &std::path::Path) -> bool {
     dirs::runtime_dir().is_some_and(|dir| path.starts_with(dir.join("gvfs")))
+}
+
+/// Minimum time between progress callbacks and cancellation checks while copying.
+#[cfg(not(test))]
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+/// Tests check for cancellation after every chunk.
+#[cfg(test)]
+const PROGRESS_INTERVAL: Duration = Duration::ZERO;
+
+/// Unused name beside `final_path`, used to build a replacement before it is moved into place.
+fn temp_path_beside(final_path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        ".astrofarer-{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    match final_path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// Whether both paths (following symlinks) are the same file on disk.
+fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
+        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
+    }
 }
 
 pub enum Method {
@@ -88,6 +124,9 @@ pub struct Context {
     pub(crate) op_sel: OperationSelection,
     replace_result_opt: Option<ReplaceResult>,
     remaining_conflicts: usize,
+    /// Fail copies with an I/O error once this many bytes were written.
+    #[cfg(test)]
+    fail_copy_after: Option<u64>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -113,6 +152,8 @@ impl Context {
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
             remaining_conflicts: 0,
+            #[cfg(test)]
+            fail_copy_after: None,
         }
     }
 
@@ -335,7 +376,13 @@ impl Context {
         self
     }
 
-    async fn replace(&mut self, op: &Op) -> Result<ControlFlow<OpResult, PathBuf>, Box<dyn Error>> {
+    /// Resolve a conflict with an existing destination file. On `Continue`, the path to write
+    /// and whether it is an existing file that must only be replaced once the new one is
+    /// complete (the existing file is never removed here).
+    async fn replace(
+        &mut self,
+        op: &Op,
+    ) -> Result<ControlFlow<OpResult, (PathBuf, bool)>, Box<dyn Error>> {
         let replace_result = match self.replace_result_opt {
             Some(result) => result,
             None => (self.on_replace)(op, self.remaining_conflicts).await,
@@ -343,14 +390,26 @@ impl Context {
 
         match replace_result {
             ReplaceResult::Replace(apply_to_all) => {
+                // Replacing a file with itself (e.g. via a symlinked directory) would destroy
+                // the only copy of the data.
+                if is_same_file(&op.from, &op.to).unwrap_or(false) {
+                    return Err(format!(
+                        "{} and {} are the same file",
+                        op.from.display(),
+                        op.to.display()
+                    )
+                    .into());
+                }
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
                 }
-                compio::fs::remove_file(&op.to).await?;
-                Ok(ControlFlow::Continue(op.to.clone()))
+                Ok(ControlFlow::Continue((op.to.clone(), true)))
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
-                Some(to_parent) => Ok(ControlFlow::Continue(copy_unique_path(&op.from, to_parent))),
+                Some(to_parent) => Ok(ControlFlow::Continue((
+                    copy_unique_path(&op.from, to_parent),
+                    false,
+                ))),
                 None => Err(format!("failed to get parent of {}", op.to.display()).into()),
             },
             ReplaceResult::Skip(apply_to_all) => {
@@ -440,20 +499,26 @@ impl Op {
         progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
         match self.kind {
-            OpKind::Copy => return self.run_inner_copy(ctx, progress).await,
+            OpKind::Copy => return self.run_inner_copy(ctx, progress, None).await,
             OpKind::Move { cross_device_copy } => {
-                // Remove `to` if overwriting and it is an existing file
-                if self.to.is_file() {
-                    match ctx.replace(self).await? {
-                        ControlFlow::Continue(to) => {
-                            self.to = to;
-                        }
-                        ControlFlow::Break(flow) => return Ok(flow),
-                    }
-                }
+                let overwrite = match self.resolve_conflict(ctx).await? {
+                    ControlFlow::Continue(overwrite) => overwrite,
+                    ControlFlow::Break(flow) => return Ok(flow),
+                };
+                // When overwriting, link to a temporary name and rename it over `to` so the
+                // existing file is kept until the new one is in place.
+                let link = if overwrite {
+                    temp_path_beside(&self.to)
+                } else {
+                    self.to.clone()
+                };
                 // This is atomic and ensures `to` is not created by any other process
-                match compio::fs::hard_link(&self.from, &self.to).await {
-                    Ok(()) => {}
+                match compio::fs::hard_link(&self.from, &link).await {
+                    Ok(()) => {
+                        if overwrite {
+                            self.rename_into_place(&link).await?;
+                        }
+                    }
                     Err(err) => {
                         // https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
                         #[cfg(windows)]
@@ -468,7 +533,7 @@ impl Op {
                             }
 
                             // Try standard copy if hard link fails with cross device error
-                            return self.run_inner_copy(ctx, progress).await;
+                            return self.run_inner_copy(ctx, progress, Some(overwrite)).await;
                         }
                         return Err(err.into());
                     }
@@ -484,45 +549,100 @@ impl Op {
                 compio::fs::remove_dir(&self.from).await?;
             }
             OpKind::Symlink { ref target } => {
-                // Remove `to` if overwriting and it is an existing file
-                if self.to.is_file() {
-                    match ctx.replace(self).await? {
-                        ControlFlow::Continue(to) => {
-                            self.to = to;
-                        }
-                        ControlFlow::Break(flow) => return Ok(flow),
-                    }
-                }
+                let target = target.clone();
+                let overwrite = match self.resolve_conflict(ctx).await? {
+                    ControlFlow::Continue(overwrite) => overwrite,
+                    ControlFlow::Break(flow) => return Ok(flow),
+                };
+                let link = if overwrite {
+                    temp_path_beside(&self.to)
+                } else {
+                    self.to.clone()
+                };
                 #[cfg(unix)]
                 {
-                    std::os::unix::fs::symlink(target, &self.to)?;
+                    std::os::unix::fs::symlink(target, &link)?;
                 }
                 #[cfg(windows)]
                 {
                     if target.is_dir() {
-                        std::os::windows::fs::symlink_dir(target, &self.to)?;
+                        std::os::windows::fs::symlink_dir(target, &link)?;
                     } else {
-                        std::os::windows::fs::symlink_file(target, &self.to)?;
+                        std::os::windows::fs::symlink_file(target, &link)?;
                     }
+                }
+                if overwrite {
+                    self.rename_into_place(&link).await?;
                 }
             }
         }
         Ok(OpResult::continue_with(None))
     }
 
+    /// Ask what to do if `to` is an existing file. `Continue(true)` means that `to` is an
+    /// existing file which must be replaced only once the new contents are complete.
+    async fn resolve_conflict(
+        &mut self,
+        ctx: &mut Context,
+    ) -> Result<ControlFlow<OpResult, bool>, Box<dyn Error>> {
+        if !self.to.is_file() {
+            return Ok(ControlFlow::Continue(false));
+        }
+        match ctx.replace(self).await? {
+            ControlFlow::Continue((to, overwrite)) => {
+                self.to = to;
+                Ok(ControlFlow::Continue(overwrite))
+            }
+            ControlFlow::Break(flow) => Ok(ControlFlow::Break(flow)),
+        }
+    }
+
+    /// Atomically move the completed `temp` file over `self.to`, removing `temp` on failure.
+    async fn rename_into_place(&self, temp: &Path) -> Result<(), Box<dyn Error>> {
+        if let Err(err) = compio::fs::rename(temp, &self.to).await {
+            _ = compio::fs::remove_file(temp).await;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Copy the file. `overwrite` is `None` when the conflict with an existing destination has
+    /// not been resolved yet. An existing destination is replaced by renaming a temporary file
+    /// over it, so it stays intact if the copy fails or is cancelled.
     async fn run_inner_copy(
         &mut self,
         ctx: &mut Context,
         progress: Progress,
+        overwrite: Option<bool>,
     ) -> Result<OpResult, Box<dyn Error>> {
-        crate::operation::actively_writing_add(self.to.clone());
-        let result = self.copy(ctx, progress).await;
+        let overwrite = match overwrite {
+            Some(overwrite) => overwrite,
+            None => match self.resolve_conflict(ctx).await? {
+                ControlFlow::Continue(overwrite) => overwrite,
+                ControlFlow::Break(flow) => return Ok(flow),
+            },
+        };
 
+        let final_to = self.to.clone();
+        if overwrite {
+            self.to = temp_path_beside(&final_to);
+        }
+
+        crate::operation::actively_writing_add(self.to.clone());
+        let mut result = self.copy(ctx, progress).await;
         if result.is_err() {
             _ = compio::fs::remove_file(&self.to).await;
         }
-
         crate::operation::actively_writing_remove(&self.to);
+
+        if overwrite {
+            let temp = std::mem::replace(&mut self.to, final_to);
+            if result.is_ok()
+                && let Err(err) = self.rename_into_place(&temp).await
+            {
+                result = Err(err);
+            }
+        }
         result
     }
 
@@ -531,16 +651,6 @@ impl Op {
         ctx: &mut Context,
         mut progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
-        // Remove `to` if overwriting and it is an existing file
-        if self.to.is_file() {
-            match ctx.replace(self).await? {
-                ControlFlow::Continue(to) => {
-                    self.to = to;
-                }
-                ControlFlow::Break(flow) => return Ok(flow),
-            }
-        }
-
         let (from_file_open_result, metadata, to_file_open_result) = cosmic::iced::futures::join!(
             async {
                 compio::fs::OpenOptions::new()
@@ -658,9 +768,17 @@ impl Op {
             progress.current_bytes += count as u64;
             pos += count as u64;
 
+            #[cfg(test)]
+            if ctx.fail_copy_after.is_some_and(|limit| pos >= limit) {
+                ctx.buf = buf_out;
+                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                return Err(std::io::Error::other("injected failure"))
+                    .context("failed to write")?;
+            }
+
             // Avoid spamming progress messages too early.
             let current = Instant::now();
-            if current.duration_since(last_progress_update).as_millis() > 49 {
+            if current.duration_since(last_progress_update) >= PROGRESS_INTERVAL {
                 last_progress_update = current;
                 (ctx.on_progress)(self, &progress);
 
@@ -818,5 +936,190 @@ impl Op {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::SystemTime;
+    use tempfile::tempdir;
+    use test_log::test;
+
+    const BIG: usize = 1024 * 1024;
+
+    fn replacing_context(controller: Controller) -> Context {
+        Context::new(controller)
+            .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(false) }))
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `<tmp>/src/a.txt` holding `BIG` bytes and `<tmp>/dst/a.txt` holding "old".
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("a.txt"), vec![b'n'; BIG]).unwrap();
+        fs::write(dst.join("a.txt"), "old").unwrap();
+        (tmp, src.join("a.txt"), dst.join("a.txt"))
+    }
+
+    fn assert_untouched(dst: &Path) {
+        assert_eq!(fs::read_to_string(dst).unwrap(), "old");
+        assert_eq!(names(dst.parent().unwrap()), ["a.txt"]);
+    }
+
+    #[test(compio::test)]
+    async fn replace_copy_failing_part_way_keeps_destination() {
+        let (_tmp, from, to) = fixture();
+        let mut ctx = replacing_context(Controller::default());
+        ctx.fail_copy_after = Some(256 * 1024);
+
+        let result = ctx
+            .recursive_copy_or_move([(from, to.clone())], Method::Copy)
+            .await;
+
+        assert!(result.is_err());
+        assert_untouched(&to);
+    }
+
+    #[test(compio::test)]
+    async fn replace_copy_cancelled_keeps_destination() {
+        let (_tmp, from, to) = fixture();
+        let controller = Controller::default();
+        let cancel = controller.clone();
+        let mut ctx = replacing_context(controller).on_progress(move |_, progress| {
+            if progress.current_bytes >= 256 * 1024 {
+                cancel.cancel();
+            }
+        });
+
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+            .await;
+
+        assert!(!matches!(result, Ok(OpFlow::Continue)));
+        assert_untouched(&to);
+        assert_eq!(fs::read(&from).unwrap().len(), BIG);
+    }
+
+    #[test(compio::test)]
+    async fn replace_cross_device_move_fallback_failing_keeps_both_files() {
+        let (_tmp, from, to) = fixture();
+        let mut ctx = replacing_context(Controller::default());
+        ctx.fail_copy_after = Some(256 * 1024);
+
+        // The copy fallback used by moves across devices, after the conflict was resolved
+        let mut op = Op {
+            kind: OpKind::Move {
+                cross_device_copy: true,
+            },
+            from: from.clone(),
+            to: to.clone(),
+            skipped: Rc::new(Skip {
+                normal: Cell::new(false),
+                cleanup: Cell::new(false),
+            }),
+            is_cleanup: false,
+        };
+        let progress = Progress {
+            current_ops: 0,
+            total_ops: 1,
+            current_bytes: 0,
+            total_bytes: None,
+        };
+        assert!(
+            op.run_inner_copy(&mut ctx, progress, Some(true))
+                .await
+                .is_err()
+        );
+
+        assert_untouched(&to);
+        assert!(from.exists());
+        assert_eq!(op.to, to);
+    }
+
+    #[test(compio::test)]
+    async fn replace_with_same_file_through_symlinked_directory_is_refused() {
+        for method in [
+            Method::Copy,
+            Method::Move {
+                cross_device_copy: false,
+            },
+        ] {
+            let tmp = tempdir().unwrap();
+            let dir = tmp.path().join("dir");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("a.txt"), "precious").unwrap();
+            let alias = tmp.path().join("alias");
+            symlink(&dir, &alias).unwrap();
+
+            let mut ctx = replacing_context(Controller::default());
+            let result = ctx
+                .recursive_copy_or_move([(dir.join("a.txt"), alias.join("a.txt"))], method)
+                .await;
+
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "precious");
+            assert_eq!(names(&dir), ["a.txt"]);
+        }
+    }
+
+    #[test(compio::test)]
+    async fn replace_copy_success_writes_new_contents_mode_and_times() {
+        let (_tmp, from, to) = fixture();
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o751)).unwrap();
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&from)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        let mut ctx = replacing_context(Controller::default());
+        let flow = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+            .await
+            .ok()
+            .unwrap();
+
+        assert!(flow == OpFlow::Continue);
+        assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+        let meta = fs::metadata(&to).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o751);
+        assert_eq!(meta.modified().unwrap(), mtime);
+        assert_eq!(names(to.parent().unwrap()), ["a.txt"]);
+        assert_eq!(ctx.op_sel.selected, [to]);
+    }
+
+    #[test(compio::test)]
+    async fn replace_move_success_replaces_destination_and_removes_source() {
+        let (_tmp, from, to) = fixture();
+
+        let mut ctx = replacing_context(Controller::default());
+        ctx.recursive_copy_or_move(
+            [(from.clone(), to.clone())],
+            Method::Move {
+                cross_device_copy: false,
+            },
+        )
+        .await
+        .ok()
+        .unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+        assert!(!from.exists());
+        assert_eq!(names(to.parent().unwrap()), ["a.txt"]);
     }
 }
