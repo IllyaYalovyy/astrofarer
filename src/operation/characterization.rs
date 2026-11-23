@@ -1,0 +1,1339 @@
+//! Characterisation tests for file operations.
+//!
+//! These pin what `Operation::perform` does today, on disposable fixtures only. Where the
+//! current behaviour is a known defect, the test says so with a `KNOWN DEFECT` comment; a later
+//! fix should change that assertion rather than delete the test.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cosmic::iced::futures::channel::mpsc;
+use cosmic::iced::futures::{StreamExt, future};
+use tempfile::{TempDir, tempdir};
+use test_log::test;
+use tokio::sync::Mutex as TokioMutex;
+use walkdir::WalkDir;
+
+use super::{
+    Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
+};
+use crate::app::{ArchiveType, DialogPage, Message};
+use crate::fl;
+
+type Selection = Result<OperationSelection, OperationError>;
+
+struct Outcome {
+    result: Selection,
+    /// How many replace dialogs the operation asked for
+    replace_requests: usize,
+}
+
+impl Outcome {
+    fn ok(self) -> OperationSelection {
+        match self.result {
+            Ok(sel) => sel,
+            Err(err) => panic!("operation failed: {err}"),
+        }
+    }
+
+    fn err(self) -> String {
+        match self.result {
+            Ok(sel) => panic!("operation unexpectedly succeeded: {sel:?}"),
+            Err(err) => err.to_string(),
+        }
+    }
+}
+
+async fn perform(op: Operation) -> Outcome {
+    perform_with(op, ReplaceResult::Cancel).await
+}
+
+/// Perform `op`, answering every replace dialog with `reply`.
+async fn perform_with(op: Operation, reply: ReplaceResult) -> Outcome {
+    let (tx, mut rx) = mpsc::channel(1);
+    let run = async move {
+        op.perform(&Arc::new(TokioMutex::new(tx)), Controller::default())
+            .await
+    };
+    let answer = async move {
+        let mut replace_requests = 0;
+        while let Some(msg) = rx.next().await {
+            match msg {
+                Message::DialogPush(DialogPage::Replace { tx, .. }, _) => {
+                    replace_requests += 1;
+                    tx.send(reply).await.expect("replace reply should be sent");
+                }
+                _ => panic!("unexpected message from operation"),
+            }
+        }
+        replace_requests
+    };
+    let (replace_requests, result) = future::join(answer, run).await;
+    Outcome {
+        result,
+        replace_requests,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    File { data: Vec<u8>, mode: u32 },
+    Dir,
+    Link(PathBuf),
+}
+
+/// Record every entry below `root` (without following symlinks), keyed by relative path.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
+    WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
+            let file_type = entry.file_type();
+            let value = if file_type.is_symlink() {
+                Entry::Link(fs::read_link(entry.path()).unwrap())
+            } else if file_type.is_dir() {
+                Entry::Dir
+            } else {
+                Entry::File {
+                    data: fs::read(entry.path()).unwrap(),
+                    mode: mode(entry.path()),
+                }
+            };
+            (rel, value)
+        })
+        .collect()
+}
+
+fn file(data: &str, mode: u32) -> Entry {
+    Entry::File {
+        data: data.as_bytes().to_vec(),
+        mode,
+    }
+}
+
+fn link(target: &str) -> Entry {
+    Entry::Link(PathBuf::from(target))
+}
+
+/// Permission bits of the entry itself (not its symlink target).
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+fn write(path: &Path, data: &str, mode: u32) {
+    fs::write(path, data).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).unwrap().file_type().is_symlink()
+}
+
+/// Makes a directory read-only for the lifetime of the guard.
+struct ReadOnly(PathBuf);
+
+impl ReadOnly {
+    /// Returns `None` when the process may write to read-only directories anyway (e.g. root),
+    /// in which case a read-only scenario cannot be exercised.
+    fn new(dir: &Path) -> Option<Self> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let guard = Self(dir.to_path_buf());
+        let probe = dir.join(".read-only-probe");
+        if fs::File::create(&probe).is_ok() {
+            fs::remove_file(probe).unwrap();
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+macro_rules! read_only {
+    ($dir:expr) => {
+        let Some(_read_only) = ReadOnly::new($dir) else {
+            eprintln!("skipped: read-only directories are writable for this user");
+            return;
+        };
+    };
+}
+
+fn move_op(paths: &[&Path], to: &Path) -> Operation {
+    Operation::Move {
+        paths: paths.iter().map(|p| p.to_path_buf()).collect(),
+        to: to.to_path_buf(),
+        cross_device_copy: false,
+    }
+}
+
+fn rename_op(from: &Path, to: &Path) -> Operation {
+    Operation::Rename {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+    }
+}
+
+/// `<tmp>/src` and `<tmp>/dst`, both existing.
+fn src_dst() -> (TempDir, PathBuf, PathBuf) {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    (tmp, src, dst)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Move (same device)
+// ---------------------------------------------------------------------------------------------
+
+#[test(compio::test)]
+async fn move_file_into_directory() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("a.txt"), "alpha", 0o640);
+
+    let out = perform(move_op(&[&src.join("a.txt")], &dst)).await;
+    assert_eq!(out.replace_requests, 0);
+    let sel = out.ok();
+
+    assert!(!src.join("a.txt").exists());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "alpha");
+    assert_eq!(mode(&dst.join("a.txt")), 0o640);
+    // KNOWN DEFECT: when the move is a plain rename, nothing is reported for selection, so the
+    // moved item is not selected at its destination.
+    assert!(sel.ignored.is_empty());
+    assert!(sel.selected.is_empty());
+}
+
+#[test(compio::test)]
+async fn move_directory_tree_keeps_contents_modes_and_symlinks() {
+    let (_tmp, src, dst) = src_dst();
+    let tree = src.join("tree");
+    fs::create_dir_all(tree.join("nested/empty")).unwrap();
+    write(&tree.join("top.txt"), "top", 0o644);
+    write(&tree.join("nested/run.sh"), "#!/bin/sh\n", 0o755);
+    symlink("nested/run.sh", tree.join("rel-link")).unwrap();
+    symlink("does-not-exist", tree.join("dangling")).unwrap();
+    let before = snapshot(&tree);
+
+    let sel = perform(move_op(&[&tree], &dst)).await.ok();
+
+    assert!(!tree.exists());
+    let moved = dst.join("tree");
+    assert_eq!(snapshot(&moved), before);
+    assert_eq!(before[Path::new("rel-link")], link("nested/run.sh"));
+    assert_eq!(
+        before[Path::new("nested/run.sh")],
+        file("#!/bin/sh\n", 0o755)
+    );
+    assert!(is_symlink(&moved.join("dangling")));
+    // Same rename fast path as above: no selection is reported.
+    assert!(sel.ignored.is_empty() && sel.selected.is_empty());
+}
+
+#[test(compio::test)]
+async fn move_several_items_in_one_operation() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("one"), "1", 0o644);
+    write(&src.join("two"), "2", 0o644);
+
+    let sel = perform(move_op(&[&src.join("one"), &src.join("two")], &dst))
+        .await
+        .ok();
+
+    assert!(snapshot(&src).is_empty());
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([
+            (PathBuf::from("one"), file("1", 0o644)),
+            (PathBuf::from("two"), file("2", 0o644)),
+        ])
+    );
+    assert!(sel.ignored.is_empty() && sel.selected.is_empty());
+}
+
+#[test(compio::test)]
+async fn move_into_own_parent_changes_nothing() {
+    let (_tmp, src, _dst) = src_dst();
+    write(&src.join("a.txt"), "alpha", 0o644);
+    let before = snapshot(&src);
+
+    let out = perform(move_op(&[&src.join("a.txt")], &src)).await;
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+
+    assert_eq!(snapshot(&src), before);
+}
+
+#[test(compio::test)]
+async fn move_missing_source_fails_and_leaves_destination_alone() {
+    let (_tmp, src, dst) = src_dst();
+    write(&dst.join("keep"), "keep", 0o644);
+    let before = snapshot(&dst);
+
+    let msg = perform(move_op(&[&src.join("missing")], &dst)).await.err();
+
+    // The rename fails, then the recursive fallback fails while walking the missing source.
+    assert!(msg.contains("failed to walk directory"), "{msg}");
+    assert!(msg.contains("No such file or directory"), "{msg}");
+    assert_eq!(snapshot(&dst), before);
+}
+
+#[test(compio::test)]
+async fn move_into_read_only_destination_fails_and_keeps_source() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("a.txt"), "alpha", 0o644);
+    fs::create_dir_all(src.join("dir")).unwrap();
+    write(&src.join("dir/b.txt"), "beta", 0o644);
+    let before = snapshot(&src);
+    read_only!(&dst);
+
+    let file_msg = perform(move_op(&[&src.join("a.txt")], &dst)).await.err();
+    let dir_msg = perform(move_op(&[&src.join("dir")], &dst)).await.err();
+
+    assert!(file_msg.contains("Permission denied"), "{file_msg}");
+    assert!(dir_msg.contains("Permission denied"), "{dir_msg}");
+    assert_eq!(snapshot(&src), before);
+    assert!(snapshot(&dst).is_empty());
+}
+
+#[test(compio::test)]
+async fn move_onto_existing_file_cancel_leaves_both_untouched() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("a.txt"), "new", 0o644);
+    write(&dst.join("a.txt"), "old", 0o644);
+
+    let out = perform_with(move_op(&[&src.join("a.txt")], &dst), ReplaceResult::Cancel).await;
+    assert_eq!(out.replace_requests, 1);
+    // Cancelling the replace dialog is reported as success with nothing selected.
+    let sel = out.ok();
+
+    assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+    assert_eq!(sel.ignored, vec![src.join("a.txt")]);
+    assert!(sel.selected.is_empty());
+}
+
+#[test(compio::test)]
+async fn move_onto_existing_file_replace_overwrites_destination() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("a.txt"), "new", 0o644);
+    write(&dst.join("a.txt"), "old", 0o644);
+
+    let out = perform_with(
+        move_op(&[&src.join("a.txt")], &dst),
+        ReplaceResult::Replace(false),
+    )
+    .await;
+    assert_eq!(out.replace_requests, 1);
+    let sel = out.ok();
+
+    assert!(!src.join("a.txt").exists());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
+    // KNOWN DEFECT: the destination is listed twice (once for the move and once for the removal
+    // of the source), so selection receives a duplicate path.
+    assert_eq!(sel.ignored, vec![src.join("a.txt")]);
+    assert_eq!(sel.selected, vec![dst.join("a.txt"), dst.join("a.txt")]);
+}
+
+#[test(compio::test)]
+async fn move_onto_existing_file_skip_keeps_both() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("a.txt"), "new", 0o644);
+    write(&dst.join("a.txt"), "old", 0o644);
+
+    let out = perform_with(
+        move_op(&[&src.join("a.txt")], &dst),
+        ReplaceResult::Skip(false),
+    )
+    .await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+
+    assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+}
+
+#[test(compio::test)]
+async fn move_onto_existing_file_keep_both_adds_numbered_copy() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("a.txt"), "new", 0o644);
+    write(&dst.join("a.txt"), "old", 0o644);
+
+    let out = perform_with(
+        move_op(&[&src.join("a.txt")], &dst),
+        ReplaceResult::KeepBoth,
+    )
+    .await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+
+    let copy = dst.join(format!("a ({} 1).txt", fl!("copy_noun")));
+    assert!(!src.join("a.txt").exists());
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "new");
+}
+
+#[test(compio::test)]
+async fn move_directory_onto_existing_directory_merges_with_replace() {
+    let (_tmp, src, dst) = src_dst();
+    let from = src.join("d");
+    let to = dst.join("d");
+    fs::create_dir_all(from.join("sub")).unwrap();
+    fs::create_dir_all(&to).unwrap();
+    write(&from.join("clash.txt"), "from", 0o644);
+    write(&from.join("only-from.txt"), "from-only", 0o644);
+    write(&from.join("sub/deep.txt"), "deep", 0o644);
+    symlink("only-from.txt", from.join("link")).unwrap();
+    write(&to.join("clash.txt"), "to", 0o644);
+    write(&to.join("only-to.txt"), "to-only", 0o644);
+
+    let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Replace(true)).await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+
+    assert!(!from.exists(), "source directory is cleaned up");
+    assert_eq!(
+        snapshot(&to),
+        BTreeMap::from([
+            (PathBuf::from("clash.txt"), file("from", 0o644)),
+            (PathBuf::from("only-from.txt"), file("from-only", 0o644)),
+            (PathBuf::from("only-to.txt"), file("to-only", 0o644)),
+            (PathBuf::from("link"), link("only-from.txt")),
+            (PathBuf::from("sub"), Entry::Dir),
+            (PathBuf::from("sub/deep.txt"), file("deep", 0o644)),
+        ])
+    );
+}
+
+#[test(compio::test)]
+async fn move_directory_onto_existing_directory_skip_fails_at_source_cleanup() {
+    let (_tmp, src, dst) = src_dst();
+    let from = src.join("d");
+    let to = dst.join("d");
+    fs::create_dir_all(&from).unwrap();
+    fs::create_dir_all(&to).unwrap();
+    write(&from.join("clash.txt"), "from", 0o644);
+    write(&from.join("other.txt"), "other", 0o644);
+    write(&to.join("clash.txt"), "to", 0o644);
+
+    let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Skip(false)).await;
+    assert_eq!(out.replace_requests, 1);
+    let msg = out.err();
+
+    // KNOWN DEFECT: skipping a conflicting file inside a moved directory leaves that file in
+    // the source, so removing the source directory afterwards fails and the whole move is
+    // reported as failed even though the rest of the directory was moved.
+    assert!(msg.contains("Rmdir"), "{msg}");
+    assert!(msg.contains("Directory not empty"), "{msg}");
+    assert_eq!(fs::read_to_string(from.join("clash.txt")).unwrap(), "from");
+    assert!(!from.join("other.txt").exists());
+    assert_eq!(fs::read_to_string(to.join("clash.txt")).unwrap(), "to");
+    assert_eq!(fs::read_to_string(to.join("other.txt")).unwrap(), "other");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Delete (move to trash)
+// ---------------------------------------------------------------------------------------------
+
+/// Without gvfs there is no trash backend: deleting always fails and never touches the file.
+#[cfg(not(feature = "gvfs"))]
+#[test(compio::test)]
+async fn delete_without_trash_backend_fails_and_keeps_files() {
+    let tmp = tempdir().unwrap();
+    write(&tmp.path().join("a.txt"), "alpha", 0o644);
+    let before = snapshot(tmp.path());
+
+    let msg = perform(Operation::Delete {
+        paths: vec![tmp.path().join("a.txt")],
+    })
+    .await
+    .err();
+
+    assert_eq!(msg, "trashing files not supported on this platform");
+    assert_eq!(snapshot(tmp.path()), before);
+
+    let msg = perform(Operation::Delete {
+        paths: vec![tmp.path().join("missing")],
+    })
+    .await
+    .err();
+    assert_eq!(msg, "trashing files not supported on this platform");
+}
+
+#[cfg(feature = "gvfs")]
+mod trash {
+    //! Deleting uses the real desktop trash, which must never be touched by tests. The scenario
+    //! therefore runs in a child copy of this test binary whose `XDG_DATA_HOME` points into a
+    //! private temporary directory (GIO reads it once, so it cannot be changed in-process).
+
+    use test_log::test;
+
+    use super::*;
+
+    const ROOT_VAR: &str = "ASTROFARER_TEST_PRIVATE_TRASH_ROOT";
+
+    #[test]
+    fn delete_moves_items_to_a_private_trash() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("data")).unwrap();
+        fs::create_dir(root.path().join("fixture")).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--test-threads=1", "--nocapture", "private_trash_child_"])
+            .env(ROOT_VAR, root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("TMPDIR", root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{stderr}"
+        );
+
+        // The trashed items ended up in the private trash only.
+        let trash = root.path().join("data/Trash");
+        let mut names: Vec<_> = fs::read_dir(trash.join("files"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dir", "file.txt", "link", "ok-before-failure"]);
+        assert_eq!(
+            fs::read_to_string(trash.join("files/file.txt")).unwrap(),
+            "alpha"
+        );
+        assert_eq!(
+            fs::read_to_string(trash.join("files/dir/inner.txt")).unwrap(),
+            "inner"
+        );
+        // A trashed symlink is moved as a link, not as its target.
+        assert_eq!(
+            fs::read_link(trash.join("files/link")).unwrap(),
+            Path::new("file.txt")
+        );
+        let info = fs::read_to_string(trash.join("info/file.txt.trashinfo")).unwrap();
+        assert!(
+            info.contains(&format!(
+                "Path={}",
+                root.path().join("fixture/file.txt").display()
+            )),
+            "{info}"
+        );
+    }
+
+    /// Only meaningful inside the child process started above; a no-op otherwise.
+    #[test(compio::test)]
+    async fn private_trash_child_delete() {
+        let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) else {
+            return;
+        };
+        // Refuse to run against anything but the private trash.
+        assert_eq!(
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+            Some(root.join("data"))
+        );
+        let fixture = root.join("fixture");
+
+        write(&fixture.join("file.txt"), "alpha", 0o644);
+        fs::create_dir(fixture.join("dir")).unwrap();
+        write(&fixture.join("dir/inner.txt"), "inner", 0o644);
+        symlink("file.txt", fixture.join("link")).unwrap();
+
+        let sel = perform(Operation::Delete {
+            paths: vec![
+                fixture.join("file.txt"),
+                fixture.join("dir"),
+                fixture.join("link"),
+            ],
+        })
+        .await
+        .ok();
+
+        assert!(snapshot(&fixture).is_empty());
+        assert!(sel.ignored.is_empty() && sel.selected.is_empty());
+
+        // Failure: a missing item stops the operation. Items before it stay trashed and items
+        // after it are not attempted (there is no rollback).
+        write(&fixture.join("ok-before-failure"), "1", 0o644);
+        write(&fixture.join("untouched-after-failure"), "2", 0o644);
+        let msg = perform(Operation::Delete {
+            paths: vec![
+                fixture.join("ok-before-failure"),
+                fixture.join("missing"),
+                fixture.join("untouched-after-failure"),
+            ],
+        })
+        .await
+        .err();
+        assert!(!msg.is_empty());
+        assert_eq!(
+            snapshot(&fixture),
+            BTreeMap::from([(PathBuf::from("untouched-after-failure"), file("2", 0o644))])
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rename
+// ---------------------------------------------------------------------------------------------
+
+#[test(compio::test)]
+async fn rename_file_keeps_contents_and_mode() {
+    let tmp = tempdir().unwrap();
+    let from = tmp.path().join("old.txt");
+    let to = tmp.path().join("new.txt");
+    write(&from, "alpha", 0o640);
+
+    let sel = perform(rename_op(&from, &to)).await.ok();
+
+    assert!(!from.exists());
+    assert_eq!(fs::read_to_string(&to).unwrap(), "alpha");
+    assert_eq!(mode(&to), 0o640);
+    assert_eq!(sel.ignored, vec![from]);
+    assert_eq!(sel.selected, vec![to]);
+}
+
+#[test(compio::test)]
+async fn rename_directory_keeps_tree_and_symlinks() {
+    let tmp = tempdir().unwrap();
+    let from = tmp.path().join("old");
+    let to = tmp.path().join("new");
+    fs::create_dir_all(from.join("sub")).unwrap();
+    write(&from.join("sub/a.txt"), "a", 0o600);
+    symlink("sub/a.txt", from.join("link")).unwrap();
+    let before = snapshot(&from);
+
+    perform(rename_op(&from, &to)).await.ok();
+
+    assert!(!from.exists());
+    assert_eq!(snapshot(&to), before);
+    assert_eq!(before[Path::new("link")], link("sub/a.txt"));
+}
+
+#[test(compio::test)]
+async fn rename_symlink_renames_the_link_not_its_target() {
+    let tmp = tempdir().unwrap();
+    write(&tmp.path().join("target"), "t", 0o644);
+    symlink("target", tmp.path().join("old-link")).unwrap();
+
+    perform(rename_op(
+        &tmp.path().join("old-link"),
+        &tmp.path().join("new-link"),
+    ))
+    .await
+    .ok();
+
+    assert!(fs::symlink_metadata(tmp.path().join("old-link")).is_err());
+    assert_eq!(
+        fs::read_link(tmp.path().join("new-link")).unwrap(),
+        Path::new("target")
+    );
+    assert_eq!(fs::read_to_string(tmp.path().join("target")).unwrap(), "t");
+}
+
+#[test(compio::test)]
+async fn rename_onto_existing_file_silently_overwrites_it() {
+    let tmp = tempdir().unwrap();
+    let from = tmp.path().join("from.txt");
+    let to = tmp.path().join("to.txt");
+    write(&from, "new", 0o644);
+    write(&to, "precious", 0o644);
+
+    let out = perform(rename_op(&from, &to)).await;
+    // KNOWN DEFECT: rename(2) replaces an existing destination file without any replace
+    // dialog, so the previous contents of `to` are lost.
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+
+    assert!(!from.exists());
+    assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+}
+
+#[test(compio::test)]
+async fn rename_onto_incompatible_or_non_empty_destination_fails() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("dir");
+    let full = tmp.path().join("full");
+    let file_path = tmp.path().join("file");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir_all(full.join("child")).unwrap();
+    write(&file_path, "data", 0o644);
+    let before = snapshot(tmp.path());
+
+    // A file cannot replace a directory, nor a directory a non-empty directory.
+    let msg = perform(rename_op(&file_path, &dir)).await.err();
+    assert!(msg.contains("Is a directory"), "{msg}");
+    let msg = perform(rename_op(&dir, &full)).await.err();
+    assert!(msg.contains("Directory not empty"), "{msg}");
+    let msg = perform(rename_op(&dir, &file_path)).await.err();
+    assert!(msg.contains("Not a directory"), "{msg}");
+
+    assert_eq!(snapshot(tmp.path()), before);
+}
+
+#[test(compio::test)]
+async fn rename_missing_source_fails() {
+    let tmp = tempdir().unwrap();
+    write(&tmp.path().join("other"), "o", 0o644);
+    let before = snapshot(tmp.path());
+
+    let msg = perform(rename_op(
+        &tmp.path().join("missing"),
+        &tmp.path().join("new"),
+    ))
+    .await
+    .err();
+
+    assert!(msg.contains("No such file or directory"), "{msg}");
+    assert_eq!(snapshot(tmp.path()), before);
+}
+
+#[test(compio::test)]
+async fn rename_in_read_only_parent_fails() {
+    let tmp = tempdir().unwrap();
+    let parent = tmp.path().join("ro");
+    fs::create_dir(&parent).unwrap();
+    write(&parent.join("old.txt"), "alpha", 0o644);
+    let before = snapshot(&parent);
+    read_only!(&parent);
+
+    let msg = perform(rename_op(&parent.join("old.txt"), &parent.join("new.txt")))
+        .await
+        .err();
+
+    assert!(msg.contains("Permission denied"), "{msg}");
+    assert_eq!(snapshot(&parent), before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// NewFile / NewFolder
+// ---------------------------------------------------------------------------------------------
+
+#[test(compio::test)]
+async fn new_file_creates_empty_file_and_selects_it() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("new.txt");
+
+    let sel = perform(Operation::NewFile { path: path.clone() })
+        .await
+        .ok();
+
+    assert!(fs::metadata(&path).unwrap().is_file());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    assert!(sel.ignored.is_empty());
+    assert_eq!(sel.selected, vec![path]);
+}
+
+#[test(compio::test)]
+async fn new_file_over_existing_file_truncates_it() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("existing.txt");
+    write(&path, "precious", 0o600);
+
+    // KNOWN DEFECT: creating a file that already exists succeeds and empties it instead of
+    // failing or picking a unique name, so existing data is lost.
+    let sel = perform(Operation::NewFile { path: path.clone() })
+        .await
+        .ok();
+
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    assert_eq!(sel.selected, vec![path]);
+}
+
+#[test(compio::test)]
+async fn new_file_on_existing_directory_fails() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("dir");
+    fs::create_dir(&path).unwrap();
+
+    let msg = perform(Operation::NewFile { path: path.clone() })
+        .await
+        .err();
+
+    assert!(msg.contains("Is a directory"), "{msg}");
+    assert!(path.is_dir());
+}
+
+#[test(compio::test)]
+async fn new_file_with_missing_parent_fails() {
+    let tmp = tempdir().unwrap();
+
+    let msg = perform(Operation::NewFile {
+        path: tmp.path().join("missing/new.txt"),
+    })
+    .await
+    .err();
+
+    assert!(msg.contains("No such file or directory"), "{msg}");
+    assert!(snapshot(tmp.path()).is_empty());
+}
+
+#[test(compio::test)]
+async fn new_file_in_read_only_parent_fails() {
+    let tmp = tempdir().unwrap();
+    read_only!(tmp.path());
+
+    let msg = perform(Operation::NewFile {
+        path: tmp.path().join("new.txt"),
+    })
+    .await
+    .err();
+
+    assert!(msg.contains("Permission denied"), "{msg}");
+    assert!(snapshot(tmp.path()).is_empty());
+}
+
+#[test(compio::test)]
+async fn new_folder_creates_empty_directory_and_selects_it() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("new-folder");
+
+    let sel = perform(Operation::NewFolder { path: path.clone() })
+        .await
+        .ok();
+
+    assert!(path.is_dir());
+    assert!(fs::read_dir(&path).unwrap().next().is_none());
+    assert!(sel.ignored.is_empty());
+    assert_eq!(sel.selected, vec![path]);
+}
+
+#[test(compio::test)]
+async fn new_folder_over_existing_path_fails_and_keeps_it() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("dir");
+    let file_path = tmp.path().join("file");
+    fs::create_dir(&dir).unwrap();
+    write(&dir.join("inside"), "i", 0o644);
+    write(&file_path, "data", 0o644);
+    let before = snapshot(tmp.path());
+
+    let msg = perform(Operation::NewFolder { path: dir }).await.err();
+    assert!(msg.contains("File exists"), "{msg}");
+    let msg = perform(Operation::NewFolder { path: file_path })
+        .await
+        .err();
+    assert!(msg.contains("File exists"), "{msg}");
+
+    assert_eq!(snapshot(tmp.path()), before);
+}
+
+#[test(compio::test)]
+async fn new_folder_with_missing_parent_fails_without_creating_parents() {
+    let tmp = tempdir().unwrap();
+
+    let msg = perform(Operation::NewFolder {
+        path: tmp.path().join("missing/child"),
+    })
+    .await
+    .err();
+
+    assert!(msg.contains("No such file or directory"), "{msg}");
+    assert!(snapshot(tmp.path()).is_empty());
+}
+
+#[test(compio::test)]
+async fn new_folder_in_read_only_parent_fails() {
+    let tmp = tempdir().unwrap();
+    read_only!(tmp.path());
+
+    let msg = perform(Operation::NewFolder {
+        path: tmp.path().join("new-folder"),
+    })
+    .await
+    .err();
+
+    assert!(msg.contains("Permission denied"), "{msg}");
+    assert!(snapshot(tmp.path()).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// SetPermissions
+// ---------------------------------------------------------------------------------------------
+
+#[test(compio::test)]
+async fn set_permissions_changes_file_mode_only() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("a.txt");
+    write(&path, "alpha", 0o644);
+
+    let sel = perform(Operation::SetPermissions {
+        path: path.clone(),
+        mode: 0o600,
+    })
+    .await
+    .ok();
+
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha");
+    assert!(sel.ignored.is_empty());
+    assert_eq!(sel.selected, vec![path.clone()]);
+
+    perform(Operation::SetPermissions {
+        path: path.clone(),
+        mode: 0o755,
+    })
+    .await
+    .ok();
+    assert_eq!(mode(&path), 0o755);
+}
+
+#[test(compio::test)]
+async fn set_permissions_changes_directory_mode_without_recursing() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    write(&dir.join("inner"), "i", 0o644);
+
+    perform(Operation::SetPermissions {
+        path: dir.clone(),
+        mode: 0o750,
+    })
+    .await
+    .ok();
+
+    assert_eq!(mode(&dir), 0o750);
+    assert_eq!(mode(&dir.join("inner")), 0o644);
+}
+
+#[test(compio::test)]
+async fn set_permissions_through_symlink_changes_the_target() {
+    let tmp = tempdir().unwrap();
+    write(&tmp.path().join("target"), "t", 0o644);
+    symlink("target", tmp.path().join("link")).unwrap();
+    let link_mode = mode(&tmp.path().join("link"));
+
+    perform(Operation::SetPermissions {
+        path: tmp.path().join("link"),
+        mode: 0o600,
+    })
+    .await
+    .ok();
+
+    assert_eq!(mode(&tmp.path().join("target")), 0o600);
+    assert_eq!(mode(&tmp.path().join("link")), link_mode);
+    assert_eq!(
+        fs::read_link(tmp.path().join("link")).unwrap(),
+        Path::new("target")
+    );
+}
+
+#[test(compio::test)]
+async fn set_permissions_can_remove_all_access_from_a_file() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("a.txt");
+    write(&path, "alpha", 0o644);
+
+    // There is no guard against locking oneself out: mode 0 is applied as is.
+    perform(Operation::SetPermissions {
+        path: path.clone(),
+        mode: 0,
+    })
+    .await
+    .ok();
+
+    assert_eq!(mode(&path), 0);
+}
+
+#[test(compio::test)]
+async fn set_permissions_on_missing_path_fails() {
+    let tmp = tempdir().unwrap();
+    symlink("missing-target", tmp.path().join("dangling")).unwrap();
+
+    let msg = perform(Operation::SetPermissions {
+        path: tmp.path().join("missing"),
+        mode: 0o600,
+    })
+    .await
+    .err();
+    assert!(msg.contains("No such file or directory"), "{msg}");
+
+    // A dangling symlink fails the same way, because the target is what gets changed.
+    let msg = perform(Operation::SetPermissions {
+        path: tmp.path().join("dangling"),
+        mode: 0o600,
+    })
+    .await
+    .err();
+    assert!(msg.contains("No such file or directory"), "{msg}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compress / Extract
+// ---------------------------------------------------------------------------------------------
+
+fn compress_op(paths: &[&Path], to: &Path, archive_type: ArchiveType) -> Operation {
+    Operation::Compress {
+        paths: paths.iter().map(|p| p.to_path_buf()).collect(),
+        to: to.to_path_buf(),
+        archive_type,
+        password: None,
+    }
+}
+
+fn extract_op(archive: &Path, to: &Path, password: Option<&str>) -> Operation {
+    Operation::Extract {
+        paths: Box::new([archive.to_path_buf()]),
+        to: to.to_path_buf(),
+        password: password.map(str::to_owned),
+    }
+}
+
+/// `<tmp>/proj` with files, an executable, nested and empty directories.
+fn project_tree(tmp: &Path) -> PathBuf {
+    let proj = tmp.join("proj");
+    fs::create_dir_all(proj.join("sub/empty")).unwrap();
+    write(&proj.join("readme.txt"), "hello", 0o644);
+    write(&proj.join("sub/run.sh"), "#!/bin/sh\n", 0o755);
+    write(&proj.join("sub/data.bin"), "\0\u{1}\u{2}", 0o600);
+    proj
+}
+
+async fn round_trip(archive_type: ArchiveType) {
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let before = snapshot(&proj);
+    let archive = tmp.path().join(format!("proj{}", archive_type.extension()));
+
+    let sel = perform(compress_op(&[&proj], &archive, archive_type))
+        .await
+        .ok();
+    assert!(fs::metadata(&archive).unwrap().len() > 0);
+    assert_eq!(sel.ignored, vec![proj.clone()]);
+    assert_eq!(sel.selected, vec![archive.clone()]);
+    assert_eq!(
+        snapshot(&proj),
+        before,
+        "compressing leaves the source alone"
+    );
+
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let sel = perform(extract_op(&archive, &out, None)).await.ok();
+
+    // The archive name (without its extension) becomes a new directory that holds `proj/`.
+    let extracted = out.join("proj");
+    assert_eq!(sel.ignored, vec![archive]);
+    assert_eq!(sel.selected, vec![extracted.clone()]);
+    assert_eq!(snapshot(&extracted.join("proj")), before);
+    assert_eq!(snapshot(&extracted).len(), before.len() + 1);
+}
+
+#[test(compio::test)]
+async fn compress_then_extract_zip_round_trips() {
+    round_trip(ArchiveType::Zip).await;
+}
+
+#[test(compio::test)]
+async fn compress_then_extract_tgz_round_trips() {
+    round_trip(ArchiveType::Tgz).await;
+}
+
+#[test(compio::test)]
+async fn compress_several_top_level_items_into_one_archive() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        write(&tmp.path().join("one.txt"), "1", 0o644);
+        write(&tmp.path().join("two.txt"), "2", 0o644);
+        let archive = tmp.path().join(format!("both{}", archive_type.extension()));
+
+        perform(compress_op(
+            &[&tmp.path().join("one.txt"), &tmp.path().join("two.txt")],
+            &archive,
+            *archive_type,
+        ))
+        .await
+        .ok();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        perform(extract_op(&archive, &out, None)).await.ok();
+
+        assert_eq!(
+            snapshot(&out.join("both")),
+            BTreeMap::from([
+                (PathBuf::from("one.txt"), file("1", 0o644)),
+                (PathBuf::from("two.txt"), file("2", 0o644)),
+            ]),
+            "{archive_type:?}"
+        );
+    }
+}
+
+#[test(compio::test)]
+async fn compress_stores_symlinks_as_copies_of_their_targets() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir(&proj).unwrap();
+        write(&proj.join("real.txt"), "real", 0o644);
+        symlink("real.txt", proj.join("link")).unwrap();
+        let archive = tmp.path().join(format!("proj{}", archive_type.extension()));
+
+        perform(compress_op(&[&proj], &archive, *archive_type))
+            .await
+            .ok();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        perform(extract_op(&archive, &out, None)).await.ok();
+
+        // KNOWN DEFECT: symlinks are followed when archiving, so `link` comes back as a regular
+        // file holding a copy of `real.txt` instead of a symlink to it.
+        let extracted = out.join("proj/proj");
+        assert!(!is_symlink(&extracted.join("link")), "{archive_type:?}");
+        assert_eq!(
+            fs::read_to_string(extracted.join("link")).unwrap(),
+            "real",
+            "{archive_type:?}"
+        );
+        assert!(is_symlink(&proj.join("link")), "source link is untouched");
+    }
+}
+
+#[test(compio::test)]
+async fn zip_with_password_requires_that_password_to_extract() {
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let before = snapshot(&proj);
+    let archive = tmp.path().join("proj.zip");
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    perform(Operation::Compress {
+        paths: vec![proj.clone()],
+        to: archive.clone(),
+        archive_type: ArchiveType::Zip,
+        password: Some("s3cret".into()),
+    })
+    .await
+    .ok();
+
+    let missing = perform(extract_op(&archive, &out, None)).await;
+    assert!(matches!(
+        missing.result,
+        Err(OperationError {
+            kind: OperationErrorType::PasswordRequired
+        })
+    ));
+    let wrong = perform(extract_op(&archive, &out, Some("wrong"))).await;
+    assert!(matches!(
+        wrong.result,
+        Err(OperationError {
+            kind: OperationErrorType::PasswordRequired
+        })
+    ));
+
+    // KNOWN DEFECT: a failed extraction is not cleaned up. Each attempt leaves behind a new
+    // directory skeleton (directories only, no files) next to the next attempt's output.
+    let leftovers = snapshot(&out);
+    assert!(leftovers.values().all(|entry| matches!(entry, Entry::Dir)));
+    assert!(leftovers.contains_key(Path::new("proj/proj/sub/empty")));
+    let copy_1 = format!("proj ({} 1)", fl!("copy_noun"));
+    assert!(leftovers.contains_key(&PathBuf::from(&copy_1).join("proj/sub/empty")));
+
+    let out = tmp.path().join("out-with-password");
+    fs::create_dir(&out).unwrap();
+    perform(extract_op(&archive, &out, Some("s3cret")))
+        .await
+        .ok();
+    // Contents and modes of the files survive the encrypted round trip.
+    let extracted = snapshot(&out.join("proj/proj"));
+    assert_eq!(
+        extracted[Path::new("readme.txt")],
+        before[Path::new("readme.txt")]
+    );
+    assert_eq!(
+        extracted[Path::new("sub/run.sh")],
+        before[Path::new("sub/run.sh")]
+    );
+}
+
+#[test(compio::test)]
+async fn compress_over_existing_archive_silently_replaces_it() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        write(&tmp.path().join("a.txt"), "a", 0o644);
+        let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+        write(&archive, "not really an archive", 0o644);
+
+        let out = perform(compress_op(
+            &[&tmp.path().join("a.txt")],
+            &archive,
+            *archive_type,
+        ))
+        .await;
+        // KNOWN DEFECT: no replace dialog and no unique name; the existing file is overwritten.
+        assert_eq!(out.replace_requests, 0);
+        out.ok();
+
+        let extract_to = tmp.path().join("out");
+        fs::create_dir(&extract_to).unwrap();
+        perform(extract_op(&archive, &extract_to, None)).await.ok();
+        assert_eq!(
+            fs::read_to_string(extract_to.join("a/a.txt")).unwrap(),
+            "a",
+            "{archive_type:?}"
+        );
+    }
+}
+
+#[test(compio::test)]
+async fn compress_missing_source_fails_and_leaves_partial_archive() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+
+        let msg = perform(compress_op(
+            &[&tmp.path().join("missing")],
+            &archive,
+            *archive_type,
+        ))
+        .await
+        .err();
+
+        assert!(
+            msg.contains("No such file or directory"),
+            "{archive_type:?}: {msg}"
+        );
+        // KNOWN DEFECT: the archive is created before the sources are read and is not removed
+        // when compression fails.
+        assert!(archive.exists(), "{archive_type:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn compress_source_outside_archive_directory_fails() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let other = tmp.path().join("other");
+        let target = tmp.path().join("target");
+        fs::create_dir(&other).unwrap();
+        fs::create_dir(&target).unwrap();
+        write(&other.join("a.txt"), "a", 0o644);
+        let archive = target.join(format!("a{}", archive_type.extension()));
+
+        let msg = perform(compress_op(
+            &[&other.join("a.txt")],
+            &archive,
+            *archive_type,
+        ))
+        .await
+        .err();
+
+        assert!(msg.contains("prefix"), "{archive_type:?}: {msg}");
+        assert_eq!(fs::read_to_string(other.join("a.txt")).unwrap(), "a");
+    }
+}
+
+#[test(compio::test)]
+async fn compress_into_read_only_directory_fails() {
+    let tmp = tempdir().unwrap();
+    let ro = tmp.path().join("ro");
+    fs::create_dir(&ro).unwrap();
+    write(&ro.join("a.txt"), "a", 0o644);
+    let before = snapshot(&ro);
+    read_only!(&ro);
+
+    for archive_type in ArchiveType::all() {
+        let archive = ro.join(format!("a{}", archive_type.extension()));
+        let msg = perform(compress_op(&[&ro.join("a.txt")], &archive, *archive_type))
+            .await
+            .err();
+        assert!(msg.contains("Permission denied"), "{archive_type:?}: {msg}");
+    }
+    assert_eq!(snapshot(&ro), before);
+}
+
+#[test(compio::test)]
+async fn extract_into_existing_directory_name_picks_a_numbered_directory() {
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let archive = tmp.path().join("proj.zip");
+    perform(compress_op(&[&proj], &archive, ArchiveType::Zip))
+        .await
+        .ok();
+    let out = tmp.path().join("out");
+    fs::create_dir_all(out.join("proj")).unwrap();
+    write(&out.join("proj/existing.txt"), "keep", 0o644);
+
+    let out_run = perform(extract_op(&archive, &out, None)).await;
+    // Unlike copy and move, there is no replace dialog: a fresh directory is used.
+    assert_eq!(out_run.replace_requests, 0);
+    let sel = out_run.ok();
+
+    let numbered = out.join(format!("proj ({} 1)", fl!("copy_noun")));
+    assert_eq!(sel.selected, vec![numbered.clone()]);
+    assert_eq!(snapshot(&numbered.join("proj")), snapshot(&proj));
+    assert_eq!(
+        fs::read_to_string(out.join("proj/existing.txt")).unwrap(),
+        "keep"
+    );
+    assert!(!out.join("proj/proj").exists());
+}
+
+#[test(compio::test)]
+async fn extract_missing_or_invalid_archives_fail() {
+    let tmp = tempdir().unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    write(&tmp.path().join("broken.zip"), "this is not a zip", 0o644);
+    write(&tmp.path().join("notes.txt"), "plain text", 0o644);
+
+    let msg = perform(extract_op(&tmp.path().join("missing.zip"), &out, None))
+        .await
+        .err();
+    assert!(msg.contains("No such file or directory"), "{msg}");
+
+    let msg = perform(extract_op(&tmp.path().join("broken.zip"), &out, None))
+        .await
+        .err();
+    assert!(!msg.is_empty());
+
+    let msg = perform(extract_op(&tmp.path().join("notes.txt"), &out, None))
+        .await
+        .err();
+    assert!(msg.contains("unsupported mime type"), "{msg}");
+
+    assert!(snapshot(&out).is_empty());
+}
+
+#[test(compio::test)]
+async fn extract_into_read_only_directory_fails() {
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let archives: Vec<_> = ArchiveType::all()
+        .iter()
+        .map(|t| (*t, tmp.path().join(format!("proj{}", t.extension()))))
+        .collect();
+    for (archive_type, archive) in &archives {
+        perform(compress_op(&[&proj], archive, *archive_type))
+            .await
+            .ok();
+    }
+    read_only!(&out);
+
+    for (archive_type, archive) in &archives {
+        let msg = perform(extract_op(archive, &out, None)).await.err();
+        // The tar reader reports its own context rather than the underlying OS error.
+        let expected = match archive_type {
+            ArchiveType::Tgz => "failed to create",
+            ArchiveType::Zip => "Permission denied",
+        };
+        assert!(msg.contains(expected), "{archive_type:?}: {msg}");
+    }
+    assert!(snapshot(&out).is_empty());
+}

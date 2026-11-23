@@ -1234,6 +1234,9 @@ fn wrap_compio_spawn_error(err: JoinError) -> OperationError {
     }
 }
 
+#[cfg(all(test, unix))]
+mod characterization;
+
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
