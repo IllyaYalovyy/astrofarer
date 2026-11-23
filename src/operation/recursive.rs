@@ -76,6 +76,30 @@ fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Identifier of the device holding `meta`, where the platform exposes one.
+fn device_of(meta: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        _ = meta;
+        None
+    }
+}
+
+/// Device that would hold `path` once created: the one of its nearest existing ancestor.
+///
+/// Devices are compared by `st_dev`, so two mount points of one filesystem (a bind mount)
+/// compare equal. A move between them is caught when the hard link fails with `EXDEV`.
+fn destination_device(path: &Path) -> Option<u64> {
+    path.ancestors()
+        .find_map(|ancestor| fs::metadata(ancestor).ok())
+        .and_then(|meta| device_of(&meta))
+}
+
 pub enum Method {
     Copy,
     Move { cross_device_copy: bool },
@@ -177,6 +201,18 @@ impl Context {
                 continue;
             }
 
+            // Devices are checked only when a move may fall back to copying.
+            let check_devices = matches!(
+                method,
+                Method::Move {
+                    cross_device_copy: true
+                }
+            );
+            let destination_device = check_devices
+                .then(|| destination_device(&to_parent))
+                .flatten();
+            let mut entries = Vec::new();
+            let mut spans_devices = false;
             for entry in WalkDir::new(&from_parent).follow_root_links(false) {
                 self.controller
                     .check()
@@ -193,13 +229,25 @@ impl Context {
                         &self.controller,
                     )
                 })?;
-                let file_type = entry.file_type();
-                let from = entry.into_path();
+                if let Some(destination_device) = destination_device
+                    && let Some(device) = entry.metadata().ok().and_then(|m| device_of(&m))
+                {
+                    // Any entry on another device, including a mount inside the source,
+                    // makes the whole item a copy that leaves the source untouched.
+                    spans_devices |= device != destination_device;
+                }
+                entries.push((entry.file_type(), entry.into_path()));
+            }
+
+            // Shared by the item's operations: its source tree must be left untouched.
+            let keep_source = Rc::new(Cell::new(spans_devices));
+            for (file_type, from) in entries {
                 let kind = if file_type.is_dir() {
                     OpKind::Mkdir
                 } else if file_type.is_file() {
                     match method {
                         Method::Copy => OpKind::Copy,
+                        Method::Move { .. } if spans_devices => OpKind::Copy,
                         Method::Move { cross_device_copy } => OpKind::Move { cross_device_copy },
                     }
                 } else if file_type.is_symlink() {
@@ -242,10 +290,12 @@ impl Context {
                     skipped: Rc::new(Skip {
                         normal: Cell::new(false),
                         cleanup: Cell::new(false),
+                        keep_source: keep_source.clone(),
                     }),
                     is_cleanup: false,
                 };
                 if matches!(method, Method::Move { .. })
+                    && !spans_devices
                     && let Some(cleanup_op) = op.move_cleanup_op()
                 {
                     cleanup_ops.push(cleanup_op);
@@ -448,6 +498,9 @@ pub struct Skip {
     pub normal: Cell<bool>,
     /// Cleanup operation should be skipped
     pub cleanup: Cell<bool>,
+    /// The whole source item is kept, so no cleanup of it may run. Shared by the item's
+    /// operations; set when a move turns out to be a copy across devices.
+    pub keep_source: Rc<Cell<bool>>,
 }
 
 #[derive(Debug)]
@@ -481,7 +534,9 @@ impl Op {
         ctx: &mut Context,
         progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
-        if self.skipped.normal.get() || (self.is_cleanup && self.skipped.cleanup.get()) {
+        if self.skipped.normal.get()
+            || (self.is_cleanup && (self.skipped.cleanup.get() || self.skipped.keep_source.get()))
+        {
             return Ok(OpResult::skip());
         }
 
@@ -528,8 +583,9 @@ impl Op {
 
                         if err.raw_os_error() == Some(EXDEV) {
                             if cross_device_copy {
-                                // Do not clean up if cross_device_copy is set
-                                self.skipped.cleanup.set(true);
+                                // Do not clean up if cross_device_copy is set. Cleanup runs
+                                // after all copies, so folders holding the copy are kept too.
+                                self.skipped.keep_source.set(true);
                             }
 
                             // Try standard copy if hard link fails with cross device error
@@ -944,7 +1000,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::SystemTime;
-    use tempfile::tempdir;
+    use tempfile::{tempdir, tempdir_in};
     use test_log::test;
 
     const BIG: usize = 1024 * 1024;
@@ -1029,6 +1085,7 @@ mod tests {
             skipped: Rc::new(Skip {
                 normal: Cell::new(false),
                 cleanup: Cell::new(false),
+                keep_source: Rc::new(Cell::new(false)),
             }),
             is_cleanup: false,
         };
@@ -1121,5 +1178,95 @@ mod tests {
         assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
         assert!(!from.exists());
         assert_eq!(names(to.parent().unwrap()), ["a.txt"]);
+    }
+
+    /// `<root>/tree` with nested folders, an empty folder, a relative symlink and a file.
+    fn make_tree(root: &Path) -> PathBuf {
+        let tree = root.join("tree");
+        fs::create_dir_all(tree.join("nested/deeper")).unwrap();
+        fs::create_dir(tree.join("empty")).unwrap();
+        fs::write(tree.join("file.txt"), "top").unwrap();
+        fs::write(tree.join("nested/deeper/leaf.txt"), "leaf").unwrap();
+        symlink("nested/deeper/leaf.txt", tree.join("link")).unwrap();
+        tree
+    }
+
+    /// Every entry of `make_tree`, with symlinks unresolved.
+    fn assert_tree_complete(tree: &Path) {
+        for dir in ["nested", "nested/deeper", "empty"] {
+            assert!(tree.join(dir).is_dir(), "{dir} missing in {tree:?}");
+        }
+        assert_eq!(fs::read_to_string(tree.join("file.txt")).unwrap(), "top");
+        assert_eq!(
+            fs::read_to_string(tree.join("nested/deeper/leaf.txt")).unwrap(),
+            "leaf"
+        );
+        assert_eq!(
+            fs::read_link(tree.join("link")).unwrap(),
+            Path::new("nested/deeper/leaf.txt")
+        );
+        assert_eq!(names(tree), ["empty", "file.txt", "link", "nested"]);
+    }
+
+    #[test(compio::test)]
+    async fn cross_device_move_copies_and_keeps_source_tree() {
+        use std::os::unix::fs::MetadataExt;
+        let (src_root, dst_root) = match (tempdir(), tempdir_in("/dev/shm")) {
+            (Ok(src), Ok(dst)) => (src, dst),
+            _ => {
+                eprintln!("skipped: no temporary directories on two filesystems");
+                return;
+            }
+        };
+        let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
+        if dev(src_root.path()) == dev(dst_root.path()) {
+            eprintln!("skipped: the temporary directory and /dev/shm share one device");
+            return;
+        }
+        let from = make_tree(src_root.path());
+        let to = dst_root.path().join("tree");
+
+        let mut ctx = Context::new(Controller::default());
+        let flow = ctx
+            .recursive_copy_or_move(
+                [(from.clone(), to.clone())],
+                Method::Move {
+                    cross_device_copy: true,
+                },
+            )
+            .await
+            .ok()
+            .expect("a cross-device move must not fail, e.g. with 'Directory not empty'");
+
+        assert!(flow == OpFlow::Continue);
+        assert_tree_complete(&from);
+        assert_tree_complete(&to);
+        assert_ne!(
+            fs::metadata(from.join("file.txt")).unwrap().ino(),
+            fs::metadata(to.join("file.txt")).unwrap().ino()
+        );
+        assert_eq!(ctx.op_sel.selected, [to]);
+    }
+
+    #[test(compio::test)]
+    async fn same_device_move_removes_source_tree() {
+        let tmp = tempdir().unwrap();
+        let from = make_tree(tmp.path());
+        let to = tmp.path().join("moved");
+
+        let mut ctx = Context::new(Controller::default());
+        ctx.recursive_copy_or_move(
+            [(from.clone(), to.clone())],
+            Method::Move {
+                cross_device_copy: true,
+            },
+        )
+        .await
+        .ok()
+        .unwrap();
+
+        assert!(from.symlink_metadata().is_err(), "source should be gone");
+        assert_tree_complete(&to);
+        assert_eq!(names(tmp.path()), ["moved"]);
     }
 }
