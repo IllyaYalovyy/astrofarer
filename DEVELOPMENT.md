@@ -7,6 +7,25 @@ targets. Core Clippy warnings fail the check;
 workspace-wide lock/RefCell guards held across await also fail it. Other existing
 application warnings remain visible.
 
+## Headless UI tests
+
+`iced_test`'s `Simulator` works with the tab view, so UI behaviour can be tested
+without a display server. It is a dev-dependency taken from the same libcosmic
+git source as `iced` (no `rev`, so Cargo.lock keeps pinning one commit, currently
+`be7937d`); a `rev` would create a second copy of iced with incompatible types.
+`tab::tests::simulator_click_on_item_text_emits_click_message` builds `Tab::view`
+for a temporary directory, finds an item by its text, clicks it, and asserts that
+the emitted message is `Message::Click(Some(index))` for that item. It runs in
+`scripts/check.sh` with no `DISPLAY` or `WAYLAND_DISPLAY`, in all three feature
+configurations.
+
+- `cosmic::Theme` and `cosmic::Renderer` satisfy the `Simulator` bounds.
+- Displayed names contain a zero-width space after dots (`bravo.\u{200b}txt`);
+  select on that text.
+- The renderer tries wgpu and falls back to tiny-skia. Tests should assert on
+  messages and widget text. Snapshot assertions are not used because the
+  rendered pixels depend on the backend chosen at run time.
+
 ## Coverage
 
 `scripts/coverage.sh` measures line coverage of the whole workspace (all

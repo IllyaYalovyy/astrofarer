@@ -5190,6 +5190,7 @@ pub fn text_editor_class(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::{fs, io};
 
@@ -5703,6 +5704,51 @@ mod tests {
                 thumb
             ),
         }
+        Ok(())
+    }
+
+    // Headless UI spike: render the tab view with iced_test's Simulator, find an item by its
+    // text, click it, and check that the produced message selects that item.
+    #[test]
+    fn simulator_click_on_item_text_emits_click_message() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["alpha.txt", "bravo.txt", "charlie.txt"] {
+            fs::write(dir.path().join(name), name)?;
+        }
+
+        let location = Location::Path(dir.path().to_owned());
+        let (parent_item_opt, items) = location.scan(IconSizes::default());
+        let mut tab = Tab::new(
+            location,
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.parent_item_opt = parent_item_opt;
+        tab.set_items(items);
+        let expected_i = tab
+            .items_opt()
+            .expect("tab should be populated with items")
+            .iter()
+            .position(|item| item.name == "bravo.txt")
+            .expect("bravo.txt should be listed");
+
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let mut ui = iced_test::Simulator::new(tab.view(&key_binds, &modifiers, false, &[]));
+        // The view inserts a zero-width space after dots so long names can wrap.
+        ui.click("bravo.\u{200b}txt")
+            .expect("item text should be found");
+
+        let messages: Vec<Message> = ui.into_messages().collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::Click(Some(i)) if *i == expected_i)),
+            "expected Message::Click(Some({expected_i})), got {messages:?}"
+        );
         Ok(())
     }
 }
