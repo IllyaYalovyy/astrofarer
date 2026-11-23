@@ -53,11 +53,17 @@ async fn perform(op: Operation) -> Outcome {
 
 /// Perform `op`, answering every replace dialog with `reply`.
 async fn perform_with(op: Operation, reply: ReplaceResult) -> Outcome {
+    perform_controlled(op, reply, Controller::default()).await
+}
+
+/// Perform `op` under `controller`, answering every replace dialog with `reply`.
+async fn perform_controlled(
+    op: Operation,
+    reply: ReplaceResult,
+    controller: Controller,
+) -> Outcome {
     let (tx, mut rx) = mpsc::channel(1);
-    let run = async move {
-        op.perform(&Arc::new(TokioMutex::new(tx)), Controller::default())
-            .await
-    };
+    let run = async move { op.perform(&Arc::new(TokioMutex::new(tx)), controller).await };
     let answer = async move {
         let mut replace_requests = 0;
         while let Some(msg) = rx.next().await {
@@ -1160,8 +1166,43 @@ async fn zip_with_password_requires_that_password_to_extract() {
     );
 }
 
+/// Extract `archive` into a new directory below `tmp` and return what it contains.
+async fn extracted(tmp: &Path, archive: &Path) -> BTreeMap<PathBuf, Entry> {
+    let out = tmp.join("extracted");
+    fs::create_dir(&out).unwrap();
+    perform(extract_op(archive, &out, None)).await.ok();
+    snapshot(&out)
+}
+
 #[test(compio::test)]
-async fn compress_over_existing_archive_silently_replaces_it() {
+async fn compress_to_free_name_round_trips_through_extract() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("proj/sub")).unwrap();
+        write(&src.join("proj/readme.txt"), "hello", 0o644);
+        write(&src.join("proj/sub/run.sh"), "#!/bin/sh\n", 0o755);
+        let archive = src.join(format!("proj{}", archive_type.extension()));
+
+        let sel = perform(compress_op(&[&src.join("proj")], &archive, *archive_type))
+            .await
+            .ok();
+
+        // The free name is used as is, nothing else is left behind.
+        assert_eq!(sel.selected, vec![archive.clone()], "{archive_type:?}");
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 2, "{archive_type:?}");
+
+        let got = extracted(tmp.path(), &archive).await;
+        let want = snapshot(&src.join("proj"));
+        let root = PathBuf::from("proj/proj");
+        assert_eq!(got[&root.join("readme.txt")], want[Path::new("readme.txt")]);
+        assert_eq!(got[&root.join("sub/run.sh")], want[Path::new("sub/run.sh")]);
+        assert_eq!(got.len(), 5, "{archive_type:?}: {got:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn compress_over_existing_archive_never_replaces_it() {
     for archive_type in ArchiveType::all() {
         let tmp = tempdir().unwrap();
         write(&tmp.path().join("a.txt"), "a", 0o644);
@@ -1174,23 +1215,39 @@ async fn compress_over_existing_archive_silently_replaces_it() {
             *archive_type,
         ))
         .await;
-        // KNOWN DEFECT: no replace dialog and no unique name; the existing file is overwritten.
         assert_eq!(out.replace_requests, 0);
-        out.ok();
+        let sel = out.ok();
 
-        let extract_to = tmp.path().join("out");
-        fs::create_dir(&extract_to).unwrap();
-        perform(extract_op(&archive, &extract_to, None)).await.ok();
+        // The existing file is untouched; the new archive is published under a free name.
         assert_eq!(
-            fs::read_to_string(extract_to.join("a/a.txt")).unwrap(),
-            "a",
+            fs::read(&archive).unwrap(),
+            b"not really an archive",
+            "{archive_type:?}"
+        );
+        let published = sel.selected.first().expect("published path is selected");
+        assert_eq!(sel.selected.len(), 1);
+        assert_ne!(published, &archive, "{archive_type:?}");
+        assert_eq!(published.parent(), archive.parent());
+        assert!(published.exists(), "{archive_type:?}");
+
+        let got = extracted(tmp.path(), published).await;
+        let (_, entry) = got
+            .iter()
+            .find(|(path, _)| path.ends_with("a.txt"))
+            .unwrap_or_else(|| panic!("{archive_type:?}: {got:?}"));
+        assert_eq!(entry, &file("a", 0o644), "{archive_type:?}");
+
+        // Only the source, the original archive, the new archive and the extraction remain.
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            4,
             "{archive_type:?}"
         );
     }
 }
 
 #[test(compio::test)]
-async fn compress_missing_source_fails_and_leaves_partial_archive() {
+async fn compress_missing_source_fails_and_leaves_no_archive_or_staging_file() {
     for archive_type in ArchiveType::all() {
         let tmp = tempdir().unwrap();
         let archive = tmp.path().join(format!("a{}", archive_type.extension()));
@@ -1207,9 +1264,55 @@ async fn compress_missing_source_fails_and_leaves_partial_archive() {
             msg.contains("No such file or directory"),
             "{archive_type:?}: {msg}"
         );
-        // KNOWN DEFECT: the archive is created before the sources are read and is not removed
-        // when compression fails.
-        assert!(archive.exists(), "{archive_type:?}");
+        assert!(snapshot(tmp.path()).is_empty(), "{archive_type:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn compress_failing_part_way_leaves_no_archive_or_staging_file() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        // The first source is archived before the second one is found to be missing.
+        write(&tmp.path().join("a.txt"), "a", 0o644);
+        let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+        let before = snapshot(tmp.path());
+
+        let msg = perform(compress_op(
+            &[&tmp.path().join("a.txt"), &tmp.path().join("missing")],
+            &archive,
+            *archive_type,
+        ))
+        .await
+        .err();
+
+        assert!(
+            msg.contains("No such file or directory"),
+            "{archive_type:?}: {msg}"
+        );
+        assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn compress_cancelled_leaves_no_archive_or_staging_file() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        write(&tmp.path().join("a.txt"), "a", 0o644);
+        let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+        let before = snapshot(tmp.path());
+
+        // Cancelled before the first source is read, i.e. after the staging file exists.
+        let controller = Controller::default();
+        controller.cancel();
+        let out = perform_controlled(
+            compress_op(&[&tmp.path().join("a.txt")], &archive, *archive_type),
+            ReplaceResult::Cancel,
+            controller,
+        )
+        .await;
+
+        assert!(out.result.is_err(), "{archive_type:?}");
+        assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
     }
 }
 

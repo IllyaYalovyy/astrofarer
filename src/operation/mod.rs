@@ -329,6 +329,63 @@ pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
     to
 }
 
+/// Create a hidden, uniquely named staging file in `dir` (mode `0666` minus the umask, like a
+/// normal file creation).
+fn create_staging_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".astrofarer-archive-").suffix(".part");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    builder.tempfile_in(dir)
+}
+
+/// Finish a tar.gz archive, reporting errors from the tar trailer, the gzip trailer and the
+/// final flush, and return the underlying writer.
+fn finish_tgz<W: io::Write>(
+    archive: tar::Builder<flate2::write::GzEncoder<io::BufWriter<W>>>,
+) -> io::Result<W> {
+    archive
+        .into_inner()?
+        .finish()?
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)
+}
+
+/// Finish a zip archive, reporting errors from the central directory and the final flush, and
+/// return the underlying writer.
+fn finish_zip<W: io::Write + io::Seek>(archive: zip::ZipWriter<io::BufWriter<W>>) -> io::Result<W> {
+    archive
+        .finish()
+        .map_err(io::Error::other)?
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)
+}
+
+/// Move a completed staging file to `to` without ever replacing an existing file. When `to` is
+/// taken, a free "(copy N)" name next to it is used instead. Returns the published path.
+fn publish_staging_file(mut staging: tempfile::NamedTempFile, to: &Path) -> io::Result<PathBuf> {
+    let parent = to.parent().unwrap_or_else(|| Path::new(""));
+    let mut target = to.to_owned();
+    // Another process can take a free name between the check and the publish, so retry.
+    for _ in 0..1000 {
+        match staging.persist_noclobber(&target) {
+            Ok(_) => return Ok(target),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                staging = err.file;
+                target = copy_unique_path(to, parent);
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free name found for {}", to.display()),
+    ))
+}
+
 fn file_name(path: &Path) -> Cow<'_, str> {
     path.file_name()
         .map_or_else(|| fl!("unknown-folder").into(), |x| x.to_string_lossy())
@@ -698,10 +755,7 @@ impl Operation {
                             ));
                         };
 
-                        let op_sel = OperationSelection {
-                            ignored: paths.clone(),
-                            selected: vec![to.clone()],
-                        };
+                        let ignored = paths.clone();
 
                         let mut paths = paths;
                         for path in &paths.clone() {
@@ -715,18 +769,22 @@ impl Operation {
                             }
                         }
 
+                        // Write to a staging file next to the destination and only publish it
+                        // once complete. Dropping `staging` on any early return (error or
+                        // cancellation) removes the partial archive.
+                        let staging = create_staging_file(relative_root)
+                            .map_err(|e| OperationError::from_err(e, &controller))?;
+                        let staging_file = staging
+                            .as_file()
+                            .try_clone()
+                            .map_err(|e| OperationError::from_err(e, &controller))?;
+
                         match archive_type {
                             ArchiveType::Tgz => {
-                                let mut archive = fs::File::create(&to)
-                                    .map(io::BufWriter::new)
-                                    .map(|w| {
-                                        flate2::write::GzEncoder::new(
-                                            w,
-                                            flate2::Compression::default(),
-                                        )
-                                    })
-                                    .map(tar::Builder::new)
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                                let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+                                    io::BufWriter::new(staging_file),
+                                    flate2::Compression::default(),
+                                ));
 
                                 let total_paths = paths.len();
                                 for (i, path) in paths.iter().enumerate() {
@@ -752,15 +810,13 @@ impl Operation {
                                     }
                                 }
 
-                                archive
-                                    .finish()
+                                finish_tgz(archive)
+                                    .and_then(|file| file.sync_all())
                                     .map_err(|e| OperationError::from_err(e, &controller))?;
                             }
                             ArchiveType::Zip => {
-                                let mut archive = fs::File::create(&to)
-                                    .map(io::BufWriter::new)
-                                    .map(zip::ZipWriter::new)
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                                let mut archive =
+                                    zip::ZipWriter::new(io::BufWriter::new(staging_file));
 
                                 let total_paths = paths.len();
                                 let mut buffer = vec![0; 4 * 1024 * 1024];
@@ -854,13 +910,18 @@ impl Operation {
                                     }
                                 }
 
-                                archive
-                                    .finish()
+                                finish_zip(archive)
+                                    .and_then(|file| file.sync_all())
                                     .map_err(|e| OperationError::from_err(e, &controller))?;
                             }
                         }
 
-                        Ok(op_sel)
+                        let published = publish_staging_file(staging, &to)
+                            .map_err(|e| OperationError::from_err(e, &controller))?;
+                        Ok(OperationSelection {
+                            ignored,
+                            selected: vec![published],
+                        })
                     },
                 )
                 .await
@@ -1239,9 +1300,11 @@ mod characterization;
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
 
     use cosmic::iced::futures::channel::mpsc;
     use cosmic::iced::futures::{StreamExt, future};
@@ -1257,6 +1320,94 @@ mod tests {
     };
     use crate::app::{DialogPage, Message};
     use crate::fl;
+
+    /// A seekable sink that fails once `fail` is set, like a full disk or a file-size limit.
+    #[derive(Debug)]
+    struct FailingSink {
+        data: io::Cursor<Vec<u8>>,
+        fail: Rc<Cell<bool>>,
+    }
+
+    impl Write for FailingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail.get() {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "size limit reached",
+                ));
+            }
+            self.data.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl io::Seek for FailingSink {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.data.seek(pos)
+        }
+    }
+
+    fn failing_sink() -> (FailingSink, Rc<Cell<bool>>) {
+        let fail = Rc::new(Cell::new(false));
+        let sink = FailingSink {
+            data: io::Cursor::new(Vec::new()),
+            fail: fail.clone(),
+        };
+        (sink, fail)
+    }
+
+    /// The payload is small enough to sit in the buffers until the archive is finished, so only
+    /// the finishing step can notice that the sink starts refusing data.
+    #[test]
+    fn finishing_tgz_reports_write_errors() {
+        let build = || {
+            let (sink, fail) = failing_sink();
+            let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+                io::BufWriter::new(sink),
+                flate2::Compression::default(),
+            ));
+            let mut header = tar::Header::new_gnu();
+            header.set_size(5);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "a.txt", &b"hello"[..])
+                .unwrap();
+            (archive, fail)
+        };
+
+        let (archive, _) = build();
+        let finished = super::finish_tgz(archive).unwrap();
+        assert!(finished.data.get_ref().starts_with(&[0x1f, 0x8b]));
+
+        let (archive, fail) = build();
+        fail.set(true);
+        let err = super::finish_tgz(archive).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn finishing_zip_reports_write_errors() {
+        let build = || {
+            let (sink, fail) = failing_sink();
+            let mut archive = zip::ZipWriter::new(io::BufWriter::new(sink));
+            archive
+                .start_file("a.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(b"hello").unwrap();
+            (archive, fail)
+        };
+
+        let (archive, _) = build();
+        let finished = super::finish_zip(archive).unwrap();
+        assert!(finished.data.get_ref().starts_with(b"PK"));
+
+        let (archive, fail) = build();
+        fail.set(true);
+        assert!(super::finish_zip(archive).is_err());
+    }
 
     /// Simple wrapper around `[Operation::Copy]`
     pub async fn operation_copy(
