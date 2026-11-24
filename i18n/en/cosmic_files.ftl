@@ -307,6 +307,11 @@ item-created = Created: {$created}
 item-modified = Modified: {$modified}
 item-accessed = Accessed: {$accessed}
 calculating = Calculating...
+calculating-progress = {$size} in {$items} {$items ->
+    [one] item
+    *[other] items
+  } so far...
+calculating-total = {$size} so far...
 checksum = {$kind} checksum
 calculate = Calculate
 error = Error

@@ -49,15 +49,15 @@ use crate::config::{
 use crate::dialog::DialogKind;
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::item::{
-    ChecksumState, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, SearchItem,
-    folder_name, item_from_path, item_from_search_item,
+    ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail,
+    SearchItem, folder_name, item_from_path, item_from_search_item,
 };
 use crate::large_image::{
     LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::operation::{Controller, OperationError};
+use crate::operation::{Controller, ControllerState, OperationError};
 use crate::scan::scan_search;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
@@ -429,6 +429,7 @@ pub enum Message {
     HighlightDeactivate(usize),
     HighlightActivate(usize),
     DirectorySize(PathBuf, DirSize),
+    DirectorySizeProgress(PathBuf, DirProgress),
     #[cfg(feature = "gvfs")]
     DirectoryChildren(PathBuf, usize),
     Checksums(PathBuf, ChecksumState),
@@ -565,8 +566,36 @@ pub struct Tab {
     large_image_manager: LargeImageManager,
 }
 
-async fn calculate_dir_size(path: &Path, controller: Controller) -> Result<u64, OperationError> {
-    let mut total = 0;
+/// Longest a partial directory size is withheld from the UI.
+const DIR_SIZE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Forwards a partial size to the UI. A full channel only skips this update;
+/// `false` means the receiver is gone and the walk should stop.
+fn send_dir_progress(
+    output: &mut futures::channel::mpsc::Sender<Message>,
+    path: &Path,
+    progress: DirProgress,
+) -> bool {
+    match output.try_send(Message::DirectorySizeProgress(path.to_path_buf(), progress)) {
+        Ok(()) => true,
+        Err(err) => !err.is_disconnected(),
+    }
+}
+
+/// Sums regular file sizes below `path` without following symlinks.
+///
+/// `on_progress` receives running totals at most once per `interval`, plus the
+/// totals of the finished walk as the last call. Returning `false` from it
+/// abandons the walk, as does cancelling `controller`; no updates follow.
+async fn calculate_dir_size(
+    path: &Path,
+    controller: Controller,
+    interval: Duration,
+    mut on_progress: impl FnMut(DirProgress) -> bool,
+) -> Result<DirProgress, OperationError> {
+    let mut total = DirProgress::default();
+    let mut reported = None;
+    let mut last_report = Instant::now();
     for entry_res in WalkDir::new(path) {
         controller
             .check()
@@ -574,15 +603,34 @@ async fn calculate_dir_size(path: &Path, controller: Controller) -> Result<u64, 
             .map_err(|s| OperationError::from_state(s, &controller))?;
 
         //TODO: report more errors?
-        if let Ok(entry) = entry_res
-            && let Ok(metadata) = entry.metadata()
-            && metadata.is_file()
-        {
-            total += metadata.len();
+        if let Ok(entry) = entry_res {
+            if entry.depth() > 0 {
+                total.items += 1;
+            }
+            if let Ok(metadata) = entry.metadata()
+                && metadata.is_file()
+            {
+                total.bytes += metadata.len();
+            }
+        }
+
+        let now = Instant::now();
+        if now.duration_since(last_report) >= interval {
+            last_report = now;
+            reported = Some(total);
+            if !on_progress(total) {
+                return Err(OperationError::from_state(
+                    ControllerState::Cancelled,
+                    &controller,
+                ));
+            }
         }
 
         // Yield in case this process takes a while.
         tokio::task::yield_now().await;
+    }
+    if reported != Some(total) {
+        on_progress(total);
     }
     Ok(total)
 }
@@ -2522,6 +2570,22 @@ impl Tab {
                     }
                 }
             }
+            Message::DirectorySizeProgress(path, progress) => {
+                let location = Location::Path(path);
+                let items = self
+                    .parent_item_opt
+                    .as_deref_mut()
+                    .into_iter()
+                    .chain(self.items_opt.iter_mut().flat_map(|items| items.iter_mut()));
+                for item in items {
+                    // Late updates must not overwrite a finished size.
+                    if item.location_opt.as_ref() == Some(&location)
+                        && let DirSize::Calculating(_, current) = &mut item.dir_size
+                    {
+                        *current = progress;
+                    }
+                }
+            }
             #[cfg(feature = "gvfs")]
             Message::DirectoryChildren(path, children) => {
                 if let Some(ref mut items) = self.items_opt {
@@ -4388,7 +4452,7 @@ impl Tab {
         let mut group_name: BTreeSet<String> = BTreeSet::new();
         let mut mode_group: BTreeSet<u32> = BTreeSet::new();
         let mut mode_other: BTreeSet<u32> = BTreeSet::new();
-        let mut calculating_dir_size = false;
+        let mut calculating_dir_size: Option<DirProgress> = None;
         let mut dir_size_error: Option<String> = None;
 
         for item in selected_items.iter() {
@@ -4397,8 +4461,14 @@ impl Tab {
             if let Some(metadata) = item.file_metadata() {
                 if metadata.is_dir() {
                     match &item.dir_size {
-                        DirSize::Calculating(_) => {
-                            calculating_dir_size = true;
+                        DirSize::Calculating(_, progress) => {
+                            // Folders already counted contribute below, so the
+                            // running sum covers finished and pending ones.
+                            calculating_dir_size = Some(
+                                calculating_dir_size
+                                    .unwrap_or_default()
+                                    .saturating_add(*progress),
+                            );
                         }
                         DirSize::Directory(size) => {
                             total_size = total_size.saturating_add(*size);
@@ -4451,8 +4521,12 @@ impl Tab {
         )));
 
         let size = {
-            if calculating_dir_size {
-                fl!("calculating")
+            if let Some(progress) = calculating_dir_size {
+                // Finished folders and files are part of the running total.
+                fl!(
+                    "calculating-total",
+                    size = format_size(progress.bytes.saturating_add(total_size))
+                )
             } else if let Some(error) = dir_size_error {
                 error
             } else {
@@ -4859,7 +4933,7 @@ impl Tab {
                     // Item must have a path
                     if let Some(path) = item.path_opt().cloned() {
                         // Item must be calculating directory size
-                        if let DirSize::Calculating(controller) = &item.dir_size {
+                        if let DirSize::Calculating(controller, _) = &item.dir_size {
                             struct Wrapper {
                                 path: PathBuf,
                                 controller: Controller,
@@ -4877,8 +4951,23 @@ impl Tab {
                                     stream::channel(1, |mut output: futures::channel::mpsc::Sender<_>| async move {
                                         let message = {
                                             let start = Instant::now();
-                                            match calculate_dir_size(&path, controller).await {
-                                                Ok(size) => {
+                                            let mut progress_output = output.clone();
+                                            let progress_path = path.clone();
+                                            let result = calculate_dir_size(
+                                                &path,
+                                                controller,
+                                                DIR_SIZE_PROGRESS_INTERVAL,
+                                                |progress| {
+                                                    send_dir_progress(
+                                                        &mut progress_output,
+                                                        &progress_path,
+                                                        progress,
+                                                    )
+                                                },
+                                            )
+                                            .await;
+                                            match result {
+                                                Ok(total) => {
                                                     log::debug!(
                                                         "calculated directory size of {} in {:?}",
                                                         path.display(),
@@ -4886,7 +4975,7 @@ impl Tab {
                                                     );
                                                     Message::DirectorySize(
                                                         path.clone(),
-                                                        DirSize::Directory(size),
+                                                        DirSize::Directory(total.bytes),
                                                     )
                                                 }
                                                 Err(err) => {
@@ -5202,7 +5291,12 @@ mod tests {
     use tempfile::TempDir;
     use test_log::test;
 
-    use super::{ItemMetadata, ItemThumbnail, Location, Message, Tab, respond_to_scroll_direction};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        DirProgress, DirSize, ItemMetadata, ItemThumbnail, Location, Message, Tab,
+        respond_to_scroll_direction,
+    };
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, assert_eq_tab_path, empty_fs,
         eq_path_item, filter_dirs, read_dir_sorted, simple_fs, tab_click_new,
@@ -5749,6 +5843,287 @@ mod tests {
                 .any(|m| matches!(m, Message::Click(Some(i)) if *i == expected_i)),
             "expected Message::Click(Some({expected_i})), got {messages:?}"
         );
+        Ok(())
+    }
+
+    /// Tree for directory size tests: nested folders, files of distinct sizes
+    /// and symlinks that must not be followed. The symlink targets live in
+    /// `_outside`, which has to stay alive so the links resolve during the walk.
+    struct DirSizeFixture {
+        root: TempDir,
+        _outside: TempDir,
+        /// Sum of regular file sizes below `root`.
+        bytes: u64,
+        /// Entries below `root`, symlinks included.
+        items: u64,
+    }
+
+    fn dir_size_fixture() -> io::Result<DirSizeFixture> {
+        let root = tempfile::tempdir()?;
+        let mut bytes = 0;
+        let mut items = 0;
+        for d in 0..4 {
+            let dir = root.path().join(format!("dir{d}")).join("nested");
+            fs::create_dir_all(&dir)?;
+            items += 2;
+            for f in 0..25 {
+                let len = d * 100 + f + 1;
+                fs::write(dir.join(format!("f{f}")), vec![b'x'; len])?;
+                fs::write(
+                    root.path().join(format!("dir{d}/g{f}")),
+                    vec![b'y'; len * 2],
+                )?;
+                bytes += (len * 3) as u64;
+                items += 2;
+            }
+        }
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("big"), vec![0u8; 100_000])?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), root.path().join("link_dir"))?;
+            std::os::unix::fs::symlink(outside.path().join("big"), root.path().join("link"))?;
+            items += 2;
+        }
+        Ok(DirSizeFixture {
+            root,
+            _outside: outside,
+            bytes,
+            items,
+        })
+    }
+
+    /// The walk as it was before progress reporting: regular files only, no symlinks followed.
+    fn legacy_dir_size(path: &std::path::Path) -> u64 {
+        let mut total = 0;
+        for entry in walkdir::WalkDir::new(path).into_iter().flatten() {
+            if let Ok(metadata) = entry.metadata()
+                && metadata.is_file()
+            {
+                total += metadata.len();
+            }
+        }
+        total
+    }
+
+    #[tokio::test]
+    async fn dir_size_reports_monotonic_progress_ending_at_final_size() -> io::Result<()> {
+        let fixture = dir_size_fixture()?;
+        let (root, bytes, items) = (fixture.root.path(), fixture.bytes, fixture.items);
+        #[cfg(unix)]
+        {
+            // The links resolve now, so counting them would show in the totals.
+            assert_eq!(fs::metadata(root.join("link"))?.len(), 100_000);
+            assert!(root.join("link_dir/big").is_file());
+        }
+        let mut seen = Vec::new();
+        let total = super::calculate_dir_size(
+            root,
+            crate::operation::Controller::default(),
+            Duration::ZERO,
+            |p| {
+                seen.push(p);
+                true
+            },
+        )
+        .await
+        .expect("walk should finish");
+
+        assert_eq!(total.bytes, bytes);
+        assert_eq!(total.bytes, legacy_dir_size(root));
+        assert_eq!(total.items, items);
+        assert!(
+            seen.len() > 10,
+            "expected intermediate totals, got {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|p| p.bytes > 0 && p.bytes < total.bytes),
+            "expected a partial total"
+        );
+        for pair in seen.windows(2) {
+            assert!(pair[0].bytes <= pair[1].bytes && pair[0].items <= pair[1].items);
+        }
+        assert_eq!(seen.last(), Some(&total));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir_size_progress_is_throttled() -> io::Result<()> {
+        let fixture = dir_size_fixture()?;
+        let root = fixture.root.path();
+
+        // Nothing is due before the interval passes; only the final totals arrive.
+        let mut seen = Vec::new();
+        let total = super::calculate_dir_size(
+            root,
+            crate::operation::Controller::default(),
+            Duration::from_secs(3600),
+            |p| {
+                seen.push(p);
+                true
+            },
+        )
+        .await
+        .expect("walk should finish");
+        assert_eq!(seen, vec![total]);
+
+        // With a short interval the count follows elapsed time, not entries walked.
+        let interval = Duration::from_millis(20);
+        let mut calls = 0u128;
+        let start = Instant::now();
+        super::calculate_dir_size(
+            root,
+            crate::operation::Controller::default(),
+            interval,
+            |_| {
+                calls += 1;
+                true
+            },
+        )
+        .await
+        .expect("walk should finish");
+        let allowed = start.elapsed().as_millis() / interval.as_millis() + 1; // + final totals
+        assert!(calls <= allowed, "{calls} updates in {:?}", start.elapsed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir_size_cancelled_count_stops_updates() -> io::Result<()> {
+        let fixture = dir_size_fixture()?;
+        let root = fixture.root.path();
+
+        // Cancelled before it starts: nothing is sent.
+        let controller = crate::operation::Controller::default();
+        controller.cancel();
+        let mut calls = 0;
+        let result = super::calculate_dir_size(root, controller, Duration::ZERO, |_| {
+            calls += 1;
+            true
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
+
+        // Cancelled after the first update: no more follow.
+        let controller = crate::operation::Controller::default();
+        let handle = controller.clone();
+        let mut calls = 0;
+        let result = super::calculate_dir_size(root, controller, Duration::ZERO, |_| {
+            calls += 1;
+            handle.cancel();
+            true
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir_size_superseded_count_stops_updates() -> io::Result<()> {
+        let fixture = dir_size_fixture()?;
+        let root = fixture.root.path();
+
+        // A sink that no longer wants updates ends the walk.
+        let mut calls = 0;
+        let result = super::calculate_dir_size(
+            root,
+            crate::operation::Controller::default(),
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                calls < 3
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 3);
+
+        // Dropping the receiving end (subscription replaced) is detected on send.
+        let (mut sender, receiver) = cosmic::iced::futures::channel::mpsc::channel(1);
+        let path = root.to_path_buf();
+        let result = super::calculate_dir_size(
+            root,
+            crate::operation::Controller::default(),
+            Duration::ZERO,
+            |p| super::send_dir_progress(&mut sender, &path, p),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "a full but open channel keeps the walk going"
+        );
+        drop(receiver);
+
+        let (mut sender, receiver) = cosmic::iced::futures::channel::mpsc::channel(1);
+        drop(receiver);
+        let mut calls = 0;
+        let result = super::calculate_dir_size(
+            root,
+            crate::operation::Controller::default(),
+            Duration::ZERO,
+            |p| {
+                calls += 1;
+                super::send_dir_progress(&mut sender, &path, p)
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_size_progress_updates_only_unfinished_folders() -> io::Result<()> {
+        let (_fs, mut tab) = tab_click_new(NUM_FILES, NUM_NESTED, NUM_DIRS, NUM_NESTED, NAME_LEN)?;
+        let dir_i = tab
+            .items_opt()
+            .expect("tab should be populated with items")
+            .iter()
+            .position(|item| matches!(item.dir_size, DirSize::Calculating(..)))
+            .expect("a folder should be counting");
+        let path = tab.items_opt().expect("items")[dir_i]
+            .path_opt()
+            .expect("path")
+            .clone();
+
+        let partial = DirProgress {
+            bytes: 1500,
+            items: 1,
+        };
+        tab.update(
+            Message::DirectorySizeProgress(path.clone(), partial),
+            Modifiers::empty(),
+        );
+        match &tab.items_opt().expect("items")[dir_i].dir_size {
+            DirSize::Calculating(_, p) => assert_eq!(*p, partial),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Fluent wraps placeables in bidi isolation marks.
+        let plain = |s: String| s.replace(['\u{2068}', '\u{2069}'], "");
+        let label = plain(partial.label());
+        assert!(
+            label.contains("1.5 kB") || label.contains("1.5 KB"),
+            "{label}"
+        );
+        assert!(
+            label.contains("1 item") && !label.contains("1 items"),
+            "{label}"
+        );
+        assert!(plain(DirProgress { bytes: 0, items: 2 }.label()).contains("2 items"));
+
+        tab.update(
+            Message::DirectorySize(path.clone(), DirSize::Directory(2000)),
+            Modifiers::empty(),
+        );
+        tab.update(
+            Message::DirectorySizeProgress(path, DirProgress { bytes: 9, items: 9 }),
+            Modifiers::empty(),
+        );
+        assert!(matches!(
+            tab.items_opt().expect("items")[dir_i].dir_size,
+            DirSize::Directory(2000)
+        ));
         Ok(())
     }
 }

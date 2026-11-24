@@ -299,7 +299,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
     let mut children_opt = None;
     let mut dir_size = DirSize::NotDirectory;
     if is_dir && !remote {
-        dir_size = DirSize::Calculating(Controller::default());
+        dir_size = DirSize::Calculating(Controller::default(), DirProgress::default());
         //TODO: calculate children in the background (and make it cancellable?)
         match fs::read_dir(&path) {
             Ok(entries) => {
@@ -417,7 +417,7 @@ pub fn item_from_entry(
     let mut children_opt = None;
     let mut dir_size = DirSize::NotDirectory;
     if metadata.is_dir() && !remote {
-        dir_size = DirSize::Calculating(Controller::default());
+        dir_size = DirSize::Calculating(Controller::default(), DirProgress::default());
         //TODO: calculate children in the background (and make it cancellable?)
         match fs::read_dir(&path) {
             Ok(entries) => {
@@ -470,9 +470,36 @@ pub enum ChecksumState {
     Error(String),
 }
 
+/// Running totals of a directory size walk that has not finished yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirProgress {
+    /// Bytes of regular files counted so far.
+    pub bytes: u64,
+    /// Entries (files, directories, symlinks) below the root visited so far.
+    pub items: u64,
+}
+
+impl DirProgress {
+    pub fn saturating_add(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            items: self.items.saturating_add(other.items),
+        }
+    }
+
+    /// Text shown in place of a size while the count is still running.
+    pub fn label(self) -> String {
+        fl!(
+            "calculating-progress",
+            size = format_size(self.bytes),
+            items = self.items
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum DirSize {
-    Calculating(Controller),
+    Calculating(Controller, DirProgress),
     Directory(u64),
     NotDirectory,
     Error(String),
@@ -661,7 +688,7 @@ impl Item {
                     details = details.push(widget::text::body(fl!("items", items = children)));
                 }
                 let size = match &self.dir_size {
-                    DirSize::Calculating(_) => fl!("calculating"),
+                    DirSize::Calculating(_, progress) => progress.label(),
                     DirSize::Directory(size) => format_size(*size),
                     DirSize::NotDirectory => String::new(),
                     DirSize::Error(err) => err.clone(),
