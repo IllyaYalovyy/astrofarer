@@ -1,5 +1,6 @@
 use crate::mime_icon::mime_for_path;
 use crate::operation::{Controller, OpReader, OperationError, OperationErrorType, SYNC_BATCH};
+use astrofarer_core::progress::ProgressSnapshot;
 use cosmic::iced::futures;
 use jiff::Zoned;
 use jiff::civil::DateTime;
@@ -196,6 +197,16 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
 
     let mut buffer = vec![0; 4 * 1024 * 1024];
     let total_files = archive.len();
+    // Declared sizes of the entries, as the archive lists them. Unknown if any cannot be read.
+    let total_bytes = (0..total_files)
+        .try_fold(0u64, |sum, i| {
+            archive
+                .by_index_raw(i)
+                .map(|entry| sum.saturating_add(entry.size()))
+        })
+        .ok();
+    // Bytes of the entries before the current one
+    let mut bytes_before = 0u64;
     let mut dirty_fds = Vec::with_capacity(SYNC_BATCH);
     let mut target_dirs = HashSet::new();
     #[cfg(unix)]
@@ -222,6 +233,20 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             .ok_or(ZipError::InvalidArchive("Invalid file path".into()))?;
 
         let outpath = directory.as_ref().join(&filepath);
+
+        let entry_size = file.size();
+        let entry_start = bytes_before;
+        bytes_before = bytes_before.saturating_add(entry_size);
+        let report = |bytes_done: u64| {
+            controller.set_snapshot(ProgressSnapshot {
+                bytes_done: if total_bytes.is_some() { bytes_done } else { 0 },
+                total_bytes,
+                files_done: i as u64,
+                total_files: Some(total_files as u64),
+                current_path: Some(outpath.clone()),
+            });
+        };
+        report(entry_start);
 
         // Never write through a symlink, whether it came from this archive or
         // already existed: it could lead outside of the destination.
@@ -322,6 +347,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
                 let total_progress = (i as f32 + file_progress) / total_files as f32;
                 controller.set_progress(total_progress);
             }
+            report(entry_start.saturating_add(current.min(entry_size)));
         }
 
         #[cfg(unix)]

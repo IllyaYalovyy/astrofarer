@@ -3,6 +3,7 @@
 use astrofarer_core::{
     channel::channel,
     controller::{Controller, ControllerState},
+    progress::ProgressSnapshot,
 };
 use shuttle::{check_random, check_random_with_seed, future, sync::Arc, thread};
 
@@ -94,6 +95,61 @@ fn pause_notification_is_not_lost() {
             let task = future::spawn(async move { waiter.until_paused().await });
             controller.pause();
             future::block_on(task).unwrap();
+        },
+        1000,
+    );
+}
+
+#[test]
+fn snapshot_reads_never_see_a_half_written_update() {
+    check_random(
+        || {
+            let controller = Arc::new(Controller::default());
+            let writer = controller.clone();
+            let write = thread::spawn(move || {
+                for step in 1..=3u64 {
+                    writer.set_snapshot(ProgressSnapshot {
+                        bytes_done: step * 10,
+                        total_bytes: Some(30),
+                        files_done: step,
+                        total_files: Some(3),
+                        current_path: None,
+                    });
+                    writer.set_progress(step as f32 / 3.0);
+                }
+            });
+            let mut last = 0;
+            for _ in 0..3 {
+                let seen = controller.snapshot();
+                // Every field comes from one update, and updates are seen in order
+                assert_eq!(seen.bytes_done, seen.files_done * 10);
+                assert!(seen.bytes_done >= last);
+                assert!(seen.total_bytes.is_none() || seen.total_files == Some(3));
+                last = seen.bytes_done;
+            }
+            write.join().unwrap();
+            assert_eq!(controller.snapshot().bytes_done, 30);
+            assert_eq!(controller.progress(), 1.0);
+        },
+        1000,
+    );
+}
+
+#[test]
+fn snapshot_updates_from_several_threads_are_not_lost() {
+    check_random(
+        || {
+            let controller = Arc::new(Controller::default());
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let controller = controller.clone();
+                    thread::spawn(move || controller.update_snapshot(|s| s.files_done += 1))
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(controller.snapshot().files_done, 2);
         },
         1000,
     );

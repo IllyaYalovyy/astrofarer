@@ -1,8 +1,10 @@
+use crate::progress::ProgressSnapshot;
 use crate::runtime::sync::Notify;
-use crate::sync::Arc;
 use crate::sync::atomic::{self, AtomicU16};
+use crate::sync::{Arc, Mutex, PoisonError};
 use atomic_float::AtomicF32;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
 #[repr(u16)]
@@ -17,6 +19,7 @@ pub enum ControllerState {
 struct ControllerInner {
     state: AtomicU16,
     progress: AtomicF32,
+    snapshot: Mutex<ProgressSnapshot>,
     notify: Notify,
 }
 
@@ -33,6 +36,7 @@ impl Default for Controller {
             inner: Arc::new(ControllerInner {
                 state: AtomicU16::new(ControllerState::Running.into()),
                 progress: AtomicF32::new(0.0),
+                snapshot: Mutex::new(ProgressSnapshot::default()),
                 notify: Notify::new(),
             }),
         }
@@ -62,6 +66,42 @@ impl Controller {
         self.inner
             .progress
             .swap(progress, atomic::Ordering::Relaxed);
+    }
+
+    /// Bytes and files done and left, as last reported by the operation.
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        self.inner
+            .snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the reported counts. This leaves the fraction from [`Self::progress`] alone.
+    pub fn set_snapshot(&self, snapshot: ProgressSnapshot) {
+        self.update_snapshot(|current| *current = snapshot);
+    }
+
+    /// Change the reported counts in place. This leaves the fraction alone.
+    pub fn update_snapshot(&self, update: impl FnOnce(&mut ProgressSnapshot)) {
+        update(
+            &mut self
+                .inner
+                .snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    /// Report an operation that counts files but cannot know bytes.
+    pub fn set_files(&self, files_done: u64, total_files: u64, current_path: Option<PathBuf>) {
+        self.set_snapshot(ProgressSnapshot {
+            bytes_done: 0,
+            total_bytes: None,
+            files_done,
+            total_files: Some(total_files),
+            current_path,
+        });
     }
 
     pub fn state(&self) -> ControllerState {

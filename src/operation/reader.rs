@@ -40,6 +40,13 @@ impl io::Read for OpReader {
 
         let progress = self.current as f32 / self.metadata.len() as f32;
         self.controller.set_progress(progress);
+        // The archive does not say how many files or bytes it holds once unpacked, so these
+        // count the bytes of the archive itself.
+        let total = self.metadata.len();
+        self.controller.update_snapshot(|snapshot| {
+            snapshot.bytes_done = self.current.min(total);
+            snapshot.total_bytes = Some(total);
+        });
 
         Ok(count)
     }

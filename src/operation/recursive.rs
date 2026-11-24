@@ -4,6 +4,7 @@
 use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
+use astrofarer_core::progress::ProgressSnapshot;
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::driver::ToSharedFd;
@@ -148,6 +149,10 @@ pub struct Context {
     pub(crate) op_sel: OperationSelection,
     replace_result_opt: Option<ReplaceResult>,
     remaining_conflicts: usize,
+    /// What has been done of the whole operation, and what it amounts to.
+    totals: Totals,
+    /// Items already moved by renaming, which count as done files without a known size.
+    renamed: u64,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -176,6 +181,8 @@ impl Context {
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
             remaining_conflicts: 0,
+            totals: Totals::default(),
+            renamed: 0,
             #[cfg(test)]
             fail_copy_after: None,
         }
@@ -190,6 +197,7 @@ impl Context {
         let mut cleanup_ops = Vec::new();
         let mut dirty_fds = Vec::new();
         let mut dirty_dirs = HashSet::new();
+        let mut total_bytes = Some(0u64);
         for (from_parent, to_parent) in from_to_pairs {
             self.controller
                 .check()
@@ -229,19 +237,31 @@ impl Context {
                         &self.controller,
                     )
                 })?;
+                let metadata = entry.metadata().ok();
                 if let Some(destination_device) = destination_device
-                    && let Some(device) = entry.metadata().ok().and_then(|m| device_of(&m))
+                    && let Some(device) = metadata.as_ref().and_then(device_of)
                 {
                     // Any entry on another device, including a mount inside the source,
                     // makes the whole item a copy that leaves the source untouched.
                     spans_devices |= device != destination_device;
                 }
-                entries.push((entry.file_type(), entry.into_path()));
+                // A file whose size cannot be read leaves the total unknown.
+                let bytes = if entry.file_type().is_file() {
+                    let len = metadata.as_ref().map(fs::Metadata::len);
+                    match (&mut total_bytes, len) {
+                        (Some(total), Some(len)) => *total = total.saturating_add(len),
+                        _ => total_bytes = None,
+                    }
+                    len.unwrap_or(0)
+                } else {
+                    0
+                };
+                entries.push((entry.file_type(), entry.into_path(), bytes));
             }
 
             // Shared by the item's operations: its source tree must be left untouched.
             let keep_source = Rc::new(Cell::new(spans_devices));
-            for (file_type, from) in entries {
+            for (file_type, from, bytes) in entries {
                 let kind = if file_type.is_dir() {
                     OpKind::Mkdir
                 } else if file_type.is_file() {
@@ -293,6 +313,7 @@ impl Context {
                         keep_source: keep_source.clone(),
                     }),
                     is_cleanup: false,
+                    bytes,
                 };
                 if matches!(method, Method::Move { .. })
                     && !spans_devices
@@ -324,6 +345,13 @@ impl Context {
             })
             .count();
 
+        self.totals = Totals {
+            bytes_done: 0,
+            files_done: self.renamed,
+            bytes: total_bytes.filter(|_| self.renamed == 0),
+            files: self.renamed + ops.iter().filter(|op| op.counts_as_file()).count() as u64,
+        };
+
         let total_ops = ops.len();
         for (current_ops, mut op) in ops.into_iter().enumerate() {
             self.controller
@@ -336,6 +364,11 @@ impl Context {
                 total_ops,
                 current_bytes: 0,
                 total_bytes: None,
+                bytes_before: self.totals.bytes_done,
+                item_bytes: op.bytes,
+                all_bytes: self.totals.bytes,
+                files_done: self.totals.files_done,
+                total_files: self.totals.files,
             };
             (self.on_progress)(&op, &progress);
             if op.is_cleanup && !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
@@ -364,6 +397,26 @@ impl Context {
 
             match flow {
                 OpFlow::Continue | OpFlow::Skip => {
+                    // A skipped file is as done as a copied one: there is nothing left to do
+                    // for it, and the totals must add up in the end.
+                    if op.counts_as_file() {
+                        self.totals.files_done += 1;
+                        self.totals.bytes_done = self.totals.bytes_done.saturating_add(op.bytes);
+                        (self.on_progress)(
+                            &op,
+                            &Progress {
+                                current_ops: current_ops + 1,
+                                total_ops,
+                                current_bytes: 0,
+                                total_bytes: None,
+                                bytes_before: self.totals.bytes_done,
+                                item_bytes: 0,
+                                all_bytes: self.totals.bytes,
+                                files_done: self.totals.files_done,
+                                total_files: self.totals.files,
+                            },
+                        );
+                    }
                     // The from path is ignored in the operation selection if it is a top level item
                     if self.op_sel.ignored.contains(&op.from) {
                         // So add the to path to the selection
@@ -414,6 +467,13 @@ impl Context {
         sync_to_disk(fds)
             .await
             .map_err(|e| OperationError::from_err(e, &self.controller))
+    }
+
+    /// Count `renamed` items, moved before the walk, in the files of the whole operation.
+    /// The bytes of the operation are unknown then, as a rename tells no sizes.
+    pub fn with_renamed(mut self, renamed: u64) -> Self {
+        self.renamed = renamed;
+        self
     }
 
     pub fn on_progress<F: OnProgress>(mut self, f: F) -> Self {
@@ -478,8 +538,47 @@ impl Context {
 pub struct Progress {
     pub current_ops: usize,
     pub total_ops: usize,
+    /// Bytes of the current file copied so far.
     pub current_bytes: u64,
+    /// Size of the current file, once the copy has opened it.
     pub total_bytes: Option<u64>,
+    /// Bytes of the whole operation done before the current op.
+    pub bytes_before: u64,
+    /// Size of the current file as listed, which `current_bytes` is held to.
+    pub item_bytes: u64,
+    /// Bytes of the whole operation, when every size was known.
+    pub all_bytes: Option<u64>,
+    pub files_done: u64,
+    pub total_files: u64,
+}
+
+impl Progress {
+    /// Counts of the whole operation with `path` as the item being processed.
+    ///
+    /// Bytes only ever grow: a source file that grows while being copied cannot push the
+    /// count past the size it was listed with, and the count never passes the total.
+    pub fn snapshot(&self, path: &Path) -> ProgressSnapshot {
+        let bytes_done = self
+            .bytes_before
+            .saturating_add(self.current_bytes.min(self.item_bytes));
+        ProgressSnapshot {
+            // Without a total, a count of bytes would stand alone
+            bytes_done: self.all_bytes.map_or(0, |all| bytes_done.min(all)),
+            total_bytes: self.all_bytes,
+            files_done: self.files_done,
+            total_files: Some(self.total_files),
+            current_path: Some(path.to_path_buf()),
+        }
+    }
+}
+
+/// Running counts of the whole operation.
+#[derive(Default)]
+struct Totals {
+    bytes_done: u64,
+    files_done: u64,
+    bytes: Option<u64>,
+    files: u64,
 }
 
 #[derive(Debug)]
@@ -510,9 +609,20 @@ pub struct Op {
     pub to: PathBuf,
     pub skipped: Rc<Skip>,
     pub is_cleanup: bool,
+    /// Size of the source file at the time it was listed. Zero for anything but a file.
+    pub bytes: u64,
 }
 
 impl Op {
+    /// Whether finishing this op finishes one of the files counted in the totals.
+    fn counts_as_file(&self) -> bool {
+        !self.is_cleanup
+            && matches!(
+                self.kind,
+                OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
+            )
+    }
+
     fn move_cleanup_op(&self) -> Option<Self> {
         let kind = match self.kind {
             OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. } => OpKind::Remove,
@@ -526,6 +636,7 @@ impl Op {
             to: self.to.clone(),
             skipped: self.skipped.clone(),
             is_cleanup: true,
+            bytes: 0,
         })
     }
 
@@ -998,6 +1109,7 @@ impl Op {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::SystemTime;
     use tempfile::{tempdir, tempdir_in};
@@ -1088,12 +1200,18 @@ mod tests {
                 keep_source: Rc::new(Cell::new(false)),
             }),
             is_cleanup: false,
+            bytes: BIG as u64,
         };
         let progress = Progress {
             current_ops: 0,
             total_ops: 1,
             current_bytes: 0,
             total_bytes: None,
+            bytes_before: 0,
+            item_bytes: BIG as u64,
+            all_bytes: Some(BIG as u64),
+            files_done: 0,
+            total_files: 1,
         };
         assert!(
             op.run_inner_copy(&mut ctx, progress, Some(true))
@@ -1246,6 +1364,295 @@ mod tests {
             fs::metadata(to.join("file.txt")).unwrap().ino()
         );
         assert_eq!(ctx.op_sel.selected, [to]);
+    }
+
+    type Seen = Rc<RefCell<Vec<(ProgressSnapshot, f32)>>>;
+
+    /// Snapshots the controller holds after every progress report of a copy or move.
+    fn recording_context(controller: &Controller) -> (Context, Seen) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let report = crate::operation::report_progress(controller.clone());
+        let (recorder, probe) = (seen.clone(), controller.clone());
+        let ctx = Context::new(controller.clone()).on_progress(move |op, progress| {
+            report(op, progress);
+            recorder
+                .borrow_mut()
+                .push((probe.snapshot(), probe.progress()));
+        });
+        (ctx, seen)
+    }
+
+    /// `<root>/mixed`: one big file among many small ones, in nested folders, with an empty
+    /// file, an empty folder and a symlink. Returns the folder and the bytes of all files.
+    fn make_mixed(root: &Path) -> (PathBuf, u64) {
+        let dir = root.join("mixed");
+        fs::create_dir_all(dir.join("small/deeper")).unwrap();
+        fs::create_dir(dir.join("empty-dir")).unwrap();
+        fs::write(dir.join("big.bin"), vec![7u8; 3 * BIG + 12345]).unwrap();
+        fs::write(dir.join("empty.txt"), "").unwrap();
+        let mut total = 3 * BIG as u64 + 12345;
+        for n in 0..40 {
+            let len = 1 + n * 3;
+            let sub = if n % 2 == 0 { "small" } else { "small/deeper" };
+            fs::write(dir.join(sub).join(format!("{n}.txt")), vec![b's'; len]).unwrap();
+            total += len as u64;
+        }
+        symlink("big.bin", dir.join("link")).unwrap();
+        (dir, total)
+    }
+
+    fn assert_byte_accurate(
+        seen: &[(ProgressSnapshot, f32)],
+        total_bytes: u64,
+        files: u64,
+        dest: &Path,
+    ) {
+        assert!(!seen.is_empty());
+        let mut last = (0, 0, 0.0f32);
+        for (snapshot, fraction) in seen {
+            assert_eq!(snapshot.total_bytes, Some(total_bytes));
+            assert_eq!(snapshot.total_files, Some(files));
+            assert!(snapshot.bytes_done <= total_bytes);
+            assert!(snapshot.files_done <= files);
+            assert!(snapshot.bytes_done >= last.0, "bytes went back");
+            assert!(snapshot.files_done >= last.1, "files went back");
+            assert!(*fraction >= last.2, "fraction went back");
+            // The fraction is the share of bytes, not of files
+            let expected = snapshot.bytes_done as f32 / total_bytes as f32;
+            assert!(
+                (fraction - expected).abs() < 1e-6,
+                "{fraction} vs {expected}"
+            );
+            assert!(snapshot.current_path.is_some());
+            last = (snapshot.bytes_done, snapshot.files_done, *fraction);
+        }
+        let (end, fraction) = seen.last().unwrap();
+        assert_eq!(end.bytes_done, total_bytes);
+        assert_eq!(end.files_done, files);
+        assert_eq!(*fraction, 1.0);
+        assert!(dest.exists());
+    }
+
+    /// The big file is copied in many chunks, each reported on its own, so bytes move in many
+    /// small steps while only a file or two are done.
+    fn assert_big_file_moves_the_fraction(seen: &[(ProgressSnapshot, f32)], total_bytes: u64) {
+        let mut inside = std::collections::BTreeSet::new();
+        for (snapshot, _) in seen {
+            if snapshot.bytes_done > 0 && snapshot.bytes_done < total_bytes {
+                inside.insert(snapshot.bytes_done);
+            }
+        }
+        assert!(
+            inside.len() >= 20,
+            "only {} distinct byte counts were reported",
+            inside.len()
+        );
+    }
+
+    const MIXED_FILES: u64 = 43; // big, empty, 40 small and the link
+
+    #[test(compio::test)]
+    async fn copy_reports_bytes_monotonically_and_ends_at_the_total() {
+        let tmp = tempdir().unwrap();
+        let (from, total) = make_mixed(tmp.path());
+        let to = tmp.path().join("copy");
+        let controller = Controller::default();
+        let (mut ctx, seen) = recording_context(&controller);
+
+        ctx.recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+            .await
+            .ok()
+            .unwrap();
+
+        let seen = seen.borrow();
+        assert_byte_accurate(&seen, total, MIXED_FILES, &to);
+        assert_big_file_moves_the_fraction(&seen, total);
+        assert_eq!(fs::read(to.join("big.bin")).unwrap().len(), 3 * BIG + 12345);
+        assert_eq!(controller.snapshot().bytes_done, total);
+    }
+
+    #[test(compio::test)]
+    async fn same_device_move_reports_every_file_by_size() {
+        let tmp = tempdir().unwrap();
+        let (from, total) = make_mixed(tmp.path());
+        let to = tmp.path().join("moved");
+        let controller = Controller::default();
+        let (mut ctx, seen) = recording_context(&controller);
+
+        ctx.recursive_copy_or_move(
+            [(from.clone(), to.clone())],
+            Method::Move {
+                cross_device_copy: true,
+            },
+        )
+        .await
+        .ok()
+        .unwrap();
+
+        assert!(!from.exists());
+        assert_byte_accurate(&seen.borrow(), total, MIXED_FILES, &to);
+    }
+
+    #[test(compio::test)]
+    async fn cross_device_move_reports_bytes_copied() {
+        use std::os::unix::fs::MetadataExt;
+        let (src_root, dst_root) = match (tempdir(), tempdir_in("/dev/shm")) {
+            (Ok(src), Ok(dst)) => (src, dst),
+            _ => {
+                eprintln!("skipped: no temporary directories on two filesystems");
+                return;
+            }
+        };
+        let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
+        if dev(src_root.path()) == dev(dst_root.path()) {
+            eprintln!("skipped: the temporary directory and /dev/shm share one device");
+            return;
+        }
+        let (from, total) = make_mixed(src_root.path());
+        let to = dst_root.path().join("mixed");
+        let controller = Controller::default();
+        let (mut ctx, seen) = recording_context(&controller);
+
+        ctx.recursive_copy_or_move(
+            [(from.clone(), to.clone())],
+            Method::Move {
+                cross_device_copy: true,
+            },
+        )
+        .await
+        .ok()
+        .unwrap();
+
+        let seen = seen.borrow();
+        assert_byte_accurate(&seen, total, MIXED_FILES, &to);
+        assert_big_file_moves_the_fraction(&seen, total);
+        assert!(from.exists(), "a cross-device move keeps the source");
+    }
+
+    #[test(compio::test)]
+    async fn single_file_copy_and_move_report_its_size() {
+        for method in [
+            Method::Copy,
+            Method::Move {
+                cross_device_copy: false,
+            },
+        ] {
+            let tmp = tempdir().unwrap();
+            let from = tmp.path().join("one.bin");
+            fs::write(&from, vec![1u8; 2 * BIG + 1]).unwrap();
+            let to = tmp.path().join("two.bin");
+            let controller = Controller::default();
+            let (mut ctx, seen) = recording_context(&controller);
+
+            ctx.recursive_copy_or_move([(from, to.clone())], method)
+                .await
+                .ok()
+                .unwrap();
+
+            assert_byte_accurate(&seen.borrow(), 2 * BIG as u64 + 1, 1, &to);
+        }
+    }
+
+    #[test(compio::test)]
+    async fn several_items_share_one_total() {
+        let tmp = tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a.bin"), tmp.path().join("b.bin"));
+        fs::write(&a, vec![1u8; 10 * BIG]).unwrap();
+        fs::write(&b, vec![2u8; 10]).unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let controller = Controller::default();
+        let (mut ctx, seen) = recording_context(&controller);
+
+        ctx.recursive_copy_or_move(
+            [(a, dst.join("a.bin")), (b, dst.join("b.bin"))],
+            Method::Copy,
+        )
+        .await
+        .ok()
+        .unwrap();
+
+        let seen = seen.borrow();
+        assert_byte_accurate(&seen, 10 * BIG as u64 + 10, 2, &dst);
+        // The first, huge file is half the work of the whole operation long before the second
+        // file starts, whatever the number of files.
+        assert!(seen.iter().any(|(s, f)| s.files_done == 0 && *f > 0.4));
+    }
+
+    #[test(compio::test)]
+    async fn skipped_files_still_finish_the_totals() {
+        let (_tmp, from, to) = fixture();
+        let controller = Controller::default();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let report = crate::operation::report_progress(controller.clone());
+        let (recorder, probe) = (seen.clone(), controller.clone());
+        let mut ctx = Context::new(controller.clone())
+            .on_replace(|_, _| Box::pin(async { ReplaceResult::Skip(false) }))
+            .on_progress(move |op, progress| {
+                report(op, progress);
+                recorder
+                    .borrow_mut()
+                    .push((probe.snapshot(), probe.progress()));
+            });
+
+        ctx.recursive_copy_or_move([(from, to.clone())], Method::Copy)
+            .await
+            .ok()
+            .unwrap();
+
+        assert_byte_accurate(&seen.borrow(), BIG as u64, 1, &to);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+    }
+
+    #[test(compio::test)]
+    async fn only_empty_files_and_folders_have_a_zero_total_and_a_file_count_fraction() {
+        let tmp = tempdir().unwrap();
+        let from = tmp.path().join("hollow");
+        fs::create_dir_all(from.join("inner")).unwrap();
+        for name in ["a", "b", "inner/c"] {
+            fs::write(from.join(name), "").unwrap();
+        }
+        let to = tmp.path().join("copy");
+        let controller = Controller::default();
+        let (mut ctx, seen) = recording_context(&controller);
+
+        ctx.recursive_copy_or_move([(from, to)], Method::Copy)
+            .await
+            .ok()
+            .unwrap();
+
+        let seen = seen.borrow();
+        let mut last = 0.0;
+        for (snapshot, fraction) in seen.iter() {
+            assert_eq!(snapshot.total_bytes, Some(0));
+            assert_eq!(snapshot.bytes_done, 0);
+            assert_eq!(snapshot.total_files, Some(3));
+            assert!(*fraction >= last && *fraction <= 1.0);
+            last = *fraction;
+        }
+        assert_eq!(seen.last().unwrap().0.files_done, 3);
+        assert!(
+            last > 0.5,
+            "the fraction must still advance with files: {last}"
+        );
+    }
+
+    #[test(compio::test)]
+    async fn folder_without_files_has_known_zero_totals() {
+        let tmp = tempdir().unwrap();
+        let from = tmp.path().join("dir");
+        fs::create_dir(&from).unwrap();
+        let controller = Controller::default();
+        let (mut ctx, seen) = recording_context(&controller);
+        ctx.recursive_copy_or_move([(from, tmp.path().join("out"))], Method::Copy)
+            .await
+            .ok()
+            .unwrap();
+        let seen = seen.borrow();
+        assert!(
+            seen.iter()
+                .all(|(s, _)| s.total_bytes == Some(0) && s.total_files == Some(0))
+        );
     }
 
     #[test(compio::test)]

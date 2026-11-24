@@ -1,3 +1,4 @@
+use astrofarer_core::progress::ProgressSnapshot;
 use compio::runtime::JoinError;
 use cosmic::iced::futures::channel::mpsc::Sender;
 use cosmic::iced::futures::{self, SinkExt, StreamExt, stream};
@@ -27,7 +28,7 @@ mod notifiers;
 pub use self::reader::OpReader;
 pub mod reader;
 
-use self::recursive::{Context, Method};
+use self::recursive::{Context, Method, Op, Progress};
 pub mod recursive;
 
 async fn handle_replace(
@@ -136,18 +137,27 @@ async fn copy_or_move(
         // Attempt quick and simple renames
         //TODO: allow rename to be used for directories in recursive context?
 
+        let all_pairs: Vec<(PathBuf, PathBuf)> = from_to_pairs_iter.collect();
+        let total_items = all_pairs.len() as u64;
+        let mut renamed = 0u64;
         let from_to_pairs: Vec<(PathBuf, PathBuf)> = if matches!(method, Method::Move { .. }) {
-            from_to_pairs_iter
+            enum Attempt {
+                Renamed(PathBuf),
+                Pending(PathBuf, PathBuf),
+            }
+
+            let mut attempts = all_pairs
+                .into_iter()
                 .map(|(from, to)| async move {
                     //TODO: show replace dialog here?
                     if to.exists() {
-                        return Some((from, to));
+                        return Attempt::Pending(from, to);
                     }
 
                     match compio::fs::rename(&from, &to).await {
                         Ok(()) => {
                             log::info!("renamed {} to {}", from.display(), to.display());
-                            None
+                            Attempt::Renamed(from)
                         }
                         Err(err) => {
                             log::info!(
@@ -156,42 +166,32 @@ async fn copy_or_move(
                                 to.display(),
                                 err
                             );
-                            Some((from, to))
+                            Attempt::Pending(from, to)
                         }
                     }
                 })
-                .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>()
-                .fold(Vec::new(), |mut pairs, pair| async move {
-                    if let Some(pair) = pair {
-                        pairs.push(pair);
+                .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>();
+
+            let mut pending = Vec::new();
+            while let Some(attempt) = attempts.next().await {
+                match attempt {
+                    Attempt::Renamed(from) => {
+                        // A rename moves a whole item at once, so only items can be counted,
+                        // not bytes, unless the tree were walked.
+                        renamed += 1;
+                        controller.set_files(renamed, total_items, Some(from));
                     }
-                    pairs
-                })
-                .await
+                    Attempt::Pending(from, to) => pending.push((from, to)),
+                }
+            }
+            pending
         } else {
-            from_to_pairs_iter.collect()
+            all_pairs
         };
 
-        let mut context = Context::new(controller.clone());
+        let mut context = Context::new(controller.clone()).with_renamed(renamed);
 
-        {
-            let controller = controller.clone();
-            context = context.on_progress(move |_op, progress| {
-                let item_progress = match progress.total_bytes {
-                    Some(total_bytes) => {
-                        if total_bytes == 0 {
-                            1.0
-                        } else {
-                            progress.current_bytes as f32 / total_bytes as f32
-                        }
-                    }
-                    None => 0.0,
-                };
-                let total_progress =
-                    (item_progress + progress.current_ops as f32) / progress.total_ops as f32;
-                controller.set_progress(total_progress);
-            });
-        }
+        context = context.on_progress(report_progress(controller.clone()));
 
         {
             let msg_tx = msg_tx.clone();
@@ -215,6 +215,58 @@ async fn copy_or_move(
     })
     .await
     .map_err(wrap_compio_spawn_error)?
+}
+
+/// Report the progress of a copy or move to the controller: counts of bytes and files, and
+/// the fraction as bytes done of all bytes whenever the total is known.
+///
+/// When it is unknown or zero, the fraction counts finished ops with the share of the
+/// current file. Items of a move that were renamed beforehand count as done files in the
+/// snapshot, which then has no byte total since a rename does not tell sizes; the fraction only
+/// follows the items that were walked.
+fn report_progress(controller: Controller) -> impl recursive::OnProgress {
+    move |op: &Op, progress: &Progress| {
+        let snapshot = progress.snapshot(&op.from);
+        let fraction = snapshot.bytes_fraction().unwrap_or_else(|| {
+            let item_progress = match progress.total_bytes {
+                Some(0) => 1.0,
+                Some(total_bytes) => progress.current_bytes as f32 / total_bytes as f32,
+                None => 0.0,
+            };
+            (item_progress + progress.current_ops as f32) / progress.total_ops as f32
+        });
+        controller.set_snapshot(snapshot);
+        controller.set_progress(fraction);
+    }
+}
+
+/// Size of every path in `paths` that is a file, and zero for the others. Empty when the size of
+/// any file cannot be read, as then no total is known.
+fn file_sizes(paths: &[PathBuf]) -> Option<Vec<u64>> {
+    paths
+        .iter()
+        .map(|path| fs::metadata(path).map(|meta| if meta.is_file() { meta.len() } else { 0 }))
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
+/// Report an archive being written: `files_done` of `total_files` entries are in, and `bytes_done`
+/// of `total_bytes` of their contents when the sizes are known.
+fn report_archive_progress(
+    controller: &Controller,
+    files_done: usize,
+    total_files: usize,
+    bytes_done: u64,
+    total_bytes: Option<u64>,
+    path: &Path,
+) {
+    controller.set_snapshot(ProgressSnapshot {
+        bytes_done: if total_bytes.is_some() { bytes_done } else { 0 },
+        total_bytes,
+        files_done: files_done as u64,
+        total_files: Some(total_files as u64),
+        current_path: Some(path.to_path_buf()),
+    });
 }
 
 pub const SYNC_BATCH: usize = 64;
@@ -787,6 +839,8 @@ impl Operation {
                                 ));
 
                                 let total_paths = paths.len();
+                                let (sizes, mut bytes_done) = (file_sizes(&paths), 0u64);
+                                let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
                                 for (i, path) in paths.iter().enumerate() {
                                     futures::executor::block_on(async {
                                         controller
@@ -796,6 +850,14 @@ impl Operation {
                                     })?;
 
                                     controller.set_progress((i as f32) / total_paths as f32);
+                                    report_archive_progress(
+                                        &controller,
+                                        i,
+                                        total_paths,
+                                        bytes_done,
+                                        total_bytes,
+                                        path,
+                                    );
 
                                     if let Some(relative_path) = path
                                         .strip_prefix(relative_root)
@@ -808,6 +870,7 @@ impl Operation {
                                                 OperationError::from_err(e, &controller)
                                             })?;
                                     }
+                                    bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
                                 }
 
                                 finish_tgz(archive)
@@ -819,6 +882,8 @@ impl Operation {
                                     zip::ZipWriter::new(io::BufWriter::new(staging_file));
 
                                 let total_paths = paths.len();
+                                let (sizes, mut bytes_done) = (file_sizes(&paths), 0u64);
+                                let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
                                 let mut buffer = vec![0; 4 * 1024 * 1024];
                                 for (i, path) in paths.iter().enumerate() {
                                     futures::executor::block_on(async {
@@ -829,6 +894,14 @@ impl Operation {
                                     })?;
 
                                     controller.set_progress((i as f32) / total_paths as f32);
+                                    report_archive_progress(
+                                        &controller,
+                                        i,
+                                        total_paths,
+                                        bytes_done,
+                                        total_bytes,
+                                        path,
+                                    );
 
                                     let mut zip_options = zip::write::SimpleFileOptions::default();
                                     if password.is_some() {
@@ -899,6 +972,17 @@ impl Operation {
                                                 let total_progress =
                                                     (i as f32 + file_progress) / total_paths as f32;
                                                 controller.set_progress(total_progress);
+                                                // The file may grow while it is read; its listed
+                                                // size keeps the count within the total.
+                                                let listed = sizes.as_ref().map_or(0, |s| s[i]);
+                                                report_archive_progress(
+                                                    &controller,
+                                                    i,
+                                                    total_paths,
+                                                    bytes_done + (current as u64).min(listed),
+                                                    total_bytes,
+                                                    path,
+                                                );
                                             }
                                         } else {
                                             archive
@@ -908,6 +992,7 @@ impl Operation {
                                                 })?;
                                         }
                                     }
+                                    bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
                                 }
 
                                 finish_zip(archive)
@@ -941,6 +1026,7 @@ impl Operation {
                     })?;
 
                     controller.set_progress((i as f32) / (total as f32));
+                    controller.set_files(i as u64, total as u64, Some(path.clone()));
 
                     compio::runtime::spawn_blocking(|| Trash::trash(path))
                         .await
@@ -963,6 +1049,11 @@ impl Operation {
                         })?;
 
                         controller.set_progress(i as f32 / count as f32);
+                        controller.set_files(
+                            i as u64,
+                            count as u64,
+                            Some(item.original_path.clone()),
+                        );
 
                         Trash::purge(item).map_err(|e| OperationError::from_err(e, &controller))?;
                     }
@@ -989,6 +1080,12 @@ impl Operation {
                                 .await
                                 .map_err(|s| OperationError::from_state(s, &controller))
                         })?;
+
+                        controller.set_files(
+                            i as u64,
+                            count as u64,
+                            Some(item.original_path.clone()),
+                        );
 
                         if let Err(e) = Trash::purge(item) {
                             errors.push(e);
@@ -1042,6 +1139,12 @@ impl Operation {
                             })?;
 
                             controller.set_progress((i as f32) / total_paths as f32);
+                            // Counts of what is inside the archive are reported once it is
+                            // opened, if it tells them.
+                            controller.set_snapshot(ProgressSnapshot {
+                                current_path: Some(path.clone()),
+                                ..ProgressSnapshot::default()
+                            });
 
                             if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
                                 let dir_name = get_directory_name(file_name);
@@ -1131,6 +1234,7 @@ impl Operation {
                         .map_err(|s| OperationError::from_state(s, &controller))?;
 
                     controller.set_progress((idx as f32) / (total as f32));
+                    controller.set_files(idx as u64, total as u64, Some(path.clone()));
 
                     tokio::task::spawn_blocking(|| {
                         if path.is_symlink() || path.is_file() {
@@ -1192,6 +1296,7 @@ impl Operation {
                         .map_err(|s| OperationError::from_state(s, &controller))?;
 
                     controller.set_progress((i as f32) / (total as f32));
+                    controller.set_files(i as u64, total as u64, Some(item.original_path.clone()));
 
                     paths.push(item.original_path.clone());
 
@@ -1273,6 +1378,17 @@ impl Operation {
         };
 
         controller_clone.set_progress(1.0);
+        if paths.is_ok() {
+            // Everything that was counted has been done
+            controller_clone.update_snapshot(|snapshot| {
+                if let Some(total) = snapshot.total_files {
+                    snapshot.files_done = total;
+                }
+                if let Some(total) = snapshot.total_bytes {
+                    snapshot.bytes_done = total;
+                }
+            });
+        }
 
         paths
     }

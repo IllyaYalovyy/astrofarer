@@ -558,15 +558,25 @@ mod trash {
         write(&fixture.join("dir/inner.txt"), "inner", 0o644);
         symlink("file.txt", fixture.join("link")).unwrap();
 
-        let sel = perform(Operation::Delete {
-            paths: vec![
-                fixture.join("file.txt"),
-                fixture.join("dir"),
-                fixture.join("link"),
-            ],
-        })
+        let controller = Controller::default();
+        let sel = perform_controlled(
+            Operation::Delete {
+                paths: vec![
+                    fixture.join("file.txt"),
+                    fixture.join("dir"),
+                    fixture.join("link"),
+                ],
+            },
+            ReplaceResult::Cancel,
+            controller.clone(),
+        )
         .await
         .ok();
+        // Trashing counts items; it cannot know the bytes
+        let counts = controller.snapshot();
+        assert_eq!((counts.files_done, counts.total_files), (3, Some(3)));
+        assert_eq!((counts.bytes_done, counts.total_bytes), (0, None));
+        assert_eq!(counts.current_path, Some(fixture.join("link")));
 
         assert!(snapshot(&fixture).is_empty());
         assert!(sel.ignored.is_empty() && sel.selected.is_empty());
@@ -1046,6 +1056,261 @@ async fn compress_then_extract_zip_round_trips() {
 #[test(compio::test)]
 async fn compress_then_extract_tgz_round_trips() {
     round_trip(ArchiveType::Tgz).await;
+}
+
+/// Contents of `project_tree`: "hello", a script and three bytes of data.
+const PROJECT_BYTES: u64 = 5 + 10 + 3;
+/// The project folder, its two sub folders and its three files.
+const PROJECT_ENTRIES: u64 = 6;
+
+async fn perform_counting(op: Operation) -> astrofarer_core::progress::ProgressSnapshot {
+    let controller = Controller::default();
+    perform_controlled(op, ReplaceResult::Cancel, controller.clone())
+        .await
+        .ok();
+    controller.snapshot()
+}
+
+#[test(compio::test)]
+async fn compress_reports_entries_and_content_bytes() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let proj = project_tree(tmp.path());
+        let archive = tmp.path().join(format!("proj{}", archive_type.extension()));
+
+        let seen = perform_counting(compress_op(&[&proj], &archive, *archive_type)).await;
+
+        assert_eq!(seen.total_files, Some(PROJECT_ENTRIES), "{archive_type:?}");
+        assert_eq!(seen.files_done, PROJECT_ENTRIES);
+        assert_eq!(seen.total_bytes, Some(PROJECT_BYTES));
+        assert_eq!(seen.bytes_done, PROJECT_BYTES);
+        assert!(seen.current_path.is_some());
+    }
+}
+
+#[test(compio::test)]
+async fn extract_zip_reports_entries_and_declared_bytes() {
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let archive = tmp.path().join("proj.zip");
+    perform(compress_op(&[&proj], &archive, ArchiveType::Zip))
+        .await
+        .ok();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    let seen = perform_counting(extract_op(&archive, &out, None)).await;
+
+    assert_eq!(seen.total_files, Some(PROJECT_ENTRIES));
+    assert_eq!(seen.files_done, PROJECT_ENTRIES);
+    assert_eq!(seen.total_bytes, Some(PROJECT_BYTES));
+    assert_eq!(seen.bytes_done, PROJECT_BYTES);
+    assert!(seen.current_path.is_some());
+}
+
+#[test(compio::test)]
+async fn extract_tar_reports_archive_bytes_and_no_file_count() {
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let archive = tmp.path().join("proj.tgz");
+    perform(compress_op(&[&proj], &archive, ArchiveType::Tgz))
+        .await
+        .ok();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    let seen = perform_counting(extract_op(&archive, &out, None)).await;
+
+    // A compressed tar says neither how many files nor how many bytes it unpacks to
+    assert_eq!(seen.total_files, None);
+    assert_eq!(seen.files_done, 0);
+    let archive_len = fs::metadata(&archive).unwrap().len();
+    assert_eq!(seen.total_bytes, Some(archive_len));
+    assert_eq!(seen.bytes_done, archive_len);
+}
+
+#[test(compio::test)]
+async fn permanent_delete_reports_files_and_no_bytes() {
+    let tmp = tempdir().unwrap();
+    let names = ["a", "b", "c"].map(|name| tmp.path().join(name));
+    for name in &names {
+        write(name, "some data", 0o644);
+    }
+    // Permanent deletion runs on tokio's blocking pool
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let controller = Controller::default();
+    let sampler = controller.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_by_thread = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                seen.push(sampler.snapshot());
+                std::thread::yield_now();
+            }
+            seen
+        })
+    };
+
+    perform_controlled(
+        Operation::PermanentlyDelete {
+            paths: names.to_vec().into(),
+        },
+        ReplaceResult::Cancel,
+        controller.clone(),
+    )
+    .await
+    .ok();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = seen_by_thread.join().unwrap();
+
+    let end = controller.snapshot();
+    assert_eq!((end.files_done, end.total_files), (3, Some(3)));
+    assert_eq!((end.bytes_done, end.total_bytes), (0, None));
+    assert_eq!(end.current_path.as_deref(), Some(names[2].as_path()));
+    let mut last = 0;
+    for snapshot in seen {
+        assert_eq!(snapshot.total_bytes, None);
+        assert_eq!(snapshot.bytes_done, 0);
+        assert!(snapshot.files_done >= last);
+        assert!(snapshot.total_files.is_none_or(|total| total == 3));
+        last = snapshot.files_done;
+    }
+}
+
+#[test(compio::test)]
+async fn operations_without_items_report_no_counts() {
+    let tmp = tempdir().unwrap();
+    let seen = perform_counting(Operation::NewFile {
+        path: tmp.path().join("new"),
+    })
+    .await;
+    assert_eq!(seen, Default::default());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Copy and move: progress counts of the whole operation
+// ---------------------------------------------------------------------------------------------
+
+fn copy_op(paths: &[&Path], to: &Path) -> Operation {
+    Operation::Copy {
+        paths: paths.iter().map(|p| p.to_path_buf()).collect(),
+        to: to.to_path_buf(),
+    }
+}
+
+/// `<root>/mixed`: one large file among many small ones in nested folders. Returns the folder,
+/// the number of files and the sum of their sizes.
+fn mixed_folder(root: &Path) -> (PathBuf, u64, u64) {
+    const LARGE: usize = 3 * 1024 * 1024 + 4321;
+    let dir = root.join("mixed");
+    fs::create_dir_all(dir.join("a/b")).unwrap();
+    fs::write(dir.join("large.bin"), vec![9u8; LARGE]).unwrap();
+    let (mut files, mut bytes) = (1, LARGE as u64);
+    for n in 0..30 {
+        let sub = ["", "a", "a/b"][n % 3];
+        let len = 1 + n * 7;
+        fs::write(dir.join(sub).join(format!("{n}.txt")), vec![b's'; len]).unwrap();
+        files += 1;
+        bytes += len as u64;
+    }
+    (dir, files, bytes)
+}
+
+async fn perform_counted(
+    op: Operation,
+) -> (
+    astrofarer_core::progress::ProgressSnapshot,
+    f32,
+    OperationSelection,
+) {
+    let controller = Controller::default();
+    let sel = perform_controlled(op, ReplaceResult::Cancel, controller.clone())
+        .await
+        .ok();
+    (controller.snapshot(), controller.progress(), sel)
+}
+
+#[test(compio::test)]
+async fn renamed_file_is_reported_as_one_item_without_bytes() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("a.txt"), "alpha", 0o640);
+
+    let (seen, fraction, _) = perform_counted(move_op(&[&src.join("a.txt")], &dst)).await;
+
+    assert!(dst.join("a.txt").exists());
+    assert_eq!((seen.files_done, seen.total_files), (1, Some(1)));
+    assert_eq!((seen.bytes_done, seen.total_bytes), (0, None));
+    assert_eq!(seen.current_path, Some(src.join("a.txt")));
+    assert_eq!(fraction, 1.0);
+}
+
+#[test(compio::test)]
+async fn renamed_folder_is_reported_as_one_item_without_bytes() {
+    let (_tmp, src, dst) = src_dst();
+    let (mixed, _, _) = mixed_folder(&src);
+
+    let (seen, fraction, _) = perform_counted(move_op(&[&mixed], &dst)).await;
+
+    assert!(!mixed.exists());
+    assert!(dst.join("mixed/large.bin").exists());
+    assert_eq!((seen.files_done, seen.total_files), (1, Some(1)));
+    assert_eq!((seen.bytes_done, seen.total_bytes), (0, None));
+    assert_eq!(seen.current_path, Some(mixed));
+    assert_eq!(fraction, 1.0);
+}
+
+#[test(compio::test)]
+async fn merging_move_reports_every_file_and_byte() {
+    let (_tmp, src, dst) = src_dst();
+    let (mixed, files, bytes) = mixed_folder(&src);
+    fs::create_dir(dst.join("mixed")).unwrap();
+    write(&dst.join("mixed/existing.txt"), "kept", 0o644);
+
+    let (seen, fraction, _) = perform_counted(move_op(&[&mixed], &dst)).await;
+
+    assert!(!mixed.exists());
+    assert_eq!((seen.files_done, seen.total_files), (files, Some(files)));
+    assert_eq!((seen.bytes_done, seen.total_bytes), (bytes, Some(bytes)));
+    assert_eq!(fraction, 1.0);
+}
+
+#[test(compio::test)]
+async fn move_of_renamed_and_merged_items_counts_both() {
+    let (_tmp, src, dst) = src_dst();
+    write(&src.join("renamed.txt"), "alpha", 0o644);
+    let (mixed, files, _) = mixed_folder(&src);
+    fs::create_dir(dst.join("mixed")).unwrap();
+
+    let (seen, fraction, _) =
+        perform_counted(move_op(&[&src.join("renamed.txt"), &mixed], &dst)).await;
+
+    assert!(dst.join("renamed.txt").exists() && !mixed.exists());
+    // The renamed item is one file of the operation, whose bytes are then unknown
+    assert_eq!(
+        (seen.files_done, seen.total_files),
+        (files + 1, Some(files + 1))
+    );
+    assert_eq!((seen.bytes_done, seen.total_bytes), (0, None));
+    assert_eq!(fraction, 1.0);
+}
+
+#[test(compio::test)]
+async fn copy_of_a_mixed_folder_reports_every_file_and_byte() {
+    let (_tmp, src, dst) = src_dst();
+    let (mixed, files, bytes) = mixed_folder(&src);
+
+    let (seen, fraction, _) = perform_counted(copy_op(&[&mixed], &dst)).await;
+
+    assert!(mixed.exists() && dst.join("mixed/large.bin").exists());
+    assert_eq!((seen.files_done, seen.total_files), (files, Some(files)));
+    assert_eq!((seen.bytes_done, seen.total_bytes), (bytes, Some(bytes)));
+    assert!(seen.current_path.is_some());
+    assert_eq!(fraction, 1.0);
 }
 
 #[test(compio::test)]

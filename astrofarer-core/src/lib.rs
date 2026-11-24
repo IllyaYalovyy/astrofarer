@@ -2,6 +2,8 @@
 
 pub mod channel;
 pub mod controller;
+pub mod estimator;
+pub mod progress;
 
 #[cfg(shuttle)]
 use shuttle::sync;
