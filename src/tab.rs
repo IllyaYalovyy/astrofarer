@@ -39,7 +39,6 @@ use std::path::{self, Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock, atomic};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
-use walkdir::WalkDir;
 
 use crate::app::{Action, PreviewItem, PreviewKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
@@ -47,6 +46,7 @@ use crate::config::{
     ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
 };
 use crate::dialog::DialogKind;
+use crate::dir_size::calculate_dir_size;
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail,
@@ -57,7 +57,7 @@ use crate::large_image::{
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::operation::{Controller, ControllerState, OperationError};
+use crate::operation::Controller;
 use crate::scan::scan_search;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
@@ -580,59 +580,6 @@ fn send_dir_progress(
         Ok(()) => true,
         Err(err) => !err.is_disconnected(),
     }
-}
-
-/// Sums regular file sizes below `path` without following symlinks.
-///
-/// `on_progress` receives running totals at most once per `interval`, plus the
-/// totals of the finished walk as the last call. Returning `false` from it
-/// abandons the walk, as does cancelling `controller`; no updates follow.
-async fn calculate_dir_size(
-    path: &Path,
-    controller: Controller,
-    interval: Duration,
-    mut on_progress: impl FnMut(DirProgress) -> bool,
-) -> Result<DirProgress, OperationError> {
-    let mut total = DirProgress::default();
-    let mut reported = None;
-    let mut last_report = Instant::now();
-    for entry_res in WalkDir::new(path) {
-        controller
-            .check()
-            .await
-            .map_err(|s| OperationError::from_state(s, &controller))?;
-
-        //TODO: report more errors?
-        if let Ok(entry) = entry_res {
-            if entry.depth() > 0 {
-                total.items += 1;
-            }
-            if let Ok(metadata) = entry.metadata()
-                && metadata.is_file()
-            {
-                total.bytes += metadata.len();
-            }
-        }
-
-        let now = Instant::now();
-        if now.duration_since(last_report) >= interval {
-            last_report = now;
-            reported = Some(total);
-            if !on_progress(total) {
-                return Err(OperationError::from_state(
-                    ControllerState::Cancelled,
-                    &controller,
-                ));
-            }
-        }
-
-        // Yield in case this process takes a while.
-        tokio::task::yield_now().await;
-    }
-    if reported != Some(total) {
-        on_progress(total);
-    }
-    Ok(total)
 }
 
 /// Calculate file checksums in a single pass over the file. To add another

@@ -28,6 +28,27 @@ configurations.
   messages and widget text. Snapshot assertions are not used because the
   rendered pixels depend on the backend chosen at run time.
 
+## Folder size benchmark
+
+Folder sizes are counted by `dir_size::calculate_dir_size` with the `ignore`
+crate's parallel walker (no filters, symlinks not followed) on a blocking
+thread, never on the async executor; the async side only forwards snapshots at
+the existing 100 ms rate limit. A walk uses at most 8 threads, and a
+process-wide semaphore lets at most 2 folders walk at once (the rest wait), so
+the whole process uses at most 16 walker threads. `dir_size::tests::bench_50k_files`
+builds 50,000 files in 1,000 nested folders, then times the previous
+single-threaded `WalkDir` walk (kept in the test module) against the new one
+on a warm cache, five alternating runs each, and asserts equal totals and a
+faster median. It runs as part of `scripts/check.sh`; to see the timings:
+
+```
+cargo test --package cosmic-files --lib dir_size::tests::bench -- --nocapture
+```
+
+`DIR_SIZE_BENCH_DIR` chooses where the fixture is built (default: the system
+temporary directory). Measured on the development machine: legacy median
+843 ms, new median 122 ms.
+
 ## Coverage
 
 `scripts/coverage.sh` measures line coverage of the whole workspace (all
