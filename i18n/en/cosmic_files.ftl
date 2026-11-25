@@ -175,6 +175,8 @@ keep = Keep
 ## About
 repository = Repository
 support = Support
+upstream-project = Upstream project
+about-comment = Astrofarer is a community fork of COSMIC Files. It is not affiliated with or supported by System76.
 
 ## Add Network Drive
 add-network-drive = Add network drive

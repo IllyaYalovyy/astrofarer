@@ -2378,25 +2378,7 @@ impl Application for App {
                 });
         });
 
-        let about = About::default()
-            .name("Astrofarer")
-            .icon(icon::from_name(Self::APP_ID))
-            .version(env!("CARGO_PKG_VERSION"))
-            .author("Illya Yalovyy; based on COSMIC Files by System76")
-            .comments(fl!("comment"))
-            .license("GPL-3.0-only")
-            .license_url("https://spdx.org/licenses/GPL-3.0-only")
-            .developers([("System76", "info@system76.com")])
-            .links([
-                (
-                    fl!("repository"),
-                    "https://github.com/IllyaYalovyy/astrofarer",
-                ),
-                (
-                    fl!("support"),
-                    "https://github.com/IllyaYalovyy/astrofarer/issues",
-                ),
-            ]);
+        let about = crate::about::about(Self::APP_ID);
 
         if matches!(flags.mode, Mode::Desktop) {
             core.set_auto_blur(Auto::Window | Auto::Popup);

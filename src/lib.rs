@@ -13,6 +13,7 @@ use crate::app::{App, Flags};
 use crate::config::{Config, State};
 use crate::location::Location;
 
+mod about;
 pub mod app;
 mod archive;
 pub use astrofarer_core::channel;
@@ -154,6 +155,11 @@ pub fn desktop() -> Result<(), Box<dyn std::error::Error>> {
 /// Runs application with these settings
 #[rustfmt::skip]
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
+        println!("cosmic-files {}", about::version());
+        return Ok(());
+    }
+
     let log_format = tracing_subscriber::fmt::format()
         .pretty()
         .with_line_number(true)

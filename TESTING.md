@@ -85,3 +85,19 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Cancel authentication for an unmounted saved share. Files remains usable and does not reopen the prompt.
 - [ ] Ctrl+D and File -> Add to sidebar still bookmark selected items.
 - [ ] With two Files windows open, bookmarks and labels stay in sync. File dialogs use the same saved label.
+
+### About page
+
+- [ ] Open the menu -> About. The page shows the name Astrofarer, the version as `<package version> (astrofarer <hash>, <date>)`
+      (with `-dirty` after the hash for a build from uncommitted changes), and `cosmic-files --version` prints the same text.
+- [ ] The developers are Illya Yalovyy (Astrofarer) and System76 (COSMIC Files); the page shows a copyright line for both,
+      the licence GPL-3.0-only, and the comment that Astrofarer is a community fork not affiliated with or supported by System76.
+      No private email address is shown.
+- [ ] Follow Repository: the Astrofarer repository opens in the browser.
+- [ ] Follow Support: the Astrofarer issue tracker opens.
+- [ ] Follow Upstream project: https://github.com/pop-os/cosmic-files opens.
+- [ ] Follow Illya Yalovyy (Astrofarer) and System76 (COSMIC Files): the mail client opens a new message to the address shown in the link,
+      which is not a private address.
+- [ ] Follow GPL-3.0-only: the SPDX licence page opens.
+- [ ] Build with `ASTROFARER_BUILD_ID=test-1`: About shows `<package version> (test-1)`. Build from a source tree without `.git`:
+      About shows `<package version> (astrofarer)`.
