@@ -287,8 +287,16 @@ mod tests {
         .expect("walk should finish")
     }
 
+    /// Most files and folders a test may create, as AGENTS.md asks.
+    const MAX_TREE_ENTRIES: usize = 20_000;
+
     /// `dirs` folders per level, three levels deep, `files` files in each leaf.
     fn build_tree(root: &Path, dirs: usize, files: usize) -> io::Result<u64> {
+        let folders = dirs + dirs.pow(2) + dirs.pow(3);
+        assert!(
+            folders + dirs.pow(3) * files < MAX_TREE_ENTRIES,
+            "a tree of {dirs} folders and {files} files per leaf is too big for a test"
+        );
         let mut count = 0;
         for a in 0..dirs {
             for b in 0..dirs {
@@ -380,12 +388,12 @@ mod tests {
     #[tokio::test]
     async fn cancelling_mid_walk_stops_a_large_walk_promptly() -> io::Result<()> {
         let root = tempfile::tempdir()?;
-        let files = build_tree(root.path(), 8, 40)?; // 20,480 files
+        let files = build_tree(root.path(), 7, 40)?; // 13,720 files
 
         let start = Instant::now();
         let full = new_total(root.path()).await;
         let full_time = start.elapsed();
-        assert_eq!(full.items as usize, files as usize + 8 + 64 + 512);
+        assert_eq!(full.items as usize, files as usize + 7 + 49 + 343);
 
         let controller = Controller::default();
         let handle = controller.clone();
@@ -431,7 +439,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_walk_stops_the_workers() -> io::Result<()> {
         let root = tempfile::tempdir()?;
-        build_tree(root.path(), 8, 40)?;
+        build_tree(root.path(), 7, 40)?;
         let slots = slots(1);
         let controller = Controller::default();
         let handle = controller.clone();
@@ -446,13 +454,22 @@ mod tests {
             },
             &slots,
         ));
+        // The first poll takes the slot and starts the walkers. Looking right then, not after the
+        // pause below has settled, keeps a walker that free-runs to the end on a loaded machine
+        // from handing the slot back before it is checked.
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut walk)
+                .await
+                .is_err(),
+            "the walk has just started"
+        );
+        assert_eq!(slots.available_permits(), 0, "the walkers are running");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut walk)
                 .await
                 .is_err(),
             "a paused walk does not finish"
         );
-        assert_eq!(slots.available_permits(), 0, "the walkers are running");
 
         // Abandon it as a replaced subscription would.
         drop(walk);
@@ -525,17 +542,17 @@ mod tests {
         Ok(())
     }
 
-    /// Wall-clock comparison of the old and new walks on 50,000 files; see
+    /// Wall-clock comparison of the old and new walks on 17,280 files; see
     /// DEVELOPMENT.md. Runs with the normal suite; see the timings with
     /// `cargo test --package cosmic-files --lib dir_size::tests::bench -- --nocapture`.
     #[tokio::test]
-    async fn bench_50k_files() -> io::Result<()> {
+    async fn bench_17k_files() -> io::Result<()> {
         let root = match std::env::var_os("DIR_SIZE_BENCH_DIR") {
             Some(dir) => tempfile::tempdir_in(dir)?,
             None => tempfile::tempdir()?,
         };
-        let files = build_tree(root.path(), 10, 50)?;
-        assert!(files >= 50_000);
+        let files = build_tree(root.path(), 6, 80)?;
+        assert_eq!(files, 17_280);
         let p = root.path();
 
         // Warm the page and dentry caches, and check both agree.

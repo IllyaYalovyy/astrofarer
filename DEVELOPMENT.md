@@ -28,6 +28,13 @@ configurations.
   messages and widget text. Snapshot assertions are not used because the
   rendered pixels depend on the backend chosen at run time.
 
+Frames of the operations panel row and footer body, rendered from real throttled
+operations on small disposable files (under 512 MiB in all), come from
+`PROGRESS_EVIDENCE=1 KTASK_ARTIFACT_DIR=<dir> ICED_TEST_BACKEND=tiny-skia cargo test --package cosmic-files --lib progress_evidence -- --test-threads=1`.
+`build.rs` only builds these cases when `PROGRESS_EVIDENCE` is set; a normal test run keeps
+just their storage-budget test. The frames are headless renders of the view functions, not
+captures of a window.
+
 ## Folder size benchmark
 
 Folder sizes are counted by `dir_size::calculate_dir_size` with the `ignore`
@@ -35,8 +42,9 @@ crate's parallel walker (no filters, symlinks not followed) on a blocking
 thread, never on the async executor; the async side only forwards snapshots at
 the existing 100 ms rate limit. A walk uses at most 8 threads, and a
 process-wide semaphore lets at most 2 folders walk at once (the rest wait), so
-the whole process uses at most 16 walker threads. `dir_size::tests::bench_50k_files`
-builds 50,000 files in 1,000 nested folders, then times the previous
+the whole process uses at most 16 walker threads. `dir_size::tests::bench_17k_files`
+builds 17,280 files in 258 nested folders (every test tree stays under 20,000
+entries), then times the previous
 single-threaded `WalkDir` walk (kept in the test module) against the new one
 on a warm cache, five alternating runs each, and asserts equal totals and a
 faster median. It runs as part of `scripts/check.sh`; to see the timings:
@@ -47,7 +55,7 @@ cargo test --package cosmic-files --lib dir_size::tests::bench -- --nocapture
 
 `DIR_SIZE_BENCH_DIR` chooses where the fixture is built (default: the system
 temporary directory). Measured on the development machine: legacy median
-843 ms, new median 122 ms.
+404 ms, new median 65 ms.
 
 ## Coverage
 

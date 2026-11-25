@@ -211,6 +211,21 @@ progress = {$percent}%
 progress-cancelled = {$percent}%, cancelled
 progress-failed = {$percent}%, failed
 progress-paused = {$percent}%, paused
+progress-state-paused = Paused
+progress-bytes = {$done} of {$total}
+progress-files = {$done} of {$total} {$total ->
+        [one] file
+        *[other] files
+    }
+progress-speed = {$speed}/s
+time-left-under-minute = less than a minute left
+time-left-minutes = about {$minutes} min left
+time-left-hours = about {$hours} h left
+time-left-hours-minutes = about {$hours} h {$minutes} min left
+time-left-days = more than {$days} {$days ->
+        [one] day
+        *[other] days
+    } left
 failed = Failed
 complete = Complete
 compressing = Compressing {$items} {$items ->

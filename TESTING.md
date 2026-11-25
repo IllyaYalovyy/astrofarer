@@ -23,6 +23,28 @@ This document provides a regression testing checklist for COSMIC Files. The chec
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 
+### Progress, speed and time remaining
+
+Open the operations panel (footer -> Details) during each case. Use disposable files only, and
+take a screenshot or recording of the panel and the footer for each case.
+
+- [ ] Single-file copy (a file of a few hundred MB or more, to another folder or drive): the panel shows
+      `x of y` bytes, `0 of 1 file`, a speed and `about N min left` after about a second, and the
+      file name. Speed and time change about once per second; the bar rises smoothly.
+- [ ] Many-small-files copy (thousands of files plus one large file in the same folder): the bar
+      never moves backwards or waits at a file-count boundary; the file name changes quickly
+      without moving the speed and time cells; the footer shows the same speed and time left.
+- [ ] Pause and resume a running copy: while paused, speed and time left are replaced by
+      `Paused` and the bar stops; after resume the speed returns within about a second and does not
+      jump far above the speed from before the pause.
+- [ ] Move a folder to another device (for example a USB drive): bytes, files, speed and time left
+      are shown while it copies and removes the sources; a rename-only move on one device shows no
+      speed.
+- [ ] With two copies running, the footer shows the combined speed and time left; with one
+      paused, only the running one counts; with both paused it shows `Paused`.
+- [ ] A very long file name is cut in the middle with its extension still visible, and the
+      panel does not resize while the numbers change width.
+
 ### Advanced navigation & view settings
 
 - [ ] Image and video thumbnails generate & display in local folders.

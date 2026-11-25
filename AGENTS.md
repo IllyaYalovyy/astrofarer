@@ -17,5 +17,10 @@ This fork accepts AI-assisted work under its own contribution policy.
   the AI model, for example `Co-Authored-By: Claude <noreply@anthropic.com>`.
   A clone needs `git config --local hooks.allowCoAuthoredBy true`. Never bypass
   Git hooks.
+- Keep test and evidence data small. Everything a test, benchmark or evidence run
+  writes to temporary storage (`TMPDIR`, `/dev/shm`) must stay under 512 MiB and
+  20,000 files in total, including `#[ignore]`d tests at their default settings.
+  ktask pauses an attempt whose scratch passes 4 GiB or 200,000 entries. To show
+  long-running behaviour, slow the work down (throttle it); do not enlarge the data.
 - Run scripts/check.sh for code changes. ktask owns commits during its attempts;
   do not start runners, publish releases, or push without task authorization.

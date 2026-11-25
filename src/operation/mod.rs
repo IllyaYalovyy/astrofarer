@@ -28,6 +28,12 @@ mod notifiers;
 pub use self::reader::OpReader;
 pub mod reader;
 
+pub mod progress_text;
+pub mod progress_view;
+
+#[cfg(test)]
+mod progress_evidence;
+
 use self::recursive::{Context, Method, Op, Progress};
 pub mod recursive;
 

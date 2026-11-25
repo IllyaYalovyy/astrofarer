@@ -49,6 +49,21 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(test)]
 const PROGRESS_INTERVAL: Duration = Duration::ZERO;
 
+/// Bytes per second that copies are slowed down to, or zero for full speed. Evidence runs set
+/// it to have time to watch a small copy, instead of copying more data.
+#[cfg(test)]
+pub(crate) static COPY_THROTTLE: AtomicU64 = AtomicU64::new(0);
+
+/// Wait as long as copying `count` bytes takes at the throttled speed.
+#[cfg(test)]
+async fn throttle_copy(count: u64) {
+    let rate = COPY_THROTTLE.load(Ordering::Relaxed);
+    if rate > 0 {
+        let wait = Duration::from_secs_f64(count as f64 / rate as f64);
+        _ = compio::runtime::spawn_blocking(move || std::thread::sleep(wait)).await;
+    }
+}
+
 /// Unused name beside `final_path`, used to build a replacement before it is moved into place.
 fn temp_path_beside(final_path: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -934,6 +949,9 @@ impl Op {
 
             progress.current_bytes += count as u64;
             pos += count as u64;
+
+            #[cfg(test)]
+            throttle_copy(count as u64).await;
 
             #[cfg(test)]
             if ctx.fail_copy_after.is_some_and(|limit| pos >= limit) {

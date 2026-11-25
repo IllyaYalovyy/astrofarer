@@ -73,6 +73,8 @@ use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
 use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
 };
+use crate::operation::progress_text::{ProgressTracker, Rates, combined_rate_text};
+use crate::operation::progress_view::{footer_body, pending_row};
 use crate::operation::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
     copy_unique_path,
@@ -420,6 +422,8 @@ pub enum Message {
     PendingResults(Vec<(u64, OperationSelection)>, Vec<(u64, OperationError)>),
     PendingPause(u64, bool),
     PendingPauseAll(bool),
+    /// Feed running operations' progress to their estimators and refresh the display.
+    ProgressTick,
     PermanentlyDelete(Option<Entity>),
     Preview(Option<Entity>),
     ReloadMimeAppCache,
@@ -746,6 +750,7 @@ pub struct App {
     pending_operation_id: u64,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
     progress_operations: BTreeSet<u64>,
+    progress_trackers: BTreeMap<u64, ProgressTracker>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
     scrollable_id: widget::Id,
@@ -1248,6 +1253,19 @@ impl App {
             tasks.push(self.operation(Operation::Delete { paths: trash_paths }));
         }
         Task::batch(tasks)
+    }
+
+    /// Give every pending operation's estimator its latest counts and state, and forget the
+    /// estimators of operations that are gone.
+    fn update_progress_trackers(&mut self) {
+        self.progress_trackers
+            .retain(|id, _| self.pending_operations.contains_key(id));
+        for (id, (_, controller)) in &self.pending_operations {
+            self.progress_trackers
+                .entry(*id)
+                .or_default()
+                .update(&controller.snapshot(), controller.state());
+        }
     }
 
     fn operation(&mut self, operation: Operation) -> Task<Message> {
@@ -2047,55 +2065,17 @@ impl App {
 
         let mut children = Vec::new();
 
-        //TODO: get height from theme?
-        let progress_bar_height = Length::Fixed(4.0);
-
         if !self.pending_operations.is_empty() {
             let mut section = widget::settings::section().title(fl!("pending"));
             for (id, (op, controller)) in self.pending_operations.iter().rev() {
-                let progress = controller.progress();
-                section = section.add(widget::column::with_children([
-                    widget::row::with_children([
-                        widget::determinate_linear(progress)
-                            .width(Length::Fill)
-                            .girth(progress_bar_height)
-                            .into(),
-                        if controller.is_paused() {
-                            widget::tooltip(
-                                widget::button::icon(icon::from_name(
-                                    "media-playback-start-symbolic",
-                                ))
-                                .on_press(Message::PendingPause(*id, false))
-                                .padding(8),
-                                widget::text::body(fl!("resume")),
-                                widget::tooltip::Position::Top,
-                            )
-                            .into()
-                        } else {
-                            widget::tooltip(
-                                widget::button::icon(icon::from_name(
-                                    "media-playback-pause-symbolic",
-                                ))
-                                .on_press(Message::PendingPause(*id, true))
-                                .padding(8),
-                                widget::text::body(fl!("pause")),
-                                widget::tooltip::Position::Top,
-                            )
-                            .into()
-                        },
-                        widget::tooltip(
-                            widget::button::icon(icon::from_name("window-close-symbolic"))
-                                .on_press(Message::PendingCancel(*id))
-                                .padding(8),
-                            widget::text::body(fl!("cancel")),
-                            widget::tooltip::Position::Top,
-                        )
-                        .into(),
-                    ])
-                    .align_y(Alignment::Center)
-                    .into(),
-                    widget::text::body(op.pending_text(progress, controller.state())).into(),
-                ]));
+                section = section.add(pending_row(
+                    *id,
+                    op,
+                    controller,
+                    self.progress_trackers
+                        .get(id)
+                        .map_or(&Rates::default(), ProgressTracker::rates),
+                ));
             }
             children.push(section.into());
         }
@@ -2452,6 +2432,7 @@ impl Application for App {
             pending_operation_id: 0,
             pending_operations: BTreeMap::new(),
             progress_operations: BTreeSet::new(),
+            progress_trackers: BTreeMap::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
             scrollable_id: widget::Id::new("File Scrollable"),
@@ -4182,6 +4163,7 @@ impl Application for App {
                         controller.unpause();
                     }
                 }
+                self.update_progress_trackers();
             }
             Message::PendingPauseAll(pause) => {
                 for (_, controller) in self.pending_operations.values() {
@@ -4191,7 +4173,9 @@ impl Application for App {
                         controller.unpause();
                     }
                 }
+                self.update_progress_trackers();
             }
+            Message::ProgressTick => self.update_progress_trackers(),
             Message::PermanentlyDelete(entity_opt) => {
                 let paths: Box<[_]> = self.selected_paths(entity_opt).collect();
                 if !paths.is_empty() {
@@ -6351,19 +6335,19 @@ impl Application for App {
             return None;
         }
 
-        let cosmic_theme::Spacing {
-            space_xs, space_s, ..
-        } = theme::spacing();
-
         let mut title = String::new();
         let mut total_progress = 0.0;
         let mut count = 0;
         let mut all_paused = true;
-        for (op, controller) in self.pending_operations.values() {
+        let mut rates = Vec::new();
+        for (id, (op, controller)) in &self.pending_operations {
             if !controller.is_paused() {
                 all_paused = false;
             }
             if op.show_progress_notification() {
+                if let Some(tracker) = self.progress_trackers.get(id) {
+                    rates.push(tracker.rates());
+                }
                 let progress = controller.progress();
                 if title.is_empty() {
                     title = op.pending_text(progress, controller.state());
@@ -6399,65 +6383,15 @@ impl Application for App {
             }
         }
 
-        //TODO: get height from theme?
-        let progress_bar_height = Length::Fixed(4.0);
-        let progress_bar = widget::determinate_linear(total_progress)
-            .width(Length::Fill)
-            .girth(progress_bar_height);
+        let footer_rates = combined_rate_text(rates, all_paused);
 
-        let container = widget::layer_container(widget::column::with_children([
-            widget::row::with_children([
-                progress_bar.into(),
-                if all_paused {
-                    widget::tooltip(
-                        widget::button::icon(icon::from_name("media-playback-start-symbolic"))
-                            .on_press(Message::PendingPauseAll(false))
-                            .padding(8),
-                        widget::text::body(fl!("resume")),
-                        widget::tooltip::Position::Top,
-                    )
-                    .into()
-                } else {
-                    widget::tooltip(
-                        widget::button::icon(icon::from_name("media-playback-pause-symbolic"))
-                            .on_press(Message::PendingPauseAll(true))
-                            .padding(8),
-                        widget::text::body(fl!("pause")),
-                        widget::tooltip::Position::Top,
-                    )
-                    .into()
-                },
-                widget::tooltip(
-                    widget::button::icon(icon::from_name("window-close-symbolic"))
-                        .on_press(Message::PendingCancelAll)
-                        .padding(8),
-                    widget::text::body(fl!("cancel")),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-            widget::text::body(title).into(),
-            widget::space::vertical().height(space_s).into(),
-            widget::row::with_children([
-                widget::button::link(fl!("details"))
-                    .on_press(Message::ToggleContextPage(ContextPage::EditHistory))
-                    .padding(0)
-                    .trailing_icon(true)
-                    .into(),
-                widget::space::horizontal().into(),
-                widget::button::standard(fl!("dismiss"))
-                    .on_press(Message::PendingDismiss)
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-        ]))
-        .padding([8, space_xs])
-        .layer(cosmic_theme::Layer::Primary);
-
-        Some(container.into())
+        Some(footer_body(
+            title,
+            total_progress,
+            all_paused,
+            running,
+            footer_rates,
+        ))
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -6947,7 +6881,7 @@ impl Application for App {
                 {
                     subscriptions.push(
                         cosmic::iced::time::every(Duration::from_millis(100))
-                            .map(|_| Message::None),
+                            .map(|_| Message::ProgressTick),
                     );
                 }
             } else {
