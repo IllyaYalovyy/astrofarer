@@ -174,6 +174,49 @@ pub fn exec_to_command(
     Some(commands)
 }
 
+/// Human readable name of a file type, such as "PNG image", from the shared-mime-info
+/// database. Uses the untranslated description; falls back to the MIME type itself.
+pub fn mime_description(mime: &Mime) -> String {
+    let relative = format!("mime/{}.xml", mime.essence_str());
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        });
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let dirs = data_home
+        .into_iter()
+        .chain(std::env::split_paths(&data_dirs));
+    for dir in dirs {
+        if let Ok(xml) = fs::read_to_string(dir.join(&relative))
+            && let Some(comment) = xml_comment(&xml)
+        {
+            return comment;
+        }
+    }
+    mime.essence_str().to_string()
+}
+
+/// The first `<comment>` element without a language, which is the English one.
+fn xml_comment(xml: &str) -> Option<String> {
+    let start = xml.find("<comment>")? + "<comment>".len();
+    let end = start + xml[start..].find("</comment>")?;
+    let text = xml[start..end].trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MimeAppMatch {
     Exact,
@@ -202,6 +245,22 @@ impl MimeApp {
             self.path.as_deref(),
             path_opt,
         )
+    }
+
+    #[cfg(test)]
+    pub fn for_test(id: &str, name: &str, default_for: &[&str]) -> Self {
+        Self {
+            id: id.to_string(),
+            path: None,
+            name: name.to_string(),
+            exec: Some(format!("/usr/bin/{id} %f")),
+            icon_name: "".into(),
+            icon: Default::default(),
+            is_default: Arc::new(RwLock::new(
+                default_for.iter().map(|m| (*m).into()).collect(),
+            )),
+            no_display: Default::default(),
+        }
     }
 
     pub fn is_default(&self, mime: &Mime) -> bool {
@@ -248,6 +307,15 @@ impl MimeAppCache {
         };
         mime_app_cache.reload();
         mime_app_cache
+    }
+
+    #[cfg(test)]
+    pub fn for_test(apps: Vec<Arc<MimeApp>>) -> Self {
+        Self {
+            apps,
+            cache: FxHashMap::default(),
+            terminals: Vec::new(),
+        }
     }
 
     pub fn get_apps_for_mime(
@@ -432,6 +500,24 @@ impl MimeAppCache {
             }
         }
 
+        // A default may name an app that does not declare the type, so the type needs an entry
+        // for the defaults below to be applied to it.
+        for (default_mime, default_apps) in &list.default_apps {
+            let installed = default_apps.iter().any(|default_app| {
+                let id = default_app.strip_suffix(".desktop").unwrap_or(default_app);
+                self.apps.iter().any(|app| app.id == id)
+            });
+            if !installed {
+                continue;
+            }
+            let mut mime = default_mime.clone();
+            if let Some(unaliased) = shared_mime_info.unalias_mime_type(default_mime) {
+                aliased_mimes.insert(unaliased.clone(), mime);
+                mime = unaliased;
+            }
+            self.cache.entry(mime).or_default();
+        }
+
         // Fetch defaults and sort apps by their default precedence.
         for (mime, mut apps) in std::mem::take(&mut self.cache).into_iter() {
             let defaults = list.default_app_for(&mime);
@@ -553,6 +639,28 @@ impl MimeAppCache {
         self.terminals.first()
     }
 
+    /// Launches `app` for `path` using `spawn` and, only if that succeeded and `make_default` is
+    /// set, makes `app` the default for `mime` through [`Self::set_default`].
+    pub fn open_with(
+        &mut self,
+        app: &MimeApp,
+        mime: &Mime,
+        path: &Path,
+        make_default: bool,
+        spawn: impl FnOnce(&mut process::Command) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut command = app
+            .command(&[path])
+            .and_then(|commands| commands.into_iter().next())
+            .ok_or_else(|| io::Error::other("failed to get command"))?;
+        spawn(&mut command)?;
+        if make_default {
+            //TODO: this will block for a few ms, run in background?
+            self.set_default(mime.clone(), app.id.clone());
+        }
+        Ok(())
+    }
+
     #[cfg(not(feature = "desktop"))]
     pub fn set_default(&mut self, mime: Mime, id: String) {
         log::warn!(
@@ -567,27 +675,22 @@ impl MimeAppCache {
             return;
         };
 
-        let mut list = cosmic_mime_apps::List::default();
-        match fs::read_to_string(&path) {
-            Ok(string) => {
-                list.load_from(&string);
-            }
+        let text = match fs::read_to_string(&path) {
+            Ok(string) => string,
             Err(err) => {
                 if err.kind() != io::ErrorKind::NotFound {
                     log::warn!("failed to read {}: {}", path.display(), err);
                     return;
                 }
+                String::new()
             }
-        }
+        };
 
         let suffix = ".desktop";
         if !id.ends_with(suffix) {
             id.push_str(suffix);
         }
-        list.set_default_app(mime, id);
-
-        let mut string = list.to_string();
-        string.push('\n');
+        let string = with_default_app(&text, &mime, &id);
         match fs::write(&path, string) {
             Ok(()) => {
                 self.reload();
@@ -599,9 +702,152 @@ impl MimeAppCache {
     }
 }
 
+/// Returns `text`, the contents of a `mimeapps.list`, with `id` as the default for `mime`. Only
+/// the one line changes; comments, other sections and other entries are kept as they are.
+#[cfg(any(test, feature = "desktop"))]
+fn with_default_app(text: &str, mime: &Mime, id: &str) -> String {
+    const SECTION: &str = "[Default Applications]";
+    let entry = format!("{}={};", mime.essence_str(), id);
+    let key = format!("{}=", mime.essence_str());
+
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let section_start = lines.iter().position(|line| line.trim() == SECTION);
+    match section_start {
+        Some(start) => {
+            let end = lines[start + 1..]
+                .iter()
+                .position(|line| line.trim_start().starts_with('['))
+                .map_or(lines.len(), |i| start + 1 + i);
+            match lines[start + 1..end]
+                .iter()
+                .position(|line| line.trim_start().starts_with(&key))
+            {
+                Some(i) => lines[start + 1 + i] = entry,
+                None => {
+                    // Insert after the last entry of the section, before trailing blank lines
+                    let mut at = end;
+                    while at > start + 1 && lines[at - 1].trim().is_empty() {
+                        at -= 1;
+                    }
+                    lines.insert(at, entry);
+                }
+            }
+        }
+        None => {
+            if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(SECTION.to_string());
+            lines.push(entry);
+        }
+    }
+    let mut string = lines.join("\n");
+    string.push('\n');
+    string
+}
+
 impl Default for MimeAppCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Fixtures for scenarios that write `mimeapps.list`. They run in a child copy of the test binary
+/// started with private XDG directories, so the environment shared by the other tests is never
+/// changed and the user's files are never touched.
+#[cfg(all(test, feature = "desktop"))]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::{fs, io};
+
+    pub(crate) const SEED: &str = "# my own comment\n[Added Associations]\ntext/plain=other.desktop;\n\n\
+                        [Default Applications]\napplication/pdf=viewer.desktop\n";
+
+    /// Marks the child process and names its scratch directory.
+    const ROOT_VAR: &str = "ASTROFARER_TEST_XDG_ROOT";
+    /// Part of the name of every scenario that only runs in the child.
+    const CHILD_FILTER: &str = "sandboxed_child_";
+
+    /// Runs the scenarios in one child process and fails unless exactly `expected` of them
+    /// passed.
+    pub(crate) fn run_child_scenarios(expected: usize) {
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--test-threads=1", "--nocapture", CHILD_FILTER])
+            .env(ROOT_VAR, root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config-home"))
+            .env("XDG_CONFIG_DIRS", root.path().join("config-dirs"))
+            .env("XDG_DATA_HOME", root.path().join("data-home"))
+            .env("XDG_DATA_DIRS", root.path().join("data-dirs"))
+            .env("TMPDIR", root.path())
+            .env_remove("XDG_CURRENT_DESKTOP")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let summary = format!("test result: ok. {expected} passed; 0 failed;");
+        assert!(
+            output.status.success() && stdout.contains(&summary),
+            "child failed:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// The child's private XDG directories: a config home holding a seeded `mimeapps.list` and
+    /// a data home holding only the applications a scenario installs.
+    pub(crate) struct Sandbox {
+        root: PathBuf,
+    }
+
+    impl Sandbox {
+        /// The sandbox, reset for a new scenario, or `None` outside the child process.
+        pub(crate) fn new() -> Option<Self> {
+            let root = PathBuf::from(std::env::var_os(ROOT_VAR)?);
+            // Refuse to run against anything but the private directories
+            for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+                let dir = std::env::var_os(name).map(PathBuf::from);
+                assert!(
+                    dir.is_some_and(|dir| dir.starts_with(&root)),
+                    "{name} is outside the sandbox"
+                );
+            }
+            let sandbox = Self { root };
+
+            fs::create_dir_all(sandbox.root.join("config-home")).unwrap();
+            fs::write(sandbox.list_path(), SEED).unwrap();
+            if let Err(err) = fs::remove_dir_all(sandbox.applications()) {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+            }
+            // The MIME database of the child: a log is a kind of plain text
+            let mime = sandbox.root.join("data-dirs").join("mime");
+            fs::create_dir_all(&mime).unwrap();
+            fs::write(mime.join("subclasses"), "text/x-log text/plain\n").unwrap();
+
+            Some(sandbox)
+        }
+
+        /// Installs an application declaring `mime_types`, a `;` separated list.
+        pub(crate) fn install_app(&self, id: &str, mime_types: &str) {
+            let applications = self.applications();
+            fs::create_dir_all(&applications).unwrap();
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nName={id}\nExec=/usr/bin/{id} %f\n\
+                 MimeType={mime_types}\n"
+            );
+            fs::write(applications.join(format!("{id}.desktop")), entry).unwrap();
+        }
+
+        pub(crate) fn list(&self) -> String {
+            fs::read_to_string(self.list_path()).unwrap()
+        }
+
+        fn list_path(&self) -> PathBuf {
+            self.root.join("config-home").join("mimeapps.list")
+        }
+
+        fn applications(&self) -> PathBuf {
+            self.root.join("data-home").join("applications")
+        }
     }
 }
 
@@ -892,5 +1138,170 @@ mod tests {
                 .zip(command.get_args())
                 .all(|(&expected, actual)| expected == actual.to_string_lossy())
         );
+    }
+
+    #[test]
+    fn default_app_edit_keeps_everything_else() {
+        let mime: super::Mime = "image/png".parse().unwrap();
+        let text = "# c\n[Default Applications]\nimage/png=a.desktop;\ntext/x=b.desktop;\n\n[Added Associations]\nimage/png=z.desktop;\n";
+        assert_eq!(
+            super::with_default_app(text, &mime, "n.desktop"),
+            text.replace("image/png=a.desktop;", "image/png=n.desktop;")
+        );
+        let text = "[Default Applications]\ntext/x=b.desktop;\n\n[Added Associations]\n";
+        assert_eq!(
+            super::with_default_app(text, &mime, "n.desktop"),
+            "[Default Applications]\ntext/x=b.desktop;\nimage/png=n.desktop;\n\n[Added Associations]\n"
+        );
+        assert_eq!(
+            super::with_default_app("", &mime, "n.desktop"),
+            "[Default Applications]\nimage/png=n.desktop;\n"
+        );
+    }
+
+    #[test]
+    fn mime_comment_is_the_untranslated_description() {
+        let xml = r#"<mime-type type="image/png"><comment>PNG image</comment>
+            <comment xml:lang="de">PNG-Bild</comment></mime-type>"#;
+        assert_eq!(super::xml_comment(xml).as_deref(), Some("PNG image"));
+        assert_eq!(super::xml_comment("<mime-type/>"), None);
+    }
+
+    #[cfg(feature = "desktop")]
+    mod open_with {
+        use super::super::test_support::{SEED, Sandbox, run_child_scenarios};
+        use super::super::{Mime, MimeApp, MimeAppCache};
+        use std::cell::Cell;
+        use std::io;
+        use std::path::Path;
+
+        fn app() -> MimeApp {
+            MimeApp::for_test("viewer-two", "Viewer Two", &[])
+        }
+
+        fn cache() -> MimeAppCache {
+            MimeAppCache::for_test(Vec::new())
+        }
+
+        fn png() -> Mime {
+            "image/png".parse().unwrap()
+        }
+
+        /// Runs every `sandboxed_child_` scenario, here and in `app`.
+        #[test]
+        fn open_with_scenarios_pass_with_private_xdg_directories() {
+            run_child_scenarios(8);
+        }
+
+        #[test]
+        fn sandboxed_child_checkbox_on_writes_default_and_keeps_the_rest() {
+            let Some(sandbox) = Sandbox::new() else {
+                return;
+            };
+            let launched = Cell::new(false);
+            cache()
+                .open_with(&app(), &png(), Path::new("a.png"), true, |command| {
+                    assert_eq!(command.get_program(), "/usr/bin/viewer-two");
+                    launched.set(true);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(launched.get());
+            let list = sandbox.list();
+            assert!(list.contains("image/png=viewer-two.desktop"), "{list}");
+            assert!(list.contains("# my own comment"), "{list}");
+            assert!(list.contains("text/plain=other.desktop;"), "{list}");
+            assert!(list.contains("application/pdf=viewer.desktop"), "{list}");
+        }
+
+        #[test]
+        fn sandboxed_child_checkbox_off_writes_nothing() {
+            let Some(sandbox) = Sandbox::new() else {
+                return;
+            };
+            cache()
+                .open_with(&app(), &png(), Path::new("a.png"), false, |_| Ok(()))
+                .unwrap();
+            assert_eq!(sandbox.list(), SEED);
+        }
+
+        /// Applications as installed on a system: viewers for PNG and plain text, and one
+        /// that declares no type at all.
+        fn installed() -> Option<Sandbox> {
+            let sandbox = Sandbox::new()?;
+            sandbox.install_app("image-viewer", "image/png;");
+            sandbox.install_app("text-editor", "text/plain;");
+            sandbox.install_app("chosen", "");
+            Some(sandbox)
+        }
+
+        /// Chooses "chosen" with the checkbox on, then checks what double click (the first
+        /// cached app) and the details pane dropdown (the position of the default) read, both
+        /// in the running cache and in a fresh one, as after a restart.
+        fn assert_becomes_default(mime: &Mime) {
+            let mut cache = MimeAppCache::new();
+            let chosen = cache
+                .apps()
+                .iter()
+                .find(|app| app.id == "chosen")
+                .cloned()
+                .expect("fixture app");
+            cache
+                .open_with(&chosen, mime, Path::new("file"), true, |_| Ok(()))
+                .unwrap();
+
+            for cache in [cache, MimeAppCache::new()] {
+                let first = cache.get(mime).first().expect("an app for the type");
+                assert_eq!(first.id, "chosen");
+                assert!(first.is_default(mime));
+                let dropdown = cache.get_apps_for_mime(mime, false);
+                assert_eq!(
+                    dropdown.iter().position(|(app, _)| app.is_default(mime)),
+                    Some(0)
+                );
+            }
+        }
+
+        #[test]
+        fn sandboxed_child_new_default_is_used_for_a_declared_type() {
+            let Some(_sandbox) = installed() else {
+                return;
+            };
+            assert_eq!(MimeAppCache::new().get(&png())[0].id, "image-viewer");
+            assert_becomes_default(&png());
+        }
+
+        #[test]
+        fn sandboxed_child_new_default_is_used_for_a_type_no_app_declares() {
+            let Some(_sandbox) = installed() else {
+                return;
+            };
+            // A subtype of text/plain that none of the fixtures lists
+            let log: Mime = "text/x-log".parse().unwrap();
+            assert!(
+                crate::mime_icon::parent_mime_types(&log)
+                    .is_some_and(|parents| parents.contains(&mime_guess::mime::TEXT_PLAIN))
+            );
+            assert!(MimeAppCache::new().get(&log).is_empty());
+            assert_becomes_default(&log);
+        }
+
+        #[test]
+        fn sandboxed_child_failed_launch_writes_nothing() {
+            let Some(sandbox) = Sandbox::new() else {
+                return;
+            };
+            let result = cache().open_with(&app(), &png(), Path::new("a.png"), true, |_| {
+                Err(io::Error::other("no such program"))
+            });
+            assert!(result.is_err());
+            assert_eq!(sandbox.list(), SEED);
+
+            let mut broken = app();
+            broken.exec = None;
+            let result = cache().open_with(&broken, &png(), Path::new("a.png"), true, |_| Ok(()));
+            assert!(result.is_err());
+            assert_eq!(sandbox.list(), SEED);
+        }
     }
 }

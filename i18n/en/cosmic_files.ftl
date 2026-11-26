@@ -98,6 +98,7 @@ save-file = Save file
 open-with-title = How do you want to open "{$name}"?
 browse-store = Browse {$store}
 other-apps = Other applications
+open-with-always = Always use for {$filetype} files
 related-apps = Related applications
 context-action = Context action
 context-action-confirm-title = Run "{$name}"?

@@ -91,6 +91,8 @@ static PERMANENT_DELETE_BUTTON_ID: LazyLock<widget::Id> =
 static DELETE_TRASH_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("delete-trash-button"));
 
+static OPEN_WITH_ALWAYS_BUTTON_ID: LazyLock<widget::Id> =
+    LazyLock::new(|| widget::Id::new("open-with-always-button"));
 static CONFIRM_OPEN_WITH_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("confirm-open-with-button"));
 
@@ -394,6 +396,7 @@ pub enum Message {
     OpenInNewTab(Option<Entity>),
     OpenInNewWindow(Option<Entity>),
     OpenItemLocation(Option<Entity>),
+    OpenWithAlways(bool),
     OpenWithBrowse,
     OpenWithDialog(Option<Entity>),
     OpenWithSelection(usize),
@@ -572,6 +575,7 @@ pub enum DialogPage {
         selected: usize,
         store_opt: Option<Arc<MimeApp>>,
         search_app_name: String,
+        always: bool,
     },
     PermanentlyDelete {
         paths: Box<[PathBuf]>,
@@ -2316,6 +2320,189 @@ impl App {
 }
 
 /// Implement [`Application`] to integrate with COSMIC.
+/// How the Open With dialog was closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpenWithClose {
+    Cancel,
+    Open,
+}
+
+/// Applies the closing of an Open With `page`. Cancelling changes nothing. Opening launches the
+/// selected application with `spawn` and, only if that worked and the checkbox was on, makes it
+/// the default for the file type. Returns the file, the application and the launch result, or
+/// `None` when nothing was launched.
+fn close_open_with(
+    cache: &mut MimeAppCache,
+    page: DialogPage,
+    close: OpenWithClose,
+    spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> Option<(PathBuf, Arc<MimeApp>, std::io::Result<()>)> {
+    let DialogPage::OpenWith {
+        path,
+        mime,
+        selected,
+        search_app_name,
+        always,
+        ..
+    } = page
+    else {
+        return None;
+    };
+    if close == OpenWithClose::Cancel {
+        return None;
+    }
+
+    let app = {
+        let mut available_apps = cache.get_apps_for_mime(&mime, true);
+        available_apps.retain(|(app, _)| {
+            app.name
+                .to_lowercase()
+                .trim()
+                .contains(search_app_name.to_lowercase().as_str().trim())
+        });
+        available_apps
+            .get(selected)
+            .map(|(app, _)| Arc::clone(app))?
+    };
+    let result = cache.open_with(&app, &mime, &path, always, spawn);
+    Some((path, app, result))
+}
+
+/// The "Open with" dialog: a searchable list of applications and, below it, a checkbox to make
+/// the chosen application the default for the file type.
+#[allow(clippy::too_many_arguments)]
+fn open_with_dialog<'a>(
+    path: &'a Path,
+    mime: &'a mime_guess::Mime,
+    selected: usize,
+    store_opt: &'a Option<Arc<MimeApp>>,
+    search_app_name: &'a str,
+    always: bool,
+    available_apps: &[(&Arc<MimeApp>, MimeAppMatch)],
+    max_size: f32,
+    text_input_id: &widget::Id,
+) -> widget::Dialog<'a, Message> {
+    let cosmic_theme::Spacing {
+        space_xxs, space_s, ..
+    } = theme::spacing();
+    let name = match path.file_name() {
+        Some(file_name) => file_name.to_str(),
+        None => path.as_os_str().to_str(),
+    };
+
+    let mut column = widget::list_column();
+    let item_height = 32.0;
+    let mut displayed_default = false;
+    let mut last_kind = MimeAppMatch::Exact;
+    for (i, &(app, kind)) in available_apps.iter().enumerate() {
+        if kind != last_kind {
+            match kind {
+                MimeAppMatch::Related => {
+                    column = column.add(widget::text::heading(fl!("related-apps")));
+                }
+                MimeAppMatch::Other => {
+                    column = column.add(widget::text::heading(fl!("other-apps")));
+                }
+                _ => {}
+            }
+            last_kind = kind;
+        }
+        column = column.add(
+            widget::mouse_area(
+                widget::button::custom(
+                    widget::row::with_children([
+                        icon(app.icon()).size(32).into(),
+                        if app.is_default(mime) && !displayed_default {
+                            displayed_default = true;
+                            widget::text::body(fl!("default-app", name = Some(app.name.as_str())))
+                                .into()
+                        } else {
+                            widget::text::body(app.name.clone()).into()
+                        },
+                        widget::space::horizontal().into(),
+                        if selected == i {
+                            icon::from_name("checkbox-checked-symbolic").size(16).into()
+                        } else {
+                            widget::space::horizontal()
+                                .width(Length::Fixed(16.0))
+                                .into()
+                        },
+                    ])
+                    .spacing(space_s)
+                    .height(Length::Fixed(item_height))
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .class(theme::Button::MenuItem)
+                .force_enabled(true),
+            )
+            .on_press(Message::OpenWithSelection(i))
+            .on_double_press(Message::DialogComplete),
+        );
+    }
+
+    // The button makes the checkbox reachable with Tab and toggled with Enter; the checkbox
+    // inside handles clicks.
+    let always_label = fl!(
+        "open-with-always",
+        filetype = crate::mime_app::mime_description(mime)
+    );
+    let always_toggle = widget::button::custom(
+        widget::checkbox(always)
+            .label(always_label)
+            .on_toggle(Message::OpenWithAlways),
+    )
+    .id(OPEN_WITH_ALWAYS_BUTTON_ID.clone())
+    .class(theme::Button::Text)
+    .on_press(Message::OpenWithAlways(!always));
+
+    let mut dialog = widget::dialog()
+        .title(fl!("open-with-title", name = name))
+        .primary_action(
+            widget::button::suggested(fl!("open"))
+                .on_press(Message::DialogComplete)
+                .id(CONFIRM_OPEN_WITH_BUTTON_ID.clone()),
+        )
+        .secondary_action(widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel))
+        .control(
+            widget::text_input::search_input(fl!("search-application"), search_app_name)
+                .id(text_input_id.clone())
+                .on_clear(Message::OpenWithSearchClear)
+                .on_input(move |search_app_name| {
+                    Message::DialogUpdate(DialogPage::OpenWith {
+                        path: path.to_path_buf(),
+                        mime: mime.clone(),
+                        selected,
+                        store_opt: store_opt.clone(),
+                        search_app_name,
+                        always,
+                    })
+                })
+                .on_submit(|_| Message::DialogComplete),
+        )
+        .control(widget::scrollable(column).height({
+            // (32 (item_height) + 5.0 (custom button padding)) + (space_xxs (list item spacing) * 2)
+            let scrollable_height =
+                available_apps.len() as f32 * f32::from(space_xxs).mul_add(2.0, item_height + 5.0);
+
+            if scrollable_height > max_size {
+                Length::Fixed(max_size)
+            } else {
+                Length::Shrink
+            }
+        }))
+        .control(always_toggle);
+
+    if let Some(app) = store_opt {
+        dialog = dialog.tertiary_action(
+            widget::button::text(fl!("browse-store", store = app.name.as_str()))
+                .on_press(Message::OpenWithBrowse),
+        );
+    }
+
+    dialog
+}
+
 impl Application for App {
     /// Default async executor to use with the app.
     type Executor = executor::Default;
@@ -3097,7 +3284,15 @@ impl Application for App {
                 }
             }
             Message::DialogCancel => {
-                if let Some((_page, task)) = self.dialog_pages.pop_front() {
+                if let Some((page, task)) = self.dialog_pages.pop_front() {
+                    if matches!(page, DialogPage::OpenWith { .. }) {
+                        close_open_with(
+                            &mut self.mime_app_cache,
+                            page,
+                            OpenWithClose::Cancel,
+                            spawn_detached,
+                        );
+                    }
                     return task;
                 }
             }
@@ -3183,52 +3378,32 @@ impl Application for App {
                         DialogPage::RunContextAction { action, paths } => {
                             context_action::run(&self.config.context_actions, action, &paths);
                         }
-                        DialogPage::OpenWith {
-                            path,
-                            mime,
-                            selected,
-                            search_app_name,
-                            ..
-                        } => {
-                            let mut available_apps =
-                                self.mime_app_cache.get_apps_for_mime(&mime, true);
-                            available_apps.retain(|(app, _)| {
-                                app.name
-                                    .to_lowercase()
-                                    .trim()
-                                    .contains(search_app_name.to_lowercase().as_str().trim())
-                            });
-
-                            if let Some((app, _)) = available_apps.get(selected) {
-                                if let Some(mut command) =
-                                    app.command(&[&path]).and_then(|v| v.into_iter().next())
-                                {
-                                    match spawn_detached(&mut command) {
-                                        Ok(()) => {
-                                            if self.config.show_recents {
-                                                let _ = recently_used_xbel::update_recently_used(
-                                                    &path,
-                                                    Self::APP_ID.to_string(),
-                                                    "cosmic-files".to_string(),
-                                                    None,
-                                                );
-                                            }
-                                        }
-                                        Err(err) => {
-                                            log::warn!(
-                                                "failed to open {} with {:?}: {}",
-                                                path.display(),
-                                                app.id,
-                                                err
+                        page @ DialogPage::OpenWith { .. } => {
+                            if let Some((path, app, result)) = close_open_with(
+                                &mut self.mime_app_cache,
+                                page,
+                                OpenWithClose::Open,
+                                spawn_detached,
+                            ) {
+                                match result {
+                                    Ok(()) => {
+                                        if self.config.show_recents {
+                                            let _ = recently_used_xbel::update_recently_used(
+                                                &path,
+                                                Self::APP_ID.to_string(),
+                                                "cosmic-files".to_string(),
+                                                None,
                                             );
                                         }
                                     }
-                                } else {
-                                    log::warn!(
-                                        "failed to open {} with {:?}: failed to get command",
-                                        path.display(),
-                                        app.id
-                                    );
+                                    Err(err) => {
+                                        log::warn!(
+                                            "failed to open {} with {:?}: {}",
+                                            path.display(),
+                                            app.id,
+                                            err
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3851,12 +4026,18 @@ impl Application for App {
                                             self.mime_app_cache.get(&mime).first().cloned()
                                         }),
                                     search_app_name: String::new(),
+                                    always: false,
                                 },
                                 Some(CONFIRM_OPEN_WITH_BUTTON_ID.clone()),
                             ),
                             widget::text_input::focus(self.dialog_text_input.clone()),
                         ]);
                     }
+                }
+            }
+            Message::OpenWithAlways(value) => {
+                if let Some(DialogPage::OpenWith { always, .. }) = self.dialog_pages.front_mut() {
+                    *always = value;
                 }
             }
             Message::OpenWithSelection(index) => {
@@ -5060,6 +5241,7 @@ impl Application for App {
                                                 self.mime_app_cache.get(&mime).first().cloned()
                                             }),
                                         search_app_name: String::new(),
+                                        always: false,
                                     },
                                     None,
                                 );
@@ -5926,14 +6108,8 @@ impl Application for App {
                 selected,
                 store_opt,
                 search_app_name,
-                ..
+                always,
             } => {
-                let name = match path.file_name() {
-                    Some(file_name) => file_name.to_str(),
-                    None => path.as_os_str().to_str(),
-                };
-
-                let mut column = widget::list_column();
                 let mut available_apps = self.mime_app_cache.get_apps_for_mime(mime, true);
                 available_apps.retain(|(app, _)| {
                     app.name
@@ -5941,110 +6117,18 @@ impl Application for App {
                         .trim()
                         .contains(search_app_name.to_lowercase().as_str().trim())
                 });
-                let item_height = 32.0;
-                let mut displayed_default = false;
-                let mut last_kind = MimeAppMatch::Exact;
-                for (i, &(app, kind)) in available_apps.iter().enumerate() {
-                    if kind != last_kind {
-                        match kind {
-                            MimeAppMatch::Related => {
-                                column = column.add(widget::text::heading(fl!("related-apps")));
-                            }
-                            MimeAppMatch::Other => {
-                                column = column.add(widget::text::heading(fl!("other-apps")));
-                            }
-                            _ => {}
-                        }
-                        last_kind = kind;
-                    }
-                    column = column.add(
-                        widget::mouse_area(
-                            widget::button::custom(
-                                widget::row::with_children([
-                                    icon(app.icon()).size(32).into(),
-                                    if app.is_default(mime) && !displayed_default {
-                                        displayed_default = true;
-                                        widget::text::body(fl!(
-                                            "default-app",
-                                            name = Some(app.name.as_str())
-                                        ))
-                                        .into()
-                                    } else {
-                                        widget::text::body(app.name.clone()).into()
-                                    },
-                                    widget::space::horizontal().into(),
-                                    if *selected == i {
-                                        icon::from_name("checkbox-checked-symbolic").size(16).into()
-                                    } else {
-                                        widget::space::horizontal()
-                                            .width(Length::Fixed(16.0))
-                                            .into()
-                                    },
-                                ])
-                                .spacing(space_s)
-                                .height(Length::Fixed(item_height))
-                                .align_y(Alignment::Center),
-                            )
-                            .width(Length::Fill)
-                            .class(theme::Button::MenuItem)
-                            .force_enabled(true),
-                        )
-                        .on_press(Message::OpenWithSelection(i))
-                        .on_double_press(Message::DialogComplete),
-                    );
-                }
-
-                let mut dialog = widget::dialog()
-                    .title(fl!("open-with-title", name = name))
-                    .primary_action(
-                        widget::button::suggested(fl!("open"))
-                            .on_press(Message::DialogComplete)
-                            .id(CONFIRM_OPEN_WITH_BUTTON_ID.clone()),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .control(
-                        widget::text_input::search_input(
-                            fl!("search-application"),
-                            search_app_name,
-                        )
-                        .id(self.dialog_text_input.clone())
-                        .on_clear(Message::OpenWithSearchClear)
-                        .on_input(move |search_app_name| {
-                            Message::DialogUpdate(DialogPage::OpenWith {
-                                path: path.clone(),
-                                mime: mime.clone(),
-                                selected: *selected,
-                                store_opt: store_opt.clone(),
-                                search_app_name,
-                            })
-                        })
-                        .on_submit(|_| Message::DialogComplete),
-                    )
-                    .control(widget::scrollable(column).height({
-                        let max_size = self
-                            .size
-                            .map_or(480.0, |size| (size.height - 256.0).min(480.0));
-                        // (32 (item_height) + 5.0 (custom button padding)) + (space_xxs (list item spacing) * 2)
-                        let scrollable_height = available_apps.len() as f32
-                            * f32::from(space_xxs).mul_add(2.0, item_height + 5.0);
-
-                        if scrollable_height > max_size {
-                            Length::Fixed(max_size)
-                        } else {
-                            Length::Shrink
-                        }
-                    }));
-
-                if let Some(app) = store_opt {
-                    dialog = dialog.tertiary_action(
-                        widget::button::text(fl!("browse-store", store = app.name.as_str()))
-                            .on_press(Message::OpenWithBrowse),
-                    );
-                }
-
-                dialog
+                open_with_dialog(
+                    path,
+                    mime,
+                    *selected,
+                    store_opt,
+                    search_app_name,
+                    *always,
+                    &available_apps,
+                    self.size
+                        .map_or(480.0, |size| (size.height - 256.0).min(480.0)),
+                    &self.dialog_text_input,
+                )
             }
             DialogPage::PermanentlyDelete { paths } => {
                 let target = if paths.len() == 1 {
@@ -7221,5 +7305,212 @@ pub(crate) mod test_utils {
             path.display(),
             tab_path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod open_with_tests {
+    use super::*;
+
+    fn apps() -> Vec<Arc<MimeApp>> {
+        vec![
+            Arc::new(MimeApp::for_test(
+                "viewer-one",
+                "Image Viewer",
+                &["image/png"],
+            )),
+            Arc::new(MimeApp::for_test("viewer-two", "Photo Editor", &[])),
+        ]
+    }
+
+    /// Renders the dialog headlessly with the checkbox on. When `KTASK_ARTIFACT_DIR` is set the
+    /// render is saved there as `open-with-dialog.png`; use `ICED_TEST_BACKEND=tiny-skia` to draw
+    /// it on the CPU.
+    #[test]
+    fn rendered_dialog_has_default_mark_and_always_checkbox() {
+        let mime: mime_guess::Mime = "image/png".parse().unwrap();
+        let apps = apps();
+        let list: Vec<_> = apps.iter().map(|a| (a, MimeAppMatch::Exact)).collect();
+        let path = PathBuf::from("/tmp/picture.png");
+        let store_opt = None;
+        let input_id = widget::Id::unique();
+        let label = fl!(
+            "open-with-always",
+            filetype = crate::mime_app::mime_description(&mime)
+        );
+
+        let view = |always: bool| -> Element<'_, Message> {
+            open_with_dialog(
+                &path, &mime, 1, &store_opt, "", always, &list, 480.0, &input_id,
+            )
+            .into()
+        };
+
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            cosmic::iced::Size::new(640.0, 520.0),
+            view(true),
+        );
+        assert!(label.starts_with("Always use for "), "{label}");
+
+        // The search field cannot be searched by the simulator (`find` panics on libcosmic's
+        // text input), so the dialog is only drawn, not clicked.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::env::var_os("KTASK_ARTIFACT_DIR")
+            .map_or_else(|| tmp.path().to_path_buf(), PathBuf::from);
+        let path = dir.join("open-with-dialog.png");
+        ui.snapshot(&cosmic::Theme::dark())
+            .expect("render the dialog")
+            .matches_image(&path)
+            .expect("write the dialog render");
+        // The renderer adds its own suffix to the file name
+        let written = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("open-with-dialog")
+                    && entry.metadata().is_ok_and(|m| m.len() > 0)
+            });
+        assert!(written, "no render written to {}", dir.display());
+    }
+
+    #[cfg(feature = "desktop")]
+    mod close {
+        use super::*;
+        use crate::mime_app::test_support::{SEED, Sandbox};
+        use std::cell::Cell;
+
+        fn page(always: bool) -> DialogPage {
+            DialogPage::OpenWith {
+                path: PathBuf::from("picture.png"),
+                mime: "image/png".parse().unwrap(),
+                selected: 0,
+                store_opt: None,
+                search_app_name: String::new(),
+                always,
+            }
+        }
+
+        fn cache() -> MimeAppCache {
+            MimeAppCache::for_test(vec![Arc::new(MimeApp::for_test(
+                "viewer-two",
+                "Photo Editor",
+                &[],
+            ))])
+        }
+
+        #[test]
+        fn sandboxed_child_cancel_launches_nothing_and_writes_nothing() {
+            let Some(sandbox) = Sandbox::new() else {
+                return;
+            };
+            let launches = Cell::new(0);
+            let outcome = close_open_with(&mut cache(), page(true), OpenWithClose::Cancel, |_| {
+                launches.set(launches.get() + 1);
+                Ok(())
+            });
+            assert!(outcome.is_none());
+            assert_eq!(launches.get(), 0);
+            assert_eq!(sandbox.list(), SEED);
+        }
+
+        #[test]
+        fn sandboxed_child_open_with_checkbox_on_launches_then_writes_default() {
+            let Some(sandbox) = Sandbox::new() else {
+                return;
+            };
+            let launches = Cell::new(0);
+            let (path, app, result) =
+                close_open_with(&mut cache(), page(true), OpenWithClose::Open, |_| {
+                    launches.set(launches.get() + 1);
+                    Ok(())
+                })
+                .expect("an application was selected");
+            assert!(result.is_ok());
+            assert_eq!(
+                (path, app.id.as_str()),
+                (PathBuf::from("picture.png"), "viewer-two")
+            );
+            assert_eq!(launches.get(), 1);
+            assert!(sandbox.list().contains("image/png=viewer-two.desktop"));
+        }
+
+        #[test]
+        fn sandboxed_child_open_with_checkbox_off_or_failed_launch_writes_nothing() {
+            let Some(sandbox) = Sandbox::new() else {
+                return;
+            };
+            let (_, _, result) =
+                close_open_with(&mut cache(), page(false), OpenWithClose::Open, |_| Ok(()))
+                    .unwrap();
+            assert!(result.is_ok());
+            assert_eq!(sandbox.list(), SEED);
+
+            let (_, _, result) =
+                close_open_with(&mut cache(), page(true), OpenWithClose::Open, |_| {
+                    Err(std::io::Error::other("no such program"))
+                })
+                .unwrap();
+            assert!(result.is_err());
+            assert_eq!(sandbox.list(), SEED);
+        }
+    }
+
+    /// Focuses the checkbox's button and presses Enter, as a keyboard user does after Tab.
+    #[test]
+    fn enter_on_the_focused_checkbox_toggles_it() {
+        use cosmic::iced::core::{clipboard, mouse, renderer::Headless, widget::operation};
+        use iced_test::runtime::{UserInterface, user_interface};
+
+        let mime: mime_guess::Mime = "image/png".parse().unwrap();
+        let apps = apps();
+        let list: Vec<_> = apps.iter().map(|a| (a, MimeAppMatch::Exact)).collect();
+        let path = PathBuf::from("picture.png");
+        let store_opt = None;
+        let input_id = widget::Id::unique();
+        let element: Element<'_, Message> = open_with_dialog(
+            &path, &mime, 0, &store_opt, "", false, &list, 480.0, &input_id,
+        )
+        .into();
+
+        let size = cosmic::iced::Size::new(640.0, 520.0);
+        let mut renderer =
+            iced_test::futures::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+                cosmic::iced::Font::DEFAULT,
+                cosmic::iced::Pixels(16.0),
+                std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+            ))
+            .expect("headless renderer");
+        let mut ui = UserInterface::build(
+            element,
+            size,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus(OPEN_WITH_ALWAYS_BUTTON_ID.clone()),
+        );
+
+        let enter =
+            iced_test::simulator::press_key(cosmic::iced::keyboard::key::Named::Enter, None);
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[enter],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::OpenWithAlways(true))),
+            "{messages:?}"
+        );
+        assert_eq!(statuses, [cosmic::iced::event::Status::Captured]);
     }
 }

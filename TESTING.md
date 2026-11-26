@@ -20,6 +20,12 @@ This document provides a regression testing checklist for COSMIC Files. The chec
 - [ ] Navigate to the parent folder, create another new file, then drag it into the created folder.
 - [ ] Files can be renamed.
 - [ ] Files can be opened with non-default apps & browsing store for new apps works.
+- [ ] Open With dialog (use a disposable `.png`; back up `~/.config/mimeapps.list` first): the current
+      default app is marked `(default)` and the checkbox `Always use for PNG image files` is off
+      every time the dialog opens. Tab to the checkbox and toggle it with Enter (and with the mouse).
+      Open with another app with it on: the file opens, `mimeapps.list` gains the association (other
+      entries and comments stay), double-clicking another PNG uses that app, and the details pane
+      dropdown shows it. With it off, or after Cancel, `mimeapps.list` does not change.
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 
