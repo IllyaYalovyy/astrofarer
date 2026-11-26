@@ -72,6 +72,10 @@ take a screenshot or recording of the panel and the footer for each case.
       over their values, columns stop at a minimum width, and widths survive a restart. Double-click a
       divider to restore that column. Narrow the window until the condensed layout appears and widen it again.
 - [ ] Trash and search results show Trashed/Modified and Size only, without the column menu or dividers.
+- [ ] Calculate folder sizes (View menu and Settings, off by default, survives a restart): folders show
+      running totals with a spinner and then their size, unreadable ones `≥ size` or `Unknown`; sorting by
+      Size reorders them as they finish. Leaving the folder or turning it off stops the disk activity.
+      Network shares, Trash, Recents and search results keep item counts.
 - [ ] Cutting, copying, and pasting files works.
 - [ ] F5 reloads current directory.
 - [ ] Left sidebar can be collapsed and expanded.

@@ -10,6 +10,36 @@ pub enum FsKind {
 }
 
 impl FsKind {
+    /// Kind of a filesystem from its type in the mount table.
+    pub fn from_fs_type(fs_type: &str) -> FsKind {
+        // Network and distributed filesystem types
+        // Based on common remote filesystem types found in /proc/mounts
+        match fs_type {
+            // SMB/CIFS variants
+            "cifs" | "smb" | "smb2" | "smb3" | "smbfs" => FsKind::Remote,
+
+            // NFS variants
+            "nfs" | "nfs4" => FsKind::Remote,
+
+            // FUSE-based remote filesystems
+            "fuse.rclone" | "fuse.sshfs" | "fuse.davfs2" | "fuse.ceph" | "fuse.glusterfs"
+            | "fuse.s3fs" | "fuse.goofys" | "fuse.gcsfuse" | "fuse.afp" | "fuse.afpfs"
+            | "fuse.onedriver" => FsKind::Remote,
+
+            // Other network protocols
+            "afs" | "coda" | "ncpfs" | "davfs" | "davfs2" | "shfs" => FsKind::Remote,
+
+            // Cluster/distributed filesystems
+            "ceph" | "glusterfs" | "lustre" | "gfs" | "gfs2" | "ocfs2" => FsKind::Remote,
+
+            // GVFS (GNOME Virtual File System)
+            "fuse.gvfsd-fuse" => FsKind::Gvfs,
+
+            // Everything else is local
+            _ => FsKind::Local,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn new(metadata: &Metadata) -> FsKind {
         use std::os::unix::fs::MetadataExt;
@@ -29,38 +59,7 @@ impl FsKind {
                                 let major = major_str.parse::<libc::c_uint>().ok()?;
                                 let minor = minor_str.parse::<libc::c_uint>().ok()?;
                                 let dev = libc::makedev(major, minor);
-                                // Network and distributed filesystem types
-                                // Based on common remote filesystem types found in /proc/mounts
-                                let kind = match mount_info.fs_type.as_str() {
-                                    // SMB/CIFS variants
-                                    "cifs" | "smb" | "smb2" | "smbfs" => FsKind::Remote,
-
-                                    // NFS variants
-                                    "nfs" | "nfs4" => FsKind::Remote,
-
-                                    // FUSE-based remote filesystems
-                                    "fuse.rclone" | "fuse.sshfs" | "fuse.davfs2" | "fuse.ceph"
-                                    | "fuse.glusterfs" | "fuse.s3fs" | "fuse.goofys"
-                                    | "fuse.gcsfuse" | "fuse.afp" | "fuse.afpfs"
-                                    | "fuse.onedriver" => FsKind::Remote,
-
-                                    // Other network protocols
-                                    "afs" | "coda" | "ncpfs" | "davfs" | "davfs2" | "shfs" => {
-                                        FsKind::Remote
-                                    }
-
-                                    // Cluster/distributed filesystems
-                                    "ceph" | "glusterfs" | "lustre" | "gfs" | "gfs2" | "ocfs2" => {
-                                        FsKind::Remote
-                                    }
-
-                                    // GVFS (GNOME Virtual File System)
-                                    "fuse.gvfsd-fuse" => FsKind::Gvfs,
-
-                                    // Everything else is local
-                                    _ => FsKind::Local,
-                                };
-                                Some((dev, kind))
+                                Some((dev, FsKind::from_fs_type(&mount_info.fs_type)))
                             }));
                     }
                     Err(err) => {

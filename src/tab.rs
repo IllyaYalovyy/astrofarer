@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
@@ -50,6 +50,7 @@ use crate::config::{
 };
 use crate::dialog::DialogKind;
 use crate::dir_size::calculate_dir_size;
+use crate::folder_size::{FolderSize, FolderSizes, SizeCell, SizeKey, compare_sizes};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail,
@@ -456,6 +457,9 @@ pub enum Message {
     HighlightActivate(usize),
     DirectorySize(PathBuf, DirSize),
     DirectorySizeProgress(PathBuf, DirProgress),
+    /// Running total of a folder size walk of the list view
+    FolderSizeProgress(u64, DirProgress),
+    FolderSizeCounted(u64, FolderSize),
     #[cfg(feature = "gvfs")]
     DirectoryChildren(PathBuf, usize),
     Checksums(PathBuf, ChecksumState),
@@ -596,6 +600,9 @@ pub struct Tab {
     time_formatter: DateTimeFormatter<fieldsets::T>,
     window_id: Option<window::Id>,
     large_image_manager: LargeImageManager,
+    /// Total folder sizes of the list view; interior mutability lets drawing read the
+    /// mounts and building the subscriptions start walks.
+    pub(crate) folder_sizes: RefCell<FolderSizes>,
 }
 
 /// Longest a partial directory size is withheld from the UI.
@@ -697,6 +704,7 @@ impl Tab {
             time_formatter: time_formatter(config.military_time),
             window_id,
             large_image_manager: LargeImageManager::new(),
+            folder_sizes: RefCell::default(),
         }
     }
 
@@ -729,6 +737,7 @@ impl Tab {
             }
         }
         self.items_opt = Some(items);
+        self.refresh_folder_sizes();
         if let Some(i) = highlighted
             .zip(self.items_opt.as_mut())
             .and_then(|(h, items)| items.get_mut(h))
@@ -1211,6 +1220,7 @@ impl Tab {
         self.scroll_opt = None;
         self.select_focus = None;
         self.search_context = None;
+        self.folder_sizes.get_mut().stop();
         if let Some(history_i) = history_i_opt {
             // Navigating in history
             self.history_i = history_i;
@@ -1449,6 +1459,9 @@ impl Tab {
                     && !config.columns.shows(self.sort_name);
                 self.config = config;
                 self.config.view = view;
+                if !self.config.folder_sizes {
+                    self.folder_sizes.get_mut().stop();
+                }
                 if sorted_column_hidden {
                     self.sort_name = HeadingOptions::Name;
                     self.sort_direction = true;
@@ -2139,6 +2152,10 @@ impl Tab {
                     .filter_map(Location::into_path_opt)
                     .collect();
                 let location = self.location.clone();
+                if let Location::Path(path) = &location {
+                    // The user asks for the folder as it is now, sizes included.
+                    self.folder_sizes.get_mut().cache.invalidate(path);
+                }
                 self.change_location(&location, None);
                 commands.push(Command::ChangeLocation(
                     self.title(),
@@ -2591,6 +2608,12 @@ impl Tab {
                     }
                 }
             }
+            Message::FolderSizeProgress(id, progress) => {
+                self.folder_sizes.get_mut().progress(id, progress);
+            }
+            Message::FolderSizeCounted(id, size) => {
+                self.folder_sizes.get_mut().counted(id, size);
+            }
             #[cfg(feature = "gvfs")]
             Message::DirectoryChildren(path, children) => {
                 if let Some(ref mut items) = self.items_opt {
@@ -2753,6 +2776,115 @@ impl Tab {
         }
     }
 
+    /// Whether the Size column of this view shows the total size of folders: the user
+    /// asked for it, it is on screen and the location is a folder on local storage.
+    pub(crate) fn folder_sizes_active(&self) -> bool {
+        if !self.folder_sizes_wanted() {
+            return false;
+        }
+        match &self.location {
+            Location::Path(path) => self.folder_sizes.borrow_mut().countable(path),
+            _ => false,
+        }
+    }
+
+    fn folder_sizes_wanted(&self) -> bool {
+        // The condensed layout shows sizes whichever columns are chosen
+        self.config.folder_sizes
+            && matches!(self.mode, Mode::App)
+            && self.config.view == View::List
+            && (self.config.columns.shows(HeadingOptions::Size)
+                || self
+                    .size_opt
+                    .get()
+                    .is_some_and(|size| size.width < CONDENSED_WIDTH))
+    }
+
+    /// The path of `item` if it is a listed folder whose size is counted.
+    fn countable_folder<'a>(&self, item: &'a Item) -> Option<&'a PathBuf> {
+        let ItemMetadata::Path { metadata, .. } = &item.metadata else {
+            return None;
+        };
+        if !metadata.is_dir() || (item.hidden && !self.config.show_hidden) {
+            return None;
+        }
+        item.path_opt()
+            .filter(|path| !self.folder_sizes.borrow().is_skipped(path))
+    }
+
+    /// The Size cell of a folder where [`Self::folder_sizes_active`]; `None` for rows
+    /// shown as with the setting off.
+    fn folder_size_cell(&self, item: &Item) -> Option<SizeCell> {
+        let path = self.countable_folder(item)?;
+        self.folder_sizes.borrow().cell(path)
+    }
+
+    /// Looks up the folder sizes again.
+    pub(crate) fn refresh_folder_sizes(&mut self) {
+        self.folder_sizes.get_mut().refresh();
+    }
+
+    /// Starts walks for folders without a size, visible rows first, and cancels the
+    /// ones that are no longer wanted.
+    fn schedule_folder_sizes(&self) {
+        if !self.folder_sizes_wanted() {
+            self.folder_sizes.borrow_mut().stop();
+            return;
+        }
+        if !self.folder_sizes_active() {
+            self.folder_sizes.borrow_mut().retain_jobs(|_| false);
+            return;
+        }
+        let Some(items) = &self.items_opt else {
+            return;
+        };
+        let folders: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| Some((i, item, self.countable_folder(item)?)))
+            .collect();
+
+        let mut pending = Vec::new();
+        {
+            let mut sizes = self.folder_sizes.borrow_mut();
+            sizes.retain_jobs(|job| folders.iter().any(|(_, _, path)| *path == job));
+            for &(i, item, path) in &folders {
+                if !sizes.has(path, item.metadata.modified()) {
+                    pending.push((i, item, path));
+                }
+            }
+        }
+        let free = self.folder_sizes.borrow().free_jobs();
+        if free == 0 || pending.is_empty() {
+            return;
+        }
+
+        let scroll_y = self.scroll_opt.map_or(0.0, |offset| offset.y);
+        let height = self.size_opt.get().map_or(0.0, |size| size.height);
+        // Rows get their place when first drawn; until then it follows from the order
+        let mut order = vec![0; items.len()];
+        if pending
+            .iter()
+            .any(|(_, item, _)| item.state.rect_opt.get().is_none())
+        {
+            for (row, (i, _)) in self.column_sort().into_iter().flatten().enumerate() {
+                order[i] = row;
+            }
+        }
+        pending.sort_by_cached_key(|&(i, item, _)| match item.state.rect_opt.get() {
+            Some(rect) => {
+                let visible = rect.y + rect.height > scroll_y && rect.y < scroll_y + height;
+                (!visible, rect.y as usize)
+            }
+            None => (false, order[i]),
+        });
+
+        let mut sizes = self.folder_sizes.borrow_mut();
+        for (_, item, path) in pending.into_iter().take(free) {
+            sizes.start(path.clone(), item.metadata.modified());
+        }
+    }
+
     /// The columns right of Name at the current view width.
     fn list_columns(&self) -> ListColumns {
         let cosmic_theme::Spacing {
@@ -2790,6 +2922,25 @@ impl Tab {
         let mut items: Vec<_> = self.items_opt.as_ref()?.iter().enumerate().collect();
         let (sort_name, sort_direction, folders_first) = self.sort_options();
         match sort_name {
+            HeadingOptions::Size if self.folder_sizes_active() => {
+                // Indexed by item position, which is the first member of each entry
+                let keys: Vec<_> = items
+                    .iter()
+                    .map(|(_, item)| {
+                        let is_dir = item.metadata.is_dir();
+                        let bytes = if is_dir {
+                            self.folder_size_cell(item).and_then(SizeCell::bytes)
+                        } else {
+                            item.metadata.file_size()
+                        };
+                        SizeKey { is_dir, bytes }
+                    })
+                    .collect();
+                items.sort_by(|a, b| {
+                    compare_sizes(keys[a.0], keys[b.0], sort_direction, folders_first)
+                        .then_with(|| LANGUAGE_SORTER.compare(&a.1.display_name, &b.1.display_name))
+                });
+            }
             HeadingOptions::Size => {
                 items.sort_by(|a, b| {
                     // entries take precedence over size
@@ -3923,6 +4074,7 @@ impl Tab {
         };
 
         let mut drag_items = Vec::new();
+        let folder_sizes = self.folder_sizes_active();
         if let Some(items) = self.column_sort() {
             let mut count = 0;
             let mut hidden = 0;
@@ -3966,7 +4118,12 @@ impl Tab {
                         _ => String::new(),
                     };
 
+                    let folder_size = folder_sizes.then(|| self.folder_size_cell(item)).flatten();
+                    let counting = matches!(folder_size, Some(SizeCell::Counting(_)));
                     let size_text = match &item.metadata {
+                        _ if folder_size.is_some() => {
+                            folder_size.map(SizeCell::label).unwrap_or_default()
+                        }
                         ItemMetadata::Path {
                             metadata,
                             children_opt,
@@ -4046,13 +4203,28 @@ impl Tab {
                                     HeadingOptions::Type => item.type_label(),
                                     HeadingOptions::Size => size_text.clone(),
                                 };
-                                widget::text::body(value)
+                                let text = widget::text::body(value)
                                     .wrapping(text::Wrapping::None)
                                     .ellipsize(text::Ellipsize::End(
                                         text::EllipsizeHeightLimit::Lines(1),
-                                    ))
+                                    ));
+                                if column == HeadingOptions::Size && counting {
+                                    // A still icon: an animated spinner would redraw the whole
+                                    // list on every frame for as long as the walk takes
+                                    widget::row::with_children([
+                                        widget::icon::from_name("emblem-synchronizing-symbolic")
+                                            .size(14)
+                                            .icon()
+                                            .into(),
+                                        text.into(),
+                                    ])
+                                    .align_y(Alignment::Center)
+                                    .spacing(space_xxs)
                                     .width(Length::Fixed(width))
                                     .into()
+                                } else {
+                                    text.width(Length::Fixed(width)).into()
+                                }
                             })
                             .collect()
                     };
@@ -4801,6 +4973,10 @@ impl Tab {
         let jobs = self.thumb_config.jobs.get() as usize;
         let mut subscriptions = Vec::with_capacity(jobs + 3);
 
+        // Kept apart so that they do not count towards the thumbnail jobs
+        self.schedule_folder_sizes();
+        let folder_sizes: Vec<_> = self.folder_sizes.borrow().subscriptions().collect();
+
         if let Some(items) = &self.items_opt {
             //TODO: move to function
             let visible_rect = {
@@ -5292,6 +5468,7 @@ impl Tab {
             ));
         }
 
+        subscriptions.extend(folder_sizes);
         Subscription::batch(subscriptions)
     }
 
@@ -5388,9 +5565,15 @@ pub fn text_editor_class(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::hash::Hasher as _;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::{fs, io};
 
+    use cosmic::iced::advanced::subscription::{Hasher as SubscriptionHasher, into_recipes};
+    use cosmic::iced::futures::channel::oneshot;
+    use cosmic::iced::futures::future::Either;
+    use cosmic::iced::futures::{self, StreamExt};
     use cosmic::iced::mouse::ScrollDelta;
     use cosmic::iced::runtime::keyboard::Modifiers;
     use cosmic::widget;
@@ -5398,6 +5581,7 @@ mod tests {
     use mime_guess::mime;
     use tempfile::TempDir;
     use test_log::test;
+    use tokio::sync::Semaphore;
 
     use std::time::{Duration, Instant};
 
@@ -5410,6 +5594,7 @@ mod tests {
         eq_path_item, filter_dirs, read_dir_sorted, simple_fs, tab_click_new,
     };
     use crate::config::{IconSizes, TabConfig, ThumbCfg};
+    use crate::folder_size::{FolderSize, MAX_JOBS, SizeCell};
     use crate::scan::scan_path;
 
     // Boilerplate for tab tests. Checks if simulated clicks selected items.
@@ -6934,6 +7119,557 @@ mod tests {
             tab.items_opt().expect("items")[dir_i].dir_size,
             DirSize::Directory(2000)
         ));
+        Ok(())
+    }
+
+    /// Runs the subscriptions of a tab the way the application runtime does: new
+    /// recipes are spawned and the ones no longer returned are cancelled.
+    struct Subscriptions {
+        running: HashMap<u64, (oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
+        cancelled: Vec<tokio::task::JoinHandle<()>>,
+        sender: tokio::sync::mpsc::UnboundedSender<Message>,
+        messages: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    }
+
+    impl Subscriptions {
+        fn new() -> Self {
+            let (sender, messages) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                running: HashMap::new(),
+                cancelled: Vec::new(),
+                sender,
+                messages,
+            }
+        }
+
+        fn track(&mut self, subscription: cosmic::iced::Subscription<Message>) {
+            let mut alive = Vec::new();
+            for recipe in into_recipes(subscription) {
+                let mut hasher = SubscriptionHasher::default();
+                recipe.hash(&mut hasher);
+                let id = hasher.finish();
+                alive.push(id);
+                if self.running.contains_key(&id) {
+                    continue;
+                }
+                let (cancel, mut cancelled) = oneshot::channel();
+                let mut stream = recipe.stream(futures::stream::empty().boxed());
+                let sender = self.sender.clone();
+                let task = tokio::spawn(async move {
+                    loop {
+                        match futures::future::select(&mut cancelled, stream.next()).await {
+                            Either::Left(_) | Either::Right((None, _)) => break,
+                            Either::Right((Some(message), _)) => {
+                                let _ = sender.send(message);
+                            }
+                        }
+                    }
+                });
+                self.running.insert(id, (cancel, task));
+            }
+            let gone: Vec<u64> = self
+                .running
+                .keys()
+                .filter(|id| !alive.contains(id))
+                .copied()
+                .collect();
+            for id in gone {
+                let (_cancel, task) = self.running.remove(&id).expect("running");
+                self.cancelled.push(task);
+            }
+        }
+
+        async fn next(&mut self) -> Message {
+            tokio::time::timeout(Duration::from_secs(20), self.messages.recv())
+                .await
+                .expect("a walk should report")
+                .expect("open channel")
+        }
+
+        /// Delivers messages until the tab has nothing left to count.
+        async fn finish(&mut self, tab: &mut Tab) {
+            loop {
+                self.track(tab.subscription(false));
+                if tab.folder_sizes.borrow().counting().is_empty() {
+                    break;
+                }
+                let message = self.next().await;
+                tab.update(message, Modifiers::empty());
+            }
+            self.ended().await;
+        }
+
+        /// Waits for the tasks of all cancelled subscriptions.
+        async fn ended(&mut self) {
+            for task in self.cancelled.drain(..) {
+                tokio::time::timeout(Duration::from_secs(10), task)
+                    .await
+                    .expect("a cancelled task should end")
+                    .expect("task");
+            }
+        }
+    }
+
+    /// `folders` with the given number of files of `bytes` each, below a new directory.
+    fn size_fixture(folders: &[(&str, usize, usize)]) -> io::Result<TempDir> {
+        let dir = tempfile::tempdir()?;
+        for &(folder, files, bytes) in folders {
+            let folder = dir.path().join(folder);
+            fs::create_dir_all(&folder)?;
+            for file in 0..files {
+                fs::write(folder.join(format!("f{file}")), vec![b'x'; bytes])?;
+            }
+        }
+        Ok(dir)
+    }
+
+    fn folder_size_config() -> TabConfig {
+        TabConfig {
+            folder_sizes: true,
+            ..TabConfig::default()
+        }
+    }
+
+    /// A tab over `path` with its own size cache and walk slots.
+    fn size_tab(path: &std::path::Path, config: TabConfig) -> Tab {
+        let mut tab = Tab::new(
+            Location::Path(path.to_owned()),
+            config,
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        let sizes = tab.folder_sizes.get_mut();
+        sizes.cache = Arc::default();
+        sizes.slots = Arc::new(Semaphore::new(MAX_JOBS));
+        rescan(&mut tab);
+        tab
+    }
+
+    fn rescan(tab: &mut Tab) {
+        let items = tab.location.scan(IconSizes::default()).1;
+        tab.set_items(items);
+    }
+
+    fn go_to(tab: &mut Tab, path: &std::path::Path) {
+        tab.change_location(&Location::Path(path.to_owned()), None);
+        rescan(tab);
+    }
+
+    fn item_named<'a>(tab: &'a Tab, name: &str) -> &'a super::Item {
+        tab.items_opt()
+            .expect("items")
+            .iter()
+            .find(|item| item.name == name)
+            .expect("listed")
+    }
+
+    fn cell(tab: &Tab, name: &str) -> Option<SizeCell> {
+        tab.folder_size_cell(item_named(tab, name))
+    }
+
+    fn counting_names(tab: &Tab) -> Vec<String> {
+        let mut names: Vec<_> = tab
+            .folder_sizes
+            .borrow()
+            .counting()
+            .into_iter()
+            .map(|(_, path)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn walks_started(tab: &Tab) -> u64 {
+        tab.folder_sizes.borrow().cache.walks_started()
+    }
+
+    #[tokio::test]
+    async fn folder_sizes_are_off_by_default_and_then_start_no_walk() -> io::Result<()> {
+        assert!(!TabConfig::default().folder_sizes);
+        assert!(!crate::config::Config::default().tab.folder_sizes);
+        assert!(!crate::config::Config::default().dialog_tab().folder_sizes);
+
+        // "few" holds the most bytes and the fewest items
+        let dir = size_fixture(&[("few", 1, 5000), ("many", 3, 1)])?;
+        let mut tab = size_tab(dir.path(), TabConfig::default());
+        tab.sort_name = HeadingOptions::Size;
+        let mut subscriptions = Subscriptions::new();
+        subscriptions.track(tab.subscription(false));
+        tab.update(Message::SelectAll, Modifiers::empty());
+        subscriptions.track(tab.subscription(false));
+
+        assert!(subscriptions.running.is_empty());
+        assert!(tab.folder_sizes.borrow().counting().is_empty());
+        assert_eq!(walks_started(&tab), 0);
+        assert!(!tab.folder_sizes_active());
+        // The column and the order are those of the item counts
+        assert_eq!(sorted_names(&tab), ["few", "many"]);
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                COLUMNS_FRAME,
+                tab.view(&key_binds, &modifiers, false, &[]),
+            );
+            assert!(ui.find("1 item").is_ok());
+            assert!(ui.find("3 items").is_ok());
+        }
+        // Drawn rows would also start thumbnail subscriptions
+        for item in tab.items_opt().expect("items") {
+            item.state.rect_opt.set(None);
+        }
+
+        // The same tab counts once the user turns the setting on
+        tab.update(Message::Config(folder_size_config()), Modifiers::empty());
+        subscriptions.finish(&mut tab).await;
+        assert_eq!(walks_started(&tab), 2);
+        assert_eq!(cell(&tab, "few"), Some(SizeCell::Counted(5000)));
+        assert_eq!(cell(&tab, "many"), Some(SizeCell::Counted(3)));
+        assert_eq!(sorted_names(&tab), ["many", "few"]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_listed_folders_of_local_directories_are_counted() -> io::Result<()> {
+        let dir = size_fixture(&[("folder", 1, 1), (".hidden", 1, 1)])?;
+        fs::write(dir.path().join("file"), "x")?;
+        let mut tab = size_tab(dir.path(), folder_size_config());
+        let counted = |tab: &Tab| {
+            drop(tab.subscription(false));
+            counting_names(tab)
+        };
+        assert_eq!(counted(&tab), ["folder"]);
+        assert_eq!(cell(&tab, "file"), None);
+
+        // A view without a Size column, and one with other windows' modes
+        tab.config.view = super::View::Grid;
+        assert!(counted(&tab).is_empty());
+        tab.config.view = super::View::List;
+        tab.config.columns.toggle(HeadingOptions::Size);
+        assert!(counted(&tab).is_empty());
+        // The condensed layout shows sizes whatever the columns
+        tab.size_opt
+            .set(Some(cosmic::iced::Size::new(500.0, 400.0)));
+        assert_eq!(counted(&tab), ["folder"]);
+        tab.size_opt.set(None);
+        tab.config.columns.toggle(HeadingOptions::Size);
+        for mode in [
+            super::Mode::Desktop,
+            super::Mode::Dialog(crate::dialog::DialogKind::OpenFile),
+        ] {
+            tab.mode = mode;
+            assert!(counted(&tab).is_empty(), "{:?}", tab.mode);
+        }
+        tab.mode = super::Mode::App;
+        assert_eq!(counted(&tab), ["folder"]);
+
+        // Virtual and network locations, even with a local path behind them
+        let path = tab.location.path_opt().expect("path").clone();
+        let local = tab.location.clone();
+        for location in [
+            Location::Trash,
+            Location::Recents,
+            Location::Network("smb://host/".into(), "host".into(), Some(path.clone())),
+            Location::Search(
+                SearchLocation::Path(path.clone()),
+                "f".into(),
+                false,
+                Instant::now(),
+            ),
+        ] {
+            tab.location = location;
+            assert!(counted(&tab).is_empty(), "{:?}", tab.location);
+            assert!(!tab.folder_sizes_active());
+        }
+        tab.location = local;
+        assert_eq!(counted(&tab), ["folder"]);
+        Ok(())
+    }
+
+    #[test]
+    fn visible_rows_are_counted_first_and_a_few_at_a_time() -> io::Result<()> {
+        let dir = size_fixture(&[
+            ("a", 0, 0),
+            ("b", 0, 0),
+            ("c", 0, 0),
+            ("d", 0, 0),
+            ("e", 0, 0),
+        ])?;
+        let mut tab = size_tab(dir.path(), folder_size_config());
+        // As drawn in a view that shows the third and fourth row
+        tab.size_opt.set(Some(cosmic::iced::Size::new(900.0, 80.0)));
+        for item in tab.items_opt().expect("items") {
+            let row = f32::from(item.name.as_bytes()[0] - b'a');
+            item.state.rect_opt.set(Some(cosmic::iced::Rectangle::new(
+                cosmic::iced::Point::new(0.0, row * 40.0),
+                cosmic::iced::Size::new(900.0, 40.0),
+            )));
+        }
+        tab.scroll_opt = Some(cosmic::iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 80.0 });
+        drop(tab.subscription(false));
+        assert_eq!(counting_names(&tab), ["c", "d"]);
+
+        // A finished walk makes room for the next one, from the top
+        let (id, _) = tab.folder_sizes.borrow().counting()[0].clone();
+        tab.update(
+            Message::FolderSizeCounted(id, FolderSize::Complete(0)),
+            Modifiers::empty(),
+        );
+        drop(tab.subscription(false));
+        assert_eq!(counting_names(&tab).len(), MAX_JOBS);
+        assert!(counting_names(&tab).contains(&"a".to_owned()));
+        assert_eq!(cell(&tab, "e"), Some(SizeCell::Waiting));
+        Ok(())
+    }
+
+    #[test]
+    fn size_order_follows_results_and_keeps_selection_and_scroll() -> io::Result<()> {
+        let dir = size_fixture(&[("alpha", 0, 0), ("beta", 0, 0), ("gamma", 0, 0)])?;
+        fs::write(dir.path().join("middle.bin"), vec![0; 500])?;
+        let mut config = folder_size_config();
+        config.folders_first = false;
+        let mut tab = size_tab(dir.path(), config);
+        tab.update(
+            Message::SetSort(HeadingOptions::Size, true),
+            Modifiers::empty(),
+        );
+        // Folders without a size are last, in name order
+        assert_eq!(sorted_names(&tab), ["middle.bin", "alpha", "beta", "gamma"]);
+        tab.select_name("gamma");
+        let scroll = cosmic::iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 40.0 };
+        tab.scroll_opt = Some(scroll);
+
+        let finish = |tab: &mut Tab, name: &str, bytes| {
+            drop(tab.subscription(false));
+            let (id, _) = tab
+                .folder_sizes
+                .borrow()
+                .counting()
+                .into_iter()
+                .find(|(_, path)| path.ends_with(name))
+                .expect("counting");
+            let commands = tab.update(
+                Message::FolderSizeCounted(id, FolderSize::Complete(bytes)),
+                Modifiers::empty(),
+            );
+            assert!(commands.is_empty(), "nothing may scroll: {commands:?}");
+        };
+        finish(&mut tab, "beta", 900);
+        assert_eq!(sorted_names(&tab), ["middle.bin", "beta", "alpha", "gamma"]);
+        // A running total does not move a folder
+        drop(tab.subscription(false));
+        let (id, _) = tab.folder_sizes.borrow().counting()[0].clone();
+        tab.update(
+            Message::FolderSizeProgress(id, DirProgress { bytes: 1, items: 1 }),
+            Modifiers::empty(),
+        );
+        assert_eq!(sorted_names(&tab), ["middle.bin", "beta", "alpha", "gamma"]);
+        finish(&mut tab, "gamma", 100);
+        assert_eq!(sorted_names(&tab), ["gamma", "middle.bin", "beta", "alpha"]);
+        finish(&mut tab, "alpha", 700);
+        assert_eq!(sorted_names(&tab), ["gamma", "middle.bin", "alpha", "beta"]);
+        tab.sort_direction = false;
+        assert_eq!(sorted_names(&tab), ["beta", "alpha", "middle.bin", "gamma"]);
+        tab.config.folders_first = true;
+        assert_eq!(sorted_names(&tab), ["beta", "alpha", "gamma", "middle.bin"]);
+
+        assert!(item_named(&tab, "gamma").state.selected);
+        assert_eq!(tab.selected_locations().len(), 1);
+        assert_eq!(tab.scroll_opt, Some(scroll));
+        Ok(())
+    }
+
+    /// Something the user does to a tab, given another folder to go to.
+    type Leave = fn(&mut Tab, &std::path::Path);
+
+    #[tokio::test]
+    async fn leaving_turning_off_and_closing_cancel_all_walks() -> io::Result<()> {
+        let dir = size_fixture(&[("one", 400, 1), ("two", 400, 1), ("three", 400, 1)])?;
+        let elsewhere = size_fixture(&[])?;
+        let leave: [(&str, Leave); 3] = [
+            ("navigate", |tab, elsewhere| {
+                tab.update(
+                    Message::Location(Location::Path(elsewhere.to_owned())),
+                    Modifiers::empty(),
+                );
+            }),
+            ("turn off", |tab, _| {
+                tab.update(Message::Config(TabConfig::default()), Modifiers::empty());
+            }),
+            ("grid view", |tab, _| {
+                tab.config.view = super::View::Grid;
+                // Noticed when the subscriptions are next built
+                drop(tab.subscription(false));
+            }),
+        ];
+
+        for action in leave.iter().map(Some).chain([None]) {
+            let name = action.map_or("close", |(name, _)| name);
+            let mut tab = size_tab(dir.path(), folder_size_config());
+            tab.folder_sizes.get_mut().throttle = Duration::from_millis(50);
+            let slots = tab.folder_sizes.borrow().slots.clone();
+            let mut subscriptions = Subscriptions::new();
+            subscriptions.track(tab.subscription(false));
+            assert_eq!(subscriptions.running.len(), MAX_JOBS, "{name}");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while slots.available_permits() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("both walks should be under way");
+
+            let tab = match action {
+                Some((_, action)) => {
+                    action(&mut tab, elsewhere.path());
+                    assert!(tab.folder_sizes.borrow().counting().is_empty(), "{name}");
+                    Some(tab)
+                }
+                None => {
+                    drop(tab);
+                    None
+                }
+            };
+            // The walker threads end by the tab's own doing, long before the 5 s or
+            // more that their folders take at this pace.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while slots.available_permits() < MAX_JOBS {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name}: walks should be cancelled"));
+
+            // And no task is left behind
+            match &tab {
+                Some(tab) => subscriptions.track(tab.subscription(false)),
+                None => subscriptions.track(cosmic::iced::Subscription::none()),
+            }
+            assert!(subscriptions.running.is_empty(), "{name}");
+            assert_eq!(subscriptions.cancelled.len(), MAX_JOBS, "{name}");
+            subscriptions.ended().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn counted_sizes_are_reused_until_a_change_is_reported() -> io::Result<()> {
+        let dir = size_fixture(&[("changing/deeper", 2, 100), ("steady", 1, 10)])?;
+        let root = dir.path().canonicalize()?;
+        let mut tab = size_tab(&root, folder_size_config());
+        let mut subscriptions = Subscriptions::new();
+        subscriptions.finish(&mut tab).await;
+        assert_eq!(walks_started(&tab), 2);
+        assert_eq!(cell(&tab, "changing"), Some(SizeCell::Counted(200)));
+
+        go_to(&mut tab, &root.join("steady"));
+        subscriptions.finish(&mut tab).await;
+        go_to(&mut tab, &root);
+        subscriptions.finish(&mut tab).await;
+        assert_eq!(walks_started(&tab), 2, "nothing changed");
+        assert_eq!(cell(&tab, "changing"), Some(SizeCell::Counted(200)));
+        assert_eq!(cell(&tab, "steady"), Some(SizeCell::Counted(10)));
+
+        // Deep enough that the modification time of "changing" stays as it was
+        let new = root.join("changing/deeper/new");
+        fs::write(&new, [0; 50])?;
+        tab.folder_sizes.borrow().cache.invalidate(&new);
+        go_to(&mut tab, &root);
+        subscriptions.finish(&mut tab).await;
+        assert_eq!(walks_started(&tab), 3, "only the changed folder");
+        assert_eq!(cell(&tab, "changing"), Some(SizeCell::Counted(250)));
+
+        // Reload asks for everything below the location again
+        tab.update(Message::Reload, Modifiers::empty());
+        rescan(&mut tab);
+        subscriptions.finish(&mut tab).await;
+        assert_eq!(walks_started(&tab), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_sizes_render_counted_counting_and_unreadable_rows() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = size_fixture(&[
+            ("a-counted", 3, 4000),
+            ("b-counting", 500, 1000),
+            ("c-unreadable", 1, 1),
+            ("d-partly-readable", 2, 700),
+        ])?;
+        fs::create_dir(dir.path().join("d-partly-readable/locked"))?;
+        let locked = [
+            dir.path().join("c-unreadable"),
+            dir.path().join("d-partly-readable/locked"),
+        ];
+        for path in &locked {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000))?;
+        }
+        // Root reads anything
+        let privileged = fs::read_dir(&locked[0]).is_ok();
+
+        let mut tab = size_tab(dir.path(), folder_size_config());
+        // Keeps the 500 files of "b-counting" busy for seconds while the others finish
+        tab.folder_sizes.get_mut().throttle = Duration::from_millis(40);
+        let mut subscriptions = Subscriptions::new();
+        loop {
+            subscriptions.track(tab.subscription(false));
+            let done = |name| {
+                matches!(
+                    cell(&tab, name),
+                    Some(SizeCell::Counted(_) | SizeCell::Partial(_) | SizeCell::Unknown)
+                )
+            };
+            if done("a-counted")
+                && done("c-unreadable")
+                && done("d-partly-readable")
+                && matches!(cell(&tab, "b-counting"), Some(SizeCell::Counting(bytes)) if bytes > 0)
+            {
+                break;
+            }
+            let message = subscriptions.next().await;
+            tab.update(message, Modifiers::empty());
+        }
+        for path in &locked {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+
+        assert_eq!(cell(&tab, "a-counted"), Some(SizeCell::Counted(12_000)));
+        if !privileged {
+            assert_eq!(cell(&tab, "c-unreadable"), Some(SizeCell::Unknown));
+            assert_eq!(
+                cell(&tab, "d-partly-readable"),
+                Some(SizeCell::Partial(1400))
+            );
+        }
+        let labels: Vec<_> = [
+            "a-counted",
+            "b-counting",
+            "c-unreadable",
+            "d-partly-readable",
+        ]
+        .map(|name| cell(&tab, name).expect("a size cell").label())
+        .into();
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            COLUMNS_FRAME,
+            tab.view(&key_binds, &modifiers, false, &[]),
+        );
+        for label in &labels {
+            assert!(ui.find(label.as_str()).is_ok(), "{label}");
+        }
+        save_render(&mut ui, "folder-sizes");
+        drop(ui);
+
+        // Closing the tab ends the walk that is still running
+        drop(tab);
+        subscriptions.track(cosmic::iced::Subscription::none());
+        subscriptions.ended().await;
         Ok(())
     }
 }

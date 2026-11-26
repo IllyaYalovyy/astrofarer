@@ -675,6 +675,12 @@ pub fn menu_bar<'a>(
             Action::ToggleFoldersFirst,
         ),
         menu::Item::CheckBox(
+            fl!("calculate-folder-sizes"),
+            None,
+            tab_opt.is_some_and(|tab| tab.config.folder_sizes),
+            Action::ToggleFolderSizes,
+        ),
+        menu::Item::CheckBox(
             fl!("show-details"),
             None,
             config.show_details,

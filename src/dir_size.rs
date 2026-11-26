@@ -4,7 +4,9 @@
 //! executor that drives the UI. The async caller only receives throttled
 //! snapshots and forwards them.
 
-use std::path::Path;
+use rustc_hash::FxHashMap;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -35,7 +37,41 @@ fn worker_count() -> usize {
         .clamp(2, MAX_WORKERS)
 }
 
+/// Directories below the root that a walk does not enter. The value says whether
+/// leaving one out makes the total incomplete.
+pub(crate) type Skips = FxHashMap<PathBuf, bool>;
+
+/// How one walk differs from the default of counting everything as fast as it can.
+#[derive(Clone, Debug)]
+pub(crate) struct WalkOptions {
+    pub skips: Arc<Skips>,
+    /// Further limit below [`MAX_WORKERS`].
+    pub max_workers: usize,
+    /// Pause before each entry, so that tests can keep a small walk running.
+    pub throttle: Duration,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            skips: Arc::default(),
+            max_workers: MAX_WORKERS,
+            throttle: Duration::ZERO,
+        }
+    }
+}
+
+/// What a finished walk counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Total {
+    pub progress: DirProgress,
+    /// Something below the root could not be read, so the totals are a lower bound.
+    pub incomplete: bool,
+}
+
 struct Shared {
+    options: WalkOptions,
+    incomplete: AtomicBool,
     bytes: AtomicU64,
     items: AtomicU64,
     /// Set when the walk is abandoned.
@@ -94,6 +130,14 @@ impl Shared {
         let _ = tx.send(self.snapshot());
     }
 
+    /// Remembers that something could not be read. Entries removed during the walk
+    /// are not missing from the total.
+    fn unreadable(&self, error: Option<&io::Error>) {
+        if error.is_none_or(|error| error.kind() != io::ErrorKind::NotFound) {
+            self.incomplete.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Counts one walked entry. Symlinks are counted, not followed.
     fn visit(
         &self,
@@ -103,23 +147,30 @@ impl Shared {
         if !self.keep_going() {
             return ignore::WalkState::Quit;
         }
-        //TODO: report more errors?
-        if let Ok(entry) = entry_res
-            && entry.depth() > 0
-        {
-            self.items.fetch_add(1, Ordering::Relaxed);
-            if entry.file_type().is_some_and(|t| t.is_file())
-                && let Ok(metadata) = entry.metadata()
-            {
-                self.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
+        if !self.options.throttle.is_zero() {
+            thread::sleep(self.options.throttle);
+        }
+        match entry_res {
+            Ok(entry) if entry.depth() > 0 => {
+                self.items.fetch_add(1, Ordering::Relaxed);
+                if entry.file_type().is_some_and(|t| t.is_file()) {
+                    match entry.metadata() {
+                        Ok(metadata) => {
+                            self.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
+                        }
+                        Err(err) => self.unreadable(err.io_error()),
+                    }
+                }
+                self.report(tx);
             }
-            self.report(tx);
+            Ok(_) => {}
+            Err(err) => self.unreadable(err.io_error()),
         }
         ignore::WalkState::Continue
     }
 
     /// Counts everything below `path`; runs on a blocking thread.
-    fn walk(&self, path: &Path, tx: mpsc::UnboundedSender<DirProgress>) {
+    fn walk(self: &Arc<Self>, path: &Path, tx: mpsc::UnboundedSender<DirProgress>) {
         // Like the root of a `WalkDir`, a root symlink is followed. `ignore`
         // does not, so it gets the resolved path.
         let root = match std::fs::metadata(path) {
@@ -129,19 +180,32 @@ impl Shared {
             }
             Ok(metadata) if metadata.is_dir() => match path.canonicalize() {
                 Ok(root) => root,
-                Err(_) => return,
+                Err(_) => return self.unreadable(None),
             },
-            _ => return,
+            Ok(_) => return,
+            Err(_) => return self.unreadable(None),
         };
         // No filters: hidden and ignored files take up space too.
-        ignore::WalkBuilder::new(root)
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
             .standard_filters(false)
-            .threads(worker_count())
-            .build_parallel()
-            .run(|| {
-                let tx = tx.clone();
-                Box::new(move |entry_res| self.visit(entry_res, &tx))
+            .threads(worker_count().min(self.options.max_workers));
+        if !self.options.skips.is_empty() {
+            let shared = self.clone();
+            builder.filter_entry(move |entry| match shared.options.skips.get(entry.path()) {
+                Some(&incomplete) => {
+                    if incomplete {
+                        shared.incomplete.store(true, Ordering::Relaxed);
+                    }
+                    false
+                }
+                None => true,
             });
+        }
+        builder.build_parallel().run(|| {
+            let tx = tx.clone();
+            Box::new(move |entry_res| self.visit(entry_res, &tx))
+        });
     }
 }
 
@@ -173,9 +237,25 @@ async fn calculate_dir_size_limited(
     path: &Path,
     controller: Controller,
     interval: Duration,
-    mut on_progress: impl FnMut(DirProgress) -> bool,
+    on_progress: impl FnMut(DirProgress) -> bool,
     slots: &Arc<Semaphore>,
 ) -> Result<DirProgress, OperationError> {
+    let options = WalkOptions::default();
+    calculate_dir_size_with(path, controller, interval, options, on_progress, slots)
+        .await
+        .map(|total| total.progress)
+}
+
+/// [`calculate_dir_size`] with its own options and limit on concurrent walks, also
+/// telling whether the total is complete.
+pub(crate) async fn calculate_dir_size_with(
+    path: &Path,
+    controller: Controller,
+    interval: Duration,
+    options: WalkOptions,
+    mut on_progress: impl FnMut(DirProgress) -> bool,
+    slots: &Arc<Semaphore>,
+) -> Result<Total, OperationError> {
     let check = || async {
         controller
             .check()
@@ -193,6 +273,8 @@ async fn calculate_dir_size_limited(
     check().await?;
 
     let shared = Arc::new(Shared {
+        options,
+        incomplete: AtomicBool::new(false),
         bytes: AtomicU64::new(0),
         items: AtomicU64::new(0),
         stop: AtomicBool::new(false),
@@ -236,7 +318,10 @@ async fn calculate_dir_size_limited(
     if reported != Some(total) {
         on_progress(total);
     }
-    Ok(total)
+    Ok(Total {
+        progress: total,
+        incomplete: shared.incomplete.load(Ordering::Relaxed),
+    })
 }
 
 #[cfg(test)]

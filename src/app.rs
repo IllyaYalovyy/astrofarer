@@ -65,6 +65,7 @@ use crate::config::{
     TimeConfig, TypeToSearch,
 };
 use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
+use crate::folder_size;
 use crate::item::{FsKind, Item, ItemMetadata, folder_icon_symbolic, item_from_path};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
@@ -193,6 +194,7 @@ pub enum Action {
     TabViewGrid,
     TabViewList,
     ToggleColumn(HeadingOptions),
+    ToggleFolderSizes,
     ToggleFoldersFirst,
     ToggleShowHidden,
     ToggleSort(HeadingOptions),
@@ -273,6 +275,7 @@ impl Action {
             Self::TabViewGrid => Message::TabView(entity_opt, tab::View::Grid),
             Self::TabViewList => Message::TabView(entity_opt, tab::View::List),
             Self::ToggleColumn(column) => Message::ToggleColumn(*column),
+            Self::ToggleFolderSizes => Message::ToggleFolderSizes,
             Self::ToggleFoldersFirst => Message::ToggleFoldersFirst,
             Self::ToggleShowHidden => Message::ToggleShowHidden,
             Self::ToggleSort(sort) => {
@@ -467,6 +470,7 @@ pub enum Message {
     TimeConfigChange(TimeConfig),
     ToggleContextPage(ContextPage),
     ToggleColumn(HeadingOptions),
+    ToggleFolderSizes,
     ToggleFoldersFirst,
     ToggleShowHidden,
     Undo(usize),
@@ -1354,6 +1358,9 @@ impl App {
             op_sel.ignored.extend(op_sel_pending.ignored);
             op_sel.selected.extend(op_sel_pending.selected);
             if let Some((op, _)) = self.pending_operations.remove(&id) {
+                for path in folder_size::changed_by(&op) {
+                    folder_size::session_cache().invalidate(&path);
+                }
                 // Show toast for some operations
                 if let Some(description) = op.toast() {
                     if let Operation::Delete { ref paths } = op {
@@ -1410,6 +1417,10 @@ impl App {
         {
             self.progress_operations.clear();
         }
+        for path in &op_sel.selected {
+            folder_size::session_cache().invalidate(path);
+        }
+        self.refresh_folder_sizes();
         // Potentially show a notification
         commands.push(self.update_notification());
         // Rescan and select based on operation
@@ -1423,6 +1434,10 @@ impl App {
         let mut failed = Vec::new();
         for (id, err) in errors.into_iter() {
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
+                // A failed or cancelled operation may have done part of its work
+                for path in folder_size::changed_by(&op) {
+                    folder_size::session_cache().invalidate(&path);
+                }
                 // Only show dialog if not cancelled
                 if !controller.is_cancelled() {
                     match err.kind {
@@ -1442,6 +1457,7 @@ impl App {
                     .insert(id, (op, controller, err.to_string()));
             }
         }
+        self.refresh_folder_sizes();
         if !failed.is_empty() {
             tasks.push(
                 self.dialog_pages
@@ -1459,6 +1475,16 @@ impl App {
             self.progress_operations.clear();
         }
         Task::batch(tasks)
+    }
+
+    /// Makes every tab look up folder sizes again after files changed.
+    fn refresh_folder_sizes(&mut self) {
+        let entities: Box<[_]> = self.tab_model.iter().collect();
+        for entity in entities {
+            if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                tab.refresh_folder_sizes();
+            }
+        }
     }
 
     fn remove_window(&mut self, id: &window::Id) {
@@ -2244,6 +2270,17 @@ impl App {
                         move |single_click| {
                             Message::TabConfig(TabConfig {
                                 single_click,
+                                ..tab_config
+                            })
+                        },
+                    )
+                })
+                .add({
+                    settings::item::builder(fl!("calculate-folder-sizes")).toggler(
+                        tab_config.folder_sizes,
+                        move |folder_sizes| {
+                            Message::TabConfig(TabConfig {
+                                folder_sizes,
                                 ..tab_config
                             })
                         },
@@ -3823,6 +3860,8 @@ impl Application for App {
             Message::NotifyEvents(events) => {
                 log::debug!("{events:?}");
 
+                folder_size::session_cache().invalidate_events(&events);
+
                 let mut needs_reload = Vec::new();
                 let entities: Box<[_]> = self.tab_model.iter().collect();
                 for entity in entities {
@@ -4550,6 +4589,10 @@ impl Application for App {
 
                 // Activate new tab
                 self.tab_model.activate(entity);
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                    // Changes may have been reported while it was in the background
+                    tab.refresh_folder_sizes();
+                }
                 if let Some(tab) = self.tab_model.data::<Tab>(entity) {
                     {
                         //Restore scroll
@@ -4638,6 +4681,11 @@ impl Application for App {
             Message::ToggleColumn(column) => {
                 let mut config = self.config.tab;
                 config.columns.toggle(column);
+                return self.update(Message::TabConfig(config));
+            }
+            Message::ToggleFolderSizes => {
+                let mut config = self.config.tab;
+                config.folder_sizes = !config.folder_sizes;
                 return self.update(Message::TabConfig(config));
             }
             Message::ToggleFoldersFirst => {

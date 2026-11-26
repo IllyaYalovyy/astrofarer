@@ -271,6 +271,7 @@ impl Config {
             single_click: false,
             view: self.dialog.view,
             columns: ColumnConfig::DEFAULT,
+            folder_sizes: false,
         }
     }
 }
@@ -395,6 +396,8 @@ pub struct TabConfig {
     pub view: View,
     /// List view columns
     pub columns: ColumnConfig,
+    /// Show the total size of folders in the list view Size column
+    pub folder_sizes: bool,
 }
 
 impl Default for TabConfig {
@@ -407,6 +410,7 @@ impl Default for TabConfig {
             single_click: false,
             view: View::List,
             columns: ColumnConfig::DEFAULT,
+            folder_sizes: false,
         }
     }
 }
@@ -452,6 +456,40 @@ pub struct TimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calculating_folder_sizes_is_off_until_chosen_and_then_persisted() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            cosmic_config::Config::with_custom_path(
+                "folder-sizes-test",
+                CONFIG_VERSION,
+                dir.path().to_path_buf(),
+            )
+            .expect("config directory")
+        };
+        let load = || Config::get_entry(&open()).unwrap_or_else(|(_, config)| config);
+
+        // Nothing stored, and settings stored before there was the option
+        assert!(!load().tab.folder_sizes);
+        cosmic_config::ConfigSet::set(&open(), "tab", OldTabConfig { show_hidden: true })
+            .expect("write");
+        assert!(load().tab.show_hidden);
+        assert!(!load().tab.folder_sizes);
+
+        let mut config = load();
+        let mut tab = config.tab;
+        tab.folder_sizes = true;
+        config.set_tab(&open(), tab).expect("write");
+        assert!(load().tab.folder_sizes);
+        Ok(())
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename = "TabConfig")]
+    struct OldTabConfig {
+        show_hidden: bool,
+    }
 
     #[test]
     fn new_network_favorite_preserves_location() {
