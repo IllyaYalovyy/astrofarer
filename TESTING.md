@@ -76,6 +76,14 @@ take a screenshot or recording of the panel and the footer for each case.
       running totals with a spinner and then their size, unreadable ones `≥ size` or `Unknown`; sorting by
       Size reorders them as they finish. Leaving the folder or turning it off stops the disk activity.
       Network shares, Trash, Recents and search results keep item counts.
+- [ ] List view: View -> Group by and the right-click menu offer None, Date modified, Kind and Size. The choice
+      is remembered per folder across restarts; other folders follow Settings -> Group list view by. Grid view,
+      search results and file dialogs are not grouped; Trash offers Date deleted.
+- [ ] Grouped list: click a header to collapse and expand it. With the keyboard, Left goes from a file to its
+      header, Left again collapses, Right expands and then enters the section, Enter toggles. Arrows, Home/End,
+      Page Up/Down, type-ahead, Shift/Ctrl selection and the rubber band never reach collapsed files.
+- [ ] Grouped list: drag files onto a folder row below several headers; rename a file in a collapsed-then-expanded
+      section and check that it is selected and scrolled into view.
 - [ ] Cutting, copying, and pasting files works.
 - [ ] F5 reloads current directory.
 - [ ] Left sidebar can be collapsed and expanded.

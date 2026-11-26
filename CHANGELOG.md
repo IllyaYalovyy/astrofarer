@@ -7,6 +7,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- List view can group files under section headers: View > Group by, or the
+  right-click menu, by Date modified (Date deleted in Trash), Kind or Size.
+  Headers show a count and collapse by click or keyboard. The choice is
+  remembered for each folder; the default for other folders is in Settings.
+  Grid view, search results and file dialogs are not grouped.
 - View > Calculate folder sizes (also in Settings, off by default) shows the total
   size of folders in list view and sorts by it. Folders on local storage are
   counted a few at a time with a running total; unreadable ones are marked as

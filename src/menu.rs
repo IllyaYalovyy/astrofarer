@@ -16,6 +16,7 @@ use crate::app::{Action, Message};
 use crate::columns::{ColumnConfig, OPTIONAL_COLUMNS};
 use crate::config::{Config, ContextActionPreset};
 use crate::fl;
+use crate::grouping::GroupBy;
 use crate::item::ItemMetadata;
 use crate::location::{Location, SearchLocation};
 use crate::tab::{self, HeadingOptions, LocationMenuAction, Tab};
@@ -49,6 +50,26 @@ fn column_items<A: MenuAction>(
                 None,
                 columns.shows(column),
                 action(Action::ToggleColumn(column)),
+            )
+        })
+        .collect()
+}
+
+/// The "Group by" entries, with the choice in effect checked.
+fn group_by_items<A: MenuAction>(
+    tab: &Tab,
+    action: impl Fn(Action) -> A,
+) -> Vec<menu::Item<A, String>> {
+    let current = tab.group_by();
+    let trash = tab.location.is_trash();
+    GroupBy::ALL
+        .into_iter()
+        .map(|group_by| {
+            menu::Item::CheckBox(
+                group_by.label(trash),
+                None,
+                current == group_by,
+                action(Action::SetGroupBy(group_by)),
             )
         })
         .collect()
@@ -151,6 +172,11 @@ pub fn context_menu(
         sort_entries(trash)
             .filter(|&(_, column)| tab.can_sort_by(column))
             .map(sort_item)
+    };
+    // Nothing where the list cannot be grouped
+    let group_by_folder = || {
+        tab.groups_offered()
+            .then(|| menu::Item::Folder(fl!("group-by"), group_by_items(tab, TabAction)))
     };
 
     let mut selected_dir = 0;
@@ -383,6 +409,7 @@ pub fn context_menu(
                 children.push(menu::Item::Divider);
                 // TODO: Nested menu
                 children.extend(sort_items(false));
+                children.extend(group_by_folder());
                 if matches!(tab.location, Location::Desktop(..)) {
                     children.push(menu::Item::Divider);
                     children.push(menu_item(
@@ -424,6 +451,7 @@ pub fn context_menu(
                     children.push(menu::Item::Divider);
                 }
                 children.extend(sort_items(false));
+                children.extend(group_by_folder());
             }
         }
         (_, Location::Network(..)) => {
@@ -439,6 +467,7 @@ pub fn context_menu(
                     children.push(menu::Item::Divider);
                 }
                 children.extend(sort_items(false));
+                children.extend(group_by_folder());
             }
         }
         (_, Location::Trash | Location::Search(SearchLocation::Trash, ..)) => {
@@ -460,6 +489,7 @@ pub fn context_menu(
             } else {
                 // TODO: Nested menu
                 children.extend(sort_items(true));
+                children.extend(group_by_folder());
             }
         }
     }
@@ -658,6 +688,14 @@ pub fn menu_bar<'a>(
         view_items.push(menu::Item::Folder(
             fl!("columns"),
             column_items(&config.tab.columns, |action| action),
+        ));
+    }
+    if let Some(tab) = tab_opt
+        && tab.groups_offered()
+    {
+        view_items.push(menu::Item::Folder(
+            fl!("group-by"),
+            group_by_items(tab, |action| action),
         ));
     }
     view_items.extend([
@@ -916,6 +954,125 @@ mod tests {
                 })
                 .collect();
             assert_eq!(toggled, [column], "submenu row {row}");
+        }
+    }
+
+    fn menu_tab(group_by: Option<GroupBy>) -> Tab {
+        let mut tab = Tab::new(
+            Location::Path(std::env::temp_dir()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.group_by_opt = group_by;
+        tab
+    }
+
+    /// Label, whether checked, and the choice made by each "Group by" entry.
+    fn group_by_entries(tab: &Tab) -> Vec<(String, bool, GroupBy)> {
+        group_by_items(tab, |action| action)
+            .into_iter()
+            .map(|item| match item {
+                menu::Item::CheckBox(label, _, checked, Action::SetGroupBy(group_by)) => {
+                    (label, checked, group_by)
+                }
+                _ => panic!("a Group by check box"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn group_by_offers_four_choices_and_checks_the_one_in_effect() {
+        let entry = |label: String, checked, group_by| (label, checked, group_by);
+        assert_eq!(
+            group_by_entries(&menu_tab(None)),
+            [
+                entry(fl!("group-by-none"), true, GroupBy::None),
+                entry(fl!("group-by-modified"), false, GroupBy::Modified),
+                entry(fl!("group-by-kind"), false, GroupBy::Kind),
+                entry(fl!("group-by-size"), false, GroupBy::Size),
+            ]
+        );
+        let checked: Vec<_> = group_by_entries(&menu_tab(Some(GroupBy::Kind)))
+            .into_iter()
+            .filter(|(_, checked, _)| *checked)
+            .map(|(.., group_by)| group_by)
+            .collect();
+        assert_eq!(checked, [GroupBy::Kind]);
+
+        // Trash has dates of deletion
+        let mut trash = menu_tab(None);
+        trash.location = Location::Trash;
+        assert_eq!(group_by_entries(&trash)[1].0, fl!("group-by-trashed"));
+    }
+
+    /// Clicks into the "Group by" submenu of a menu that is open: `parent` is its entry,
+    /// and the submenu lists its choices 36 px apart from there, at `x`.
+    fn choose_in_submenu<M: Clone>(
+        ui: &mut iced_test::Simulator<'_, M, cosmic::Theme, cosmic::Renderer>,
+        parent: cosmic::iced::Point,
+        x: f32,
+        row: u8,
+        render: Option<&str>,
+    ) {
+        use cosmic::iced::Point;
+        use cosmic::iced::mouse::Event as MouseEvent;
+        let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
+
+        ui.point_at(parent);
+        let _ = ui.simulate([moved(parent)]);
+        let _ = ui.simulate([moved(parent)]);
+        if let Some(name) = render
+            && let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR")
+        {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the menu")
+                .matches_image(std::path::PathBuf::from(dir).join(format!("{name}.png")))
+                .expect("write the menu render");
+        }
+        let entry = Point::new(x, parent.y + 36.0 * f32::from(row));
+        ui.point_at(entry);
+        let _ = ui.simulate([moved(Point::new(x, parent.y))]);
+        let _ = ui.simulate([moved(entry)]);
+        let _ = ui.simulate(iced_test::simulator::click());
+    }
+
+    #[test]
+    fn view_menu_offers_group_by() {
+        use cosmic::iced::Point;
+        use cosmic::iced::mouse::Event as MouseEvent;
+
+        let tab = menu_tab(None);
+        let core = Core::default();
+        let config = Config::default();
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
+        for (row, group_by) in (0u8..).zip(GroupBy::ALL) {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(900.0, 700.0),
+                menu_bar(&core, Some(&tab), &config, &modifiers, &key_binds, false),
+            );
+            let view = Point::new(130.0, 14.0);
+            ui.point_at(view);
+            let _ = ui.simulate([moved(view)]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            let _ = ui.simulate([moved(view)]);
+
+            // The entry below "Columns"
+            let render = (row == 0).then_some("view-menu-group-by");
+            choose_in_submenu(&mut ui, Point::new(160.0, 263.0), 530.0, row, render);
+            let chosen: Vec<_> = ui
+                .into_messages()
+                .filter_map(|message| match message {
+                    Message::TabMessage(None, tab::Message::SetGroupBy(group_by)) => Some(group_by),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(chosen, [group_by], "submenu row {row}");
         }
     }
 }

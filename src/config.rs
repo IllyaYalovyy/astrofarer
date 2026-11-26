@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::FxOrderMap;
 use crate::app::App;
 use crate::columns::ColumnConfig;
+use crate::grouping::GroupBy;
 use crate::location::Location;
 use crate::tab::{HeadingOptions, View};
 
@@ -153,6 +154,8 @@ pub enum TypeToSearch {
 pub struct State {
     pub sort_names: FxOrderMap<String, (HeadingOptions, bool)>,
     pub dialog_sort_name: (HeadingOptions, bool),
+    /// Folders whose list view grouping differs from [`TabConfig::group_by`]
+    pub group_by: FxOrderMap<String, GroupBy>,
 }
 
 impl Default for State {
@@ -165,11 +168,46 @@ impl Default for State {
                 )
             })),
             dialog_sort_name: (HeadingOptions::Modified, false),
+            group_by: FxOrderMap::default(),
         }
     }
 }
 
+/// Folders that keep a choice of their own; the oldest choices are dropped first.
+const MAX_GROUP_BY: usize = 999;
+
 impl State {
+    /// Remembers the grouping chosen for the folder `location`, or forgets the folder when
+    /// the choice is `default`, and saves a change with `handler`.
+    pub fn remember_group_by(
+        &mut self,
+        handler: Option<&cosmic_config::Config>,
+        location: String,
+        choice: GroupBy,
+        default: GroupBy,
+    ) {
+        if self.update_group_by(location, choice, default)
+            && let Some(handler) = handler
+            && let Err(err) = cosmic_config::ConfigSet::set(handler, "group_by", &self.group_by)
+        {
+            log::warn!("Failed to save group by: {err:?}");
+        }
+    }
+
+    /// Returns whether anything changed.
+    fn update_group_by(&mut self, location: String, choice: GroupBy, default: GroupBy) -> bool {
+        // Removed first so that a changed choice becomes the newest
+        let old = self.group_by.remove(&location);
+        if choice == default {
+            return old.is_some();
+        }
+        self.group_by.insert(location, choice);
+        if self.group_by.len() > MAX_GROUP_BY {
+            self.group_by = self.group_by.split_off(self.group_by.len() - MAX_GROUP_BY);
+        }
+        old != Some(choice)
+    }
+
     pub fn load() -> (Option<cosmic_config::Config>, Self) {
         match cosmic_config::Config::new_state(App::APP_ID, CONFIG_VERSION) {
             Ok(config_handler) => {
@@ -272,6 +310,7 @@ impl Config {
             view: self.dialog.view,
             columns: ColumnConfig::DEFAULT,
             folder_sizes: false,
+            group_by: GroupBy::None,
         }
     }
 }
@@ -398,6 +437,8 @@ pub struct TabConfig {
     pub columns: ColumnConfig,
     /// Show the total size of folders in the list view Size column
     pub folder_sizes: bool,
+    /// List view grouping of folders without a choice of their own, see [`State::group_by`]
+    pub group_by: GroupBy,
 }
 
 impl Default for TabConfig {
@@ -411,6 +452,7 @@ impl Default for TabConfig {
             view: View::List,
             columns: ColumnConfig::DEFAULT,
             folder_sizes: false,
+            group_by: GroupBy::None,
         }
     }
 }
@@ -489,6 +531,76 @@ mod tests {
     #[serde(rename = "TabConfig")]
     struct OldTabConfig {
         show_hidden: bool,
+    }
+
+    #[test]
+    fn grouping_defaults_to_none_for_old_settings_and_persists_per_folder() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            cosmic_config::Config::with_custom_path(
+                "group-by-test",
+                CONFIG_VERSION,
+                dir.path().to_path_buf(),
+            )
+            .expect("config directory")
+        };
+        let config = || Config::get_entry(&open()).unwrap_or_else(|(_, config)| config);
+        let state = || State::get_entry(&open()).unwrap_or_else(|(_, state)| state);
+
+        // Settings and state as written before there was grouping
+        cosmic_config::ConfigSet::set(&open(), "tab", OldTabConfig { show_hidden: true })
+            .expect("write");
+        let sorts = FxOrderMap::from_iter([("/a".to_string(), (HeadingOptions::Size, true))]);
+        cosmic_config::ConfigSet::set(&open(), "sort_names", sorts.clone()).expect("write");
+        assert!(config().tab.show_hidden);
+        assert_eq!(config().tab.group_by, GroupBy::None);
+        assert_eq!(config().dialog_tab().group_by, GroupBy::None);
+        assert_eq!(state().sort_names, sorts);
+        assert!(state().group_by.is_empty());
+
+        // The choices are saved as they are made
+        let choose = |location: &str, choice, default| {
+            state().remember_group_by(Some(&open()), location.into(), choice, default);
+        };
+        choose("/a", GroupBy::Kind, GroupBy::None);
+        choose("/b", GroupBy::Size, GroupBy::None);
+
+        // A restart reads the choices back, beside the sorts
+        let stored = state();
+        assert_eq!(stored.group_by.get("/a"), Some(&GroupBy::Kind));
+        assert_eq!(stored.group_by.get("/b"), Some(&GroupBy::Size));
+        assert_eq!(stored.sort_names, sorts);
+
+        // Choosing the default forgets the folder, which then follows the default again
+        choose("/a", GroupBy::None, GroupBy::None);
+        choose("/never", GroupBy::None, GroupBy::None);
+        // With another default, None is a choice worth keeping
+        choose("/c", GroupBy::None, GroupBy::Modified);
+        assert_eq!(
+            state().group_by.iter().collect::<Vec<_>>(),
+            [
+                (&"/b".to_string(), &GroupBy::Size),
+                (&"/c".to_string(), &GroupBy::None)
+            ]
+        );
+
+        let mut settings = config();
+        let mut tab = settings.tab;
+        tab.group_by = GroupBy::Modified;
+        settings.set_tab(&open(), tab).expect("write");
+        assert_eq!(config().tab.group_by, GroupBy::Modified);
+        Ok(())
+    }
+
+    #[test]
+    fn remembered_groupings_are_limited_to_the_newest() {
+        let mut state = State::default();
+        for i in 0..=MAX_GROUP_BY {
+            state.remember_group_by(None, format!("/{i}"), GroupBy::Kind, GroupBy::None);
+        }
+        assert_eq!(state.group_by.len(), MAX_GROUP_BY);
+        assert!(!state.group_by.contains_key("/0"));
+        assert!(state.group_by.contains_key(&format!("/{MAX_GROUP_BY}")));
     }
 
     #[test]

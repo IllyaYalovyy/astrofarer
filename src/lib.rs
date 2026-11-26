@@ -25,6 +25,7 @@ pub mod dialog;
 mod dir_size;
 mod folder_size;
 pub mod format_time;
+pub mod grouping;
 pub mod item;
 mod key_bind;
 pub(crate) mod large_image;

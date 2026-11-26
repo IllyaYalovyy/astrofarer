@@ -21,7 +21,7 @@ use cosmic::{Apply, Element, cosmic_theme, font, theme};
 use i18n_embed::LanguageLoader;
 use icu::datetime::{DateTimeFormatter, fieldsets};
 use mime_guess::{Mime, mime};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -52,6 +52,7 @@ use crate::dialog::DialogKind;
 use crate::dir_size::calculate_dir_size;
 use crate::folder_size::{FolderSize, FolderSizes, SizeCell, SizeKey, compare_sizes};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
+use crate::grouping::{GroupBy, GroupKey};
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail,
     SearchItem, folder_name, item_from_path, item_from_search_item,
@@ -65,6 +66,9 @@ use crate::operation::Controller;
 use crate::scan::scan_search;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
+
+mod list_groups;
+use list_groups::{GROUP_HEADER_HEIGHT, ListEntry, ListMetrics, Motion};
 
 pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(500);
 pub const HOVER_DURATION: Duration = Duration::from_millis(1600);
@@ -375,6 +379,7 @@ pub enum Command {
     SetOpenWith(Mime, String),
     SetPermissions(PathBuf, u32),
     SetMultiplePermissions(Vec<(PathBuf, u32)>),
+    SetGroupBy(String, GroupBy),
     SetSort(String, HeadingOptions, bool),
     SetColumns(ColumnConfig),
     WindowDrag,
@@ -437,10 +442,13 @@ pub enum Message {
     RunContextAction(usize),
     SetPermissions(PathBuf, u32),
     ShiftPermissions(Option<(PathBuf, u32)>, u32, u32),
+    SetGroupBy(GroupBy),
     SetSort(HeadingOptions, bool),
     TabComplete(PathBuf, Vec<(String, PathBuf)>),
     Thumbnail(PathBuf, ItemThumbnail),
     ToggleSort(HeadingOptions),
+    /// A section header of the grouped list view was clicked
+    ToggleGroup(GroupKey),
     /// A column divider is being dragged to this width
     ResizeColumn(HeadingOptions, f32),
     ResizeColumnEnd,
@@ -585,6 +593,13 @@ pub struct Tab {
     pub thumb_config: ThumbCfg,
     pub sort_name: HeadingOptions,
     pub sort_direction: bool,
+    /// The folder's own list view grouping; `None` follows the global default
+    pub group_by_opt: Option<GroupBy>,
+    collapsed_groups: FxHashSet<GroupKey>,
+    /// Section header that has the keyboard focus
+    focused_group: Option<GroupKey>,
+    /// Where the section headers were last placed
+    group_headers: RefCell<Vec<(GroupKey, Rectangle)>>,
     pub gallery: bool,
     pub(crate) parent_item_opt: Option<Box<Item>>,
     pub(crate) items_opt: Option<Vec<Item>>,
@@ -689,6 +704,10 @@ impl Tab {
             thumb_config,
             sort_name,
             sort_direction,
+            group_by_opt: None,
+            collapsed_groups: FxHashSet::default(),
+            focused_group: None,
+            group_headers: RefCell::default(),
             gallery: false,
             parent_item_opt: None,
             items_opt: None,
@@ -738,6 +757,8 @@ impl Tab {
         }
         self.items_opt = Some(items);
         self.refresh_folder_sizes();
+        self.deselect_collapsed();
+        self.check_focused_group();
         if let Some(i) = highlighted
             .zip(self.items_opt.as_mut())
             .and_then(|(h, items)| items.get_mut(h))
@@ -785,9 +806,11 @@ impl Tab {
     }
 
     pub fn select_all(&mut self) {
+        let collapsed = self.collapsed_indices();
+        self.focused_group = None;
         if let Some(ref mut items) = self.items_opt {
-            for item in items.iter_mut() {
-                if !self.config.show_hidden && item.hidden {
+            for (i, item) in items.iter_mut().enumerate() {
+                if (!self.config.show_hidden && item.hidden) || collapsed.contains(&i) {
                     item.state.selected = false;
                     continue;
                 }
@@ -798,7 +821,7 @@ impl Tab {
 
     pub fn select_none(&mut self) -> bool {
         self.select_focus = None;
-        let mut had_selection = false;
+        let mut had_selection = self.focused_group.take().is_some();
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
                 if item.state.selected {
@@ -812,6 +835,7 @@ impl Tab {
 
     pub fn select_name(&mut self, name: &str) {
         self.select_focus = None;
+        self.focused_group = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
                 item.state.selected = item.name == name;
@@ -820,12 +844,16 @@ impl Tab {
                 }
             }
         }
+        self.reveal_selected();
     }
 
     /// Selects the first item whose name starts with the given prefix (case-insensitive).
     /// Returns true if an item was selected.
     pub fn select_by_prefix(&mut self, prefix: &str) -> bool {
         let prefix_lower = prefix.to_lowercase();
+        if self.group_by() != GroupBy::None {
+            return self.select_shown_by_prefix(&prefix_lower);
+        }
         let focus = self.select_focus.take();
         // A stored direction for a column that is not shown is not applied
         let forward = self.sort_direction || !self.can_sort_by(self.sort_name);
@@ -928,6 +956,7 @@ impl Tab {
 
     pub fn select_paths(&mut self, paths: Vec<PathBuf>) {
         self.select_focus = None;
+        self.focused_group = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
                 item.state.selected = false;
@@ -939,6 +968,7 @@ impl Tab {
                 }
             }
         }
+        self.reveal_selected();
     }
 
     fn select_position(&mut self, row: usize, col: usize, mod_shift: bool) -> bool {
@@ -1035,9 +1065,20 @@ impl Tab {
     }
 
     pub(crate) fn select_focus_scroll(&mut self) -> Option<AbsoluteOffset> {
-        let items = self.items_opt.as_ref()?;
-        let item = items.get(self.select_focus?)?;
-        let rect = item.state.rect_opt.get()?;
+        let rect = match &self.focused_group {
+            Some(key) => self.header_rect(key)?,
+            None => {
+                let items = self.items_opt.as_ref()?;
+                items.get(self.select_focus?)?.state.rect_opt.get()?
+            }
+        };
+        // The first item of a section is shown together with its header
+        let top = self
+            .group_headers
+            .borrow()
+            .iter()
+            .find(|(_, header)| (header.y + header.height + 1.0 - rect.y).abs() < 0.5)
+            .map_or(rect.y, |(_, header)| header.y);
 
         //TODO: move to function
         let visible_rect = {
@@ -1052,9 +1093,9 @@ impl Tab {
             Rectangle::new(point, size)
         };
 
-        if rect.y < visible_rect.y {
+        if top < visible_rect.y {
             // Scroll up to rect
-            self.scroll_opt = Some(AbsoluteOffset { x: 0.0, y: rect.y });
+            self.scroll_opt = Some(AbsoluteOffset { x: 0.0, y: top });
             self.scroll_opt
         } else if (rect.y + rect.height) > (visible_rect.y + visible_rect.height) {
             // Scroll down to rect
@@ -1211,6 +1252,11 @@ impl Tab {
     }
 
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
+        // Reloading a folder keeps its grouping and collapsed sections
+        if self.location != location.normalize() {
+            self.group_by_opt = None;
+            self.reset_groups();
+        }
         self.location = location.normalize();
         self.location_ancestors = self.location.ancestors();
         self.location_title = self.location.title();
@@ -1334,6 +1380,7 @@ impl Tab {
             Message::Click(click_i_opt) => {
                 self.selected_clicked = false;
                 self.edit_location = None;
+                self.focused_group = None;
                 if click_i_opt.is_none() {
                     self.clicked = click_i_opt;
                 }
@@ -1361,7 +1408,7 @@ impl Tab {
                             // linearly selecting items doesn't work. Shift selecting
                             // file0 and file2 would select indices 0 to 2 when it should
                             // select indices 0 AND 2 from items_opt
-                            let indices: Vec<_> = self
+                            let mut indices: Vec<_> = self
                                 .column_sort()
                                 .map(|sorted| sorted.into_iter().map(|(i, _)| i).collect())
                                 .unwrap_or_else(|| {
@@ -1372,6 +1419,8 @@ impl Tab {
                                         .unwrap_or_default();
                                     (0..len).collect()
                                 });
+                            let collapsed = self.collapsed_indices();
+                            indices.retain(|i| !collapsed.contains(i));
 
                             // Find the true indices for the min and max element w.r.t.
                             // a sorted tab.
@@ -1457,8 +1506,14 @@ impl Tab {
                     && self.columns_customizable()
                     && self.config.columns.shows(self.sort_name)
                     && !config.columns.shows(self.sort_name);
+                let group_by = self.group_by();
                 self.config = config;
                 self.config.view = view;
+                if self.group_by() != group_by {
+                    self.reset_groups();
+                }
+                // Switching back to list view must not leave collapsed items selected
+                self.deselect_collapsed();
                 if !self.config.folder_sizes {
                     self.folder_sizes.get_mut().stop();
                 }
@@ -1498,6 +1553,7 @@ impl Tab {
             }
             Message::RightClickBackground => {
                 self.edit_location = None;
+                self.focused_group = None;
 
                 //TODO: hack for clearing selecting when right clicking empty space
                 if self.last_right_click.take().is_none()
@@ -1565,6 +1621,7 @@ impl Tab {
             }
             Message::Drag(rect_opt) => {
                 if let Some(rect) = rect_opt {
+                    self.focused_group = None;
                     if self.mode.multiple() {
                         self.select_rect(rect, mod_ctrl, mod_shift);
                     }
@@ -1766,6 +1823,8 @@ impl Tab {
                     edit_location.select(true);
                 } else if self.gallery {
                     commands.append(&mut self.update(Message::GalleryNext, modifiers));
+                } else if self.group_by() != GroupBy::None {
+                    commands.append(&mut self.navigate_groups(Motion::Down, mod_shift));
                 } else {
                     if let Some((row, col)) =
                         self.select_focus_pos_opt().or(self.select_last_pos_opt())
@@ -1802,6 +1861,10 @@ impl Tab {
                         commands.push(Command::Iced(widget::button::focus(id).into()));
                     }
                 }
+            }
+            Message::ItemPageDown if self.group_by() != GroupBy::None => {
+                self.dehighlight_all();
+                commands.append(&mut self.navigate_groups(Motion::PageDown, mod_shift));
             }
             Message::ItemPageDown => {
                 self.dehighlight_all();
@@ -1845,6 +1908,10 @@ impl Tab {
                 if let Some(id) = self.select_focus_id() {
                     commands.push(Command::Iced(widget::button::focus(id).into()));
                 }
+            }
+            Message::ItemPageUp if self.group_by() != GroupBy::None => {
+                self.dehighlight_all();
+                commands.append(&mut self.navigate_groups(Motion::PageUp, mod_shift));
             }
             Message::ItemPageUp => {
                 self.dehighlight_all();
@@ -1894,6 +1961,8 @@ impl Tab {
                 self.dehighlight_all();
                 if self.gallery {
                     commands.append(&mut self.update(Message::GalleryPrevious, modifiers));
+                } else if self.group_by() != GroupBy::None {
+                    commands.append(&mut self.navigate_groups(Motion::Left, mod_shift));
                 } else {
                     if let Some((row, col)) =
                         self.select_focus_pos_opt().or(self.select_first_pos_opt())
@@ -1953,6 +2022,8 @@ impl Tab {
                 self.dehighlight_all();
                 if self.gallery {
                     commands.append(&mut self.update(Message::GalleryNext, modifiers));
+                } else if self.group_by() != GroupBy::None {
+                    commands.append(&mut self.navigate_groups(Motion::Right, mod_shift));
                 } else {
                     if let Some((row, col)) =
                         self.select_focus_pos_opt().or(self.select_last_pos_opt())
@@ -1997,6 +2068,8 @@ impl Tab {
                     edit_location.select(false);
                 } else if self.gallery {
                     commands.append(&mut self.update(Message::GalleryPrevious, modifiers));
+                } else if self.group_by() != GroupBy::None {
+                    commands.append(&mut self.navigate_groups(Motion::Up, mod_shift));
                 } else {
                     if let Some((row, col)) =
                         self.select_focus_pos_opt().or(self.select_first_pos_opt())
@@ -2059,6 +2132,12 @@ impl Tab {
                     && let Some(parent) = path.parent()
                 {
                     cd = Some(Location::Path(parent.to_owned()));
+                }
+            }
+            // Enter on a section header
+            Message::Open(None) if self.focused_group.is_some() => {
+                if let Some(key) = self.focused_group.clone() {
+                    self.toggle_group(key);
                 }
             }
             Message::Open(path_opt) => {
@@ -2164,6 +2243,7 @@ impl Tab {
                 ));
             }
             Message::RightClick(_point_opt, click_i_opt) => {
+                self.focused_group = None;
                 if mod_ctrl || mod_shift {
                     self.update(Message::Click(click_i_opt), modifiers);
                 }
@@ -2180,6 +2260,7 @@ impl Tab {
                 self.last_right_click = click_i_opt;
             }
             Message::MiddleClick(click_i) => {
+                self.focused_group = None;
                 if mod_ctrl || mod_shift {
                     self.update(Message::Click(Some(click_i)), modifiers);
                 } else {
@@ -2333,6 +2414,12 @@ impl Tab {
                     ));
                 }
             }
+            Message::SelectFirst if self.group_by() != GroupBy::None => {
+                commands.append(&mut self.navigate_groups(Motion::First, mod_shift));
+            }
+            Message::SelectLast if self.group_by() != GroupBy::None => {
+                commands.append(&mut self.navigate_groups(Motion::Last, mod_shift));
+            }
             Message::SelectFirst => {
                 if self.select_position(0, 0, mod_shift) {
                     if let Some(offset) = self.select_focus_scroll() {
@@ -2405,6 +2492,32 @@ impl Tab {
                     commands.push(Command::SetMultiplePermissions(permissions));
                 }
             },
+            Message::SetGroupBy(group_by) => {
+                if self.groups_offered() {
+                    self.group_by_opt = Some(group_by);
+                    self.reset_groups();
+                    let _ = self.arrange_list();
+                    commands.push(Command::SetGroupBy(
+                        self.location.normalize().to_string(),
+                        group_by,
+                    ));
+                    commands.append(&mut self.update(Message::ScrollToFocused, modifiers));
+                }
+            }
+            Message::ToggleGroup(key) => {
+                self.edit_location = None;
+                self.focused_group = None;
+                self.clicked = None;
+                self.selected_clicked = false;
+                let had_focus = self.select_focus.is_some();
+                self.toggle_group(key);
+                if had_focus && self.select_focus.is_none() {
+                    // Unfocus the button of the item now hidden
+                    commands.push(Command::Iced(
+                        widget::button::focus(widget::Id::unique()).into(),
+                    ));
+                }
+            }
             Message::SetSort(heading_option, dir) => {
                 if !matches!(self.location, Location::Search(..)) {
                     self.sort_name = heading_option;
@@ -2871,7 +2984,9 @@ impl Tab {
                 order[i] = row;
             }
         }
+        let collapsed = self.collapsed_indices();
         pending.sort_by_cached_key(|&(i, item, _)| match item.state.rect_opt.get() {
+            _ if collapsed.contains(&i) => (true, usize::MAX),
             Some(rect) => {
                 let visible = rect.y + rect.height > scroll_y && rect.y < scroll_y + height;
                 (!visible, rect.y as usize)
@@ -2915,7 +3030,16 @@ impl Tab {
         )
     }
 
+    /// Items in the order they are listed: by section when grouping, then by the sort column.
     fn column_sort(&self) -> Option<Vec<(usize, &Item)>> {
+        if self.group_by() == GroupBy::None {
+            return self.sorted_by_column();
+        }
+        let items = self.grouped_items()?;
+        Some(items.into_iter().map(|(_, i, item)| (i, item)).collect())
+    }
+
+    fn sorted_by_column(&self) -> Option<Vec<(usize, &Item)>> {
         let check_reverse = |ord: Ordering, sort: bool| {
             if sort { ord } else { ord.reverse() }
         };
@@ -4034,22 +4158,15 @@ impl Tab {
             space_s, space_xxs, ..
         } = theme::spacing();
 
-        let TabConfig {
-            show_hidden,
-            icon_sizes,
-            ..
-        } = self.config;
-
         let size = self.size_opt.get().unwrap_or_else(|| Size::new(0.0, 0.0));
-        let condensed = size.width < CONDENSED_WIDTH;
         let list_columns = self.list_columns();
-        let is_search = matches!(self.location, Location::Search(..));
-        let icon_size = if condensed || is_search {
-            icon_sizes.list_condensed()
-        } else {
-            icon_sizes.list()
-        };
-        let row_height = icon_size + 2 * space_xxs;
+        let ListMetrics {
+            condensed,
+            is_search,
+            icon_size,
+            row_height,
+        } = self.list_metrics();
+        let layout = self.arrange_list();
 
         let mut column = widget::column::with_capacity(3);
         let mut y: f32 = 0.0;
@@ -4058,10 +4175,13 @@ impl Tab {
 
         //TODO: move to function
         let visible_rect = {
-            // Use cached content height to clamp scroll offset after resize
-            let max_scroll_y = self
-                .content_height_opt
-                .get()
+            // Use cached content height to clamp scroll offset after resize. Collapsing a
+            // section shortens the list at once, so a grouped list uses the new height.
+            let content_height = match &layout {
+                Some(layout) if self.group_by() != GroupBy::None => Some(layout.height),
+                _ => self.content_height_opt.get(),
+            };
+            let max_scroll_y = content_height
                 .map(|ch| (ch - size.height).max(0.0))
                 .unwrap_or(f32::MAX);
             let scroll_y = self
@@ -4075,29 +4195,37 @@ impl Tab {
 
         let mut drag_items = Vec::new();
         let folder_sizes = self.folder_sizes_active();
-        if let Some(items) = self.column_sort() {
-            let mut count = 0;
-            let mut hidden = 0;
-            for (i, item) in items {
-                if item.hidden && !show_hidden {
-                    item.state.pos_opt.set(None);
-                    item.state.rect_opt.set(None);
-                    hidden += 1;
-                    continue;
-                }
+        if let Some(layout) = layout {
+            if layout.entries.is_empty() {
+                return (None, self.empty_view(layout.hidden > 0), false);
+            }
+            y = layout.height;
 
-                if count > 0 {
+            for (position, entry) in layout.entries.into_iter().enumerate() {
+                if position > 0 {
                     column = column
                         .push(widget::container(rule::horizontal(1)).padding([0, rule_padding]));
-                    y += 1.0;
                 }
 
-                item.state.pos_opt.set(Some((count, 0)));
-                let item_rect = Rectangle::new(
-                    Point::new(f32::from(space_s), y),
-                    Size::new(size.width - f32::from(2 * space_s), f32::from(row_height)),
-                );
-                item.state.rect_opt.set(Some(item_rect));
+                let (i, item, item_rect) = match entry {
+                    ListEntry::Item { index, item, rect } => (index, item, rect),
+                    ListEntry::Header { key, count, rect } => {
+                        let height = Length::Fixed(f32::from(GROUP_HEADER_HEIGHT));
+                        column = column.push(if rect.intersects(&visible_rect) {
+                            // Keeps the dragged rows as far apart as they are listed
+                            if !drag_items.is_empty() {
+                                drag_items.push(space::vertical().height(height).into());
+                            }
+                            self.group_header_view(&key, count)
+                        } else {
+                            widget::column::with_capacity(0)
+                                .width(Length::Fill)
+                                .height(height)
+                                .into()
+                        });
+                        continue;
+                    }
+                };
 
                 // Only build elements if visible (for performance)
                 let button_row = if item_rect.intersects(&visible_rect) {
@@ -4411,13 +4539,7 @@ impl Tab {
                         .into()
                 };
 
-                count += 1;
-                y += f32::from(row_height);
                 column = column.push(button_row);
-            }
-
-            if count == 0 {
-                return (None, self.empty_view(hidden > 0), false);
             }
 
             // Cache content height for scroll clamping on next frame

@@ -66,6 +66,7 @@ use crate::config::{
 };
 use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
 use crate::folder_size;
+use crate::grouping::GroupBy;
 use crate::item::{FsKind, Item, ItemMetadata, folder_icon_symbolic, item_from_path};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
@@ -185,6 +186,7 @@ pub enum Action {
     SelectFirst,
     SelectLast,
     SelectAll,
+    SetGroupBy(GroupBy),
     SetSort(HeadingOptions, bool),
     Settings,
     TabClose,
@@ -264,6 +266,9 @@ impl Action {
             Self::SelectAll => Message::TabMessage(entity_opt, tab::Message::SelectAll),
             Self::SelectFirst => Message::TabMessage(entity_opt, tab::Message::SelectFirst),
             Self::SelectLast => Message::TabMessage(entity_opt, tab::Message::SelectLast),
+            Self::SetGroupBy(group_by) => {
+                Message::TabMessage(entity_opt, tab::Message::SetGroupBy(*group_by))
+            }
             Self::SetSort(sort, dir) => {
                 Message::TabMessage(entity_opt, tab::Message::SetSort(*sort, *dir))
             }
@@ -2287,6 +2292,20 @@ impl App {
                     )
                 })
                 .add({
+                    settings::item::builder(fl!("group-by-default")).control(widget::dropdown(
+                        GroupBy::ALL.map(|group_by| group_by.label(false)).to_vec(),
+                        GroupBy::ALL
+                            .iter()
+                            .position(|&group_by| group_by == tab_config.group_by),
+                        move |index| {
+                            Message::TabConfig(TabConfig {
+                                group_by: GroupBy::ALL[index],
+                                ..tab_config
+                            })
+                        },
+                    ))
+                })
+                .add({
                     settings::item::builder(fl!("show-recents"))
                         .toggler(self.config.show_recents, Message::SetShowRecents)
                 })
@@ -3914,6 +3933,9 @@ impl Application for App {
                                 }
                             }
                         }
+                        // A new date or size may move a selected item into a collapsed
+                        // section
+                        tab.deselect_collapsed();
                         if contains_change {
                             needs_reload.push((entity, tab.location.clone()));
                         }
@@ -4869,6 +4891,19 @@ impl Application for App {
                                 commands.push(window::toggle_maximize(window_id));
                             }
                         }
+                        tab::Command::SetGroupBy(location, group_by) => {
+                            self.state.remember_group_by(
+                                self.state_handler.as_ref(),
+                                location.clone(),
+                                group_by,
+                                self.config.tab.group_by,
+                            );
+                            // Choosing the default makes the tab follow it again
+                            if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                                let choice = self.state.group_by.get(&location).copied();
+                                tab.set_group_by_choice(choice);
+                            }
+                        }
                         tab::Command::SetSort(location, heading_options, direction) => {
                             let default_sort = tab::SORT_OPTION_FALLBACK
                                 .get(&location)
@@ -4924,8 +4959,10 @@ impl Application for App {
                     tab.location = tab.location.normalize();
                     if location == tab.location {
                         tab.parent_item_opt = parent_item_opt;
-                        tab.set_items(items);
                         let location_str = location.to_string();
+                        // Before the items, which are checked against the grouping
+                        tab.set_group_by_choice(self.state.group_by.get(&location_str).copied());
+                        tab.set_items(items);
                         let sort = self
                             .state
                             .sort_names
@@ -4969,7 +5006,7 @@ impl Application for App {
                         return Task::none();
                     }
 
-                    tab.config.view = view;
+                    tab.set_view(view);
                 }
                 let mut config = self.config.tab;
                 config.view = view;

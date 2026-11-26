@@ -434,3 +434,28 @@ sort-type-a-z = Type A-Z
 sort-type-z-a = Type Z-A
 sort-newest-created = Newest created
 sort-oldest-created = Oldest created
+
+## Group by (list view)
+group-by = Group by
+group-by-default = Group list view by
+group-by-none = None
+group-by-modified = Date modified
+group-by-trashed = Date deleted
+group-by-kind = Kind
+group-by-size = Size
+group-count = {$items ->
+    [one] {$items} item
+    *[other] {$items} items
+}
+group-folders = Folders
+group-yesterday = Yesterday
+group-previous-7-days = Previous 7 days
+group-previous-30-days = Previous 30 days
+group-no-date = No date
+group-size-huge = 1 GB or more
+group-size-large = 100 MB to 1 GB
+group-size-medium = 1 MB to 100 MB
+group-size-small = 100 KB to 1 MB
+group-size-tiny = Under 100 KB
+group-size-empty = Empty
+group-size-unknown = Unknown size
