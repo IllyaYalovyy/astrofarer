@@ -28,6 +28,10 @@ name = Name
 modified = Modified
 trashed-on = Trashed
 size = Size
+column-type = Type
+column-created = Created
+type-folder = Folder
+columns = Columns
 
 # Progress footer
 details = Details
@@ -372,6 +376,8 @@ sort-by-name = Sort by name
 sort-by-modified = Sort by modified
 sort-by-size = Sort by size
 sort-by-trashed = Sort by delete time
+sort-by-type = Sort by type
+sort-by-created = Sort by created
 remove-from-recents = Remove from recents
 
 ## Desktop
@@ -419,3 +425,7 @@ sort-newest-first = Newest first
 sort-oldest-first = Oldest first
 sort-smallest-to-largest = Smallest to largest
 sort-largest-to-smallest = Largest to smallest
+sort-type-a-z = Type A-Z
+sort-type-z-a = Type Z-A
+sort-newest-created = Newest created
+sort-oldest-created = Oldest created

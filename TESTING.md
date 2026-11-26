@@ -64,6 +64,14 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Settings -> Type to Search affects behavior as designed.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
+- [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size
+      (Name is not offered). All tabs follow, and the choice survives a restart.
+- [ ] Sort ascending and descending by Type and Created, with folders sorted first and inline. Hide the
+      sorted column: the list is sorted by name.
+- [ ] Drag each column divider: the resize cursor shows, the divider follows the pointer, headings stay
+      over their values, columns stop at a minimum width, and widths survive a restart. Double-click a
+      divider to restore that column. Narrow the window until the condensed layout appears and widen it again.
+- [ ] Trash and search results show Trashed/Modified and Size only, without the column menu or dividers.
 - [ ] Cutting, copying, and pasting files works.
 - [ ] F5 reloads current directory.
 - [ ] Left sidebar can be collapsed and expanded.

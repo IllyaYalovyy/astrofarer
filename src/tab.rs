@@ -42,6 +42,9 @@ use tokio::sync::mpsc;
 
 use crate::app::{Action, PreviewItem, PreviewKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
+use crate::columns::{
+    CONDENSED_WIDTH, ColumnConfig, ListColumns, OPTIONAL_COLUMNS, ResizableHeader,
+};
 use crate::config::{
     ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
 };
@@ -315,6 +318,24 @@ pub fn parse_desktop_file(path: &Path) -> (Option<String>, Option<String>) {
     )
 }
 
+/// Folders before files when `folders_first`, whichever way the column is sorted.
+fn compare_folders(a: &Item, b: &Item, folders_first: bool) -> Ordering {
+    if folders_first {
+        b.metadata.is_dir().cmp(&a.metadata.is_dir())
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// Unknown creation times go last in both directions.
+fn compare_created(a: Option<SystemTime>, b: Option<SystemTime>, ascending: bool) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) if ascending => a.cmp(&b),
+        (Some(a), Some(b)) => b.cmp(&a),
+        _ => b.is_some().cmp(&a.is_some()),
+    }
+}
+
 pub struct TaskWrapper(pub cosmic::Task<Message>);
 
 impl From<cosmic::Task<Message>> for TaskWrapper {
@@ -354,6 +375,7 @@ pub enum Command {
     SetPermissions(PathBuf, u32),
     SetMultiplePermissions(Vec<(PathBuf, u32)>),
     SetSort(String, HeadingOptions, bool),
+    SetColumns(ColumnConfig),
     WindowDrag,
     WindowToggleMaximize,
 }
@@ -418,6 +440,10 @@ pub enum Message {
     TabComplete(PathBuf, Vec<(String, PathBuf)>),
     Thumbnail(PathBuf, ItemThumbnail),
     ToggleSort(HeadingOptions),
+    /// A column divider is being dragged to this width
+    ResizeColumn(HeadingOptions, f32),
+    ResizeColumnEnd,
+    ResetColumn(HeadingOptions),
     Drop(Option<(Location, ClipboardPaste)>),
     DndHover(Location),
     DndEnter(Location),
@@ -465,6 +491,8 @@ pub enum HeadingOptions {
     Modified,
     Size,
     TrashedOn,
+    Type,
+    Created,
 }
 
 impl fmt::Display for HeadingOptions {
@@ -474,6 +502,8 @@ impl fmt::Display for HeadingOptions {
             Self::Modified => write!(f, "{}", fl!("modified")),
             Self::Size => write!(f, "{}", fl!("size")),
             Self::TrashedOn => write!(f, "{}", fl!("trashed-on")),
+            Self::Type => write!(f, "{}", fl!("column-type")),
+            Self::Created => write!(f, "{}", fl!("column-created")),
         }
     }
 }
@@ -485,6 +515,8 @@ impl HeadingOptions {
             Self::Modified.to_string(),
             Self::Size.to_string(),
             Self::TrashedOn.to_string(),
+            Self::Type.to_string(),
+            Self::Created.to_string(),
         ]
     }
 }
@@ -786,6 +818,8 @@ impl Tab {
     pub fn select_by_prefix(&mut self, prefix: &str) -> bool {
         let prefix_lower = prefix.to_lowercase();
         let focus = self.select_focus.take();
+        // A stored direction for a column that is not shown is not applied
+        let forward = self.sort_direction || !self.can_sort_by(self.sort_name);
 
         if let Some(ref mut items) = self.items_opt {
             // First, deselect all items
@@ -799,16 +833,12 @@ impl Tab {
             // matches.
             let single_char = prefix_lower.chars().count() == 1;
             let start = if single_char {
-                Self::index_after_focus(focus, self.sort_direction)
+                Self::index_after_focus(focus, forward)
             } else {
-                Self::index_before_focus(focus, self.sort_direction)
+                Self::index_before_focus(focus, forward)
             };
-            self.select_focus = Self::select_first_prefix_from_index(
-                &prefix_lower,
-                items,
-                start,
-                self.sort_direction,
-            );
+            self.select_focus =
+                Self::select_first_prefix_from_index(&prefix_lower, items, start, forward);
 
             if self.select_focus.is_some() || single_char {
                 return self.select_focus.is_some();
@@ -827,13 +857,9 @@ impl Tab {
 
             // Search for a single character when all entered characters are the same.
             // This allows cycling through items starting with the same character by repeatedly pressing a key.
-            let start = Self::index_after_focus(focus, self.sort_direction);
-            self.select_focus = Self::select_first_prefix_from_index(
-                &first.to_string(),
-                items,
-                start,
-                self.sort_direction,
-            );
+            let start = Self::index_after_focus(focus, forward);
+            self.select_focus =
+                Self::select_first_prefix_from_index(&first.to_string(), items, start, forward);
 
             return self.select_focus.is_some();
         }
@@ -1417,8 +1443,21 @@ impl Tab {
                 let view = self.config.view;
                 let military_time_changed = self.config.military_time != config.military_time;
                 let show_hidden_changed = self.config.show_hidden != config.show_hidden;
+                let sorted_column_hidden = view == View::List
+                    && self.columns_customizable()
+                    && self.config.columns.shows(self.sort_name)
+                    && !config.columns.shows(self.sort_name);
                 self.config = config;
                 self.config.view = view;
+                if sorted_column_hidden {
+                    self.sort_name = HeadingOptions::Name;
+                    self.sort_direction = true;
+                    commands.push(Command::SetSort(
+                        self.location.normalize().to_string(),
+                        self.sort_name,
+                        self.sort_direction,
+                    ));
+                }
                 if military_time_changed {
                     self.date_time_formatter = date_time_formatter(self.config.military_time);
                     self.time_formatter = time_formatter(self.config.military_time);
@@ -2415,11 +2454,15 @@ impl Tab {
             }
             Message::ToggleSort(heading_option) => {
                 if !matches!(self.location, Location::Search(..)) {
-                    let heading_sort = if self.sort_name == heading_option {
-                        !self.sort_direction
+                    let (sort_name, sort_direction, _) = self.sort_options();
+                    let heading_sort = if sort_name == heading_option {
+                        !sort_direction
                     } else {
-                        // Default modified to descending, and others to ascending.
-                        heading_option != HeadingOptions::Modified
+                        // Default times to newest first, and others to ascending.
+                        !matches!(
+                            heading_option,
+                            HeadingOptions::Modified | HeadingOptions::Created
+                        )
                     };
 
                     if !matches!(self.location, Location::Desktop(..)) {
@@ -2432,6 +2475,21 @@ impl Tab {
 
                     self.sort_direction = heading_sort;
                     self.sort_name = heading_option;
+                }
+            }
+            Message::ResizeColumn(column, width) => {
+                if self.columns_customizable() {
+                    self.list_columns()
+                        .resize(&mut self.config.columns, column, width);
+                }
+            }
+            Message::ResizeColumnEnd => {
+                commands.push(Command::SetColumns(self.config.columns));
+            }
+            Message::ResetColumn(column) => {
+                if self.columns_customizable() {
+                    self.config.columns.reset_width(column);
+                    commands.push(Command::SetColumns(self.config.columns));
                 }
             }
             Message::Drop(Some((to, mut from))) => {
@@ -2656,15 +2714,73 @@ impl Tab {
         commands
     }
 
-    pub(crate) const fn sort_options(&self) -> (HeadingOptions, bool, bool) {
+    pub(crate) fn sort_options(&self) -> (HeadingOptions, bool, bool) {
         match self.location {
             Location::Search(..) => (HeadingOptions::Modified, false, false),
-            _ => (
-                self.sort_name,
-                self.sort_direction,
-                self.config.folders_first,
-            ),
+            _ => {
+                // A stored sort by a column that is not shown is not applied
+                let (sort_name, sort_direction) = if self.can_sort_by(self.sort_name) {
+                    (self.sort_name, self.sort_direction)
+                } else {
+                    (HeadingOptions::Name, true)
+                };
+                (sort_name, sort_direction, self.config.folders_first)
+            }
         }
+    }
+
+    /// Whether the user chooses and resizes the columns here. Trash and Search have their own
+    /// columns, and dialogs and the desktop keep the default ones.
+    pub(crate) fn columns_customizable(&self) -> bool {
+        matches!(self.mode, Mode::App)
+            && !self.location.is_trash()
+            && !matches!(self.location, Location::Search(..))
+    }
+
+    /// Whether sorting by `column` is offered: not for a column the user has hidden.
+    pub(crate) fn can_sort_by(&self, column: HeadingOptions) -> bool {
+        match column {
+            HeadingOptions::Name | HeadingOptions::TrashedOn => true,
+            HeadingOptions::Modified | HeadingOptions::Size => {
+                // Icon view has no columns to hide
+                self.location.is_trash()
+                    || self.config.view != View::List
+                    || self.config.columns.shows(column)
+            }
+            HeadingOptions::Type | HeadingOptions::Created => {
+                !self.location.is_trash() && self.config.columns.shows(column)
+            }
+        }
+    }
+
+    /// The columns right of Name at the current view width.
+    fn list_columns(&self) -> ListColumns {
+        let cosmic_theme::Spacing {
+            space_s, space_xxs, ..
+        } = theme::spacing();
+
+        let (config, mut shown) = if self.location.is_trash() {
+            (
+                ColumnConfig::DEFAULT,
+                vec![HeadingOptions::TrashedOn, HeadingOptions::Size],
+            )
+        } else if matches!(self.location, Location::Search(..)) {
+            (
+                ColumnConfig::DEFAULT,
+                vec![HeadingOptions::Modified, HeadingOptions::Size],
+            )
+        } else {
+            (self.config.columns, OPTIONAL_COLUMNS.to_vec())
+        };
+        shown.retain(|&column| config.shows(column));
+
+        ListColumns::new(
+            &config,
+            &shown,
+            self.size_opt.get().map_or(0.0, |size| size.width),
+            f32::from(space_s + space_xxs),
+            f32::from(space_xxs),
+        )
     }
 
     fn column_sort(&self) -> Option<Vec<(usize, &Item)>> {
@@ -2771,6 +2887,31 @@ impl Tab {
                     }
                 });
             }
+            HeadingOptions::Type => {
+                // Indexed by item position, which is the first member of each entry
+                let labels: Vec<_> = items.iter().map(|(_, item)| item.type_label()).collect();
+                items.sort_by(|a, b| {
+                    compare_folders(a.1, b.1, folders_first)
+                        .then_with(|| {
+                            check_reverse(
+                                LANGUAGE_SORTER.compare(&labels[a.0], &labels[b.0]),
+                                sort_direction,
+                            )
+                        })
+                        .then_with(|| LANGUAGE_SORTER.compare(&a.1.display_name, &b.1.display_name))
+                });
+            }
+            HeadingOptions::Created => items.sort_by(|a, b| {
+                compare_folders(a.1, b.1, folders_first)
+                    .then_with(|| {
+                        compare_created(
+                            a.1.metadata.created(),
+                            b.1.metadata.created(),
+                            sort_direction,
+                        )
+                    })
+                    .then_with(|| LANGUAGE_SORTER.compare(&a.1.display_name, &b.1.display_name))
+            }),
         }
         Some(items)
     }
@@ -3061,20 +3202,20 @@ impl Tab {
         row = row.push(widget::space::horizontal().width(Length::Fixed(space_s.into())));
         w += f32::from(space_s);
 
-        //TODO: allow resizing?
-        let name_width = 300.0;
-        let modified_width = 200.0;
-        let size_width = 100.0;
-        let condensed = size.width < (name_width + modified_width + size_width);
+        let condensed = size.width < CONDENSED_WIDTH;
 
         let (sort_name, sort_direction, _) = self.sort_options();
-        let heading_item = |name, width, msg| {
+        let heading_item = |column: HeadingOptions, width| -> Element<'_, Message> {
             let mut row = widget::row::with_capacity(2)
                 .align_y(Alignment::Center)
                 .spacing(space_xxxs)
                 .width(width);
-            row = row.push(widget::text::heading(name));
-            match (sort_name == msg, sort_direction) {
+            row = row.push(
+                widget::text::heading(column.to_string())
+                    .wrapping(text::Wrapping::None)
+                    .ellipsize(text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1))),
+            );
+            match (sort_name == column, sort_direction) {
                 (true, true) => {
                     row = row.push(widget::icon::from_name("pan-down-symbolic").size(16));
                 }
@@ -3083,32 +3224,45 @@ impl Tab {
                 }
                 _ => {}
             }
-            //TODO: make it possible to resize with the mouse
             mouse_area::MouseArea::new(row)
-                .on_press(move |_point_opt| Message::ToggleSort(msg))
+                .on_press(move |_point_opt| Message::ToggleSort(column))
                 .into()
         };
 
-        let heading_row = widget::row::with_children([
-            heading_item(fl!("name"), Length::Fill, HeadingOptions::Name),
-            if self.location.is_trash() {
-                heading_item(
-                    fl!("trashed-on"),
-                    Length::Fixed(modified_width),
-                    HeadingOptions::TrashedOn,
-                )
-            } else {
-                heading_item(
-                    fl!("modified"),
-                    Length::Fixed(modified_width),
-                    HeadingOptions::Modified,
-                )
-            },
-            heading_item(fl!("size"), Length::Fixed(size_width), HeadingOptions::Size),
-        ])
-        .align_y(Alignment::Center)
-        .height(Length::Fixed((space_m + 4).into()))
-        .padding([0, space_xxs]);
+        let list_columns = self.list_columns();
+        let header_widths: Vec<_> = list_columns.header_widths(space_xxs.into()).collect();
+        let mut heading_cells = vec![heading_item(HeadingOptions::Name, Length::Fill)];
+        heading_cells.extend(
+            header_widths
+                .iter()
+                .map(|&(column, width)| heading_item(column, Length::Fixed(width))),
+        );
+        let heading_row = widget::row::with_children(heading_cells)
+            .align_y(Alignment::Center)
+            .height(Length::Fixed((space_m + 4).into()))
+            .padding([0, space_xxs]);
+
+        let heading_row: Element<'_, Message> = if self.columns_customizable() {
+            // Not `header_widths`: a drag changes the width of the column itself
+            let header = ResizableHeader::new(
+                heading_row,
+                list_columns.columns,
+                Message::ResizeColumn,
+                Message::ResizeColumnEnd,
+                Message::ResetColumn,
+            );
+            let mut context_menu = widget::context_menu(
+                header,
+                Some(menu::column_context_menu(&self.config.columns)),
+            )
+            .on_surface_action(Message::Surface);
+            if let Some(window_id) = self.window_id {
+                context_menu = context_menu.window_id(window_id);
+            }
+            context_menu.into()
+        } else {
+            heading_row.into()
+        };
 
         let accent_rule =
             rule::horizontal(1).class(theme::Rule::Custom(Box::new(|theme| rule::Style {
@@ -3736,11 +3890,8 @@ impl Tab {
         } = self.config;
 
         let size = self.size_opt.get().unwrap_or_else(|| Size::new(0.0, 0.0));
-        //TODO: allow resizing?
-        let name_width = 300.0;
-        let modified_width = 200.0;
-        let size_width = 100.0;
-        let condensed = size.width < (name_width + modified_width + size_width);
+        let condensed = size.width < CONDENSED_WIDTH;
+        let list_columns = self.list_columns();
         let is_search = matches!(self.location, Location::Search(..));
         let icon_size = if condensed || is_search {
             icon_sizes.list_condensed()
@@ -3876,6 +4027,36 @@ impl Tab {
                         }
                     };
 
+                    // The cells right of Name, in the order and widths of the header
+                    let column_cells = || -> Vec<Element<'static, Message>> {
+                        list_columns
+                            .columns
+                            .iter()
+                            .map(|&(column, width)| {
+                                let value = match column {
+                                    HeadingOptions::Name => String::new(),
+                                    HeadingOptions::Modified | HeadingOptions::TrashedOn => {
+                                        modified_text.clone()
+                                    }
+                                    HeadingOptions::Created => item
+                                        .metadata
+                                        .created()
+                                        .map(|time| self.format_time(time).to_string())
+                                        .unwrap_or_default(),
+                                    HeadingOptions::Type => item.type_label(),
+                                    HeadingOptions::Size => size_text.clone(),
+                                };
+                                widget::text::body(value)
+                                    .wrapping(text::Wrapping::None)
+                                    .ellipsize(text::Ellipsize::End(
+                                        text::EllipsizeHeightLimit::Lines(1),
+                                    ))
+                                    .width(Length::Fixed(width))
+                                    .into()
+                            })
+                            .collect()
+                    };
+
                     let row = if condensed {
                         widget::row::with_children([
                             widget::icon::icon(item.icon_handle_list_condensed.clone())
@@ -3916,13 +4097,8 @@ impl Tab {
                             ])
                             .width(Length::Fill)
                             .into(),
-                            widget::text::body(modified_text.clone())
-                                .width(Length::Fixed(modified_width))
-                                .into(),
-                            widget::text::body(size_text.clone())
-                                .width(Length::Fixed(size_width))
-                                .into(),
                         ])
+                        .extend(column_cells())
                         .height(Length::Fixed(f32::from(row_height)))
                         .align_y(Alignment::Center)
                         .spacing(space_xxs)
@@ -3935,13 +4111,8 @@ impl Tab {
                             Item::list_display_name(item.display_name.clone())
                                 .width(Length::Fill)
                                 .into(),
-                            widget::text::body(modified_text.clone())
-                                .width(Length::Fixed(modified_width))
-                                .into(),
-                            widget::text::body(size_text.clone())
-                                .width(Length::Fixed(size_width))
-                                .into(),
                         ])
+                        .extend(column_cells())
                         .height(Length::Fixed(f32::from(row_height)))
                         .align_y(Alignment::Center)
                         .spacing(space_xxs)
@@ -4029,13 +4200,8 @@ impl Tab {
                                 ])
                                 .width(Length::Fill)
                                 .into(),
-                                widget::text::body(modified_text.clone())
-                                    .width(Length::Fixed(modified_width))
-                                    .into(),
-                                widget::text::body(size_text.clone())
-                                    .width(Length::Fixed(size_width))
-                                    .into(),
                             ])
+                            .extend(column_cells())
                             .align_y(Alignment::Center)
                             .spacing(space_xxs)
                             .into()
@@ -4048,13 +4214,8 @@ impl Tab {
                                 Item::list_display_name(item.display_name.clone())
                                     .width(Length::Fill)
                                     .into(),
-                                widget::text(modified_text)
-                                    .width(Length::Fixed(modified_width))
-                                    .into(),
-                                widget::text::body(size_text)
-                                    .width(Length::Fixed(size_width))
-                                    .into(),
                             ])
+                            .extend(column_cells())
                             .align_y(Alignment::Center)
                             .spacing(space_xxs)
                             .into()
@@ -5241,8 +5402,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        DirProgress, DirSize, ItemMetadata, ItemThumbnail, Location, Message, Tab,
-        respond_to_scroll_direction,
+        Action, ColumnConfig, Command, DirProgress, DirSize, HeadingOptions, ItemMetadata,
+        ItemThumbnail, Location, Message, SearchLocation, Tab, respond_to_scroll_direction,
     };
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, assert_eq_tab_path, empty_fs,
@@ -5790,6 +5951,708 @@ mod tests {
                 .any(|m| matches!(m, Message::Click(Some(i)) if *i == expected_i)),
             "expected Message::Click(Some({expected_i})), got {messages:?}"
         );
+        Ok(())
+    }
+
+    const COLUMNS_FRAME: cosmic::iced::Size = cosmic::iced::Size::new(900.0, 420.0);
+
+    /// A tab over a few small files with fixed modification times, for list view layout tests.
+    fn columns_tab(config: TabConfig) -> io::Result<(TempDir, Tab)> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("projects"))?;
+        for (name, contents, mtime) in [
+            ("alpha.txt", "alpha", 1_600_000_000),
+            ("holiday-photo.png", "not really a picture", 1_650_000_000),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, contents)?;
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(mtime, 0))?;
+        }
+        let location = Location::Path(dir.path().to_owned());
+        let (parent_item_opt, items) = location.scan(IconSizes::default());
+        let mut tab = Tab::new(
+            location,
+            config,
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.parent_item_opt = parent_item_opt;
+        tab.set_items(items);
+        Ok((dir, tab))
+    }
+
+    fn text_bounds<M>(
+        ui: &mut iced_test::Simulator<'_, M, cosmic::Theme, cosmic::Renderer>,
+        text: &str,
+    ) -> cosmic::iced::Rectangle {
+        ui.find(text)
+            .unwrap_or_else(|err| panic!("{text:?} should be shown: {err:?}"))
+            .bounds()
+    }
+
+    /// Saves the render to `KTASK_ARTIFACT_DIR` when it is set; use `ICED_TEST_BACKEND=tiny-skia`.
+    fn save_render<M>(
+        ui: &mut iced_test::Simulator<'_, M, cosmic::Theme, cosmic::Renderer>,
+        name: &str,
+    ) {
+        if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            let path = PathBuf::from(dir).join(format!("{name}.png"));
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the list view")
+                .matches_image(path)
+                .expect("write the list view render");
+        }
+    }
+
+    // The expected numbers are those of the fixed 200 px Modified and 100 px Size columns that
+    // list view had before columns could be configured; a user without settings keeps them.
+    #[test]
+    fn default_list_columns_keep_their_layout() -> io::Result<()> {
+        let (_dir, tab) = columns_tab(TabConfig::default())?;
+        let cosmic::cosmic_theme::Spacing {
+            space_s, space_xxs, ..
+        } = cosmic::theme::spacing();
+        let (inset, gap) = (f32::from(space_s + space_xxs), f32::from(space_xxs));
+        let right = COLUMNS_FRAME.width - inset;
+        let alpha_modified = tab
+            .format_time(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .to_string();
+
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            COLUMNS_FRAME,
+            tab.view(&key_binds, &modifiers, false, &[]),
+        );
+
+        assert_eq!(text_bounds(&mut ui, "Name").x, inset);
+        assert_eq!(text_bounds(&mut ui, "Modified").x, right - 300.0);
+        assert_eq!(text_bounds(&mut ui, "Size").x, right - 100.0);
+
+        let modified = text_bounds(&mut ui, &alpha_modified);
+        assert_eq!((modified.x, modified.width), (right - 300.0 - gap, 200.0));
+        let size = text_bounds(&mut ui, &crate::format_size(5));
+        assert_eq!((size.x, size.width), (right - 100.0, 100.0));
+
+        assert!(ui.find("Type").is_err(), "Type is hidden by default");
+        assert!(ui.find("Created").is_err(), "Created is hidden by default");
+        save_render(&mut ui, "default-columns");
+        Ok(())
+    }
+
+    fn sorted_names(tab: &Tab) -> Vec<String> {
+        tab.column_sort()
+            .expect("tab should be populated with items")
+            .iter()
+            .map(|(_, item)| item.name.clone())
+            .collect()
+    }
+
+    fn config_showing(columns: &[HeadingOptions]) -> TabConfig {
+        let mut config = TabConfig::default();
+        for &column in columns {
+            config.columns.toggle(column);
+        }
+        config
+    }
+
+    fn all_columns() -> TabConfig {
+        config_showing(&[HeadingOptions::Created, HeadingOptions::Type])
+    }
+
+    #[test]
+    fn type_sort_orders_by_kind_then_name_and_keeps_folders_first() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("zebra-folder"))?;
+        for name in ["a-second", "b-first", "c-second"] {
+            fs::write(dir.path().join(name), name)?;
+        }
+        let location = Location::Path(dir.path().to_owned());
+        let (_, mut items) = location.scan(IconSizes::default());
+        // Types without a description are labelled with the type itself, on any system
+        for item in &mut items {
+            if !item.metadata.is_dir() {
+                let kind = item.name.split_once('-').map_or("", |(_, kind)| kind);
+                item.mime = format!("application/x-astrofarer-{kind}").parse().unwrap();
+            }
+        }
+        let mut tab = Tab::new(
+            location,
+            config_showing(&[HeadingOptions::Type]),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(items);
+        let folder = tab
+            .items_opt()
+            .unwrap()
+            .iter()
+            .find(|i| i.metadata.is_dir());
+        assert_eq!(folder.unwrap().type_label(), crate::fl!("type-folder"));
+        tab.sort_name = HeadingOptions::Type;
+
+        // "application/x-astrofarer-first" < "...-second" < "Folder"
+        for (folders_first, ascending, expected) in [
+            (
+                true,
+                true,
+                ["zebra-folder", "b-first", "a-second", "c-second"],
+            ),
+            (
+                true,
+                false,
+                ["zebra-folder", "a-second", "c-second", "b-first"],
+            ),
+            (
+                false,
+                true,
+                ["b-first", "a-second", "c-second", "zebra-folder"],
+            ),
+            (
+                false,
+                false,
+                ["zebra-folder", "a-second", "c-second", "b-first"],
+            ),
+        ] {
+            tab.config.folders_first = folders_first;
+            tab.sort_direction = ascending;
+            assert_eq!(
+                sorted_names(&tab),
+                expected,
+                "folders first {folders_first}, ascending {ascending}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn created_sort_puts_unknown_times_last_and_keeps_folders_first() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Made in this order, far enough apart for distinct creation times
+        for name in ["m-oldest", "z-middle", "a-newest", "k-folder"] {
+            if name.ends_with("folder") {
+                fs::create_dir(dir.path().join(name))?;
+            } else {
+                fs::write(dir.path().join(name), name)?;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        fs::write(dir.path().join("b-unknown"), "unknown")?;
+        let location = Location::Path(dir.path().to_owned());
+        let (_, mut items) = location.scan(IconSizes::default());
+        for item in &mut items {
+            if item.name == "b-unknown" {
+                // A location that records no creation time
+                item.metadata = ItemMetadata::SimpleFile { size: 7 };
+                assert_eq!(item.metadata.created(), None);
+            } else {
+                assert!(
+                    item.metadata.created().is_some(),
+                    "filesystem records no btime"
+                );
+            }
+        }
+        let mut tab = Tab::new(
+            location,
+            config_showing(&[HeadingOptions::Created]),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(items);
+        tab.sort_name = HeadingOptions::Created;
+
+        for (folders_first, ascending, expected) in [
+            (
+                true,
+                true,
+                ["k-folder", "m-oldest", "z-middle", "a-newest", "b-unknown"],
+            ),
+            (
+                true,
+                false,
+                ["k-folder", "a-newest", "z-middle", "m-oldest", "b-unknown"],
+            ),
+            (
+                false,
+                true,
+                ["m-oldest", "z-middle", "a-newest", "k-folder", "b-unknown"],
+            ),
+            (
+                false,
+                false,
+                ["k-folder", "a-newest", "z-middle", "m-oldest", "b-unknown"],
+            ),
+        ] {
+            tab.config.folders_first = folders_first;
+            tab.sort_direction = ascending;
+            assert_eq!(
+                sorted_names(&tab),
+                expected,
+                "folders first {folders_first}, ascending {ascending}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn header_sort_starts_newest_first_for_times_and_ascending_otherwise() -> io::Result<()> {
+        let (_dir, mut tab) = columns_tab(all_columns())?;
+        for (column, ascending) in [
+            (HeadingOptions::Created, false),
+            (HeadingOptions::Type, true),
+            (HeadingOptions::Modified, false),
+        ] {
+            tab.update(Message::ToggleSort(column), Modifiers::empty());
+            assert_eq!(tab.sort_options().0, column);
+            assert_eq!(tab.sort_options().1, ascending, "{column:?}");
+            tab.update(Message::ToggleSort(column), Modifiers::empty());
+            assert_eq!(tab.sort_options().1, !ascending, "{column:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_the_sorted_column_falls_back_to_name() -> io::Result<()> {
+        let (_dir, mut tab) = columns_tab(all_columns())?;
+        let location = tab.location.normalize().to_string();
+        tab.sort_name = HeadingOptions::Type;
+        tab.sort_direction = false;
+
+        // Hiding another column leaves the sort alone
+        let mut config = tab.config;
+        config.columns.toggle(HeadingOptions::Created);
+        let commands = tab.update(Message::Config(config), Modifiers::empty());
+        assert!(!commands.iter().any(|c| matches!(c, Command::SetSort(..))));
+        assert_eq!(tab.sort_options().0, HeadingOptions::Type);
+
+        config.columns.toggle(HeadingOptions::Type);
+        let commands = tab.update(Message::Config(config), Modifiers::empty());
+        assert!(
+            commands.iter().any(|c| matches!(
+                c,
+                Command::SetSort(l, HeadingOptions::Name, true) if *l == location
+            )),
+            "{commands:?}"
+        );
+        assert_eq!(
+            (tab.sort_name, tab.sort_direction),
+            (HeadingOptions::Name, true)
+        );
+
+        // A sort stored for a folder by a column hidden since is not applied either
+        for column in [
+            HeadingOptions::Type,
+            HeadingOptions::Created,
+            HeadingOptions::Modified,
+        ] {
+            let mut tab = Tab::new(
+                tab.location.clone(),
+                if column == HeadingOptions::Modified {
+                    config_showing(&[column])
+                } else {
+                    TabConfig::default()
+                },
+                ThumbCfg::default(),
+                None,
+                widget::Id::unique(),
+                None,
+            );
+            tab.sort_name = column;
+            tab.sort_direction = false;
+            let (sort_name, sort_direction, _) = tab.sort_options();
+            assert_eq!(
+                (sort_name, sort_direction),
+                (HeadingOptions::Name, true),
+                "{column:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn type_to_select_ignores_the_direction_of_a_hidden_sort() -> io::Result<()> {
+        let (_dir, mut tab) = columns_tab(TabConfig::default())?;
+        tab.sort_name = HeadingOptions::Type;
+        tab.sort_direction = false;
+        fs::write(tab.location.path_opt().unwrap().join("also.txt"), "also")?;
+        tab.set_items(tab.location.scan(IconSizes::default()).1);
+
+        // Type is hidden, so the list is shown A-Z and the first match is the first one
+        assert!(tab.select_by_prefix("al"));
+        let selected = tab.selected_locations();
+        assert_eq!(
+            selected,
+            [Location::Path(
+                tab.location.path_opt().unwrap().join("alpha.txt")
+            )]
+        );
+        tab.select_none();
+        assert!(tab.select_by_prefix("a"));
+        assert_eq!(tab.selected_locations()[0], selected[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn trash_and_search_keep_their_columns_and_sort() {
+        use HeadingOptions::{Modified, Size as SizeColumn, TrashedOn};
+
+        let mut config = all_columns();
+        config.columns.toggle(Modified);
+        config.columns.toggle(SizeColumn);
+        config.columns.modified_width = 400;
+        let new_tab = |location| {
+            let tab = Tab::new(
+                location,
+                config,
+                ThumbCfg::default(),
+                None,
+                widget::Id::unique(),
+                None,
+            );
+            tab.size_opt.set(Some(COLUMNS_FRAME));
+            tab
+        };
+
+        let mut trash = new_tab(Location::Trash);
+        trash.sort_name = TrashedOn;
+        trash.sort_direction = false;
+        assert!(!trash.columns_customizable());
+        assert_eq!(
+            trash.list_columns().columns,
+            [(TrashedOn, 200.0), (SizeColumn, 100.0)]
+        );
+        assert_eq!(
+            (trash.sort_options().0, trash.sort_options().1),
+            (TrashedOn, false)
+        );
+        trash.sort_name = SizeColumn;
+        assert_eq!(trash.sort_options().0, SizeColumn);
+
+        let search = new_tab(Location::Search(
+            SearchLocation::Path(std::env::temp_dir()),
+            "term".into(),
+            false,
+            Instant::now(),
+        ));
+        assert!(!search.columns_customizable());
+        assert_eq!(
+            search.list_columns().columns,
+            [(Modified, 200.0), (SizeColumn, 100.0)]
+        );
+        assert_eq!(search.sort_options(), (Modified, false, false));
+    }
+
+    /// The tab view driven like a running application: every event is followed by the tab
+    /// update and a rebuilt view that keeps the widget state.
+    struct ColumnsUi {
+        tab: Tab,
+        renderer: cosmic::Renderer,
+        cache: Option<cosmic::iced::runtime::user_interface::Cache>,
+        commands: Vec<Command>,
+        messages: Vec<Message>,
+    }
+
+    impl ColumnsUi {
+        fn new(tab: Tab) -> Self {
+            use cosmic::iced::core::renderer::Headless;
+            // Named through the trait: without wgpu, `cosmic::Renderer` is the tiny-skia
+            // renderer, whose own `new` would be picked instead
+            let renderer =
+                cosmic::iced::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+                    cosmic::iced::Font::DEFAULT,
+                    cosmic::iced::Pixels(14.0),
+                    Some("tiny-skia"),
+                ))
+                .expect("headless renderer");
+            Self {
+                tab,
+                renderer,
+                cache: Some(Default::default()),
+                commands: Vec::new(),
+                messages: Vec::new(),
+            }
+        }
+
+        fn send(&mut self, at: cosmic::iced::Point, event: cosmic::iced::mouse::Event) {
+            let key_binds = HashMap::new();
+            let modifiers = Modifiers::empty();
+            let mut messages = Vec::new();
+            let mut ui = cosmic::iced::runtime::UserInterface::build(
+                self.tab.view(&key_binds, &modifiers, false, &[]),
+                COLUMNS_FRAME,
+                self.cache.take().unwrap(),
+                &mut self.renderer,
+            );
+            let _ = ui.update(
+                &[cosmic::iced::Event::Mouse(event)],
+                cosmic::iced::mouse::Cursor::Available(at),
+                &mut self.renderer,
+                &mut cosmic::iced::core::clipboard::Null,
+                &mut messages,
+            );
+            self.cache = Some(ui.into_cache());
+            for message in messages {
+                self.messages.push(message.clone());
+                self.commands
+                    .extend(self.tab.update(message, Modifiers::empty()));
+            }
+        }
+
+        fn press(&mut self, at: cosmic::iced::Point) {
+            use cosmic::iced::mouse::{Button, Event};
+            self.send(at, Event::CursorMoved { position: at });
+            self.send(at, Event::ButtonPressed(Button::Left));
+        }
+
+        fn release(&mut self, at: cosmic::iced::Point) {
+            use cosmic::iced::mouse::{Button, Event};
+            self.send(at, Event::ButtonReleased(Button::Left));
+        }
+
+        /// Drags from `from` by `offset` in several moves.
+        fn drag(&mut self, from: cosmic::iced::Point, offset: f32) {
+            use cosmic::iced::mouse::Event;
+            self.press(from);
+            let mut at = from;
+            for step in 1..=4u8 {
+                at.x = from.x + offset * f32::from(step) / 4.0;
+                self.send(at, Event::CursorMoved { position: at });
+            }
+            self.release(at);
+        }
+
+        /// Position of the divider left of the named heading.
+        fn divider(&self, heading: &str) -> cosmic::iced::Point {
+            let key_binds = HashMap::new();
+            let modifiers = Modifiers::empty();
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                COLUMNS_FRAME,
+                self.tab.view(&key_binds, &modifiers, false, &[]),
+            );
+            let bounds = text_bounds(&mut ui, heading);
+            cosmic::iced::Point::new(bounds.x, bounds.center_y())
+        }
+
+        fn saved_columns(&self) -> Vec<ColumnConfig> {
+            self.commands
+                .iter()
+                .filter_map(|command| match command {
+                    Command::SetColumns(columns) => Some(*columns),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn dragging_a_divider_resizes_and_double_clicking_it_resets() -> io::Result<()> {
+        let (_dir, tab) = columns_tab(TabConfig::default())?;
+        let mut ui = ColumnsUi::new(tab);
+
+        // Widening Name by moving its divider right takes the room from Modified
+        let divider = ui.divider("Modified");
+        ui.drag(divider, 60.0);
+        assert_eq!(ui.tab.config.columns.modified_width, 140);
+        assert_eq!(ui.tab.config.columns.size_width, 100);
+        assert_eq!(ui.divider("Modified").x, divider.x + 60.0);
+        // Saved once, when the divider is released
+        assert_eq!(ui.saved_columns(), [ui.tab.config.columns]);
+
+        // Narrowing stops at the minimum width
+        let divider = ui.divider("Size");
+        ui.drag(divider, 500.0);
+        assert_eq!(
+            ui.tab.config.columns.size_width,
+            crate::columns::MIN_COLUMN_WIDTH as u16
+        );
+        assert_eq!(ui.saved_columns().len(), 2);
+
+        // Double-clicking a divider restores that column only
+        let divider = ui.divider("Modified");
+        ui.press(divider);
+        ui.release(divider);
+        ui.press(divider);
+        ui.release(divider);
+        assert_eq!(ui.tab.config.columns.modified_width, 200);
+        assert_eq!(
+            ui.tab.config.columns.size_width,
+            crate::columns::MIN_COLUMN_WIDTH as u16
+        );
+        assert_eq!(ui.saved_columns().last(), Some(&ui.tab.config.columns));
+        assert_eq!(ui.saved_columns().len(), 3);
+
+        // None of this sorted the list
+        assert!(
+            !ui.messages
+                .iter()
+                .any(|m| matches!(m, Message::ToggleSort(_))),
+            "{:?}",
+            ui.messages
+        );
+
+        // A click on a heading away from the divider still does
+        let mut heading = ui.divider("Modified");
+        heading.x += 20.0;
+        ui.press(heading);
+        ui.release(heading);
+        assert_eq!(ui.tab.sort_name, HeadingOptions::Modified);
+        Ok(())
+    }
+
+    // libcosmic's menu overlay cannot be searched for text, so its entries are clicked by
+    // position: 36 px rows starting where the header was right-clicked.
+    #[test]
+    fn header_context_menu_offers_the_optional_columns() -> io::Result<()> {
+        use cosmic::iced::mouse::{Button, Event as MouseEvent};
+
+        let (_dir, tab) = columns_tab(TabConfig::default())?;
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        for (row, column) in (0u8..).zip(crate::columns::OPTIONAL_COLUMNS) {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                COLUMNS_FRAME,
+                tab.view(&key_binds, &modifiers, false, &[]),
+            );
+            let header = text_bounds(&mut ui, "Name").center();
+            ui.point_at(header);
+            let _ = ui.simulate([
+                cosmic::iced::Event::Mouse(MouseEvent::ButtonPressed(Button::Right)),
+                cosmic::iced::Event::Mouse(MouseEvent::ButtonReleased(Button::Right)),
+            ]);
+            if row == 0 {
+                save_render(&mut ui, "header-context-menu");
+            }
+            let entry =
+                cosmic::iced::Point::new(header.x + 40.0, header.y + 18.0 + 36.0 * f32::from(row));
+            // As with a real pointer, the menu is set up where it was opened and then
+            // followed to the entry
+            let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
+            let _ = ui.simulate([moved(header)]);
+            ui.point_at(entry);
+            let _ = ui.simulate([moved(entry)]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            let toggled: Vec<_> = ui
+                .into_messages()
+                .filter_map(|message| match message {
+                    Message::ContextAction(Action::ToggleColumn(column)) => Some(column),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(toggled, [column], "menu row {row}");
+        }
+        Ok(())
+    }
+
+    /// Every row cell starts under its heading: a gap left of it, except in the last column.
+    fn assert_columns_aligned(tab: &Tab, size: cosmic::iced::Size) -> io::Result<()> {
+        let gap = f32::from(cosmic::theme::spacing().space_xxs);
+        let alpha = tab
+            .items_opt()
+            .unwrap()
+            .iter()
+            .find(|item| item.name == "alpha.txt")
+            .unwrap()
+            .clone();
+        let time = |time| tab.format_time(time).to_string();
+        let cells = [
+            ("Modified", time(alpha.metadata.modified().unwrap())),
+            ("Created", time(alpha.metadata.created().unwrap())),
+            ("Type", alpha.type_label()),
+            ("Size", crate::format_size(5)),
+        ];
+        let widths = tab_widths(tab, size);
+
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            size,
+            tab.view(&key_binds, &modifiers, false, &[]),
+        );
+        for (i, ((heading, value), width)) in cells.iter().zip(widths).enumerate() {
+            let heading_x = text_bounds(&mut ui, heading).x;
+            let cell = text_bounds(&mut ui, value);
+            let expected = if i + 1 < cells.len() { gap } else { 0.0 };
+            assert_eq!(heading_x - cell.x, expected, "{heading} at {size:?}");
+            assert_eq!(cell.width, width, "{heading} at {size:?}");
+        }
+        Ok(())
+    }
+
+    fn tab_widths(tab: &Tab, size: cosmic::iced::Size) -> Vec<f32> {
+        tab.size_opt.set(Some(size));
+        tab.list_columns()
+            .columns
+            .iter()
+            .map(|&(_, width)| width)
+            .collect()
+    }
+
+    #[test]
+    fn all_columns_and_a_resized_name_column_render() -> io::Result<()> {
+        let (dir, mut tab) = columns_tab(all_columns())?;
+        // So that no other column shows the text of a creation time
+        filetime::set_file_mtime(
+            dir.path().join("projects"),
+            filetime::FileTime::from_unix_time(1_500_000_000, 0),
+        )?;
+        tab.set_items(tab.location.scan(IconSizes::default()).1);
+        let wide = cosmic::iced::Size::new(1100.0, COLUMNS_FRAME.height);
+        // Stored widths fit the wide view and are shrunk in the narrower one
+        assert_eq!(tab_widths(&tab, wide), [200.0, 200.0, 150.0, 100.0]);
+        assert!(tab_widths(&tab, COLUMNS_FRAME).iter().sum::<f32>() < 650.0);
+        for size in [wide, COLUMNS_FRAME] {
+            assert_columns_aligned(&tab, size)?;
+        }
+
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        for (name, size) in [("all-columns", wide), ("all-columns-shrunk", COLUMNS_FRAME)] {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                size,
+                tab.view(&key_binds, &modifiers, false, &[]),
+            );
+            assert!(ui.find("Folder").is_ok(), "folders are labelled Folder");
+            save_render(&mut ui, name);
+        }
+
+        // Below 600 px the condensed layout has no header, whatever columns are chosen
+        let narrow = cosmic::iced::Size::new(599.0, COLUMNS_FRAME.height);
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            narrow,
+            tab.view(&key_binds, &modifiers, false, &[]),
+        );
+        for heading in ["Name", "Modified", "Created", "Type", "Size"] {
+            assert!(ui.find(heading).is_err(), "{heading} in condensed layout");
+        }
+        save_render(&mut ui, "condensed");
+        drop(ui);
+
+        // The default columns with Name widened by dragging its divider
+        tab.config = TabConfig::default();
+        let mut driven = ColumnsUi::new(tab);
+        let divider = driven.divider("Modified");
+        driven.drag(divider, 90.0);
+        let tab = driven.tab;
+        assert_eq!(tab_widths(&tab, COLUMNS_FRAME), [110.0, 100.0]);
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            COLUMNS_FRAME,
+            tab.view(&key_binds, &modifiers, false, &[]),
+        );
+        assert_eq!(text_bounds(&mut ui, "Modified").x, divider.x + 90.0);
+        save_render(&mut ui, "resized-name-column");
         Ok(())
     }
 

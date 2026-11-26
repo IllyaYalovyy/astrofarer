@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use crate::config::IconSizes;
 use crate::format_time::{date_time_formatter, format_time, time_formatter};
@@ -561,6 +561,23 @@ impl Item {
 
     pub fn path_opt(&self) -> Option<&PathBuf> {
         self.location_opt.as_ref()?.path_opt()
+    }
+
+    /// Kind of the item as shown in the Type column, such as "PNG image" or "Folder".
+    pub fn type_label(&self) -> String {
+        // Descriptions are read from disk, and the view asks for them on every redraw
+        static DESCRIPTIONS: LazyLock<Mutex<FxHashMap<Mime, String>>> =
+            LazyLock::new(Default::default);
+
+        if self.metadata.is_dir() {
+            return fl!("type-folder");
+        }
+        DESCRIPTIONS
+            .lock()
+            .unwrap()
+            .entry(self.mime.clone())
+            .or_insert_with_key(crate::mime_app::mime_description)
+            .clone()
     }
 
     pub fn can_gallery(&self) -> bool {

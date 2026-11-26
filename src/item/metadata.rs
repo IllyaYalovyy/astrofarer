@@ -54,6 +54,14 @@ impl ItemMetadata {
         }
     }
 
+    /// Creation time, which not every filesystem or location records.
+    pub fn created(&self) -> Option<SystemTime> {
+        match self {
+            Self::Path { metadata, .. } => metadata.created().ok(),
+            _ => None,
+        }
+    }
+
     pub fn file_size(&self) -> Option<u64> {
         match self {
             Self::Path { metadata, .. } => (!metadata.is_dir()).then_some(metadata.len()),

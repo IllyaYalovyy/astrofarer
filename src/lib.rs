@@ -18,6 +18,7 @@ pub mod app;
 mod archive;
 pub use astrofarer_core::channel;
 pub mod clipboard;
+pub mod columns;
 pub mod config;
 mod context_action;
 pub mod dialog;

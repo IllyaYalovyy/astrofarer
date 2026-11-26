@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::FxOrderMap;
 use crate::app::App;
+use crate::columns::ColumnConfig;
 use crate::location::Location;
 use crate::tab::{HeadingOptions, View};
 
@@ -269,6 +270,7 @@ impl Config {
             show_hidden: self.dialog.show_hidden,
             single_click: false,
             view: self.dialog.view,
+            columns: ColumnConfig::DEFAULT,
         }
     }
 }
@@ -391,6 +393,8 @@ pub struct TabConfig {
     pub single_click: bool,
     /// Selected view, grid or list
     pub view: View,
+    /// List view columns
+    pub columns: ColumnConfig,
 }
 
 impl Default for TabConfig {
@@ -402,6 +406,7 @@ impl Default for TabConfig {
             show_hidden: false,
             single_click: false,
             view: View::List,
+            columns: ColumnConfig::DEFAULT,
         }
     }
 }
@@ -572,6 +577,50 @@ mod tests {
                 name: "Custom".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn config_without_columns_loads_defaults_and_column_choices_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            cosmic_config::Config::with_custom_path(
+                App::APP_ID,
+                CONFIG_VERSION,
+                dir.path().to_owned(),
+            )
+            .unwrap()
+        };
+        let load = || Config::get_entry(&open()).unwrap_or_else(|(_, config)| config);
+
+        // The "tab" entry as written before columns could be configured
+        let entry_dir = dir
+            .path()
+            .join("cosmic")
+            .join(App::APP_ID)
+            .join(format!("v{CONFIG_VERSION}"));
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::write(
+            entry_dir.join("tab"),
+            "(folders_first: false, icon_sizes: (list: 125, grid: 100), \
+             show_hidden: true, single_click: false, view: List)",
+        )
+        .unwrap();
+
+        let mut config = load();
+        assert!(config.tab.show_hidden && !config.tab.folders_first);
+        assert_eq!(config.tab.columns, ColumnConfig::default());
+        let columns = config.tab.columns;
+        assert!(columns.show_modified && columns.show_size);
+        assert!(!columns.show_created && !columns.show_type);
+
+        let mut tab = config.tab;
+        tab.columns.toggle(HeadingOptions::Type);
+        tab.columns.toggle(HeadingOptions::Size);
+        tab.columns.modified_width = 260;
+        config.set_tab(&open(), tab).unwrap();
+
+        // A restart reads them back
+        assert_eq!(load().tab, tab);
     }
 
     #[test]

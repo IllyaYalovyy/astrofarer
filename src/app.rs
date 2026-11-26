@@ -192,6 +192,7 @@ pub enum Action {
     TabPrev,
     TabViewGrid,
     TabViewList,
+    ToggleColumn(HeadingOptions),
     ToggleFoldersFirst,
     ToggleShowHidden,
     ToggleSort(HeadingOptions),
@@ -271,6 +272,7 @@ impl Action {
             Self::TabPrev => Message::TabPrev,
             Self::TabViewGrid => Message::TabView(entity_opt, tab::View::Grid),
             Self::TabViewList => Message::TabView(entity_opt, tab::View::List),
+            Self::ToggleColumn(column) => Message::ToggleColumn(*column),
             Self::ToggleFoldersFirst => Message::ToggleFoldersFirst,
             Self::ToggleShowHidden => Message::ToggleShowHidden,
             Self::ToggleSort(sort) => {
@@ -464,6 +466,7 @@ pub enum Message {
     TabView(Option<Entity>, tab::View),
     TimeConfigChange(TimeConfig),
     ToggleContextPage(ContextPage),
+    ToggleColumn(HeadingOptions),
     ToggleFoldersFirst,
     ToggleShowHidden,
     Undo(usize),
@@ -4632,6 +4635,11 @@ impl Application for App {
                     return self.update_config();
                 }
             }
+            Message::ToggleColumn(column) => {
+                let mut config = self.config.tab;
+                config.columns.toggle(column);
+                return self.update(Message::TabConfig(config));
+            }
             Message::ToggleFoldersFirst => {
                 let mut config = self.config.tab;
                 config.folders_first = !config.folders_first;
@@ -4797,6 +4805,11 @@ impl Application for App {
                                         .collect(),
                                 ),
                             );
+                        }
+                        tab::Command::SetColumns(columns) => {
+                            let mut config = self.config.tab;
+                            config.columns = columns;
+                            commands.push(self.update(Message::TabConfig(config)));
                         }
                         tab::Command::WindowDrag => {
                             if let Some(window_id) = self.core.main_window_id() {
