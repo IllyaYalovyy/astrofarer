@@ -40,6 +40,7 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
             let attr_string = [
                 gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME.as_str(),
                 gio::FILE_ATTRIBUTE_TIME_MODIFIED.as_str(),
+                gio::FILE_ATTRIBUTE_TIME_CREATED.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_SIZE.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_TYPE.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_NAME.as_str(),

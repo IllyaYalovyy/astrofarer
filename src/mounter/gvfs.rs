@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use super::{Mounter, MounterAuth, MounterItem, MounterItems, MounterMessage};
 use crate::config::IconSizes;
 use crate::err_str;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail};
+use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, gvfs_created};
 use crate::location::Location;
 use crate::scan::parse_hidden_file;
 
@@ -26,7 +26,8 @@ standard::type,\
 standard::size,\
 standard::icon,\
 standard::is-hidden,\
-time::modified";
+time::modified,\
+time::created";
 
 fn resolve_uri(uri: &str) -> (String, gio::File) {
     let file = gio::File::for_uri(uri);
@@ -189,6 +190,7 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             }
             ItemMetadata::GvfsPath {
                 mtime,
+                crtime_opt: gvfs_created(&info),
                 size_opt,
                 children_opt,
                 is_dir,
@@ -801,5 +803,31 @@ impl Mounter for Gvfs {
                 )
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::network_scan;
+    use crate::config::IconSizes;
+    use std::time::UNIX_EPOCH;
+
+    // GIO's local backend serves `file://` URIs, so this runs the real listing request.
+    #[test]
+    fn network_listing_requests_creation_time() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a-file");
+        std::fs::write(&path, "data")?;
+        let created = std::fs::metadata(&path)?
+            .created()
+            .expect("filesystem records no btime");
+        let uri = gio::prelude::FileExt::uri(&gio::File::for_path(dir.path()));
+
+        let items = network_scan(&uri, IconSizes::default()).unwrap();
+
+        let secs = |time: std::time::SystemTime| time.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].metadata.created().map(secs), Some(secs(created)));
+        Ok(())
     }
 }

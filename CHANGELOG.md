@@ -25,3 +25,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Created, Type and Size. Drag a column divider to resize; double-click it to
   restore the default width. Choices and widths are remembered. File dialogs,
   Trash and search results keep their columns.
+
+### Fixed
+
+- List view's Created column, and sorting by it, now work for network and other
+  GVFS locations whose backend reports a creation time.

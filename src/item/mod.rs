@@ -247,6 +247,13 @@ fn hidden_attribute(metadata: &Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN == FILE_ATTRIBUTE_HIDDEN
 }
 
+/// GIO creation time in seconds. Backends that do not record one leave the attribute unset.
+#[cfg(feature = "gvfs")]
+pub(crate) fn gvfs_created(info: &gio::FileInfo) -> Option<u64> {
+    info.has_attribute(gio::FILE_ATTRIBUTE_TIME_CREATED)
+        .then(|| info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_CREATED))
+}
+
 #[cfg(feature = "gvfs")]
 pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconSizes) -> Item {
     let file_name = file_info
@@ -320,6 +327,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
         is_mount_point: false,
         metadata: ItemMetadata::GvfsPath {
             mtime,
+            crtime_opt: gvfs_created(&file_info),
             size_opt,
             children_opt,
             is_dir,

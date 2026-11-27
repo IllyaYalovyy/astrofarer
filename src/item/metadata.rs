@@ -22,6 +22,8 @@ pub enum ItemMetadata {
     #[cfg(feature = "gvfs")]
     GvfsPath {
         mtime: u64,
+        /// Creation time in seconds, if the backend reports one.
+        crtime_opt: Option<u64>,
         size_opt: Option<u64>,
         children_opt: Option<usize>,
         is_dir: bool,
@@ -58,6 +60,9 @@ impl ItemMetadata {
     pub fn created(&self) -> Option<SystemTime> {
         match self {
             Self::Path { metadata, .. } => metadata.created().ok(),
+            #[cfg(feature = "gvfs")]
+            Self::GvfsPath { crtime_opt, .. } => crtime_opt
+                .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))),
             _ => None,
         }
     }

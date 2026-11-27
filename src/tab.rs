@@ -6508,6 +6508,80 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "gvfs")]
+    #[test]
+    fn gvfs_items_show_and_sort_by_the_reported_creation_time() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Years apart, so the cells differ. `None` is a backend that reports no creation time.
+        let entries = [
+            ("a-newer", Some(1_650_000_000)),
+            ("b-unknown", None),
+            ("c-older", Some(1_500_000_000)),
+        ];
+        let mut items = Vec::new();
+        for (name, created) in entries {
+            let path = dir.path().join(name);
+            fs::write(&path, name)?;
+            let info = gio::FileInfo::new();
+            info.set_name(name);
+            info.set_display_name(name);
+            info.set_file_type(gio::FileType::Regular);
+            info.set_size(1);
+            info.set_attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED, 1_700_000_000);
+            if let Some(secs) = created {
+                info.set_attribute_uint64(gio::FILE_ATTRIBUTE_TIME_CREATED, secs);
+            }
+            let item = crate::item::item_from_gvfs_info(path, info, IconSizes::default());
+            assert!(matches!(item.metadata, ItemMetadata::GvfsPath { .. }));
+            assert_eq!(
+                item.metadata.created(),
+                created.map(|secs| std::time::UNIX_EPOCH + Duration::from_secs(secs)),
+                "{name}"
+            );
+            items.push(item);
+        }
+        let mut tab = Tab::new(
+            Location::Path(dir.path().to_owned()),
+            config_showing(&[HeadingOptions::Created]),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(items);
+        tab.sort_name = HeadingOptions::Created;
+        for (ascending, expected) in [
+            (true, ["c-older", "a-newer", "b-unknown"]),
+            (false, ["a-newer", "c-older", "b-unknown"]),
+        ] {
+            tab.sort_direction = ascending;
+            assert_eq!(sorted_names(&tab), expected, "ascending {ascending}");
+        }
+
+        let format = |secs| {
+            tab.format_time(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .to_string()
+        };
+        let (newer, older, epoch) = (format(1_650_000_000), format(1_500_000_000), format(0));
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            COLUMNS_FRAME,
+            tab.view(&key_binds, &modifiers, false, &[]),
+        );
+        // Row cells start one gap left of their header, as in the default layout
+        let gap = f32::from(cosmic::theme::spacing().space_xxs);
+        let column_x = text_bounds(&mut ui, "Created").x - gap;
+        for (name, cell) in [("a-newer", &newer), ("c-older", &older)] {
+            let (name, cell) = (text_bounds(&mut ui, name), text_bounds(&mut ui, cell));
+            assert_eq!((cell.x, cell.y), (column_x, name.y));
+        }
+        assert!(ui.find(epoch.as_str()).is_err(), "unknown must stay blank");
+        save_render(&mut ui, "gvfs-created-column");
+        Ok(())
+    }
+
     #[test]
     fn header_sort_starts_newest_first_for_times_and_ascending_otherwise() -> io::Result<()> {
         let (_dir, mut tab) = columns_tab(all_columns())?;
