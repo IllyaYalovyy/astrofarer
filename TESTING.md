@@ -12,6 +12,11 @@ This document provides a regression testing checklist for COSMIC Files. The chec
       On scrolling back up (with the mouse in a different position), the item should not have the hover highlight.
 - [ ] Right-click an item in the sidebar. No visual change should occur with the rest of the items.
 - [ ] Remove an item from the sidebar, then re-pin it.
+- [ ] Drag a favorite to another place among the favorites: a line shows where it will go, nothing opens on release,
+      and the order survives a restart. Dropping on Recents, Trash, a drive or outside the sidebar changes nothing,
+      and those entries cannot be dragged. Move up/Move down and Ctrl+Shift+Up/Down (on a focused favorite) do the same.
+- [ ] Drag a file and a folder from a tab onto a favorite: both are copied or moved into it. Drop a folder between two
+      favorites: it is added there and not moved. A second window and a file dialog show the same order.
 
 ### File operations
 

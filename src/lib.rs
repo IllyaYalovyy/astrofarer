@@ -39,6 +39,7 @@ mod mounter;
 mod mouse_area;
 pub mod operation;
 pub mod scan;
+mod sidebar;
 mod spawn_detached;
 pub mod tab;
 mod thumbnail_cacher;

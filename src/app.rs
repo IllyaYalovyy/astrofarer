@@ -81,6 +81,7 @@ use crate::operation::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
     copy_unique_path,
 };
+use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
 use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, Tab};
 use crate::trash::{Trash, TrashExt};
@@ -331,6 +332,8 @@ pub enum NavMenuAction {
     OpenWith(segmented_button::Entity),
     OpenInNewTab(segmented_button::Entity),
     OpenInNewWindow(segmented_button::Entity),
+    MoveUp(segmented_button::Entity),
+    MoveDown(segmented_button::Entity),
     Preview(segmented_button::Entity),
     RunContextAction(segmented_button::Entity, usize),
     RemoveFromSidebar(segmented_button::Entity),
@@ -386,6 +389,9 @@ pub enum Message {
     MoveToResult(DialogResult),
     NavBarClose(Entity),
     NavBarContext(Entity),
+    NavFavoriteMove(Entity, FavoriteMove),
+    /// Folders were dropped between favorites, before this favorite row.
+    NavFolderDrop(usize, Vec<PathBuf>),
     NavMenuAction(NavMenuAction),
     NetworkAuth(MounterKey, String, MounterAuth, mpsc::Sender<MounterAuth>),
     NetworkDriveInput(String),
@@ -596,7 +602,7 @@ pub enum DialogPage {
         items: Vec<TrashItem>,
     },
     ChangeSidebarLabel {
-        entity: Entity,
+        favorite: Favorite,
         label: String,
     },
     RenameItem {
@@ -618,7 +624,6 @@ pub enum DialogPage {
     },
     FavoritePathError {
         path: PathBuf,
-        entity: Entity,
     },
 }
 
@@ -2314,6 +2319,87 @@ impl App {
         .into()
     }
 
+    /// Favorite rows of the sidebar, top to bottom, with their index in the favorites.
+    fn nav_favorites(&self) -> Vec<(Entity, usize)> {
+        self.nav_model
+            .iter()
+            .filter_map(|entity| {
+                let FavoriteIndex(i) = self.nav_model.data::<FavoriteIndex>(entity)?;
+                Some((entity, *i))
+            })
+            .collect()
+    }
+
+    /// Saves a new list of favorites. Returns false if it could not be saved.
+    fn save_favorites(&mut self, favorites: Vec<Favorite>) -> bool {
+        let Some(config_handler) = &self.config_handler else {
+            log::warn!("failed to save favorites: no config handler");
+            self.config.favorites = favorites;
+            return true;
+        };
+        match self.config.set_favorites(config_handler, favorites) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!("failed to save favorites: {err}");
+                false
+            }
+        }
+    }
+
+    /// Reorders a favorite, for dragging, the context menu and the keyboard alike.
+    fn move_nav_favorite(&mut self, entity: Entity, change: FavoriteMove) {
+        let mut rows = self.nav_favorites();
+        let Some(row) = rows.iter().position(|&(e, _)| e == entity) else {
+            return;
+        };
+        let shown: Vec<usize> = rows.iter().map(|&(_, i)| i).collect();
+        let Some((favorites, from, to)) =
+            sidebar::move_favorite(&self.config.favorites, &shown, row, change)
+        else {
+            return;
+        };
+        let first = self.nav_model.position(rows[0].0);
+        if !self.save_favorites(favorites) {
+            self.update_nav_model();
+            return;
+        }
+        // Move the items instead of rebuilding the sidebar, so that the selection, the
+        // keyboard focus and any mounted share stay with the favorite they belong to
+        let Some(first) = first else {
+            return;
+        };
+        for (_, i) in &mut rows {
+            *i = sidebar::index_after_move(*i, from, to);
+        }
+        rows.sort_unstable_by_key(|&(_, i)| i);
+        for (position, (entity, i)) in (first..).zip(rows) {
+            self.nav_model.position_set(entity, position);
+            self.nav_model.data_set(entity, FavoriteIndex(i));
+        }
+    }
+
+    /// Adds folders to the favorites before the given favorite row. Folders which already
+    /// are favorites stay where they are.
+    fn insert_favorites(&mut self, row_slot: usize, paths: &[PathBuf]) -> Task<Message> {
+        let shown: Vec<usize> = self.nav_favorites().iter().map(|&(_, i)| i).collect();
+        let mut favorites = self.config.favorites.clone();
+        let mut index = sidebar::insert_index(&shown, row_slot)
+            .unwrap_or(favorites.len())
+            .min(favorites.len());
+        for path in paths {
+            let favorite = Favorite::from_path(path.clone());
+            let favorite_path = favorite.path_opt();
+            if !favorites.iter().any(|f| f.path_opt() == favorite_path) {
+                favorites.insert(index, favorite);
+                index += 1;
+            }
+        }
+        if favorites == self.config.favorites || !self.save_favorites(favorites) {
+            return Task::none();
+        }
+        self.update_config()
+    }
+
     // Update favorites based on renaming or moving dirs.
     fn update_favorites(&mut self, path_changes: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> bool {
         let mut favorites_changed = false;
@@ -2732,31 +2818,77 @@ impl Application for App {
 
         let nav_model = self.nav_model()?;
 
-        let mut nav = cosmic::widget::nav_bar(nav_model, |entity| {
-            cosmic::Action::Cosmic(cosmic::app::Action::NavBar(entity))
-        })
-        .drag_id(self.nav_drag_id)
-        .on_dnd_enter(|entity, _| cosmic::Action::App(Message::DndEnterNav(entity)))
-        .on_dnd_leave(|_| cosmic::Action::App(Message::DndExitNav))
-        .on_dnd_drop(|entity, data, action| {
-            cosmic::Action::App(Message::DndDropNav(entity, data, action))
-        })
-        .on_context(|entity| cosmic::Action::App(Message::NavBarContext(entity)))
-        .on_close(|entity| cosmic::Action::App(Message::NavBarClose(entity)))
-        .on_middle_press(|entity| {
-            cosmic::Action::App(Message::NavMenuAction(NavMenuAction::OpenInNewTab(entity)))
-        })
-        .context_menu(self.nav_context_menu())
-        .close_icon(icon::from_name("media-eject-symbolic").size(16).icon());
+        let cosmic_theme::Spacing {
+            space_s, space_xxs, ..
+        } = theme::spacing();
+
+        // What `widget::nav_bar` builds, with the favorite rows wrapped to be reorderable
+        #[allow(unused_mut)]
+        let mut buttons = segmented_button::vertical(nav_model)
+            .on_activate(|entity| cosmic::Action::Cosmic(cosmic::app::Action::NavBar(entity)))
+            .button_height(32)
+            .button_padding([space_s, space_xxs, space_s, space_xxs])
+            .button_spacing(space_xxs)
+            .spacing(space_xxs)
+            .style(theme::SegmentedButton::NavBar)
+            .drag_id(self.nav_drag_id)
+            .on_dnd_enter(|entity, _| cosmic::Action::App(Message::DndEnterNav(entity)))
+            .on_dnd_leave(|_| cosmic::Action::App(Message::DndExitNav))
+            .on_dnd_drop(|entity, data, action| {
+                cosmic::Action::App(Message::DndDropNav(entity, data, action))
+            })
+            .on_context(|entity| cosmic::Action::App(Message::NavBarContext(entity)))
+            .on_close(|entity| cosmic::Action::App(Message::NavBarClose(entity)))
+            .on_middle_press(|entity| {
+                cosmic::Action::App(Message::NavMenuAction(NavMenuAction::OpenInNewTab(entity)))
+            })
+            .context_menu(self.nav_context_menu())
+            .close_icon(icon::from_name("media-eject-symbolic").size(16).icon());
 
         #[cfg(feature = "wayland")]
         {
-            nav = nav
+            buttons = buttons
                 .window_id_maybe(self.core().main_window_id())
                 .on_surface_action(|action| cosmic::Action::Surface(action.flatten()))
         }
 
-        let mut nav = nav.into_container();
+        let rows = nav_model
+            .iter()
+            .enumerate()
+            .filter_map(|(position, entity)| {
+                let FavoriteIndex(i) = nav_model.data::<FavoriteIndex>(entity)?;
+                Some(FavoriteRow {
+                    position,
+                    entity,
+                    favorite: self.config.favorites.get(*i)?.clone(),
+                })
+            })
+            .collect();
+        let buttons = Element::from(FavoriteRows {
+            drag_id: buttons.get_drag_id(),
+            content: buttons.into(),
+            rows,
+            on_move: |entity, change| cosmic::Action::App(Message::NavFavoriteMove(entity, change)),
+            // Folders dropped between favorites become favorites there. Anything else is
+            // left to the sidebar, which copies or moves it into the item under it.
+            on_drop_between: |slot, data, mime| {
+                let data = ClipboardPaste::try_from((data.to_vec(), mime.to_string())).ok()?;
+                (!data.paths.is_empty() && data.paths.iter().all(|path| path.is_dir()))
+                    .then(|| cosmic::Action::App(Message::NavFolderDrop(slot, data.paths)))
+            },
+            activated: |message| match message {
+                cosmic::Action::Cosmic(cosmic::app::Action::NavBar(entity)) => Some(*entity),
+                _ => None,
+            },
+        });
+
+        let mut nav = widget::container(
+            widget::scrollable(widget::container(buttons).padding(space_xxs))
+                .class(cosmic::style::iced::Scrollable::Minimal)
+                .height(Length::Fill),
+        )
+        .height(Length::Fill)
+        .class(theme::Container::custom(widget::nav_bar::nav_bar_style));
 
         if !self.core.is_condensed() {
             nav = nav.max_width(280);
@@ -2768,11 +2900,12 @@ impl Application for App {
     }
 
     fn nav_context_menu(&self) -> Option<Vec<widget::menu::Tree<cosmic::Action<Self::Message>>>> {
+        let favorite_rows = self.nav_favorites();
         let items = self.nav_model.iter().map(|entity| {
             let favorite_index_opt = self.nav_model.data::<FavoriteIndex>(entity);
             let location_opt = self.nav_model.data::<Location>(entity);
 
-            let mut items: Vec<widget::menu::Item<NavMenuAction, String>> = Vec::with_capacity(7);
+            let mut items: Vec<widget::menu::Item<NavMenuAction, String>> = Vec::with_capacity(9);
 
             if location_opt
                 .and_then(Location::path_opt)
@@ -2831,6 +2964,25 @@ impl Application for App {
                 ));
             }
             items.push(cosmic::widget::menu::Item::Divider);
+            if let Some(row) = favorite_rows.iter().position(|&(e, _)| e == entity) {
+                let move_item = |label, enabled, action| {
+                    if enabled {
+                        cosmic::widget::menu::Item::Button(label, None, action)
+                    } else {
+                        cosmic::widget::menu::Item::ButtonDisabled(label, None, action)
+                    }
+                };
+                items.push(move_item(
+                    fl!("move-up"),
+                    row > 0,
+                    NavMenuAction::MoveUp(entity),
+                ));
+                items.push(move_item(
+                    fl!("move-down"),
+                    row + 1 < favorite_rows.len(),
+                    NavMenuAction::MoveDown(entity),
+                ));
+            }
             if favorite_index_opt.is_some() {
                 items.push(cosmic::widget::menu::Item::Button(
                     fl!("change-sidebar-label"),
@@ -2929,10 +3081,7 @@ impl Application for App {
                         path.display()
                     );
                     return self.push_dialog(
-                        DialogPage::FavoritePathError {
-                            path: path.clone(),
-                            entity,
-                        },
+                        DialogPage::FavoritePathError { path: path.clone() },
                         Some(FAVORITE_PATH_ERROR_REMOVE_BUTTON_ID.clone()),
                     );
                 }
@@ -2945,10 +3094,7 @@ impl Application for App {
                                 path.display()
                             );
                             return self.push_dialog(
-                                DialogPage::FavoritePathError {
-                                    path: path.clone(),
-                                    entity,
-                                },
+                                DialogPage::FavoritePathError { path: path.clone() },
                                 Some(FAVORITE_PATH_ERROR_REMOVE_BUTTON_ID.clone()),
                             );
                         }
@@ -2959,10 +3105,7 @@ impl Application for App {
                                 err
                             );
                             return self.push_dialog(
-                                DialogPage::FavoritePathError {
-                                    path: path.clone(),
-                                    entity,
-                                },
+                                DialogPage::FavoritePathError { path: path.clone() },
                                 Some(FAVORITE_PATH_ERROR_REMOVE_BUTTON_ID.clone()),
                             );
                         }
@@ -3157,15 +3300,15 @@ impl Application for App {
                     );
                 }
             }
-            Message::Config(config) => {
+            Message::Config(mut config) => {
+                // Show details and military time are preserved for existing instances
+                config.show_details = self.config.show_details;
+                config.tab.military_time = self.config.tab.military_time;
+                // Our own writes come back unchanged; rebuilding the sidebar for them
+                // would take the keyboard focus off a favorite that was just moved
                 if config != self.config {
                     log::info!("update config");
-                    // Show details and military time are preserved for existing instances
-                    let show_details = self.config.show_details;
-                    let military_time = self.config.tab.military_time;
                     self.config = config;
-                    self.config.show_details = show_details;
-                    self.config.tab.military_time = military_time;
                     return self.update_config();
                 }
             }
@@ -3472,16 +3615,12 @@ impl Application for App {
                         DialogPage::DeleteTrash { items } => {
                             tasks.push(self.operation(Operation::DeleteTrash { items }));
                         }
-                        DialogPage::ChangeSidebarLabel { entity, label } => {
-                            if let Some(FavoriteIndex(favorite_i)) =
-                                self.nav_model.data::<FavoriteIndex>(entity)
-                            {
-                                let mut favorites = self.config.favorites.clone();
-                                if let Some(favorite) = favorites.get_mut(*favorite_i) {
-                                    *favorite = favorite.with_label(label.trim());
-                                    config_set!(favorites, favorites);
-                                    tasks.push(self.update_config());
-                                }
+                        DialogPage::ChangeSidebarLabel { favorite, label } => {
+                            let mut favorites = self.config.favorites.clone();
+                            if let Some(entry) = favorites.iter_mut().find(|f| **f == favorite) {
+                                *entry = favorite.with_label(label.trim());
+                                config_set!(favorites, favorites);
+                                tasks.push(self.update_config());
                             }
                         }
                         DialogPage::RenameItem {
@@ -3496,12 +3635,13 @@ impl Application for App {
                         DialogPage::SetExecutableAndLaunch { path } => {
                             tasks.push(self.operation(Operation::SetExecutableAndLaunch { path }));
                         }
-                        DialogPage::FavoritePathError { entity, .. } => {
-                            if let Some(FavoriteIndex(favorite_i)) =
-                                self.nav_model.data::<FavoriteIndex>(entity)
+                        DialogPage::FavoritePathError { path } => {
+                            let mut favorites = self.config.favorites.clone();
+                            if let Some(i) = favorites
+                                .iter()
+                                .position(|f| f.path_opt().as_ref() == Some(&path))
                             {
-                                let mut favorites = self.config.favorites.clone();
-                                favorites.remove(*favorite_i);
+                                favorites.remove(i);
                                 config_set!(favorites, favorites);
                                 tasks.push(self.update_config());
                             }
@@ -5285,6 +5425,13 @@ impl Application for App {
                     tab.edit_location = None;
                 }
             }
+            Message::NavFavoriteMove(entity, change) => {
+                self.move_nav_favorite(entity, change);
+            }
+            Message::NavFolderDrop(slot, paths) => {
+                self.nav_dnd_hover = None;
+                return self.insert_favorites(slot, &paths);
+            }
             Message::NavMenuAction(action) => match action {
                 NavMenuAction::AddToSidebar(entity) => {
                     if let Some(favorite) = self
@@ -5439,6 +5586,14 @@ impl Application for App {
                     }
                 }
 
+                NavMenuAction::MoveUp(entity) => {
+                    self.move_nav_favorite(entity, FavoriteMove::Up);
+                }
+
+                NavMenuAction::MoveDown(entity) => {
+                    self.move_nav_favorite(entity, FavoriteMove::Down);
+                }
+
                 NavMenuAction::Preview(entity) => {
                     if let Some(path) = self
                         .nav_model
@@ -5479,10 +5634,11 @@ impl Application for App {
                     if let Some(favorite) = self.nav_model.data::<FavoriteIndex>(entity).and_then(
                         |FavoriteIndex(favorite_i)| self.config.favorites.get(*favorite_i),
                     ) {
+                        let favorite = favorite.clone();
                         let label = favorite.display_name().unwrap_or_else(|| fl!("filesystem"));
                         return Task::batch([
                             self.dialog_pages
-                                .push_back(DialogPage::ChangeSidebarLabel { entity, label }),
+                                .push_back(DialogPage::ChangeSidebarLabel { favorite, label }),
                             widget::text_input::focus(self.dialog_text_input.clone()),
                             widget::text_input::select_all(self.dialog_text_input.clone()),
                         ]);
@@ -6278,8 +6434,7 @@ impl Application for App {
                         target = target
                     )))
             }
-            DialogPage::ChangeSidebarLabel { entity, label } => {
-                let entity = *entity;
+            DialogPage::ChangeSidebarLabel { favorite, label } => {
                 let complete_maybe = if label.trim().is_empty() {
                     None
                 } else {
@@ -6302,7 +6457,7 @@ impl Application for App {
                                 .id(self.dialog_text_input.clone())
                                 .on_input(move |label| {
                                     Message::DialogUpdate(DialogPage::ChangeSidebarLabel {
-                                        entity,
+                                        favorite: favorite.clone(),
                                         label,
                                     })
                                 })
@@ -7610,5 +7765,959 @@ mod open_with_tests {
             "{messages:?}"
         );
         assert_eq!(statuses, [cosmic::iced::event::Status::Captured]);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+    use crate::config::CONFIG_VERSION;
+    use cosmic::cosmic_config::CosmicConfigEntry;
+    use cosmic::iced::clipboard::dnd::{DndEvent, DndSurface, OfferEvent};
+    use cosmic::iced::core::clipboard;
+    use cosmic::iced::core::keyboard::{Location as KeyLocation, key};
+    use cosmic::iced::core::mouse;
+    use cosmic::iced::core::renderer::Headless;
+    use cosmic::iced::runtime::window::raw_window_handle::{
+        HandleError, HasWindowHandle, WindowHandle,
+    };
+    use cosmic::iced::{Point, Rectangle, keyboard};
+    use iced_test::Simulator;
+    use iced_test::runtime::{UserInterface, user_interface};
+    use tempfile::TempDir;
+
+    type Msg = cosmic::Action<Message>;
+    type Ui<'a> = Simulator<'a, Msg, cosmic::Theme, cosmic::Renderer>;
+
+    const FRAME: Size = Size::new(280.0, 640.0);
+
+    /// Settings and folders in a temporary directory. The favorites are `alpha`, `bravo`,
+    /// `gone` (which does not exist) and `delta`, labelled `Delta share`.
+    struct Fixture {
+        dir: TempDir,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["alpha", "bravo", "delta", "echo"] {
+                fs::create_dir(dir.path().join(name)).unwrap();
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let fixture = Self { dir, runtime };
+            let favorites = vec![
+                Favorite::Path(fixture.path("alpha")),
+                Favorite::Path(fixture.path("bravo")),
+                Favorite::Path(fixture.path("gone")),
+                Favorite::Named {
+                    path: fixture.path("delta"),
+                    name: "Delta share".into(),
+                },
+            ];
+            fixture
+                .saved()
+                .set_favorites(&fixture.handler(), favorites)
+                .unwrap();
+            fixture
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn handler(&self) -> cosmic_config::Config {
+            cosmic_config::Config::with_custom_path(
+                "sidebar-test",
+                CONFIG_VERSION,
+                self.dir.path().join("config"),
+            )
+            .unwrap()
+        }
+
+        /// The settings as a newly started window reads them.
+        fn saved(&self) -> Config {
+            Config::get_entry(&self.handler()).unwrap_or_else(|(_, config)| config)
+        }
+
+        fn saved_names(&self) -> Vec<String> {
+            names(&self.saved().favorites)
+        }
+
+        /// Starts a window showing the folder `open`.
+        fn start(&self, open: &str) -> App {
+            let _runtime = self.runtime.enter();
+            let mut app = App::init(
+                Core::default(),
+                Flags {
+                    config_handler: Some(self.handler()),
+                    config: self.saved(),
+                    state_handler: None,
+                    state: State::default(),
+                    mode: Mode::App,
+                    locations: vec![Location::Path(self.path(open))],
+                    uris: Vec::new(),
+                },
+            )
+            .0;
+            // The running app highlights the open folder once its first tab has loaded
+            app.update_nav_model();
+            app
+        }
+    }
+
+    const START: [&str; 4] = ["alpha", "bravo", "gone", "Delta share"];
+
+    fn names(favorites: &[Favorite]) -> Vec<String> {
+        favorites
+            .iter()
+            .map(|f| f.display_name().unwrap_or_default())
+            .collect()
+    }
+
+    fn row_names(app: &App) -> Vec<String> {
+        app.nav_favorites()
+            .into_iter()
+            .map(|(entity, _)| app.nav_model.text(entity).unwrap().to_string())
+            .collect()
+    }
+
+    fn entity(app: &App, name: &str) -> Entity {
+        app.nav_model
+            .iter()
+            .find(|&e| app.nav_model.text(e) == Some(name))
+            .unwrap_or_else(|| panic!("no sidebar item {name}"))
+    }
+
+    fn sidebar(app: &App) -> Ui<'_> {
+        Simulator::with_size(
+            iced_test::core::Settings::default(),
+            FRAME,
+            app.nav_bar().expect("the sidebar is shown"),
+        )
+    }
+
+    fn headless_renderer() -> cosmic::Renderer {
+        iced_test::futures::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+            cosmic::iced::Font::DEFAULT,
+            cosmic::iced::Pixels(16.0),
+            std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+        ))
+        .expect("headless renderer")
+    }
+
+    /// The places of the sidebar where the compositor delivers a drop.
+    fn destinations(app: &App) -> Vec<Rectangle> {
+        let mut renderer = headless_renderer();
+        let ui = UserInterface::build(
+            app.nav_bar().expect("the sidebar is shown"),
+            FRAME,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        // The sidebar's scrollable and this call each reverse the list, leaving item order
+        ui.dnd_rectangles(0, &renderer)
+            .into_rectangles()
+            .iter()
+            .map(|destination| {
+                let r = &destination.rectangle;
+                Rectangle {
+                    x: r.x as f32,
+                    y: r.y as f32,
+                    width: r.width as f32,
+                    height: r.height as f32,
+                }
+            })
+            .collect()
+    }
+
+    /// Bounds of the sidebar item `text`. The sidebar draws its labels itself, so they are
+    /// found by the drop rectangle it registers for every item.
+    fn bounds(app: &App, text: &str) -> Rectangle {
+        let mut rectangles = destinations(app);
+        // All but the one covering the favorites are the rows
+        rectangles.retain(|r| r.height < 40.0);
+        assert_eq!(rectangles.len(), app.nav_model.len());
+        rectangles[usize::from(app.nav_model.position(entity(app, text)).unwrap())]
+    }
+
+    fn mouse_event(event: mouse::Event) -> Event {
+        Event::Mouse(event)
+    }
+
+    fn move_to(ui: &mut Ui<'_>, position: Point) {
+        ui.point_at(position);
+        ui.simulate([mouse_event(mouse::Event::CursorMoved { position })]);
+    }
+
+    fn button(ui: &mut Ui<'_>, pressed: bool, button: mouse::Button) {
+        ui.simulate([mouse_event(if pressed {
+            mouse::Event::ButtonPressed(button)
+        } else {
+            mouse::Event::ButtonReleased(button)
+        })]);
+    }
+
+    fn drag(ui: &mut Ui<'_>, from: Point, to: Point) {
+        move_to(ui, from);
+        button(ui, true, mouse::Button::Left);
+        move_to(ui, Point::new(from.x, from.y + 12.0));
+        move_to(ui, to);
+        button(ui, false, mouse::Button::Left);
+    }
+
+    fn click(ui: &mut Ui<'_>, at: Point) {
+        move_to(ui, at);
+        button(ui, true, mouse::Button::Left);
+        button(ui, false, mouse::Button::Left);
+    }
+
+    fn app_messages(ui: Ui<'_>) -> Vec<Message> {
+        ui.into_messages()
+            .filter_map(|message| match message {
+                cosmic::Action::App(message) => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn deliver(app: &mut App, messages: Vec<Message>) {
+        for message in messages {
+            let _ = app.update(message);
+        }
+    }
+
+    /// Top and bottom half of a row, found from the bounds of its label.
+    fn above(row: Rectangle) -> Point {
+        Point::new(row.center_x(), row.center_y() - 4.0)
+    }
+
+    fn below(row: Rectangle) -> Point {
+        Point::new(row.center_x(), row.center_y() + 4.0)
+    }
+
+    #[test]
+    fn dragging_a_favorite_saves_the_order_which_survives_a_restart() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let alpha = entity(&app, "alpha");
+        assert_eq!(app.nav_model.active(), alpha);
+
+        let from = bounds(&app, "alpha").center();
+        let to = below(bounds(&app, "gone"));
+        let mut ui = sidebar(&app);
+        drag(&mut ui, from, to);
+        let messages = app_messages(ui);
+        // The release must not also open the dragged favorite
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::NavFavoriteMove(e, FavoriteMove::ToRow(3))] if *e == alpha
+            ),
+            "{messages:?}"
+        );
+        deliver(&mut app, messages);
+
+        let expected = ["bravo", "gone", "alpha", "Delta share"];
+        assert_eq!(fixture.saved_names(), expected);
+        assert_eq!(names(&app.config.favorites), expected);
+        assert_eq!(row_names(&app), expected);
+        // The selection moved with the favorite and the tab did not change
+        assert_eq!(app.nav_model.active(), alpha);
+        let tab = app.tab_model.data::<Tab>(app.tab_model.active()).unwrap();
+        assert_eq!(tab.location, Location::Path(fixture.path("alpha")));
+
+        // The moved items are what a rebuilt sidebar shows
+        app.update_nav_model();
+        assert_eq!(row_names(&app), expected);
+        assert_eq!(row_names(&fixture.start("alpha")), expected);
+    }
+
+    #[test]
+    fn a_click_still_opens_a_favorite() {
+        let fixture = Fixture::new();
+        let app = fixture.start("alpha");
+        let bravo = entity(&app, "bravo");
+        let at = bounds(&app, "bravo").center();
+        let mut ui = sidebar(&app);
+        click(&mut ui, at);
+        let messages: Vec<Msg> = ui.into_messages().collect();
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                cosmic::Action::Cosmic(cosmic::app::Action::NavBar(e)) if *e == bravo
+            )),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn other_entries_cannot_be_dragged_and_favorites_stay_in_their_section() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let trash = fl!("trash");
+        let recents = fl!("recents");
+
+        let [alpha, bravo, delta, trash_row, recents_row] =
+            ["alpha", "bravo", "Delta share", &trash, &recents].map(|t| bounds(&app, t));
+        let mut ui = sidebar(&app);
+        // Recents and Trash cannot be dragged among the favorites
+        drag(&mut ui, trash_row.center(), above(bravo));
+        drag(&mut ui, recents_row.center(), below(bravo));
+        // A favorite cannot be dropped on them, below them or beside the sidebar
+        drag(&mut ui, alpha.center(), recents_row.center());
+        drag(&mut ui, bravo.center(), trash_row.center());
+        drag(
+            &mut ui,
+            bravo.center(),
+            Point::new(20.0, FRAME.height - 5.0),
+        );
+        drag(
+            &mut ui,
+            delta.center(),
+            Point::new(FRAME.width + 50.0, alpha.y),
+        );
+        // Escape cancels
+        move_to(&mut ui, delta.center());
+        button(&mut ui, true, mouse::Button::Left);
+        move_to(&mut ui, above(alpha));
+        let _ = ui.simulate(iced_test::simulator::tap_key(
+            keyboard::key::Named::Escape,
+            None,
+        ));
+        button(&mut ui, false, mouse::Button::Left);
+        let messages = app_messages(ui);
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::NavFavoriteMove(..))),
+            "{messages:?}"
+        );
+
+        // Nor can the app be asked to move them
+        let first_entity = app.nav_model.iter().next().unwrap();
+        for other in [first_entity, entity(&app, &trash)] {
+            for change in [FavoriteMove::Up, FavoriteMove::Down, FavoriteMove::ToRow(0)] {
+                let _ = app.update(Message::NavFavoriteMove(other, change));
+            }
+        }
+        let beyond = entity(&app, "alpha");
+        let _ = app.update(Message::NavFavoriteMove(beyond, FavoriteMove::ToRow(5)));
+        assert_eq!(fixture.saved_names(), START);
+        assert_eq!(row_names(&app), START);
+    }
+
+    #[test]
+    fn a_drag_is_dropped_if_the_favorites_change_under_it() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let mut cache = user_interface::Cache::default();
+        let mut renderer = headless_renderer();
+        let mut messages = Vec::new();
+
+        let from = bounds(&app, "alpha").center();
+        let to = below(bounds(&app, "gone"));
+        let mut run = |app: &App, cache: user_interface::Cache, events: &[Event], at: Point| {
+            let mut ui = UserInterface::build(app.nav_bar().unwrap(), FRAME, cache, &mut renderer);
+            let _ = ui.update(
+                events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            ui.into_cache()
+        };
+        let moved = |position| mouse_event(mouse::Event::CursorMoved { position });
+        cache = run(
+            &app,
+            cache,
+            &[mouse_event(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            ))],
+            from,
+        );
+        cache = run(&app, cache, &[moved(to)], to);
+
+        // Another window removes a favorite during the drag
+        let mut config = fixture.saved();
+        let mut favorites = config.favorites.clone();
+        favorites.remove(1);
+        config.set_favorites(&fixture.handler(), favorites).unwrap();
+        let _ = app.update(Message::Config(fixture.saved()));
+
+        let _ = run(
+            &app,
+            cache,
+            &[mouse_event(mouse::Event::ButtonReleased(
+                mouse::Button::Left,
+            ))],
+            to,
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, cosmic::Action::App(Message::NavFavoriteMove(..)))),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn menu_moves_stop_at_the_ends() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("bravo");
+        let alpha = entity(&app, "alpha");
+        let delta = entity(&app, "Delta share");
+
+        let _ = app.update(Message::NavMenuAction(NavMenuAction::MoveUp(alpha)));
+        let _ = app.update(Message::NavMenuAction(NavMenuAction::MoveDown(delta)));
+        assert_eq!(fixture.saved_names(), START);
+
+        // The favorite whose folder is gone moves like any other, and keeps its place in
+        // the settings when others move past it
+        let gone = entity(&app, "gone");
+        let _ = app.update(Message::NavMenuAction(NavMenuAction::MoveUp(gone)));
+        assert_eq!(
+            fixture.saved_names(),
+            ["alpha", "gone", "bravo", "Delta share"]
+        );
+        let _ = app.update(Message::NavMenuAction(NavMenuAction::MoveDown(alpha)));
+        assert_eq!(
+            fixture.saved_names(),
+            ["gone", "alpha", "bravo", "Delta share"]
+        );
+        assert_eq!(app.nav_model.active(), entity(&app, "bravo"));
+    }
+
+    fn ctrl_shift(named: key::Named) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: key::Physical::Code(key::Code::ArrowDown),
+            location: KeyLocation::Standard,
+            modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    fn keyboard_moves(messages: &[Message]) -> Vec<(Entity, FavoriteMove)> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::NavFavoriteMove(e, change) => Some((*e, *change)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keys_move_the_focused_favorite_and_the_focus_follows_it() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let alpha = entity(&app, "alpha");
+        let trash = fl!("trash");
+        let mut renderer = headless_renderer();
+        let mut cache = user_interface::Cache::default();
+        let alpha_at = bounds(&app, "alpha").center();
+        let trash_at = bounds(&app, &trash).center();
+
+        // One interface kept across rebuilds, as in the running app
+        let mut run = |app: &mut App, events: &[Event], at: Point| {
+            let mut messages = Vec::new();
+            let mut ui = UserInterface::build(
+                app.nav_bar().unwrap(),
+                FRAME,
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let (_, statuses) = ui.update(
+                events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            cache = ui.into_cache();
+            let messages: Vec<Message> = messages
+                .into_iter()
+                .filter_map(|m| match m {
+                    cosmic::Action::App(m) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            let moves = keyboard_moves(&messages);
+            deliver(app, messages);
+            (moves, statuses)
+        };
+        let click = [
+            mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ];
+        let down = [ctrl_shift(key::Named::ArrowDown)];
+        let up = [ctrl_shift(key::Named::ArrowUp)];
+
+        // Nothing has the focus
+        let (moves, statuses) = run(&mut app, &down, Point::ORIGIN);
+        assert!(moves.is_empty());
+        assert_eq!(statuses, [cosmic::iced::event::Status::Ignored]);
+
+        run(&mut app, &click, alpha_at);
+        for _ in 0..2 {
+            let (moves, statuses) = run(&mut app, &down, Point::ORIGIN);
+            assert_eq!(moves, [(alpha, FavoriteMove::Down)]);
+            assert_eq!(statuses, [cosmic::iced::event::Status::Captured]);
+        }
+        assert_eq!(
+            fixture.saved_names(),
+            ["bravo", "gone", "alpha", "Delta share"]
+        );
+        // Our own write coming back from the watcher keeps the focus
+        let _ = app.update(Message::Config(fixture.saved()));
+        let (moves, _) = run(&mut app, &up, Point::ORIGIN);
+        assert_eq!(moves, [(alpha, FavoriteMove::Up)]);
+        assert_eq!(
+            fixture.saved_names(),
+            ["bravo", "alpha", "gone", "Delta share"]
+        );
+
+        // Other entries are left alone
+        run(&mut app, &click, trash_at);
+        let (moves, _) = run(&mut app, &up, Point::ORIGIN);
+        assert!(moves.is_empty());
+    }
+
+    fn right_click(ui: &mut Ui<'_>, at: Point) {
+        move_to(ui, at);
+        button(ui, true, mouse::Button::Right);
+        button(ui, false, mouse::Button::Right);
+    }
+
+    /// Opens the context menu of `row` once for every height below the pointer and clicks
+    /// there. Returns what each enabled entry sends, with the height it was first hit at.
+    /// The menu is an overlay without text a test could select.
+    fn menu_entries(app: &App, row: &str) -> Vec<(f32, NavMenuAction)> {
+        let at = bounds(app, row).center();
+        let mut entries: Vec<(f32, NavMenuAction)> = Vec::new();
+        for offset in (6..320u16).step_by(12).map(f32::from) {
+            let mut ui = wide_sidebar(app);
+            right_click(&mut ui, at);
+            // The menu starts at the pointer, which has to move in it before it reacts
+            move_to(&mut ui, Point::new(at.x + 40.0, at.y + 6.0));
+            click(&mut ui, Point::new(at.x + 40.0, at.y + offset));
+            for message in app_messages(ui) {
+                if let Message::NavMenuAction(action) = message
+                    && !entries.iter().any(|&(_, a)| a == action)
+                {
+                    entries.push((offset, action));
+                }
+            }
+        }
+        entries
+    }
+
+    /// The sidebar in a frame with room for its context menu.
+    fn wide_sidebar(app: &App) -> Ui<'_> {
+        Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(600.0, FRAME.height),
+            app.nav_bar().expect("the sidebar is shown"),
+        )
+    }
+
+    /// Draws the interface to `name` in `dir`; false if it differs from an image already there.
+    fn render(ui: &mut Ui<'_>, dir: &Path, name: &str) -> bool {
+        ui.snapshot(&cosmic::Theme::dark())
+            .expect("render the sidebar")
+            .matches_image(dir.join(format!("{name}.png")))
+            .expect("write the render")
+    }
+
+    #[test]
+    fn context_menu_offers_moves_which_are_disabled_at_the_ends() {
+        let fixture = Fixture::new();
+        let app = fixture.start("alpha");
+        let mut places = Vec::new();
+        for (row, up_enabled, down_enabled) in [
+            ("alpha", false, true),
+            ("bravo", true, true),
+            ("Delta share", true, false),
+        ] {
+            let item = entity(&app, row);
+            let entries = menu_entries(&app, row);
+            let place = |wanted| entries.iter().find(|(_, a)| *a == wanted).map(|&(y, _)| y);
+            let up = place(NavMenuAction::MoveUp(item));
+            let down = place(NavMenuAction::MoveDown(item));
+            assert_eq!(up.is_some(), up_enabled, "{row}: {entries:?}");
+            assert_eq!(down.is_some(), down_enabled, "{row}: {entries:?}");
+            let label = place(NavMenuAction::ChangeSidebarLabel(item)).expect("rename entry");
+            places.push((up.map(|y| label - y), down.map(|y| label - y)));
+        }
+        // A disabled entry keeps its place in the menu
+        let (up, down) = places[1];
+        assert!(up > down, "{places:?}");
+        assert_eq!(places[0], (None, down));
+        assert_eq!(places[2], (up, None));
+
+        // Entries which are not favorites offer no moves
+        let entries = menu_entries(&app, &fl!("trash"));
+        assert!(!entries.is_empty());
+        assert!(
+            !entries
+                .iter()
+                .any(|(_, a)| matches!(a, NavMenuAction::MoveUp(_) | NavMenuAction::MoveDown(_))),
+            "{entries:?}"
+        );
+    }
+
+    /// Renders the sidebar before, during and after a move, and the context menus. Saved to
+    /// `KTASK_ARTIFACT_DIR` when it is set; use `ICED_TEST_BACKEND=tiny-skia`.
+    #[test]
+    fn rendered_sidebar_shows_the_move_and_the_menu() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::env::var_os("KTASK_ARTIFACT_DIR")
+            .map_or_else(|| tmp.path().to_path_buf(), PathBuf::from);
+
+        let from = bounds(&app, "alpha").center();
+        let to = below(bounds(&app, "gone"));
+        let messages = {
+            let mut ui = wide_sidebar(&app);
+            render(&mut ui, &dir, "sidebar-1-before");
+            move_to(&mut ui, from);
+            button(&mut ui, true, mouse::Button::Left);
+            move_to(&mut ui, to);
+            render(&mut ui, &dir, "sidebar-2-dragging");
+            button(&mut ui, false, mouse::Button::Left);
+            app_messages(ui)
+        };
+        deliver(&mut app, messages);
+        assert_eq!(row_names(&app), ["bravo", "gone", "alpha", "Delta share"]);
+
+        let mut ui = wide_sidebar(&app);
+        render(&mut ui, &dir, "sidebar-3-after");
+        for (row, name) in [
+            ("bravo", "sidebar-4-menu-first"),
+            ("gone", "sidebar-5-menu-middle"),
+            ("Delta share", "sidebar-6-menu-last"),
+        ] {
+            let at = bounds(&app, row).center();
+            let mut ui = wide_sidebar(&app);
+            right_click(&mut ui, at);
+            render(&mut ui, &dir, name);
+        }
+    }
+
+    #[test]
+    fn the_insertion_indicator_is_drawn_while_dragging() {
+        let fixture = Fixture::new();
+        let app = fixture.start("alpha");
+        let tmp = tempfile::tempdir().unwrap();
+        let from = bounds(&app, "alpha").center();
+        let to = below(bounds(&app, "bravo"));
+        let mut ui = sidebar(&app);
+        // A drop outside the favorites has no indicator, one between them does
+        let outside = Point::new(from.x, FRAME.height - 5.0);
+        move_to(&mut ui, from);
+        button(&mut ui, true, mouse::Button::Left);
+        move_to(&mut ui, outside);
+        assert!(render(&mut ui, tmp.path(), "no-indicator"));
+        move_to(&mut ui, to);
+        assert!(!render(&mut ui, tmp.path(), "no-indicator"));
+        move_to(&mut ui, outside);
+        assert!(render(&mut ui, tmp.path(), "no-indicator"));
+    }
+
+    struct NoSurface;
+
+    impl HasWindowHandle for NoSurface {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            Err(HandleError::Unavailable)
+        }
+    }
+
+    /// Drags `paths` from another widget over the sidebar through `route` and drops them at
+    /// its end, with the events the compositor sends, and returns what the sidebar reports.
+    fn drop_files(
+        app: &App,
+        paths: &[PathBuf],
+        route: &[Point],
+        action: DndAction,
+    ) -> Vec<Message> {
+        let data: String = paths
+            .iter()
+            .map(|path| format!("{}\r\n", url::Url::from_file_path(path).unwrap()))
+            .collect();
+        let destinations = destinations(app);
+        for at in route {
+            assert!(
+                destinations.iter().any(|r| r.contains(*at)),
+                "no drop is delivered at {at:?}"
+            );
+        }
+        let coordinates = |at: Point| (f64::from(at.x), f64::from(at.y));
+        let mime = "text/uri-list".to_string();
+        let (x, y) = coordinates(route[0]);
+        let mut offers = vec![
+            OfferEvent::Enter {
+                x,
+                y,
+                mime_types: vec![mime.clone()],
+                surface: DndSurface(Arc::new(NoSurface)),
+            },
+            OfferEvent::SelectedAction(action),
+        ];
+        offers.extend(route.iter().map(|&at| {
+            let (x, y) = coordinates(at);
+            OfferEvent::Motion { x, y }
+        }));
+        offers.push(OfferEvent::Drop);
+        offers.push(OfferEvent::Data {
+            data: data.into_bytes(),
+            mime_type: mime,
+        });
+        let mut ui = sidebar(app);
+        ui.simulate(
+            offers
+                .into_iter()
+                .map(|offer| Event::Dnd(DndEvent::Offer(Some(app.nav_drag_id.0), offer))),
+        );
+        app_messages(ui)
+            .into_iter()
+            .filter(|m| !matches!(m, Message::DndEnterNav(_) | Message::DndExitNav))
+            .collect()
+    }
+
+    /// Delivers a drop which must go into the entry `into`, and checks the operation.
+    fn assert_goes_into(
+        app: &mut App,
+        messages: Vec<Message>,
+        path: &Path,
+        into: (&str, PathBuf),
+        action: DndAction,
+    ) {
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::DndDropNav(e, Some(_), a)]
+                    if *e == entity(app, into.0) && *a == action
+            ),
+            "{messages:?}"
+        );
+        deliver(app, messages);
+        let (_, (operation, _)) = app.pending_operations.pop_last().expect("an operation");
+        match operation {
+            Operation::Copy { paths, to } if action == DndAction::Copy => {
+                assert_eq!((paths, to), (vec![path.to_path_buf()], into.1));
+            }
+            Operation::Move { paths, to, .. } if action == DndAction::Move => {
+                assert_eq!((paths, to), (vec![path.to_path_buf()], into.1));
+            }
+            other => panic!("unexpected {other:?} for {action:?}"),
+        }
+    }
+
+    #[test]
+    fn files_dropped_on_an_entry_go_into_it_and_folders_dropped_between_become_favorites() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let note = fixture.path("note.txt");
+        fs::write(&note, "note").unwrap();
+        let echo = fixture.path("echo");
+        let alpha_row = bounds(&app, "alpha");
+        let bravo_row = bounds(&app, "bravo");
+        let on_alpha = alpha_row.center();
+        let on_bravo = bravo_row.center();
+        // Between the two favorites: on the edge of a row and in the gap under it
+        let edge = Point::new(on_bravo.x, bravo_row.y + 2.0);
+        let gap = Point::new(
+            on_bravo.x,
+            f32::midpoint(alpha_row.y + alpha_row.height, bravo_row.y),
+        );
+        assert!(!alpha_row.contains(gap) && !bravo_row.contains(gap));
+        let bravo = || ("bravo", fixture.path("bravo"));
+
+        // On an entry: copy or move into it, folders too
+        for (path, action) in [
+            (&note, DndAction::Copy),
+            (&echo, DndAction::Copy),
+            (&note, DndAction::Move),
+        ] {
+            let messages = drop_files(&app, std::slice::from_ref(path), &[on_bravo], action);
+            assert_goes_into(&mut app, messages, path, bravo(), action);
+        }
+
+        // A file on the edge of a row still goes into it, also after crossing a gap
+        for route in [
+            &[edge][..],
+            &[on_alpha, gap, edge],
+            &[on_bravo, gap, on_bravo],
+            &[gap, on_bravo],
+        ] {
+            let messages = drop_files(&app, std::slice::from_ref(&note), route, DndAction::Move);
+            assert_goes_into(&mut app, messages, &note, bravo(), DndAction::Move);
+        }
+        // A file released in a gap goes nowhere, not into the entry it came from
+        for route in [&[gap][..], &[on_alpha, gap]] {
+            let messages = drop_files(&app, std::slice::from_ref(&note), route, DndAction::Move);
+            assert!(messages.is_empty(), "{messages:?}");
+        }
+        assert_eq!(fixture.saved_names(), START);
+
+        // A folder between favorites becomes a favorite there, and is not moved
+        let expected = ["alpha", "echo", "bravo", "gone", "Delta share"];
+        for route in [&[edge][..], &[gap], &[on_alpha, gap]] {
+            let mut app = fixture.start("alpha");
+            let messages = drop_files(&app, std::slice::from_ref(&echo), route, DndAction::Move);
+            assert!(
+                matches!(messages.as_slice(), [Message::NavFolderDrop(1, _)]),
+                "{route:?}: {messages:?}"
+            );
+            deliver(&mut app, messages);
+            assert_eq!(fixture.saved_names(), expected);
+            assert_eq!(row_names(&app), expected);
+            assert!(app.pending_operations.is_empty());
+            assert!(echo.is_dir());
+            let mut config = fixture.saved();
+            let mut favorites = config.favorites.clone();
+            favorites.remove(1);
+            config.set_favorites(&fixture.handler(), favorites).unwrap();
+        }
+
+        // One that already is a favorite stays where it is
+        let mut app = fixture.start("alpha");
+        let messages = drop_files(
+            &app,
+            &[fixture.path("bravo")],
+            &[above(alpha_row)],
+            DndAction::Copy,
+        );
+        deliver(&mut app, messages);
+        let at_top = Point::new(on_alpha.x, alpha_row.y + 2.0);
+        let messages = drop_files(&app, &[fixture.path("bravo")], &[at_top], DndAction::Copy);
+        assert!(
+            matches!(messages.as_slice(), [Message::NavFolderDrop(0, _)]),
+            "{messages:?}"
+        );
+        deliver(&mut app, messages);
+        assert_eq!(fixture.saved_names(), START);
+    }
+
+    #[test]
+    fn a_file_drag_between_favorites_shows_where_the_folder_goes() {
+        let fixture = Fixture::new();
+        let app = fixture.start("alpha");
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha_row = bounds(&app, "alpha");
+        let (x, y) = (
+            f64::from(alpha_row.center_x()),
+            f64::from(alpha_row.y + alpha_row.height + 2.0),
+        );
+        let offer = |id, offer| Event::Dnd(DndEvent::Offer(id, offer));
+        let id = Some(app.nav_drag_id.0);
+        let enter = || OfferEvent::Enter {
+            x,
+            y,
+            mime_types: vec!["text/uri-list".to_string()],
+            surface: DndSurface(Arc::new(NoSurface)),
+        };
+
+        let mut ui = sidebar(&app);
+        assert!(render(&mut ui, tmp.path(), "no-drag"));
+        // Over a gap, until the drag leaves the window or the favorites
+        for (destination, leave) in [
+            (None, OfferEvent::Leave),
+            (id, OfferEvent::LeaveDestination),
+        ] {
+            ui.simulate([offer(id, enter())]);
+            assert!(!render(&mut ui, tmp.path(), "no-drag"));
+            ui.simulate([offer(destination, leave)]);
+            assert!(render(&mut ui, tmp.path(), "no-drag"));
+        }
+    }
+
+    #[test]
+    fn a_folder_dropped_between_favorites_leaves_no_row_highlighted() {
+        let fixture = Fixture::new();
+        // No favorite is selected, so a highlighted row stands out
+        let app = fixture.start("echo");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = Some(app.nav_drag_id.0);
+        // A new favorite, and one which already is a favorite and changes nothing
+        for (folder, row, slot) in [("echo", "bravo", 1), ("bravo", "alpha", 0)] {
+            let row = bounds(&app, row);
+            let (x, y) = (f64::from(row.center_x()), f64::from(row.y + 2.0));
+            let mime = "text/uri-list".to_string();
+            let url = url::Url::from_file_path(fixture.path(folder)).unwrap();
+            let offers = [
+                OfferEvent::Enter {
+                    x,
+                    y,
+                    mime_types: vec![mime.clone()],
+                    surface: DndSurface(Arc::new(NoSurface)),
+                },
+                OfferEvent::SelectedAction(DndAction::Move),
+                OfferEvent::Motion { x, y },
+                OfferEvent::Drop,
+                OfferEvent::Data {
+                    data: format!("{url}\r\n").into_bytes(),
+                    mime_type: mime,
+                },
+            ];
+
+            let mut ui = sidebar(&app);
+            assert!(render(&mut ui, tmp.path(), "no-drag"));
+            ui.simulate(offers.map(|offer| Event::Dnd(DndEvent::Offer(id, offer))));
+            assert!(render(&mut ui, tmp.path(), "no-drag"), "{folder}");
+
+            let drops: Vec<Message> = app_messages(ui)
+                .into_iter()
+                .filter(|m| matches!(m, Message::NavFolderDrop(..) | Message::DndDropNav(..)))
+                .collect();
+            assert!(
+                matches!(drops.as_slice(), [Message::NavFolderDrop(s, _)] if *s == slot),
+                "{folder}: {drops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_windows_show_the_new_order_once_and_completely() {
+        let fixture = Fixture::new();
+        let mut first = fixture.start("alpha");
+        let mut second = fixture.start("bravo");
+        let bravo = entity(&second, "bravo");
+        assert_eq!(second.nav_model.active(), bravo);
+
+        // A rename left open in the second window must still hit the same favorite
+        let delta = second.config.favorites[3].clone();
+        let _ = second
+            .dialog_pages
+            .push_back(DialogPage::ChangeSidebarLabel {
+                favorite: delta,
+                label: "Archive".into(),
+            });
+
+        let gone = entity(&first, "gone");
+        let _ = first.update(Message::NavFavoriteMove(gone, FavoriteMove::ToRow(0)));
+        // What the config watcher of the second window delivers
+        let _ = second.update(Message::Config(fixture.saved()));
+
+        let expected = ["gone", "alpha", "bravo", "Delta share"];
+        assert_eq!(row_names(&second), expected);
+        assert_eq!(second.config.favorites, first.config.favorites);
+        assert_eq!(second.nav_model.active(), entity(&second, "bravo"));
+        let tab = second
+            .tab_model
+            .data::<Tab>(second.tab_model.active())
+            .unwrap();
+        assert_eq!(tab.location, Location::Path(fixture.path("bravo")));
+
+        let _ = second.update(Message::DialogComplete);
+        assert_eq!(fixture.saved_names(), ["gone", "alpha", "bravo", "Archive"]);
     }
 }

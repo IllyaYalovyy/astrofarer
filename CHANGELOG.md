@@ -7,6 +7,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Favorites in the sidebar can be reordered: drag them with the mouse, use Move
+  up and Move down in their context menu, or press Ctrl+Shift+Up/Down on a
+  focused favorite. A folder dragged between favorites is added at that place.
 - List view can group files under section headers: View > Group by, or the
   right-click menu, by Date modified (Date deleted in Trash), Kind or Size.
   Headers show a count and collapse by click or keyboard. The choice is
