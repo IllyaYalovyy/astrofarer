@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <project_group>COSMIC</project_group>
-  <developer id="io.github.IllyaYalovyy">
+  <developer id="io.github.illyayalovyy">
     <name>Illya Yalovyy</name>
   </developer>
   <url type="homepage">https://github.com/IllyaYalovyy/astrofarer</url>
@@ -12,7 +12,7 @@
   <name>Astrofarer</name>
   <summary>File manager for the COSMIC desktop</summary>
   <description>
-    <p>File manager for the COSMIC desktop</p>
+    <p>Manage files on the COSMIC desktop with customizable views, sidebar favorites, and file operation progress.</p>
     <p xml:lang="ar">مدير ملفات لسطح مكتب COSMIC</p>
     <p xml:lang="cs">Správce souborů pro prostředí COSMIC</p>
     <p xml:lang="pl">Menedżer plików pulpitu COSMIC</p>

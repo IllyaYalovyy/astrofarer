@@ -78,6 +78,12 @@ fn bytes_fraction_needs_a_known_non_zero_total() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        // Miri's isolated filesystem cannot load replay files.
+        failure_persistence: if cfg!(miri) { None } else { ProptestConfig::default().failure_persistence },
+        ..ProptestConfig::default()
+    })]
+
     #[test]
     fn bytes_fraction_stays_within_zero_and_one_and_grows_with_bytes(
         a in any::<u64>(),
