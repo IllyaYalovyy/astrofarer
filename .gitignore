@@ -1,7 +1,7 @@
 /.cargo/
 /debian/*debhelper*
-/debian/cosmic-files.substvars
-/debian/cosmic-files/
+/debian/astrofarer.substvars
+/debian/astrofarer/
 /debian/files
 /flamegraph.svg
 /heaptrack.*
