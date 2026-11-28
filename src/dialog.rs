@@ -45,6 +45,8 @@ use crate::tab::{self, HeadingOptions, Tab};
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
 use crate::{fl, home_dir, menu, mime_icon};
 
+pub(crate) const DIALOG_APP_ID: &str = "io.github.IllyaYalovyy.AstrofarerDialog";
+
 #[derive(Clone, Debug)]
 pub struct DialogMessage(cosmic::Action<Message>);
 
@@ -995,7 +997,7 @@ impl Application for App {
     type Message = Message;
 
     /// The unique application ID to supply to the window manager.
-    const APP_ID: &'static str = "io.github.IllyaYalovyy.AstrofarerDialog";
+    const APP_ID: &'static str = DIALOG_APP_ID;
 
     fn core(&self) -> &Core {
         &self.core

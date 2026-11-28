@@ -21,6 +21,14 @@ place when switching the folder association. If you manage the desktop
 applet separately, start only one desktop applet per session because they
 share the standard `org.freedesktop.FileManager1` bus name.
 
+If you use automatic tiling and want Astrofarer dialogs to float, add this
+entry to the list in `${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/com.system76.CosmicSettings.WindowRules/v1/tiling_exception_custom`.
+Create the file with a list containing this entry if needed.
+
+```ron
+(appid: "io\\.github\\.IllyaYalovyy\\.AstrofarerDialog", title: ".*", enabled: true),
+```
+
 ## Build the RPM
 
 On Fedora install `rpm-build`, `just`, `jq`, and the development packages in the

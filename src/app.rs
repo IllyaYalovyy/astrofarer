@@ -3438,9 +3438,7 @@ impl Application for App {
 
                 #[cfg(target_os = "linux")]
                 {
-                    // Use the dialog ID to make it float
-                    settings.platform_specific.application_id =
-                        "io.github.IllyaYalovyy.AstrofarerDialog".to_string();
+                    settings.platform_specific.application_id = crate::dialog::DIALOG_APP_ID.into();
                 }
 
                 let (id, command) = window::open(settings);
@@ -3466,9 +3464,8 @@ impl Application for App {
 
                         #[cfg(target_os = "linux")]
                         {
-                            // Use the dialog ID to make it float
                             settings.platform_specific.application_id =
-                                "io.github.IllyaYalovyy.AstrofarerDialog".to_string();
+                                crate::dialog::DIALOG_APP_ID.into();
                         }
 
                         let (id, command) = window::open(settings);
@@ -4584,9 +4581,8 @@ impl Application for App {
 
                             #[cfg(target_os = "linux")]
                             {
-                                // Use the dialog ID to make it float
                                 settings.platform_specific.application_id =
-                                    "io.github.IllyaYalovyy.AstrofarerDialog".to_string();
+                                    crate::dialog::DIALOG_APP_ID.into();
                             }
 
                             let (id, command) = window::open(settings);
