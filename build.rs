@@ -30,9 +30,9 @@ fn main() {
     println!("cargo::rerun-if-env-changed=ASTROFARER_BUILD_ID");
     git_identity();
 
-    let id = "com.system76.CosmicFiles";
+    let id = "io.github.IllyaYalovyy.Astrofarer";
     let ctx = Context::new("i18n", env::var("CARGO_PKG_NAME").unwrap()).unwrap();
-    let app = App::new(FluentString("cosmic-files"))
+    let app = App::new(FluentString("app-name"))
         .comment(FluentString("comment"))
         .keywords(FluentString("keywords"));
     let output = PathBuf::from("target/xdgen");

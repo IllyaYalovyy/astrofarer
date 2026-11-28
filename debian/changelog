@@ -1,3 +1,9 @@
+astrofarer (1.11.1) noble; urgency=medium
+
+  * Package Astrofarer with its own executables and desktop identity.
+
+ -- Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>  Sat, 28 Nov 2026 12:55:00 -0800
+
 cosmic-files (1.11.0) noble; urgency=medium
 
   * Epoch 1.11.0 version update

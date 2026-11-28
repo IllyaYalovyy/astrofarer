@@ -1,0 +1,13 @@
+[package]
+name = "astrofarer-applet"
+version = "1.11.1"
+edition = "2024"
+
+[dependencies]
+log.workspace = true
+zbus = { version = "6", features = ["tokio-multithread"] }
+
+[dependencies.astrofarer]
+path = ".."
+default-features = false
+features = ["desktop", "gvfs", "wayland", "desktop-applet"]

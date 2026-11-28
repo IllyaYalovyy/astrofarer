@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Astrofarer
+Comment=File manager for the COSMIC desktop
+Exec=astrofarer %U
+Terminal=false
+Type=Application
+StartupNotify=true
+Icon=io.github.IllyaYalovyy.Astrofarer
+Categories=COSMIC;Utility;FileManager;
+Keywords=Folder;Manager;
+MimeType=inode/directory;

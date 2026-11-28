@@ -1,6 +1,6 @@
 # Testing
 
-This document provides a regression testing checklist for COSMIC Files. The checklist provides a starting point for Quality Assurance reviews.
+This document provides a regression testing checklist for Astrofarer.
 
 ## Checklist
 
@@ -120,7 +120,7 @@ take a screenshot or recording of the panel and the footer for each case.
 ### About page
 
 - [ ] Open the menu -> About. The page shows the name Astrofarer, the version as `<package version> (astrofarer <hash>, <date>)`
-      (with `-dirty` after the hash for a build from uncommitted changes), and `cosmic-files --version` prints the same text.
+      (with `-dirty` after the hash for a build from uncommitted changes), and `astrofarer --version` prints the same text.
 - [ ] The developers are Illya Yalovyy (Astrofarer) and System76 (COSMIC Files); the page shows a copyright line for both,
       the licence GPL-3.0-only, and the comment that Astrofarer is a community fork not affiliated with or supported by System76.
       No private email address is shown.

@@ -5,6 +5,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Astrofarer has its own launcher, settings, and packages. Use `astrofarer`
+  to start it. It can be installed alongside COSMIC Files and selected as the
+  default file manager.
+
+## [1.11.0] - 2026-11-27
+
 ### Added
 
 - Favorites in the sidebar can be reordered: drag them with the mouse, use Move

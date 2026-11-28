@@ -30,7 +30,7 @@ configurations.
 
 Frames of the operations panel row and footer body, rendered from real throttled
 operations on small disposable files (under 512 MiB in all), come from
-`PROGRESS_EVIDENCE=1 KTASK_ARTIFACT_DIR=<dir> ICED_TEST_BACKEND=tiny-skia cargo test --package cosmic-files --lib progress_evidence -- --test-threads=1`.
+`PROGRESS_EVIDENCE=1 KTASK_ARTIFACT_DIR=<dir> ICED_TEST_BACKEND=tiny-skia cargo test --package astrofarer --lib progress_evidence -- --test-threads=1`.
 `build.rs` only builds these cases when `PROGRESS_EVIDENCE` is set; a normal test run keeps
 just their storage-budget test. The frames are headless renders of the view functions, not
 captures of a window.
@@ -50,7 +50,7 @@ on a warm cache, five alternating runs each, and asserts equal totals and a
 faster median. It runs as part of `scripts/check.sh`; to see the timings:
 
 ```
-cargo test --package cosmic-files --lib dir_size::tests::bench -- --nocapture
+cargo test --package astrofarer --lib dir_size::tests::bench -- --nocapture
 ```
 
 `DIR_SIZE_BENCH_DIR` chooses where the fixture is built (default: the system
@@ -164,9 +164,6 @@ Keep `origin` pointing to this project and `upstream` to
 do not rewrite published history. Record the original issue/PR and commit for
 imported work. There is no automatic upstream merge or deployment.
 
-Keep COSMIC's installation and configuration identifiers. Build a drop-in package
-with `scripts/package-rpm.sh` or `scripts/package-deb.sh`; see packaging/README.md
-for native/container builds, installation, and rollback.
-Verify compatibility with existing settings before daily-use releases. Distinct
-side-by-side installation is deferred. Portal and application-embedded chooser
-builds remain separate integration work.
+Build Astrofarer with `scripts/package-rpm.sh` or `scripts/package-deb.sh`.
+See [the packaging guide](packaging/README.md) for side-by-side installation,
+settings migration, and the COSMIC portal build.

@@ -259,6 +259,13 @@ fn samples_at_one_instant_do_not_divide_by_zero() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        // Miri's isolated filesystem cannot load replay files.
+        cases: if cfg!(miri) { 16 } else { ProptestConfig::default().cases },
+        failure_persistence: if cfg!(miri) { None } else { ProptestConfig::default().failure_persistence },
+        ..ProptestConfig::default()
+    })]
+
     #[test]
     fn constant_rate_is_estimated_exactly(
         rate in 1u64..1_000_000,

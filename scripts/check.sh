@@ -20,11 +20,11 @@ stage_test() {
     cargo test --locked --package astrofarer-core
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg shuttle" \
         CARGO_TARGET_DIR=target/shuttle cargo test --locked --package astrofarer-core --test concurrency
-    cargo test --locked --package cosmic-files --no-default-features
-    cargo test --locked --package cosmic-files
-    cargo test --locked --package cosmic-files --all-features
-    cargo test --locked --package cosmic-files-thumbnailer
-    cargo test --locked --package cosmic-files-applet
+    cargo test --locked --package astrofarer --no-default-features
+    cargo test --locked --package astrofarer
+    cargo test --locked --package astrofarer --all-features
+    cargo test --locked --package astrofarer-thumbnailer
+    cargo test --locked --package astrofarer-applet
     cargo check --locked --workspace --all-targets --all-features
 }
 

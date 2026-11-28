@@ -1,0 +1,8 @@
+[package]
+name = "astrofarer-thumbnailer"
+version = "1.11.1"
+edition = "2024"
+
+[dependencies]
+image.workspace = true
+pelite = "0.10"

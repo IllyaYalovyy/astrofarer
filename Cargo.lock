@@ -390,6 +390,83 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
+name = "astrofarer"
+version = "1.11.1"
+dependencies = [
+ "anyhow",
+ "astrofarer-core",
+ "bstr",
+ "bzip2",
+ "compio",
+ "cosmic-client-toolkit",
+ "cosmic-mime-apps",
+ "dirs 7.0.0",
+ "fastrand",
+ "filetime",
+ "flate2",
+ "fork",
+ "gio",
+ "glib",
+ "glob",
+ "i18n-embed",
+ "i18n-embed-fl",
+ "iced_test",
+ "icu",
+ "ignore",
+ "image",
+ "jiff 0.2.39",
+ "jiff-icu",
+ "jxl-image-rs-integration",
+ "libc",
+ "libcosmic",
+ "log",
+ "lzma-rust2",
+ "md-5",
+ "mime_guess",
+ "notify-debouncer-full",
+ "notify-rust",
+ "num_cpus",
+ "open",
+ "ordermap",
+ "paste",
+ "png 0.18.1",
+ "procfs",
+ "recently-used-xbel",
+ "regex",
+ "rust-embed",
+ "rustc-hash 2.1.3",
+ "serde",
+ "sha2 0.11.1",
+ "shlex",
+ "slotmap",
+ "tar",
+ "tempfile",
+ "test-log",
+ "thiserror 2.0.21",
+ "tikv-jemallocator",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uzers",
+ "walkdir",
+ "wayland-client",
+ "xdg",
+ "xdg-mime",
+ "xdgen",
+ "zip",
+]
+
+[[package]]
+name = "astrofarer-applet"
+version = "1.11.1"
+dependencies = [
+ "astrofarer",
+ "log",
+ "zbus 6.2.1",
+]
+
+[[package]]
 name = "astrofarer-core"
 version = "0.1.0"
 dependencies = [
@@ -399,6 +476,14 @@ dependencies = [
  "shuttle",
  "shuttle-tokio",
  "tokio",
+]
+
+[[package]]
+name = "astrofarer-thumbnailer"
+version = "1.11.1"
+dependencies = [
+ "image",
+ "pelite",
 ]
 
 [[package]]
@@ -1495,91 +1580,6 @@ source = "git+https://github.com/pop-os/libcosmic.git#be7937d5c2495d002311709d0e
 dependencies = [
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "cosmic-files"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "astrofarer-core",
- "bstr",
- "bzip2",
- "compio",
- "cosmic-client-toolkit",
- "cosmic-mime-apps",
- "dirs 7.0.0",
- "fastrand",
- "filetime",
- "flate2",
- "fork",
- "gio",
- "glib",
- "glob",
- "i18n-embed",
- "i18n-embed-fl",
- "iced_test",
- "icu",
- "ignore",
- "image",
- "jiff 0.2.39",
- "jiff-icu",
- "jxl-image-rs-integration",
- "libc",
- "libcosmic",
- "log",
- "lzma-rust2",
- "md-5",
- "mime_guess",
- "notify-debouncer-full",
- "notify-rust",
- "num_cpus",
- "open",
- "ordermap",
- "paste",
- "png 0.18.1",
- "procfs",
- "recently-used-xbel",
- "regex",
- "rust-embed",
- "rustc-hash 2.1.3",
- "serde",
- "sha2 0.11.1",
- "shlex",
- "slotmap",
- "tar",
- "tempfile",
- "test-log",
- "thiserror 2.0.21",
- "tikv-jemallocator",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
- "uzers",
- "walkdir",
- "wayland-client",
- "xdg",
- "xdg-mime",
- "xdgen",
- "zip",
-]
-
-[[package]]
-name = "cosmic-files-applet"
-version = "1.11.0"
-dependencies = [
- "cosmic-files",
- "log",
- "zbus 6.2.1",
-]
-
-[[package]]
-name = "cosmic-files-thumbnailer"
-version = "1.11.0"
-dependencies = [
- "image",
- "pelite",
 ]
 
 [[package]]

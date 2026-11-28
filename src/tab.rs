@@ -5805,7 +5805,7 @@ mod tests {
         let fs = simple_fs(NUM_FILES, NUM_HIDDEN, NUM_DIRS, NUM_NESTED, NAME_LEN)?;
         let path = fs.path();
 
-        // Read directory entries and sort as cosmic-files does
+        // Read directory entries and sort as astrofarer does
         let entries = read_dir_sorted(path)?;
 
         debug!("Calling scan_path(\"{}\")", path.display());

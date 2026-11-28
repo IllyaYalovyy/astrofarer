@@ -897,7 +897,7 @@ impl App {
                             let _ = recently_used_xbel::update_recently_used(
                                 &path,
                                 Self::APP_ID.to_string(),
-                                "cosmic-files".to_string(),
+                                "astrofarer".to_string(),
                                 None,
                             );
                         }
@@ -980,7 +980,7 @@ impl App {
                                 let _ = recently_used_xbel::update_recently_used(
                                     &path.into(),
                                     Self::APP_ID.to_string(),
-                                    "cosmic-files".to_string(),
+                                    "astrofarer".to_string(),
                                     None,
                                 );
                             }
@@ -1939,8 +1939,8 @@ impl App {
 
     fn update_title(&mut self) -> Task<Message> {
         let window_title = match self.tab_model.text(self.tab_model.active()) {
-            Some(tab_title) => format!("{tab_title} — {}", fl!("cosmic-files")),
-            None => fl!("cosmic-files"),
+            Some(tab_title) => format!("{tab_title} — {}", fl!("app-name")),
+            None => fl!("app-name"),
         };
         if let Some(window_id) = self.core.main_window_id() {
             self.set_window_title(window_title, window_id)
@@ -2659,7 +2659,7 @@ impl Application for App {
     type Message = Message;
 
     /// The unique application ID to supply to the window manager.
-    const APP_ID: &'static str = "com.system76.CosmicFiles";
+    const APP_ID: &'static str = "io.github.IllyaYalovyy.Astrofarer";
 
     fn core(&self) -> &Core {
         &self.core
@@ -3440,7 +3440,7 @@ impl Application for App {
                 {
                     // Use the dialog ID to make it float
                     settings.platform_specific.application_id =
-                        "com.system76.CosmicFilesDialog".to_string();
+                        "io.github.IllyaYalovyy.AstrofarerDialog".to_string();
                 }
 
                 let (id, command) = window::open(settings);
@@ -3468,7 +3468,7 @@ impl Application for App {
                         {
                             // Use the dialog ID to make it float
                             settings.platform_specific.application_id =
-                                "com.system76.CosmicFilesDialog".to_string();
+                                "io.github.IllyaYalovyy.AstrofarerDialog".to_string();
                         }
 
                         let (id, command) = window::open(settings);
@@ -3593,7 +3593,7 @@ impl Application for App {
                                             let _ = recently_used_xbel::update_recently_used(
                                                 &path,
                                                 Self::APP_ID.to_string(),
-                                                "cosmic-files".to_string(),
+                                                "astrofarer".to_string(),
                                                 None,
                                             );
                                         }
@@ -4586,7 +4586,7 @@ impl Application for App {
                             {
                                 // Use the dialog ID to make it float
                                 settings.platform_specific.application_id =
-                                    "com.system76.CosmicFilesDialog".to_string();
+                                    "io.github.IllyaYalovyy.AstrofarerDialog".to_string();
                             }
 
                             let (id, command) = window::open(settings);
@@ -4983,12 +4983,12 @@ impl Application for App {
                         },
                         tab::Command::OpenTrash => {
                             //TODO: use handler for x-scheme-handler/trash and open trash:///
-                            let mut command = process::Command::new("cosmic-files");
+                            let mut command = process::Command::new("astrofarer");
                             command.arg("--trash");
                             match spawn_detached(&mut command) {
                                 Ok(()) => {}
                                 Err(err) => {
-                                    log::warn!("failed to run cosmic-files --trash: {err}");
+                                    log::warn!("failed to run astrofarer --trash: {err}");
                                 }
                             }
                         }
@@ -5358,7 +5358,7 @@ impl Application for App {
                 }
             }
             Message::DndEnterTab(entity, mimes) => {
-                if mimes.iter().all(|m| m.as_str() != "x-cosmic-files/tab-dnd") {
+                if mimes.iter().all(|m| m.as_str() != "x-astrofarer/tab-dnd") {
                     self.tab_dnd_hover = Some((entity, Instant::now()));
                     return Task::perform(tokio::time::sleep(HOVER_DURATION), move |()| {
                         cosmic::Action::App(Message::DndHoverTabTimeout(entity))
@@ -5543,7 +5543,7 @@ impl Application for App {
                     return open_task;
                 }
 
-                // Open the selected path in a new cosmic-files window.
+                // Open the selected path in a new astrofarer window.
                 NavMenuAction::OpenInNewWindow(entity) => 'open_in_new_window: {
                     if let Some(location) = self.nav_model.data::<Location>(entity) {
                         match env::current_exe() {
@@ -5708,7 +5708,7 @@ impl Application for App {
                                             | Anchor::LEFT
                                             | Anchor::RIGHT,
                                         output: IcedOutput::Output(output.clone()),
-                                        namespace: "cosmic-files-applet".into(),
+                                        namespace: "astrofarer-applet".into(),
                                         size: Some((None, None)),
                                         margin: IcedMargin {
                                             top: 0,
@@ -6788,7 +6788,7 @@ impl Application for App {
                     widget::tab_bar::horizontal(&self.tab_model)
                         .button_height(32)
                         .button_spacing(space_xxs)
-                        .enable_tab_drag(String::from("x-cosmic-files/tab-dnd"))
+                        .enable_tab_drag(String::from("x-astrofarer/tab-dnd"))
                         .on_reorder(Message::ReorderTab)
                         .tab_drag_threshold(25.)
                         .on_activate(Message::TabActivate)

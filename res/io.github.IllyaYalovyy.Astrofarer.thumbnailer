@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=astrofarer-thumbnailer
+Exec=astrofarer-thumbnailer %o --size %s %i
+MimeType=application/vnd.microsoft.portable-executable;application/x-msdownload;

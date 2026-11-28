@@ -1,4 +1,4 @@
-Source: cosmic-files
+Source: astrofarer
 Section: admin
 Priority: optional
 Maintainer: Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>
@@ -14,10 +14,10 @@ Build-Depends:
 Standards-Version: 4.6.2
 Homepage: https://github.com/IllyaYalovyy/astrofarer
 
-Package: cosmic-files
+Package: astrofarer
 Architecture: amd64 arm64
 Depends: ${misc:Depends}, ${shlibs:Depends}, gvfs, gvfs-fuse, xdg-utils
 Recommends: gvfs-backends
-Description: Astrofarer, a drop-in COSMIC Files fork
- Independent fork retaining COSMIC executable names, application identifiers,
- configuration, desktop applet, and thumbnailer.
+Description: File manager for the COSMIC desktop
+ Independent file manager for the COSMIC desktop. Includes the Astrofarer
+ application, desktop applet, and thumbnailer.

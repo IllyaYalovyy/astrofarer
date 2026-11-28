@@ -160,7 +160,7 @@ pub fn desktop() -> Result<(), Box<dyn std::error::Error>> {
 #[rustfmt::skip]
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
-        println!("cosmic-files {}", about::version());
+        println!("astrofarer {}", about::version());
         return Ok(());
     }
 

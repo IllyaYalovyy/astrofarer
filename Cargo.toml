@@ -1,7 +1,10 @@
 [package]
-name = "cosmic-files"
-version = "1.11.0"
-authors = ["Jeremy Soller <jeremy@system76.com>"]
+name = "astrofarer"
+version = "1.11.1"
+authors = [
+    "Jeremy Soller <jeremy@system76.com>",
+    "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
+]
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.95"
@@ -176,7 +179,7 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # smithay-clipboard = { path = "../smithay-clipboard" }
 
 [workspace]
-members = ["cosmic-files-applet", "cosmic-files-thumbnailer", "astrofarer-core"]
+members = ["astrofarer-applet", "astrofarer-thumbnailer", "astrofarer-core"]
 
 [workspace.dependencies]
 image = "0.25"

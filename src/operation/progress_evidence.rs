@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! PROGRESS_EVIDENCE=1 KTASK_ARTIFACT_DIR=<dir> ICED_TEST_BACKEND=tiny-skia \
-//!     cargo test --package cosmic-files --lib progress_evidence -- --test-threads=1
+//!     cargo test --package astrofarer --lib progress_evidence -- --test-threads=1
 //! ```
 //!
 //! Each case writes regular files directly into `<dir>`, named `progress-<case>-...`:

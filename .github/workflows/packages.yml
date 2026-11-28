@@ -1,0 +1,56 @@
+name: Packages
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rpm:
+    name: Fedora 45 RPM
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 50
+    steps:
+      - run: >
+          dnf install -y gcc gcc-c++ git clang-devel glib2-devel
+          libxkbcommon-devel jq just pkgconf-pkg-config rpm-build redhat-rpm-config
+      - uses: actions/checkout@v4
+      - run: curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: |
+          source "$HOME/.cargo/env"
+          ./scripts/package-rpm.sh
+          rpm -K --nosignature target/rpm/RPMS/x86_64/*.rpm
+          rpm -qp --qf '%{NAME}\n' target/rpm/RPMS/x86_64/*.rpm | grep -Fx astrofarer
+          dnf install -y cosmic-files ./target/rpm/RPMS/x86_64/*.rpm
+          astrofarer --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astrofarer-fedora45-x86_64
+          path: target/rpm/RPMS/x86_64/*.rpm
+          if-no-files-found: error
+
+  deb:
+    name: Ubuntu 24.04 DEB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y jq debhelper libclang-dev libglib2.0-dev libxkbcommon-dev
+          cargo install just --locked --version 1.59.0
+      - run: |
+          ./scripts/package-deb.sh
+          dpkg-deb --field target/deb/*.deb Package | grep -Fx astrofarer
+          sudo apt-get install -y ./target/deb/*.deb
+          astrofarer --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astrofarer-ubuntu2404-amd64
+          path: target/deb/*.deb
+          if-no-files-found: error

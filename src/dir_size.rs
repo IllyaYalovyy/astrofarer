@@ -629,7 +629,7 @@ mod tests {
 
     /// Wall-clock comparison of the old and new walks on 17,280 files; see
     /// DEVELOPMENT.md. Runs with the normal suite; see the timings with
-    /// `cargo test --package cosmic-files --lib dir_size::tests::bench -- --nocapture`.
+    /// `cargo test --package astrofarer --lib dir_size::tests::bench -- --nocapture`.
     #[tokio::test]
     async fn bench_17k_files() -> io::Result<()> {
         let root = match std::env::var_os("DIR_SIZE_BENCH_DIR") {

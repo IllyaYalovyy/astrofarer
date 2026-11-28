@@ -1406,13 +1406,16 @@ async fn zip_with_password_requires_that_password_to_extract() {
         })
     ));
 
-    // KNOWN DEFECT: a failed extraction is not cleaned up. Each attempt leaves behind a new
-    // directory skeleton (directories only, no files) next to the next attempt's output.
+    // KNOWN DEFECT: a failed extraction leaves a new directory tree. Which nested
+    // directories are created depends on archive order before the first encrypted file.
     let leftovers = snapshot(&out);
     assert!(leftovers.values().all(|entry| matches!(entry, Entry::Dir)));
-    assert!(leftovers.contains_key(Path::new("proj/proj/sub/empty")));
+    assert_eq!(leftovers.get(Path::new("proj/proj")), Some(&Entry::Dir));
     let copy_1 = format!("proj ({} 1)", fl!("copy_noun"));
-    assert!(leftovers.contains_key(&PathBuf::from(&copy_1).join("proj/sub/empty")));
+    assert_eq!(
+        leftovers.get(&PathBuf::from(&copy_1).join("proj")),
+        Some(&Entry::Dir)
+    );
 
     let out = tmp.path().join("out-with-password");
     fs::create_dir(&out).unwrap();

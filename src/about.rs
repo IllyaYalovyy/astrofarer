@@ -95,8 +95,10 @@ pub fn about(icon_name: &str) -> About {
 mod tests {
     use std::{fs, path::PathBuf};
 
+    use cosmic::Application;
+
     use super::*;
-    use crate::app::Message;
+    use crate::app::{App, Message};
 
     const GIT: GitIdentity<'static> = GitIdentity {
         hash: "3cf5a7e",
@@ -145,7 +147,7 @@ mod tests {
 
     #[test]
     fn about_has_no_private_address() {
-        let text = format!("{:?}", about("com.system76.CosmicFiles"));
+        let text = format!("{:?}", about(App::APP_ID));
         assert!(!text.contains("gmail"), "{text}");
         assert!(!text.contains("jeremy@"), "{text}");
     }
@@ -155,7 +157,7 @@ mod tests {
     /// `ICED_TEST_BACKEND=tiny-skia` to draw it on the CPU.
     #[test]
     fn rendered_about_page_identifies_the_build() {
-        let about = about("com.system76.CosmicFiles");
+        let about = about(App::APP_ID);
         let version = version();
         let view: cosmic::Element<'_, Message> =
             cosmic::widget::about(&about, |url| Message::LaunchUrl(url.to_string()));

@@ -1,50 +1,42 @@
-# Drop-in packages
+# Install Astrofarer
 
-## Fedora RPM
+Download the package for your distribution from the
+[GitHub releases](https://github.com/IllyaYalovyy/astrofarer/releases). Install
+the RPM on Fedora with `sudo dnf install ./astrofarer-<version>.rpm`, or the
+DEB on Pop!_OS with `sudo apt install ./astrofarer_<version>_amd64.deb`.
 
-Requires Fedora's `rpm-build`, `just`, `jq`, and the development dependencies in the
-root README. From a clean, committed checkout, run `./scripts/package-rpm.sh`.
-The RPM is written under `target/rpm/RPMS/`. It builds all three executables with
-their normal features and keeps package name `cosmic-files`. Its release suffix
-identifies Astrofarer, a UTC build time, and the source commit. This is a local
-package recipe, not a Fedora distribution build or a signed public release.
+The earlier drop-in release used the `cosmic-files` package name. If your
+installed version contains `astrofarer` in its release string, restore the
+distribution's COSMIC Files package using the distribution's package manager.
+Then select Astrofarer under
+[Default Applications](../README.md#set-astrofarer-as-the-default-file-manager).
+To bring over the old favorites and settings, close both file managers and
+copy the contents of
+`${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/com.system76.CosmicFiles` to
+`${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/io.github.IllyaYalovyy.Astrofarer`
+if the destination does not exist. The two apps then save settings independently.
 
-Before switching, download the currently installed Fedora package for rollback:
+The COSMIC session manages its existing desktop applet. Leave that applet in
+place when switching the folder association. If you manage the desktop
+applet separately, start only one desktop applet per session because they
+share the standard `org.freedesktop.FileManager1` bus name.
 
-```sh
-mkdir -p target/rollback
-dnf download --destdir target/rollback "$(rpm -q cosmic-files)"
-sudo dnf install ./target/rpm/RPMS/x86_64/cosmic-files-*.rpm
-```
+## Build the RPM
 
-Use the exact RPM path if multiple builds exist. Close Files and log out/in after
-installing or rolling back so the desktop applet also uses the selected build.
-Rollback using the saved Fedora RPM:
+On Fedora install `rpm-build`, `just`, `jq`, and the development packages in the
+[README](../README.md). Run `./scripts/package-rpm.sh` from a clean checkout.
+The RPM is written to `target/rpm/RPMS/`. Its release includes the UTC build
+time and the source commit.
 
-```sh
-sudo dnf downgrade ./target/rollback/cosmic-files-*.rpm
-```
+## Build the DEB
 
-Alternatively, `sudo dnf distro-sync cosmic-files` selects the enabled
-repositories' version. No version lock is installed; newer Fedora packages can
-replace this build. Configuration is reused, not deleted on rollback. Back it up
-before testing changes that alter its format.
+On Pop!_OS or Ubuntu 24.04, install `build-essential git rustup jq dpkg-dev
+debhelper libclang-dev libglib2.0-dev libxkbcommon-dev pkg-config`. Install the
+repository's Rust toolchain and Just (`cargo install just --locked --version
+1.59.0`). Run `./scripts/package-deb.sh` from a clean checkout. The package is
+written to `target/deb/` with dependencies calculated by `dpkg-shlibdeps`.
 
-Validate payload/dependencies and a DNF transaction before installation. Daily-use
-validation includes launch, existing settings/bookmarks, file operations on
-scratch data, desktop icons, and rollback. The package does not replace chooser
-code embedded in the COSMIC portal or other applications.
-
-## Pop!_OS 24.04 DEB
-
-On Pop!_OS/Ubuntu 24.04, install `build-essential git rustup jq dpkg-dev
-debhelper libclang-dev libglib2.0-dev libxkbcommon-dev pkg-config`, install the
-repository Rust toolchain and `just` 1.59.0 (`cargo install just --locked
---version 1.59.0`), then run
-`./scripts/package-deb.sh` from a clean checkout. It builds against the target
-system and derives library dependencies with `dpkg-shlibdeps`.
-
-On Fedora, use a separate source copy and container build directory:
+To build the DEB on Fedora, use the Ubuntu container and a separate source copy.
 
 ```sh
 podman build -t astrofarer-deb -f packaging/debian.Containerfile packaging
@@ -55,9 +47,64 @@ podman run --rm -e CARGO_BUILD_JOBS=4 -v "$PWD/target/deb-source:/src:Z" \
   -v "$PWD/target/deb:/out:Z" astrofarer-deb
 ```
 
-Do not package Fedora executables as a DEB. Save the installed Pop!_OS package
-before switching (`apt download cosmic-files=<installed-version>`). Install with
-`sudo apt install ./cosmic-files_<version>_<arch>.deb`; rollback with
-`sudo apt install --allow-downgrades ./<saved-pop-package>.deb`. No pin is added.
-Build architecture follows the build environment; test installation in a Pop!_OS
-session before recommending daily use. Source builds are unsigned local packages.
+## Astrofarer file chooser
+
+Install your distribution's `xdg-desktop-portal` and
+`xdg-desktop-portal-cosmic` packages first. Build a COSMIC backend that
+links to Astrofarer, then override the existing COSMIC backend's executable
+for your user. This chooser serves Flatpak apps using the FileChooser portal
+and native apps using that same portal. A native app's own file dialog is
+controlled by that app. See the
+[FileChooser interface](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html).
+
+Install the Astrofarer build dependencies plus the portal development
+packages for EGL, GBM, PipeWire, Wayland, libdrm, GStreamer, and the systemd
+journal. From the parent directory of the Astrofarer checkout, use the pinned
+COSMIC portal source below. Keep the dependency alias so the portal can
+import the chooser under the name expected by its source.
+
+```sh
+git clone https://github.com/pop-os/xdg-desktop-portal-cosmic.git
+cd xdg-desktop-portal-cosmic
+git switch --detach e046d1f29669e24d76fa7042e88e91dca8cdb782
+sed -i '/^cosmic-files = /s|git = "https://github.com/pop-os/cosmic-files"|package = "astrofarer", path = "../astrofarer"|' Cargo.toml
+cargo +1.95.0 build --release --bin xdg-desktop-portal-cosmic
+install -Dm755 target/release/xdg-desktop-portal-cosmic \
+  "$HOME/.local/libexec/xdg-desktop-portal-astrofarer"
+```
+
+Run `systemctl --user edit org.freedesktop.impl.portal.desktop.cosmic.service`
+and add this override.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/libexec/xdg-desktop-portal-astrofarer
+```
+
+In COSMIC the distribution usually already selects the `cosmic` backend for
+FileChooser. To select it explicitly, use
+`${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/cosmic-portals.conf`.
+If the per-user file does not exist, start from the distribution's
+`/usr/share/xdg-desktop-portal/cosmic-portals.conf` to preserve its other
+interfaces. Set this entry in its existing `[preferred]` section.
+
+```ini
+org.freedesktop.impl.portal.FileChooser=cosmic
+```
+
+Restart the services, then open and save a disposable file from a native app
+that uses the portal and from a Flatpak app. Confirm that the COSMIC backend
+is running the executable under `.local/libexec`. See the
+[portal configuration reference](https://flatpak.github.io/xdg-desktop-portal/docs/portals.conf.html).
+
+```sh
+systemctl --user restart org.freedesktop.impl.portal.desktop.cosmic.service
+systemctl --user restart xdg-desktop-portal.service
+systemctl --user show -p ExecStart -p MainPID \
+  org.freedesktop.impl.portal.desktop.cosmic.service
+```
+
+To roll back, remove only the `ExecStart` override you added using
+`systemctl --user edit`. Restore any chooser preference you changed,
+then restart the same services.

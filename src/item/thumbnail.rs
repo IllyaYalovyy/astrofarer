@@ -293,10 +293,10 @@ impl ItemThumbnail {
         for thumbnailer in thumbnailer(mime) {
             let is_evince = thumbnailer.exec.starts_with("evince-thumbnailer ");
             let prefix = if is_evince {
-                //TODO: apparmor config for evince-thumbnailer does not allow /tmp/cosmic-files*
+                // The AppArmor profile for evince-thumbnailer limits temporary paths.
                 "gnome-desktop-"
             } else {
-                "cosmic-files-"
+                "astrofarer-"
             };
 
             // It's preferable to create the tempfile in the same directory as the final cached

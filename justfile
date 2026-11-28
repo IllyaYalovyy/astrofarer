@@ -1,5 +1,5 @@
-name := 'cosmic-files'
-export APPID := 'com.system76.CosmicFiles'
+name := 'astrofarer'
+export APPID := 'io.github.IllyaYalovyy.Astrofarer'
 
 rootdir := ''
 prefix := '/usr'
@@ -76,23 +76,23 @@ dev *args:
 # Run with debug logs
 run *args:
     cargo build --release
-    env RUST_LOG=cosmic_files=debug RUST_BACKTRACE=full {{bin-src}} {{args}}
+    env RUST_LOG=astrofarer=debug RUST_BACKTRACE=full {{bin-src}} {{args}}
 
 # Run tests
 test *args:
     cargo test {{args}}
 
 flamegraph *args:
-    cargo flamegraph --release --bin cosmic-files -- --no-daemon {{args}}
+    cargo flamegraph --release --bin astrofarer -- --no-daemon {{args}}
     xdg-open flamegraph.svg
 
 heaptrack *args:
     #!/usr/bin/env bash
     set -ex
-    rm -fv heaptrack.cosmic-files.*
-    cargo heaptrack --profile release-with-debug --bin cosmic-files -- --no-daemon {{args}}
-    zstd -dc < heaptrack.cosmic-files.*.raw.zst | /usr/lib/heaptrack/libexec/heaptrack_interpret | zstd -c > heaptrack.cosmic-files.zst
-    heaptrack_gui heaptrack.cosmic-files.zst
+    rm -fv heaptrack.astrofarer.*
+    cargo heaptrack --profile release-with-debug --bin astrofarer -- --no-daemon {{args}}
+    zstd -dc < heaptrack.astrofarer.*.raw.zst | /usr/lib/heaptrack/libexec/heaptrack_interpret | zstd -c > heaptrack.astrofarer.zst
+    heaptrack_gui heaptrack.astrofarer.zst
 
 # Installs files
 install:

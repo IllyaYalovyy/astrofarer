@@ -4,14 +4,35 @@ An independent file manager for COSMIC, derived from
 [COSMIC Files](https://github.com/pop-os/cosmic-files). We focus on practical
 usability improvements, reliable file operations, and reproducible evidence.
 
-**Installation model:** Astrofarer is a drop-in replacement for COSMIC Files.
-It keeps the executable names, application/configuration IDs, desktop entry,
-applet, and thumbnailer so existing settings and desktop integration continue
-working. About and package metadata identify the fork. It is not installed
-alongside COSMIC Files. See [RPM and Pop!_OS DEB packaging](packaging/README.md).
+Astrofarer has its own launcher, settings, and executables. Install the RPM or
+DEB for your distribution, then launch **Astrofarer** or run `astrofarer`.
+Astrofarer and COSMIC Files can be installed side by side. See the
+[packaging and migration instructions](packaging/README.md) if you used the
+earlier drop-in release.
 
-Replacing this package does not change dialogs compiled into the COSMIC portal
-or other applications; those require separate integration builds.
+## Set Astrofarer as the default file manager
+
+In **COSMIC Settings → Applications → Default Applications → File manager**,
+select **Astrofarer**. You can also set and check the folder association from
+a terminal.
+
+```sh
+xdg-mime default io.github.IllyaYalovyy.Astrofarer.desktop inode/directory
+xdg-mime query default inode/directory
+xdg-open "$HOME"
+```
+
+This setting handles folder links. If COSMIC's dock has the old launcher
+pinned, replace that pin with Astrofarer.
+
+## Use the Astrofarer open and save dialog
+
+Native and Flatpak apps that call the XDG FileChooser portal share the session's
+portal backend. The standard COSMIC backend has its chooser built in. To use
+Astrofarer's chooser, build the COSMIC backend with this repository as its
+chooser dependency and select it using the
+[portal setup and rollback instructions](packaging/README.md#astrofarer-file-chooser).
+Apps that draw their own dialogs control those dialogs themselves.
 
 ## Development
 

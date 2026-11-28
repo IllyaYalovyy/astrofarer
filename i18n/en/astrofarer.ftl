@@ -1,0 +1,463 @@
+app-name = Astrofarer
+comment = File manager for the COSMIC desktop
+keywords = Folder;Manager;
+empty-folder = Empty folder
+empty-folder-hidden = Empty folder (has hidden items)
+no-results = No results found
+filesystem = Filesystem
+home = Home
+networks = Networks
+notification-in-progress = File operations are in progress
+trash = Trash
+recents = Recents
+undo = Undo
+today = Today
+
+# Desktop view options
+desktop-view-options = Desktop view options...
+show-on-desktop = Show on Desktop
+desktop-folder-content = Desktop folder content
+mounted-drives = Mounted drives
+trash-folder-icon = Trash folder icon
+icon-size-and-spacing = Icon size and spacing
+icon-size = Icon size
+grid-spacing = Grid spacing
+
+# List view
+name = Name
+modified = Modified
+trashed-on = Trashed
+size = Size
+column-type = Type
+column-created = Created
+type-folder = Folder
+columns = Columns
+
+# Progress footer
+details = Details
+dismiss = Dismiss message
+operations-running = {$running} {$running ->
+    [one] operation
+    *[other] operations
+  } running ({$percent}%)...
+operations-running-finished = {$running} {$running ->
+    [one] operation
+    *[other] operations
+  } running ({$percent}%), {$finished} finished...
+pause = Pause
+resume = Resume
+
+# Dialogs
+
+## Compress Dialog
+create-archive = Create archive
+
+## Copy To Dialog
+copy-to-title = Select copy destination
+copy-to-button-label = Copy
+
+## Extract Dialog
+extract-password-required = Password required
+extract-to = Extract To...
+extract-to-title = Extract to folder
+
+## Empty Trash Dialog
+empty-trash = Empty trash
+empty-trash-title = Empty trash?
+empty-trash-warning = Items in the Trash folder will be permanently deleted
+
+## Mount Error Dialog
+mount-error = Unable to access drive
+
+## Move To Dialog
+move-to-title = Select move destination
+move-to-button-label = Move
+
+## New File/Folder Dialog
+create-new-file = Create new file
+create-new-folder = Create new folder
+file-name = File name
+folder-name = Folder name
+file-already-exists = A file with that name already exists
+folder-already-exists = A folder with that name already exists
+name-hidden = Names starting with "." will be hidden
+name-invalid = Name cannot be "{$filename}"
+name-no-slashes = Name cannot contain slashes
+
+## Open/Save Dialog
+cancel = Cancel
+create = Create
+open = Open
+open-file = Open file
+open-folder = Open folder
+open-in-new-tab = Open in new tab
+open-in-new-window = Open in new window
+open-item-location = Open item location
+open-multiple-files = Open multiple files
+open-multiple-folders = Open multiple folders
+save = Save
+save-file = Save file
+
+## Open With Dialog
+open-with-title = How do you want to open "{$name}"?
+browse-store = Browse {$store}
+other-apps = Other applications
+open-with-always = Always use for {$filetype} files
+related-apps = Related applications
+context-action = Context action
+context-action-confirm-title = Run "{$name}"?
+context-action-confirm-warning = This will run on {$items} {$items ->
+    [one] item
+    *[other] items
+  }.
+run = Run
+
+## Permanently delete Dialog
+selected-items = The {$items} selected items
+permanently-delete-question = Permanently delete?
+delete = Delete
+permanently-delete-warning = {$target} will be permanently deleted. This action can't be undone.
+
+## Rename Dialog
+rename-file = Rename file
+rename-folder = Rename folder
+rename-confirm = Rename
+
+## Change Sidebar Label Dialog
+sidebar-label = Sidebar label
+
+## Replace Dialog
+replace = Replace
+replace-title = "{$filename}" already exists in this location
+replace-warning = Do you want to replace it with the one you are saving? Replacing it will overwrite its content.
+replace-warning-operation = Do you want to replace it? Replacing it will overwrite its content.
+original-file = Original file
+replace-with = Replace with
+apply-to-all = Apply to all
+keep-both = Keep both
+skip = Skip
+
+## Set as Executable and Launch Dialog
+set-executable-and-launch = Set as executable and launch
+set-executable-and-launch-description = Do you want to set "{$name}" as executable and launch it?
+set-and-launch = Set and launch
+
+## Metadata Dialog
+open-with = Open with
+owner = Owner
+group = Group
+other = Other
+mixed = Mixed
+### Mode 0
+none = None
+### Mode 1 (unusual)
+execute-only = Execute-only
+### Mode 2 (unusual)
+write-only = Write-only
+### Mode 3 (unusual)
+write-execute = Write and execute
+### Mode 4
+read-only = Read-only
+### Mode 5
+read-execute = Read and execute
+### Mode 6
+read-write = Read and write
+### Mode 7
+read-write-execute = Read, write, and execute
+
+## Favorite Path Error Dialog
+favorite-path-error = Error opening directory
+favorite-path-error-description =
+    Unable to open "{$path}"
+    "{$path}" might not exist or you might not have permission to open it
+
+    Would you like to remove it from the sidebar?
+remove = Remove
+keep = Keep
+
+# Context Pages
+
+## About
+repository = Repository
+support = Support
+upstream-project = Upstream project
+about-comment = Astrofarer is a community fork of COSMIC Files. It is not affiliated with or supported by System76.
+
+## Add Network Drive
+add-network-drive = Add network drive
+connect = Connect
+connect-anonymously = Connect anonymously
+connecting = Connecting...
+domain = Domain
+enter-server-address = Enter server address
+network-drive-description =
+    Server addresses include a protocol prefix and address.
+    Examples: ssh://192.168.0.1, ftp://[2001:db8::1]
+### Make sure to keep the comma which separates the columns
+network-drive-schemes =
+    Available protocols,Prefix
+    AppleTalk,afp://
+    File Transfer Protocol,ftp:// or ftps://
+    Network File System,nfs://
+    Server Message Block,smb://
+    SSH File Transfer Protocol,sftp:// or ssh://
+    WebDAV,dav:// or davs://
+network-drive-error = Unable to access network drive
+password = Password
+remember-password = Remember password
+try-again = Try again
+username = Username
+
+## Operations
+cancelled = Cancelled
+edit-history = Edit history
+history = History...
+no-history = No items in history.
+pending = Pending
+progress = {$percent}%
+progress-cancelled = {$percent}%, cancelled
+progress-failed = {$percent}%, failed
+progress-paused = {$percent}%, paused
+progress-state-paused = Paused
+progress-bytes = {$done} of {$total}
+progress-files = {$done} of {$total} {$total ->
+        [one] file
+        *[other] files
+    }
+progress-speed = {$speed}/s
+time-left-under-minute = less than a minute left
+time-left-minutes = about {$minutes} min left
+time-left-hours = about {$hours} h left
+time-left-hours-minutes = about {$hours} h {$minutes} min left
+time-left-days = more than {$days} {$days ->
+        [one] day
+        *[other] days
+    } left
+failed = Failed
+complete = Complete
+compressing = Compressing {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}" ({$progress})...
+compressed = Compressed {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+copy_noun = Copy
+pasted-image = Pasted Image
+pasted-text = Pasted Text
+pasted-video = Pasted Video
+creating = Creating "{$name}" in "{$parent}"
+created = Created "{$name}" in "{$parent}"
+copying = Copying {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}" ({$progress})...
+copied = Copied {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+deleting = Deleting {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {trash} ({$progress})...
+deleted = Deleted {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {trash}
+emptying-trash = Emptying {trash} ({$progress})...
+emptied-trash = Emptied {trash}
+extracting = Extracting {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}" ({$progress})...
+extracted = Extracted {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+setting-executable-and-launching = Setting "{$name}" as executable and launching
+set-executable-and-launched = Set "{$name}" as executable and launched
+setting-permissions = Setting permissions for "{$name}" to {$mode}
+set-permissions = Set permissions for "{$name}" to {$mode}
+moving = Moving {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}" ({$progress})...
+moved = Moved {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+permanently-deleting = Permanently deleting {$items} {$items ->
+        [one] item
+        *[other] items
+    }
+permanently-deleted = Permanently deleted {$items} {$items ->
+        [one] item
+        *[other] items
+    }
+removing-from-recents = Removing {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {recents}
+removed-from-recents = Removed {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {recents}
+renaming = Renaming "{$from}" to "{$to}"
+renamed = Renamed "{$from}" to "{$to}"
+restoring = Restoring {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {trash} ({$progress})...
+restored = Restored {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {trash}
+unknown-folder = unknown folder
+
+## Open with
+menu-open-with = Open with...
+default-app = {$name} (default)
+search-application = Search by app name
+
+## Show details
+show-details = Show details...
+type = Type: {$mime}
+items = Items: {$items}
+item-size = Size: {$size}
+item-created = Created: {$created}
+item-modified = Modified: {$modified}
+item-accessed = Accessed: {$accessed}
+calculating = Calculating...
+calculating-progress = {$size} in {$items} {$items ->
+    [one] item
+    *[other] items
+  } so far...
+calculating-total = {$size} so far...
+checksum = {$kind} checksum
+calculate = Calculate
+error = Error
+
+## Settings
+settings = Settings
+single-click = Single click to open
+show-recents = Recents folder in the sidebar
+
+### Appearance
+appearance = Appearance
+theme = Theme
+match-desktop = Match desktop
+dark = Dark
+light = Light
+
+### Type to search
+type-to-search = Type to search
+type-to-search-recursive = Searches the current folder and all subfolders
+type-to-search-enter-path = Enters the path to the directory or file
+type-to-search-select = Selects the first matching file or folder
+
+# Context menu
+add-to-sidebar = Add to sidebar
+clear-recents-history = Clear Recents history
+compress = Compress...
+copy-to = Copy to...
+delete-permanently = Delete permanently
+eject = Eject
+extract-here = Extract
+new-file = New file...
+new-folder = New folder...
+open-in-terminal = Open in terminal
+move-to = Move to...
+move-to-trash = Move to trash
+restore-from-trash = Restore from trash
+remove-from-sidebar = Remove from sidebar
+change-sidebar-label = Change sidebar label
+move-up = Move up
+move-down = Move down
+sort-by-name = Sort by name
+sort-by-modified = Sort by modified
+sort-by-size = Sort by size
+sort-by-trashed = Sort by delete time
+sort-by-type = Sort by type
+sort-by-created = Sort by created
+remove-from-recents = Remove from recents
+
+## Desktop
+change-wallpaper = Change wallpaper...
+desktop-appearance = Desktop appearance...
+display-settings = Display settings...
+
+# Menu
+
+## File
+file = File
+new-tab = New tab
+new-window = New window
+reload-folder = Reload folder
+rename = Rename...
+close-tab = Close tab
+quit = Quit
+
+## Edit
+edit = Edit
+cut = Cut
+copy = Copy
+copy-path = Copy path
+paste = Paste
+select-all = Select all
+
+## View
+zoom-in = Zoom in
+default-size = Default size
+zoom-out = Zoom out
+view = View
+grid-view = Grid view
+list-view = List view
+show-hidden-files = Show hidden files
+list-directories-first = List directories first
+calculate-folder-sizes = Calculate folder sizes
+folder-size-waiting = Waiting…
+folder-size-counting = {$size}…
+folder-size-partial = ≥ {$size}
+folder-size-unknown = Unknown
+gallery-preview = Gallery preview
+menu-settings = Settings...
+menu-about = About Astrofarer…
+
+## Sort
+sort = Sort
+sort-a-z = A-Z
+sort-z-a = Z-A
+sort-newest-first = Newest first
+sort-oldest-first = Oldest first
+sort-smallest-to-largest = Smallest to largest
+sort-largest-to-smallest = Largest to smallest
+sort-type-a-z = Type A-Z
+sort-type-z-a = Type Z-A
+sort-newest-created = Newest created
+sort-oldest-created = Oldest created
+
+## Group by (list view)
+group-by = Group by
+group-by-default = Group list view by
+group-by-none = None
+group-by-modified = Date modified
+group-by-trashed = Date deleted
+group-by-kind = Kind
+group-by-size = Size
+group-count = {$items ->
+    [one] {$items} item
+    *[other] {$items} items
+}
+group-folders = Folders
+group-yesterday = Yesterday
+group-previous-7-days = Previous 7 days
+group-previous-30-days = Previous 30 days
+group-no-date = No date
+group-size-huge = 1 GB or more
+group-size-large = 100 MB to 1 GB
+group-size-medium = 1 MB to 100 MB
+group-size-small = 100 KB to 1 MB
+group-size-tiny = Under 100 KB
+group-size-empty = Empty
+group-size-unknown = Unknown size
