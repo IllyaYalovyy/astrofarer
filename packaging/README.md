@@ -59,7 +59,9 @@ controlled by that app. See the
 
 Install the Astrofarer build dependencies plus the portal development
 packages for EGL, GBM, PipeWire, Wayland, libdrm, GStreamer, and the systemd
-journal. From the parent directory of the Astrofarer checkout, use the pinned
+journal. On Ubuntu 24.04 the additional packages include `libegl-dev
+libgbm-dev libpipewire-0.3-dev libwayland-dev libdrm-dev libgstreamer1.0-dev
+libsystemd-dev`. From the parent directory of the Astrofarer checkout, use the pinned
 COSMIC portal source below. Keep the dependency alias so the portal can
 import the chooser under the name expected by its source.
 

@@ -6,6 +6,6 @@ Terminal=false
 Type=Application
 StartupNotify=true
 Icon=io.github.IllyaYalovyy.Astrofarer
-Categories=COSMIC;Utility;FileManager;
+Categories=COSMIC;System;Utility;FileManager;
 Keywords=Folder;Manager;
 MimeType=inode/directory;

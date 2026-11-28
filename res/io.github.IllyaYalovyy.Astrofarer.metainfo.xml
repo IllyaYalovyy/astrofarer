@@ -4,7 +4,9 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <project_group>COSMIC</project_group>
-  <developer_name>Illya Yalovyy; based on COSMIC Files by System76</developer_name>
+  <developer id="io.github.IllyaYalovyy">
+    <name>Illya Yalovyy</name>
+  </developer>
   <url type="homepage">https://github.com/IllyaYalovyy/astrofarer</url>
   <url type="bugtracker">https://github.com/IllyaYalovyy/astrofarer/issues</url>
   <name>Astrofarer</name>
@@ -21,6 +23,7 @@
     <p xml:lang="es">Gestor de archivos de COSMIC</p>
     <p xml:lang="it">File manager di COSMIC</p>
     <p xml:lang="sv">Filhanterare för skrivbordsmiljön COSMIC</p>
+    <p>Based on COSMIC Files by System76 and its contributors.</p>
   </description>
   <keywords>
     <keyword>Folder</keyword>
@@ -29,11 +32,7 @@
   <launchable type="desktop-id">io.github.IllyaYalovyy.Astrofarer.desktop</launchable>
   <provides>
     <id>com.system76.CosmicApplication</id>
-    <mimetypes>
-      <mimetype>inode/directory</mimetype>
-    </mimetypes>
-    <binaries>
-      <binary>astrofarer</binary>
-    </binaries>
+    <mediatype>inode/directory</mediatype>
+    <binary>astrofarer</binary>
   </provides>
 </component>
