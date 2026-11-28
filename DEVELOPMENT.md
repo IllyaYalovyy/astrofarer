@@ -115,27 +115,14 @@ controller transitions and channel FIFO/close behavior. None prove the GUI,
 native libraries, or filesystem operations safe. Integration evidence remains
 task-specific; see CONTRIBUTING.md and TESTING.md.
 
-## Branch protection and review
+## Direct delivery
 
 `.github/workflows/quality.yml` runs on pull requests to `main` and on pushes to
 `main`, with one job per stage of `scripts/check.sh` plus coverage. Together
 `Format`, `Clippy` and `Test` cover everything `scripts/check.sh` runs.
-Repository settings are not managed by the repository; the owner configures
-them. In Settings > Branches, protect `main` with:
-
-- Require a pull request before merging, with these status checks required
-  (exact job names): `Format`, `Clippy`, `Test`, `Coverage`. Optionally also
-  require the Core safety jobs: `miri`, `address sanitizer`, `thread sanitizer`,
-  `Fuzz controller`, `Fuzz channel`.
-- Require branches to be up to date before merging.
-- Required approving reviews: 1.
-- Require review from Code Owners. `.github/CODEOWNERS` names `@IllyaYalovyy` as
-  owner of every path.
-- Dismiss stale pull request approvals when new commits are pushed.
-- Apply to administrators, and block force pushes and deletions.
-
-An approval from the owner, a human, is required for every merge; AI review
-never substitutes for it.
+The GitHub ruleset for `main` restricts branch updates to `@IllyaYalovyy`, who
+pushes directly. Check Quality, Core safety, and the package builds on the
+release revision before publishing.
 
 ## ktask
 
@@ -148,14 +135,10 @@ ktask --json profile effective
 ktask --json list
 ```
 
-Setup inherits your model defaults, enables baseline checks, and uses local-only
-delivery for the first local pass. To deliver through pull requests once branch
-protection is in place, run `ktask --json delivery --mode pr --remote origin
---base main --if-version <current version from ktask --json delivery>`. ktask
-then opens a pull request instead of committing locally, and the owner's
-approval still gates the merge. It does not start a runner or change global defaults. New code tasks
-receive independent correctness/evidence and simplicity reviews. Task evidence
-belongs in `KTASK_ARTIFACT_DIR`; do not put large logs in Git.
+Setup inherits your model defaults, enables baseline checks, and configures
+direct delivery to `origin/main`. It does not start a runner or change global
+defaults. New code tasks receive independent correctness/evidence and simplicity
+reviews. Keep task evidence in `KTASK_ARTIFACT_DIR`.
 
 ## Upstream
 

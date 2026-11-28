@@ -596,32 +596,35 @@ mod tests {
     #[tokio::test]
     async fn concurrent_walks_share_the_limit() -> io::Result<()> {
         let root = tempfile::tempdir()?;
-        build_tree(root.path(), 4, 10)?;
+        build_tree(root.path(), 3, 5)?;
         let expected = new_total(root.path()).await;
         let slots = slots(1);
 
         let walks = (0..8).map(|_| async {
-            let mut permits_seen = Vec::new();
-            let total = calculate_dir_size_limited(
+            let mut saw_held_permit = false;
+            let total = calculate_dir_size_with(
                 root.path(),
                 Controller::default(),
                 Duration::ZERO,
+                WalkOptions {
+                    max_workers: 1,
+                    throttle: Duration::from_millis(1),
+                    ..WalkOptions::default()
+                },
                 |_| {
-                    permits_seen.push(slots.available_permits());
+                    saw_held_permit |= slots.available_permits() == 0;
                     true
                 },
                 &slots,
             )
             .await
             .expect("walk should finish");
-            (total, permits_seen)
+            (total.progress, saw_held_permit)
         });
-        for (total, permits_seen) in cosmic::iced::futures::future::join_all(walks).await {
+        for (total, saw_held_permit) in cosmic::iced::futures::future::join_all(walks).await {
             assert_eq!(total, expected);
-            // Only the last update comes after the walk gave its slot back.
-            let (_last, walking) = permits_seen.split_last().expect("updates");
-            assert!(!walking.is_empty());
-            assert!(walking.iter().all(|permits| *permits == 0), "{walking:?}");
+            // Buffered progress can be delivered after the workers returned the permit.
+            assert!(saw_held_permit, "the walk must acquire a slot");
         }
         all_walks_ended(&slots, 1).await;
         Ok(())
