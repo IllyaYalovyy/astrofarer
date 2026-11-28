@@ -21,13 +21,16 @@ jobs:
           libxkbcommon-devel jq just pkgconf-pkg-config rpm-build redhat-rpm-config
       - uses: actions/checkout@v4
       - run: curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+        shell: bash
       - run: |
           source "$HOME/.cargo/env"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           ./scripts/package-rpm.sh
           rpm -K --nosignature target/rpm/RPMS/x86_64/*.rpm
           rpm -qp --qf '%{NAME}\n' target/rpm/RPMS/x86_64/*.rpm | grep -Fx astrofarer
           dnf install -y cosmic-files ./target/rpm/RPMS/x86_64/*.rpm
           astrofarer --version
+        shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: astrofarer-fedora45-x86_64
