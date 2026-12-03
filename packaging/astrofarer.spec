@@ -15,7 +15,7 @@ Requires:       xdg-utils
 
 %description
 Independent file manager for the COSMIC desktop. Includes the Astrofarer
-application, desktop applet, and thumbnailer.
+application and thumbnailer.
 
 %install
 mkdir -p "%{buildroot}"
@@ -25,7 +25,6 @@ cp -a "%{payload}/." "%{buildroot}/"
 %license %{_licensedir}/astrofarer/LICENSE
 %doc %{_docdir}/astrofarer/README.md
 %{_bindir}/astrofarer
-%{_bindir}/astrofarer-applet
 %{_bindir}/astrofarer-thumbnailer
 %{_datadir}/applications/io.github.IllyaYalovyy.Astrofarer.desktop
 %{_datadir}/metainfo/io.github.IllyaYalovyy.Astrofarer.metainfo.xml

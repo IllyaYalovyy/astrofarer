@@ -98,7 +98,6 @@ heaptrack *args:
 install:
     install -Dm0755 {{bin-src}} {{bin-dst}}
     install -Dm0755 {{thumbnailer-bin-src}} {{thumbnailer-bin-dst}}
-    install -Dm0755 {{applet-src}} {{applet-dst}}
     install -Dm0644 {{desktop-src}} {{desktop-dst}}
     install -Dm0644 {{metainfo-src}} {{metainfo-dst}}
     install -Dm0644 {{thumbnailer-src}} {{thumbnailer-dst}}

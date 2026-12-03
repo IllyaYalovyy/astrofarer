@@ -16,10 +16,10 @@ copy the contents of
 `${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/io.github.IllyaYalovyy.Astrofarer`
 if the destination does not exist. The two apps then save settings independently.
 
-The COSMIC session manages its existing desktop applet. Leave that applet in
-place when switching the folder association. If you manage the desktop
-applet separately, start only one desktop applet per session because they
-share the standard `org.freedesktop.FileManager1` bus name.
+Astrofarer packages leave desktop icons and the `org.freedesktop.FileManager1`
+service to COSMIC's desktop applet. If you previously configured
+`astrofarer-applet` to start automatically, remove that startup entry and log
+out and back in. You can still select Astrofarer as your default file manager.
 
 If you use automatic tiling and want Astrofarer dialogs to float, add this
 entry to the list in `${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/com.system76.CosmicSettings.WindowRules/v1/tiling_exception_custom`.

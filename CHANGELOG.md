@@ -5,6 +5,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- RPM and DEB packages no longer include `astrofarer-applet`. COSMIC's
+  desktop applet handles desktop icons and the file manager D-Bus service.
+
 ### Changed
 
 - Astrofarer has its own launcher, settings, and packages. Use `astrofarer`

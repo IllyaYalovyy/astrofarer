@@ -31,7 +31,6 @@ install -Dm644 README.md "$stage/usr/share/doc/astrofarer/README.md"
 mkdir -p "$stage/DEBIAN"
 dpkg-shlibdeps -O \
     -e"$stage/usr/bin/astrofarer" \
-    -e"$stage/usr/bin/astrofarer-applet" \
     -e"$stage/usr/bin/astrofarer-thumbnailer" > "$stage/substvars"
 printf 'misc:Depends=\n' >> "$stage/substvars"
 dpkg-gencontrol -pastrofarer -DSource=astrofarer -v"$version" -P"$stage" -T"$stage/substvars"
