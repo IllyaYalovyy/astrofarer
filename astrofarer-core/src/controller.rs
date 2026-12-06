@@ -111,6 +111,8 @@ impl Controller {
 
     pub fn set_state(&self, state: ControllerState) {
         // A pause or resume racing with cancellation must not revive the operation.
+        // Keep fetch_update for the crate's Rust 1.95 minimum.
+        #[allow(deprecated)]
         if self
             .inner
             .state

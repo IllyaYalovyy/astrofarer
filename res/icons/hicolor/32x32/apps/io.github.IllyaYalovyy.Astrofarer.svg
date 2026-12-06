@@ -1,10 +1,11 @@
-<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-<path d="M2 9C2 7.34315 3.34315 6 5 6H11.6704C12.4285 6 13.1586 6.28706 13.7137 6.80344C14.5404 7.57249 15.6277 8 16.7568 8H27C28.6569 8 30 9.34315 30 11V23C30 24.6569 28.6569 26 27 26H5C3.34315 26 2 24.6569 2 23V9Z" fill="#00717C"/>
-<path d="M2 13C2 11.3431 3.34315 10 5 10H27C28.6569 10 30 11.3431 30 13V23C30 24.6569 28.6569 26 27 26H5C3.34315 26 2 24.6569 2 23V13Z" fill="url(#paint0_linear_2004_700)"/>
-<defs>
-<linearGradient id="paint0_linear_2004_700" x1="30" y1="10" x2="6.86084" y2="31.2844" gradientUnits="userSpaceOnUse">
-<stop stop-color="#49BAC8"/>
-<stop offset="1" stop-color="#05919F"/>
-</linearGradient>
-</defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="face" x1="58" y1="19" x2="10" y2="54" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#628fc8"/>
+      <stop offset="1" stop-color="#3c63a2"/>
+    </linearGradient>
+  </defs>
+  <path fill="#354f7d" d="M8 10h15a6 6 0 0 1 4 1.5l5 4.5h24a6 6 0 0 1 6 6v26a6 6 0 0 1-6 6H8a6 6 0 0 1-6-6V16a6 6 0 0 1 6-6Z"/>
+  <path fill="url(#face)" d="M8 19h48a6 6 0 0 1 6 6v23a6 6 0 0 1-6 6H8a6 6 0 0 1-6-6V25a6 6 0 0 1 6-6Z"/>
+  <path fill="#deebfb" d="M44 31l2.2 5.8L52 39l-5.8 2.2L44 47l-2.2-5.8L36 39l5.8-2.2Z"/>
 </svg>

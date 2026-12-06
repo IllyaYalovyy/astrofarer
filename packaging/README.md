@@ -78,7 +78,7 @@ git clone https://github.com/pop-os/xdg-desktop-portal-cosmic.git
 cd xdg-desktop-portal-cosmic
 git switch --detach e046d1f29669e24d76fa7042e88e91dca8cdb782
 sed -i '/^cosmic-files = /s|git = "https://github.com/pop-os/cosmic-files"|package = "astrofarer", path = "../astrofarer"|' Cargo.toml
-cargo +1.95.0 build --release --bin xdg-desktop-portal-cosmic
+cargo +1.100.1 build --release --bin xdg-desktop-portal-cosmic
 install -Dm755 target/release/xdg-desktop-portal-cosmic \
   "$HOME/.local/libexec/xdg-desktop-portal-astrofarer"
 ```

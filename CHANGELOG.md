@@ -5,16 +5,22 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added Latvian translations and expanded Georgian and Vietnamese coverage.
+
+### Changed
+
+- Astrofarer has a new blue folder launcher icon with a small star.
+- Updated translations in nine other languages from [COSMIC Files #2129](https://github.com/pop-os/cosmic-files/pull/2129).
+- Astrofarer has its own launcher, settings, and packages. Use `astrofarer`
+  to start it. It can be installed alongside COSMIC Files and selected as the
+  default file manager.
+
 ### Removed
 
 - RPM and DEB packages no longer include `astrofarer-applet`. COSMIC's
   desktop applet handles desktop icons and the file manager D-Bus service.
-
-### Changed
-
-- Astrofarer has its own launcher, settings, and packages. Use `astrofarer`
-  to start it. It can be installed alongside COSMIC Files and selected as the
-  default file manager.
 
 ## [1.11.0] - 2026-11-27
 
