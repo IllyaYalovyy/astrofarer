@@ -73,7 +73,7 @@ struct Shared {
     options: WalkOptions,
     incomplete: AtomicBool,
     bytes: AtomicU64,
-    items: AtomicU64,
+    files: AtomicU64,
     /// Set when the walk is abandoned.
     stop: AtomicBool,
     controller: Controller,
@@ -86,11 +86,11 @@ struct Shared {
 
 impl Shared {
     fn snapshot(&self) -> DirProgress {
-        // Bytes first: an item is counted before its bytes, so a snapshot never
-        // shows bytes of entries it has not counted.
+        // Bytes first: a file is counted before its bytes, so a snapshot rarely
+        // shows bytes of files it has not counted.
         let bytes = self.bytes.load(Ordering::Relaxed);
-        let items = self.items.load(Ordering::Relaxed);
-        DirProgress { bytes, items }
+        let files = self.files.load(Ordering::Relaxed);
+        DirProgress { bytes, files }
     }
 
     /// Waits while paused. `false` means the walk should end.
@@ -138,7 +138,7 @@ impl Shared {
         }
     }
 
-    /// Counts one walked entry. Symlinks are counted, not followed.
+    /// Counts one walked entry, if a regular file. Symlinks are not followed.
     fn visit(
         &self,
         entry_res: Result<ignore::DirEntry, ignore::Error>,
@@ -152,10 +152,10 @@ impl Shared {
         }
         match entry_res {
             Ok(entry) if entry.depth() > 0 => {
-                self.items.fetch_add(1, Ordering::Relaxed);
                 if entry.file_type().is_some_and(|t| t.is_file()) {
                     match entry.metadata() {
                         Ok(metadata) => {
+                            self.files.fetch_add(1, Ordering::Relaxed);
                             self.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
                         }
                         Err(err) => self.unreadable(err.io_error()),
@@ -175,6 +175,7 @@ impl Shared {
         // does not, so it gets the resolved path.
         let root = match std::fs::metadata(path) {
             Ok(metadata) if metadata.is_file() => {
+                self.files.store(1, Ordering::Relaxed);
                 self.bytes.store(metadata.len(), Ordering::Relaxed);
                 return;
             }
@@ -218,7 +219,8 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Sums regular file sizes below `path` without following symlinks.
+/// Counts the regular files below `path` and sums their logical sizes in one walk,
+/// without following symlinks.
 ///
 /// `on_progress` receives running totals at most once per `interval`, plus the
 /// totals of the finished walk as the last call. Returning `false` from it
@@ -228,26 +230,20 @@ pub(crate) async fn calculate_dir_size(
     controller: Controller,
     interval: Duration,
     on_progress: impl FnMut(DirProgress) -> bool,
-) -> Result<DirProgress, OperationError> {
-    calculate_dir_size_limited(path, controller, interval, on_progress, &WALK_SLOTS).await
-}
-
-/// [`calculate_dir_size`] with its own limit on concurrent walks.
-async fn calculate_dir_size_limited(
-    path: &Path,
-    controller: Controller,
-    interval: Duration,
-    on_progress: impl FnMut(DirProgress) -> bool,
-    slots: &Arc<Semaphore>,
-) -> Result<DirProgress, OperationError> {
+) -> Result<Total, OperationError> {
     let options = WalkOptions::default();
-    calculate_dir_size_with(path, controller, interval, options, on_progress, slots)
-        .await
-        .map(|total| total.progress)
+    calculate_dir_size_with(
+        path,
+        controller,
+        interval,
+        options,
+        on_progress,
+        &WALK_SLOTS,
+    )
+    .await
 }
 
-/// [`calculate_dir_size`] with its own options and limit on concurrent walks, also
-/// telling whether the total is complete.
+/// [`calculate_dir_size`] with its own options and limit on concurrent walks.
 pub(crate) async fn calculate_dir_size_with(
     path: &Path,
     controller: Controller,
@@ -276,7 +272,7 @@ pub(crate) async fn calculate_dir_size_with(
         options,
         incomplete: AtomicBool::new(false),
         bytes: AtomicU64::new(0),
-        items: AtomicU64::new(0),
+        files: AtomicU64::new(0),
         stop: AtomicBool::new(false),
         controller: controller.clone(),
         interval,
@@ -340,15 +336,12 @@ mod tests {
                 .check()
                 .await
                 .map_err(|s| OperationError::from_state(s, &controller))?;
-            if let Ok(entry) = entry_res {
-                if entry.depth() > 0 {
-                    total.items += 1;
-                }
-                if let Ok(metadata) = entry.metadata()
-                    && metadata.is_file()
-                {
-                    total.bytes += metadata.len();
-                }
+            if let Ok(entry) = entry_res
+                && let Ok(metadata) = entry.metadata()
+                && metadata.is_file()
+            {
+                total.files += 1;
+                total.bytes += metadata.len();
             }
             tokio::task::yield_now().await;
         }
@@ -357,6 +350,20 @@ mod tests {
 
     fn slots(permits: usize) -> Arc<Semaphore> {
         Arc::new(Semaphore::new(permits))
+    }
+
+    /// [`calculate_dir_size`] with its own limit on concurrent walks.
+    async fn calculate_dir_size_limited(
+        path: &Path,
+        controller: Controller,
+        interval: Duration,
+        on_progress: impl FnMut(DirProgress) -> bool,
+        slots: &Arc<Semaphore>,
+    ) -> Result<DirProgress, OperationError> {
+        let options = WalkOptions::default();
+        calculate_dir_size_with(path, controller, interval, options, on_progress, slots)
+            .await
+            .map(|total| total.progress)
     }
 
     /// Walks with the production update interval and no other walks in the way.
@@ -450,7 +457,7 @@ mod tests {
         assert_eq!(via_link, expected);
         // The links resolve to 105 kB of files that must not be counted.
         assert!(actual.bytes < 100_000, "{actual:?}");
-        assert!(actual.items > 0);
+        assert!(actual.files > 0);
         Ok(())
     }
 
@@ -478,7 +485,7 @@ mod tests {
         let start = Instant::now();
         let full = new_total(root.path()).await;
         let full_time = start.elapsed();
-        assert_eq!(full.items as usize, files as usize + 7 + 49 + 343);
+        assert_eq!(full.files, files, "folders are not files");
 
         let controller = Controller::default();
         let handle = controller.clone();

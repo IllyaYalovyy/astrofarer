@@ -14,7 +14,6 @@ use crate::config::IconSizes;
 use crate::format_time::{date_time_formatter, format_time, time_formatter};
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
-use crate::operation::Controller;
 use crate::tab::{
     MODE_NAMES, MODE_SHIFT_GROUP, MODE_SHIFT_OTHER, MODE_SHIFT_USER, Message, THUMBNAIL_SIZE,
     get_mode_part, set_mode_part, text_editor_class,
@@ -304,9 +303,8 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
     };
 
     let mut children_opt = None;
-    let mut dir_size = DirSize::NotDirectory;
-    if is_dir && !remote {
-        dir_size = DirSize::Calculating(Controller::default(), DirProgress::default());
+    let countable = is_dir && !remote;
+    if countable {
         //TODO: calculate children in the background (and make it cancellable?)
         match fs::read_dir(&path) {
             Ok(entries) => {
@@ -346,7 +344,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
         } else {
             None
         },
-        dir_size,
+        countable,
         state: ItemState::default(),
     }
 }
@@ -423,9 +421,8 @@ pub fn item_from_entry(
         };
 
     let mut children_opt = None;
-    let mut dir_size = DirSize::NotDirectory;
-    if metadata.is_dir() && !remote {
-        dir_size = DirSize::Calculating(Controller::default(), DirProgress::default());
+    let countable = metadata.is_dir() && !remote;
+    if countable {
         //TODO: calculate children in the background (and make it cancellable?)
         match fs::read_dir(&path) {
             Ok(entries) => {
@@ -455,7 +452,7 @@ pub fn item_from_entry(
         icon_handle_list,
         icon_handle_list_condensed,
         thumbnail_opt: remote.then_some(ItemThumbnail::NotImage),
-        dir_size,
+        countable,
         state: ItemState::default(),
     }
 }
@@ -478,20 +475,20 @@ pub enum ChecksumState {
     Error(String),
 }
 
-/// Running totals of a directory size walk that has not finished yet.
+/// What a directory size walk has counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirProgress {
-    /// Bytes of regular files counted so far.
+    /// Logical bytes of the regular files counted.
     pub bytes: u64,
-    /// Entries (files, directories, symlinks) below the root visited so far.
-    pub items: u64,
+    /// Regular files below the root.
+    pub files: u64,
 }
 
 impl DirProgress {
     pub fn saturating_add(self, other: Self) -> Self {
         Self {
             bytes: self.bytes.saturating_add(other.bytes),
-            items: self.items.saturating_add(other.items),
+            files: self.files.saturating_add(other.files),
         }
     }
 
@@ -500,17 +497,43 @@ impl DirProgress {
         fl!(
             "calculating-progress",
             size = format_size(self.bytes),
-            items = self.items
+            files = self.files
         )
+    }
+
+    /// Text for a finished count; `partial` if there may be more than was counted.
+    pub fn counted_label(self, partial: bool) -> String {
+        let size = format_size(self.bytes);
+        if partial {
+            fl!("dir-size-partial", size = size, files = self.files)
+        } else {
+            fl!("dir-size-counted", size = size, files = self.files)
+        }
     }
 }
 
-#[derive(Clone, Debug)]
+/// What Details knows about a folder that the user asked it to count.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirSize {
-    Calculating(Controller, DirProgress),
-    Directory(u64),
-    NotDirectory,
+    /// The walk with this identifier is running.
+    Calculating(u64, DirProgress),
+    /// What a finished walk counted; `partial` if something could not be read.
+    Directory {
+        counted: DirProgress,
+        partial: bool,
+    },
     Error(String),
+}
+
+impl DirSize {
+    /// Text shown as the size of the folder.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Calculating(_, progress) => progress.label(),
+            Self::Directory { counted, partial } => counted.counted_label(*partial),
+            Self::Error(err) => err.clone(),
+        }
+    }
 }
 
 /// Checksums computed for a file. Only SHA256 is currently exposed; see
@@ -534,7 +557,8 @@ pub struct Item {
     pub icon_handle_list: widget::icon::Handle,
     pub icon_handle_list_condensed: widget::icon::Handle,
     pub thumbnail_opt: Option<ItemThumbnail>,
-    pub dir_size: DirSize,
+    /// A local folder whose contents Details can count when asked.
+    pub countable: bool,
     pub state: ItemState,
 }
 
@@ -659,6 +683,7 @@ impl Item {
         &'a self,
         mime_app_cache_opt: Option<&'a mime_app::MimeAppCache>,
         military_time: bool,
+        dir_size: Option<&DirSize>,
     ) -> Element<'a, Message> {
         let cosmic_theme::Spacing {
             space_xxxs,
@@ -712,14 +737,23 @@ impl Item {
                 if let Some(children) = self.metadata.children_count() {
                     details = details.push(widget::text::body(fl!("items", items = children)));
                 }
-                let size = match &self.dir_size {
-                    DirSize::Calculating(_, progress) => progress.label(),
-                    DirSize::Directory(size) => format_size(*size),
-                    DirSize::NotDirectory => String::new(),
-                    DirSize::Error(err) => err.clone(),
-                };
-                if !size.is_empty() {
+                if self.countable
+                    && let Some(path) = self.path_opt()
+                {
+                    let size =
+                        dir_size.map_or_else(|| fl!("dir-size-not-calculated"), DirSize::label);
                     details = details.push(widget::text::body(fl!("item-size", size = size)));
+                    let action = match dir_size {
+                        None => Some(fl!("calculate")),
+                        Some(DirSize::Calculating(..)) => None,
+                        Some(_) => Some(fl!("recalculate")),
+                    };
+                    if let Some(action) = action {
+                        details = details.push(
+                            widget::button::standard(action)
+                                .on_press(Message::CalculateDirSizes(vec![path.clone()])),
+                        );
+                    }
                 }
             } else {
                 details = details.push(widget::text::body(fl!(

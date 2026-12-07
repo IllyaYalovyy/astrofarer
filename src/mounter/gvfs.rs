@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use super::{Mounter, MounterAuth, MounterItem, MounterItems, MounterMessage};
 use crate::config::IconSizes;
 use crate::err_str;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, gvfs_created};
+use crate::item::{Item, ItemMetadata, ItemState, ItemThumbnail, gvfs_created};
 use crate::location::Location;
 use crate::scan::parse_hidden_file;
 
@@ -241,7 +241,7 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             icon_handle_list_condensed,
             thumbnail_opt: Some(ItemThumbnail::NotImage),
             //TODO: scan directory size on gvfs mounts?
-            dir_size: DirSize::NotDirectory,
+            countable: false,
             state: ItemState::default(),
         });
     }

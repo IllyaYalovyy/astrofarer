@@ -391,11 +391,20 @@ item-created = Created: {$created}
 item-modified = Modified: {$modified}
 item-accessed = Accessed: {$accessed}
 calculating = Calculating...
-calculating-progress = {$size} in {$items} {$items ->
-    [one] item
-    *[other] items
+calculating-progress = {$size} in {$files} {$files ->
+    [one] file
+    *[other] files
   } so far...
-calculating-total = {$size} so far...
+dir-size-counted = {$size} in {$files} {$files ->
+    [one] file
+    *[other] files
+  }
+dir-size-partial = Partial: at least {$size} in {$files} {$files ->
+    [one] file
+    *[other] files
+  }
+dir-size-not-calculated = Not calculated
+recalculate = Recalculate
 checksum = {$kind} checksum
 calculate = Calculate
 error = Error

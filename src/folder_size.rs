@@ -706,7 +706,7 @@ mod tests {
         }
         let total = |incomplete, bytes| {
             FolderSize::from(Total {
-                progress: DirProgress { bytes, items: 1 },
+                progress: DirProgress { bytes, files: 1 },
                 incomplete,
             })
         };

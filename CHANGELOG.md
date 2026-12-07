@@ -21,6 +21,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Details no longer counts folders on its own. **Calculate** counts a folder's
+  files and their total size, **Recalculate** counts them again, and a result
+  that could not include everything is marked **Partial**.
 - Opening an archive starts the application registered for its type, as for
   other files, instead of asking where to extract it. Without one, **Open With**
   appears. **Extract here**, **Extract to** and **Test archive** stay in the

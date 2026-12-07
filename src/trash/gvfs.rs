@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::config::IconSizes;
 use crate::err_str;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, SearchItem, folder_icon};
+use crate::item::{Item, ItemMetadata, ItemState, ItemThumbnail, SearchItem, folder_icon};
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
 use crate::trash::{Trash, TrashExt, TrashItemSize, trash_files_dir};
@@ -143,7 +143,7 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
         icon_handle_list,
         icon_handle_list_condensed,
         thumbnail_opt: (!can_thumbnail).then_some(ItemThumbnail::NotImage),
-        dir_size: DirSize::NotDirectory,
+        countable: false,
         state: ItemState::default(),
     }
 }

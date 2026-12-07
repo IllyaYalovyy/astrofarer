@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::config::{DesktopConfig, IconSizes};
 use crate::fl;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, item_from_path};
+use crate::item::{Item, ItemMetadata, ItemState, ItemThumbnail, item_from_path};
 use crate::location::Location;
 use crate::mounter::MOUNTERS;
 use crate::scan::scan_path;
@@ -89,7 +89,7 @@ pub fn scan_desktop(
             icon_handle_list,
             icon_handle_list_condensed,
             thumbnail_opt: Some(ItemThumbnail::NotImage),
-            dir_size: DirSize::NotDirectory,
+            countable: false,
             state: ItemState::default(),
         });
     }

@@ -689,13 +689,17 @@ impl App {
         let mut children = Vec::with_capacity(1);
         match kind {
             PreviewKind::Custom(PreviewItem(item)) => {
-                children.push(item.preview_view(None, military_time));
+                children.push(item.preview_view(None, military_time, self.tab.dir_size(item)));
             }
             PreviewKind::Location(location) => {
                 if let Some(items) = self.tab.items_opt() {
                     for item in items {
                         if item.location_opt.as_ref() == Some(location) {
-                            children.push(item.preview_view(None, military_time));
+                            children.push(item.preview_view(
+                                None,
+                                military_time,
+                                self.tab.dir_size(item),
+                            ));
                             // Only show one property view to avoid issues like hangs when generating
                             // preview images on thousands of files
                             break;
@@ -712,7 +716,11 @@ impl App {
                             // At least two selected items
                             (Some(_), Some(_)) => Some(self.tab.multi_preview_view(None)),
                             // Exactly one selected item
-                            (Some(item), None) => Some(item.preview_view(None, military_time)),
+                            (Some(item), None) => Some(item.preview_view(
+                                None,
+                                military_time,
+                                self.tab.dir_size(item),
+                            )),
                             // No selected items
                             _ => None,
                         }
@@ -725,7 +733,11 @@ impl App {
                     if children.is_empty()
                         && let Some(item) = &self.tab.parent_item_opt
                     {
-                        children.push(item.preview_view(None, military_time));
+                        children.push(item.preview_view(
+                            None,
+                            military_time,
+                            self.tab.dir_size(item),
+                        ));
                     }
                 }
             }
@@ -2098,15 +2110,7 @@ impl Application for App {
                     }
                 })
             }),
-            self.tab
-                .subscription(
-                    self.core.window.show_context
-                        && matches!(
-                            self.context_page,
-                            ContextPage::Preview(_, PreviewKind::Selected)
-                        ),
-                )
-                .map(Message::TabMessage),
+            self.tab.subscription().map(Message::TabMessage),
         ];
 
         if let Some(scroll_speed) = self.auto_scroll_speed {

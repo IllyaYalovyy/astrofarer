@@ -2391,7 +2391,15 @@ impl App {
         let military_time = self.config.tab.military_time;
         match kind {
             PreviewKind::Custom(PreviewItem(item)) => {
-                children.push(item.preview_view(Some(&self.mime_app_cache), military_time));
+                let dir_size = self
+                    .tab_model
+                    .data::<Tab>(entity)
+                    .and_then(|tab| tab.dir_size(item));
+                children.push(item.preview_view(
+                    Some(&self.mime_app_cache),
+                    military_time,
+                    dir_size,
+                ));
             }
             PreviewKind::Location(location) => {
                 if let Some(tab) = self.tab_model.data::<Tab>(entity)
@@ -2399,8 +2407,11 @@ impl App {
                 {
                     for item in items {
                         if item.location_opt.as_ref() == Some(location) {
-                            children
-                                .push(item.preview_view(Some(&self.mime_app_cache), military_time));
+                            children.push(item.preview_view(
+                                Some(&self.mime_app_cache),
+                                military_time,
+                                tab.dir_size(item),
+                            ));
                             // Only show one property view to avoid issues like hangs when generating
                             // preview images on thousands of files
                             break;
@@ -2421,9 +2432,11 @@ impl App {
                                 Some(tab.multi_preview_view(Some(&self.mime_app_cache)))
                             }
                             // Exactly one selected item
-                            (Some(item), None) => {
-                                Some(item.preview_view(Some(&self.mime_app_cache), military_time))
-                            }
+                            (Some(item), None) => Some(item.preview_view(
+                                Some(&self.mime_app_cache),
+                                military_time,
+                                tab.dir_size(item),
+                            )),
                             // No selected items
                             _ => None,
                         }
@@ -2436,7 +2449,11 @@ impl App {
                     if children.is_empty()
                         && let Some(item) = &tab.parent_item_opt
                     {
-                        children.push(item.preview_view(Some(&self.mime_app_cache), military_time));
+                        children.push(item.preview_view(
+                            Some(&self.mime_app_cache),
+                            military_time,
+                            tab.dir_size(item),
+                        ));
                     }
                 }
             }
@@ -4812,55 +4829,48 @@ impl Application for App {
                     );
                 }
             }
-            Message::Preview(entity_opt) => {
-                match self.mode {
-                    Mode::App => {
-                        let show_details = !self.config.show_details;
-                        self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
-                        self.core.window.show_context = show_details;
-                        return cosmic::task::message(Message::SetShowDetails(show_details));
-                    }
-                    Mode::Desktop => {
-                        let preview_kind = {
-                            let mut selected_paths = self.selected_paths(entity_opt);
-                            match (selected_paths.next(), selected_paths.next()) {
-                                (Some(_), Some(_)) => Some(PreviewKind::Selected),
-                                (Some(path), None) => {
-                                    Some(PreviewKind::Location(Location::Path(path)))
-                                }
-                                _ => None,
-                            }
+            Message::Preview(entity_opt) => match self.mode {
+                Mode::App => {
+                    let show_details = !self.config.show_details;
+                    self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
+                    self.core.window.show_context = show_details;
+                    return cosmic::task::message(Message::SetShowDetails(show_details));
+                }
+                Mode::Desktop => {
+                    let preview_kind = {
+                        let mut selected_paths = self.selected_paths(entity_opt);
+                        match (selected_paths.next(), selected_paths.next()) {
+                            (Some(_), Some(_)) => Some(PreviewKind::Selected),
+                            (Some(path), None) => Some(PreviewKind::Location(Location::Path(path))),
+                            _ => None,
+                        }
+                    };
+
+                    if let Some(preview_kind) = preview_kind {
+                        let mut settings = window::Settings {
+                            decorations: true,
+                            min_size: Some(Size::new(360.0, 180.0)),
+                            resizable: true,
+                            size: Size::new(480.0, 600.0),
+                            transparent: true,
+                            ..Default::default()
                         };
 
-                        if let Some(preview_kind) = preview_kind {
-                            let mut settings = window::Settings {
-                                decorations: true,
-                                min_size: Some(Size::new(360.0, 180.0)),
-                                resizable: true,
-                                size: Size::new(480.0, 600.0),
-                                transparent: true,
-                                ..Default::default()
-                            };
-
-                            #[cfg(target_os = "linux")]
-                            {
-                                settings.platform_specific.application_id =
-                                    crate::dialog::DIALOG_APP_ID.into();
-                            }
-
-                            let (id, command) = window::open(settings);
-                            self.windows.insert(
-                                id,
-                                Window::new(WindowKind::Preview(entity_opt, preview_kind)),
-                            );
-                            return Task::batch([
-                                self.update_desktop(), // Force re-calculating of directory sizes
-                                command.map(|_id| cosmic::action::none()),
-                            ]);
+                        #[cfg(target_os = "linux")]
+                        {
+                            settings.platform_specific.application_id =
+                                crate::dialog::DIALOG_APP_ID.into();
                         }
+
+                        let (id, command) = window::open(settings);
+                        self.windows.insert(
+                            id,
+                            Window::new(WindowKind::Preview(entity_opt, preview_kind)),
+                        );
+                        return command.map(|_id| cosmic::action::none());
                     }
                 }
-            }
+            },
             Message::RemoveFromRecents(entity_opt) => {
                 let paths: Box<[_]> = self.selected_paths(entity_opt).collect();
                 return self.operation(Operation::RemoveFromRecents { paths });
@@ -7514,37 +7524,12 @@ impl Application for App {
             }
         }
 
-        let mut selected_previews = Vec::new();
-        match self.mode {
-            Mode::App => {
-                if self.core.window.show_context
-                    && let ContextPage::Preview(entity_opt, PreviewKind::Selected) =
-                        self.context_page
-                {
-                    selected_previews
-                        .push(Some(entity_opt.unwrap_or_else(|| self.tab_model.active())));
-                }
-            }
-            Mode::Desktop => {
-                for window_kind in self.windows.values().map(|window| &window.kind) {
-                    if let WindowKind::Preview(entity_opt, _) = window_kind {
-                        selected_previews
-                            .push(Some(entity_opt.unwrap_or_else(|| self.tab_model.active())));
-                    }
-                }
-            }
-        }
-
         subscriptions.extend(self.tab_model.iter().filter_map(|entity| {
             let tab = self.tab_model.data::<Tab>(entity)?;
             Some(
-                tab.subscription(
-                    selected_previews
-                        .iter()
-                        .any(|preview| preview.as_ref() == Some(entity).as_ref()),
-                )
-                .with(entity)
-                .map(|(entity, tab_msg)| Message::TabMessage(Some(entity), tab_msg)),
+                tab.subscription()
+                    .with(entity)
+                    .map(|(entity, tab_msg)| Message::TabMessage(Some(entity), tab_msg)),
             )
         }));
 

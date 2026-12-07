@@ -70,6 +70,9 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Image and video thumbnails generate & display in local folders.
 - [ ] Gallery preview shows with Spacebar.
 - [ ] Details pane shows with Ctrl+Spacebar.
+- [ ] Details of folders (one, several, the current folder, a sidebar entry) show `Not calculated`; selecting
+      back and forth causes no disk activity. **Calculate** shows running and then final file count and size,
+      `Partial` if a subfolder is unreadable; **Recalculate** picks up changes. Leaving the folder stops a count.
 - [ ] Zoom in/out and reset to default zoom work.
 - [ ] Ctrl+1 and Ctrl+2 switch between list and icon view.
 - [ ] Ctrl+H shows/hides hidden files.
@@ -102,8 +105,8 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] F5 reloads current directory.
 - [ ] Left sidebar can be collapsed and expanded.
 - [ ] Status bar: item and selected counts and sizes follow mouse, keyboard and rubber-band selection, hidden
-      files, and tabs. Folders show no size of their own (`≥` totals) until folder sizes or the details pane
-      counted them, and selecting causes no disk activity. Available space matches `df`, follows navigation and a
+      files, and tabs. Folders show no size of their own (`≥` totals) until folder sizes or **Calculate** in
+      the details pane counted them, and selecting causes no disk activity. Available space matches `df`, follows navigation and a
       copy or delete, and is absent in Trash, Recents and Networks. File dialogs and the desktop have no bar.
 
 ### External filesystems

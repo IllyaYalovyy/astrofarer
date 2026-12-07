@@ -117,10 +117,10 @@ impl Tab {
             Some(SizeCell::Counting(bytes) | SizeCell::Partial(bytes)) => return (bytes, false),
             Some(SizeCell::Waiting | SizeCell::Unknown) | None => {}
         }
-        match &item.dir_size {
-            DirSize::Directory(bytes) => (*bytes, true),
-            DirSize::Calculating(_, progress) => (progress.bytes, false),
-            DirSize::NotDirectory | DirSize::Error(_) => (0, false),
+        match self.dir_size(item) {
+            Some(DirSize::Directory { counted, partial }) => (counted.bytes, !partial),
+            Some(DirSize::Calculating(_, progress)) => (progress.bytes, false),
+            Some(DirSize::Error(_)) | None => (0, false),
         }
     }
 

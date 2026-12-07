@@ -49,7 +49,6 @@ use crate::config::{
     ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
 };
 use crate::dialog::DialogKind;
-use crate::dir_size::calculate_dir_size;
 use crate::folder_size::{FolderSize, FolderSizes, SizeCell, SizeKey, compare_sizes};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::grouping::{GroupBy, GroupKey};
@@ -62,11 +61,11 @@ use crate::large_image::{
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::operation::Controller;
 use crate::scan::scan_search;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
 
+mod dir_sizes;
 mod list_groups;
 mod status_bar;
 
@@ -466,8 +465,11 @@ pub enum Message {
     ZoomOut,
     HighlightDeactivate(usize),
     HighlightActivate(usize),
-    DirectorySize(PathBuf, DirSize),
-    DirectorySizeProgress(PathBuf, DirProgress),
+    /// Count the contents of these folders, as asked in Details
+    CalculateDirSizes(Vec<PathBuf>),
+    /// Outcome of the Details walk with this identifier
+    DirectorySize(u64, DirSize),
+    DirectorySizeProgress(u64, DirProgress),
     /// Running total of a folder size walk of the list view
     FolderSizeProgress(u64, DirProgress),
     FolderSizeCounted(u64, FolderSize),
@@ -623,22 +625,8 @@ pub struct Tab {
     pub(crate) folder_sizes: RefCell<FolderSizes>,
     /// Last answer about available space, with the folder it was asked for
     available_space: Option<(PathBuf, u64)>,
-}
-
-/// Longest a partial directory size is withheld from the UI.
-const DIR_SIZE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Forwards a partial size to the UI. A full channel only skips this update;
-/// `false` means the receiver is gone and the walk should stop.
-fn send_dir_progress(
-    output: &mut futures::channel::mpsc::Sender<Message>,
-    path: &Path,
-    progress: DirProgress,
-) -> bool {
-    match output.try_send(Message::DirectorySizeProgress(path.to_path_buf(), progress)) {
-        Ok(()) => true,
-        Err(err) => !err.is_disconnected(),
-    }
+    /// Folders the user asked Details to count
+    dir_sizes: FxHashMap<PathBuf, DirSize>,
 }
 
 /// Calculate file checksums in a single pass over the file. To add another
@@ -730,6 +718,7 @@ impl Tab {
             large_image_manager: LargeImageManager::new(),
             folder_sizes: RefCell::default(),
             available_space: None,
+            dir_sizes: FxHashMap::default(),
         }
     }
 
@@ -1273,6 +1262,7 @@ impl Tab {
         self.select_focus = None;
         self.search_context = None;
         self.folder_sizes.get_mut().stop();
+        self.dir_sizes.clear();
         if let Some(history_i) = history_i_opt {
             // Navigating in history
             self.history_i = history_i;
@@ -2695,37 +2685,14 @@ impl Tab {
             Message::ZoomOut => {
                 commands.push(Command::Action(Action::ZoomOut));
             }
-            Message::DirectorySize(path, dir_size) => {
-                let location = Location::Path(path);
-                if let Some(ref mut item) = self.parent_item_opt
-                    && item.location_opt.as_ref() == Some(&location)
-                {
-                    item.dir_size.clone_from(&dir_size);
-                }
-                if let Some(ref mut items) = self.items_opt {
-                    for item in items.iter_mut() {
-                        if item.location_opt.as_ref() == Some(&location) {
-                            item.dir_size = dir_size;
-                            break;
-                        }
-                    }
-                }
+            Message::CalculateDirSizes(paths) => {
+                self.calculate_dir_sizes(paths);
             }
-            Message::DirectorySizeProgress(path, progress) => {
-                let location = Location::Path(path);
-                let items = self
-                    .parent_item_opt
-                    .as_deref_mut()
-                    .into_iter()
-                    .chain(self.items_opt.iter_mut().flat_map(|items| items.iter_mut()));
-                for item in items {
-                    // Late updates must not overwrite a finished size.
-                    if item.location_opt.as_ref() == Some(&location)
-                        && let DirSize::Calculating(_, current) = &mut item.dir_size
-                    {
-                        *current = progress;
-                    }
-                }
+            Message::DirectorySize(id, size) => {
+                self.update_dir_size(id, size);
+            }
+            Message::DirectorySizeProgress(id, progress) => {
+                self.update_dir_size(id, DirSize::Calculating(id, progress));
             }
             Message::FolderSizeProgress(id, progress) => {
                 self.folder_sizes.get_mut().progress(id, progress);
@@ -4866,41 +4833,49 @@ impl Tab {
             items = selected_items.len()
         )));
 
-        let mut total_size: u64 = 0;
+        let mut total = DirProgress::default();
         let mut mime_type_counts: BTreeMap<String, u64> = BTreeMap::new();
         let mut user_name: BTreeSet<String> = BTreeSet::new();
         let mut mode_user: BTreeSet<u32> = BTreeSet::new();
         let mut group_name: BTreeSet<String> = BTreeSet::new();
         let mut mode_group: BTreeSet<u32> = BTreeSet::new();
         let mut mode_other: BTreeSet<u32> = BTreeSet::new();
-        let mut calculating_dir_size: Option<DirProgress> = None;
-        let mut dir_size_error: Option<String> = None;
+        // Selected folders that can be counted, and those not yet asked about
+        let mut folders = Vec::new();
+        let mut uncounted = Vec::new();
+        let mut counting = false;
+        let mut partial = false;
 
         for item in selected_items.iter() {
             *mime_type_counts.entry(item.mime.to_string()).or_insert(0) += 1;
 
             if let Some(metadata) = item.file_metadata() {
                 if metadata.is_dir() {
-                    match &item.dir_size {
-                        DirSize::Calculating(_, progress) => {
-                            // Folders already counted contribute below, so the
-                            // running sum covers finished and pending ones.
-                            calculating_dir_size = Some(
-                                calculating_dir_size
-                                    .unwrap_or_default()
-                                    .saturating_add(*progress),
-                            );
+                    if let Some(path) = item.path_opt().filter(|_| item.countable) {
+                        folders.push(path.clone());
+                        match self.dir_size(item) {
+                            None => uncounted.push(path.clone()),
+                            Some(DirSize::Calculating(_, progress)) => {
+                                counting = true;
+                                total = total.saturating_add(*progress);
+                            }
+                            Some(DirSize::Directory {
+                                counted,
+                                partial: unread,
+                            }) => {
+                                partial |= unread;
+                                total = total.saturating_add(*counted);
+                            }
+                            Some(DirSize::Error(_)) => partial = true,
                         }
-                        DirSize::Directory(size) => {
-                            total_size = total_size.saturating_add(*size);
-                        }
-                        DirSize::NotDirectory => (),
-                        DirSize::Error(err) => {
-                            dir_size_error = Some(err.clone());
-                        }
-                    };
+                    } else {
+                        partial = true;
+                    }
                 } else {
-                    total_size = total_size.saturating_add(metadata.len());
+                    total = total.saturating_add(DirProgress {
+                        bytes: metadata.len(),
+                        files: 1,
+                    });
                 }
                 #[cfg(unix)]
                 {
@@ -4941,21 +4916,29 @@ impl Tab {
             mime = mime_type_strings.join(", ")
         )));
 
-        let size = {
-            if let Some(progress) = calculating_dir_size {
-                // Finished folders and files are part of the running total.
-                fl!(
-                    "calculating-total",
-                    size = format_size(progress.bytes.saturating_add(total_size))
-                )
-            } else if let Some(error) = dir_size_error {
-                error
-            } else {
-                format_size(total_size)
-            }
+        let size = if counting {
+            total.label()
+        } else if !uncounted.is_empty() {
+            fl!("dir-size-not-calculated")
+        } else if partial || !folders.is_empty() {
+            total.counted_label(partial)
+        } else {
+            format_size(total.bytes)
         };
 
         details = details.push(widget::text::body(fl!("item-size", size = size)));
+
+        let action = if !uncounted.is_empty() {
+            Some((fl!("calculate"), uncounted))
+        } else if !counting && !folders.is_empty() {
+            Some((fl!("recalculate"), folders))
+        } else {
+            None
+        };
+        if let Some((label, paths)) = action {
+            details = details
+                .push(widget::button::standard(label).on_press(Message::CalculateDirSizes(paths)));
+        }
 
         column = column.push(details);
 
@@ -5109,7 +5092,7 @@ impl Tab {
         .into()
     }
 
-    pub fn subscription(&self, preview: bool) -> Subscription<Message> {
+    pub fn subscription(&self) -> Subscription<Message> {
         //TODO: how many thumbnail loads should be in flight at once?
         let jobs = self.thumb_config.jobs.get() as usize;
         let mut subscriptions = Vec::with_capacity(jobs + 3);
@@ -5342,100 +5325,6 @@ impl Tab {
                     break;
                 }
             }
-
-            if preview {
-                // Load directory size for selected items
-
-                let mut selected_items: Vec<&Item> =
-                    items.iter().filter(|item| item.state.selected).collect();
-
-                if selected_items.is_empty()
-                    && let Some(p) = self.parent_item_opt.as_ref()
-                {
-                    selected_items.push(p)
-                }
-                for item in selected_items {
-                    // Item must have a path
-                    if let Some(path) = item.path_opt().cloned() {
-                        // Item must be calculating directory size
-                        if let DirSize::Calculating(controller, _) = &item.dir_size {
-                            struct Wrapper {
-                                path: PathBuf,
-                                controller: Controller,
-                            }
-                            impl Hash for Wrapper {
-                                fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                                    self.path.hash(state);
-                                }
-                            }
-                            subscriptions.push(Subscription::run_with(
-                                Wrapper { path: path.clone(), controller: controller.clone() },
-                                |Wrapper { path, controller }| {
-                                    let path = path.clone();
-                                    let controller = controller.clone();
-                                    stream::channel(1, |mut output: futures::channel::mpsc::Sender<_>| async move {
-                                        let message = {
-                                            let start = Instant::now();
-                                            let mut progress_output = output.clone();
-                                            let progress_path = path.clone();
-                                            let result = calculate_dir_size(
-                                                &path,
-                                                controller,
-                                                DIR_SIZE_PROGRESS_INTERVAL,
-                                                |progress| {
-                                                    send_dir_progress(
-                                                        &mut progress_output,
-                                                        &progress_path,
-                                                        progress,
-                                                    )
-                                                },
-                                            )
-                                            .await;
-                                            match result {
-                                                Ok(total) => {
-                                                    log::debug!(
-                                                        "calculated directory size of {} in {:?}",
-                                                        path.display(),
-                                                        start.elapsed()
-                                                    );
-                                                    Message::DirectorySize(
-                                                        path.clone(),
-                                                        DirSize::Directory(total.bytes),
-                                                    )
-                                                }
-                                                Err(err) => {
-                                                    log::warn!(
-                                                        "failed to calculate directory size of {}: {}",
-                                                        path.display(),
-                                                        err
-                                                    );
-                                                    Message::DirectorySize(
-                                                        path.clone(),
-                                                        DirSize::Error(err.to_string()),
-                                                    )
-                                                }
-                                            }
-                                        };
-
-                                        match output.send(message).await {
-                                            Ok(()) => {}
-                                            Err(err) => {
-                                                log::warn!(
-                                                    "failed to send directory size for {}: {}",
-                                                    path.display(),
-                                                    err
-                                                );
-                                            }
-                                        }
-
-                                        std::future::pending().await
-                                    })
-                                }
-                            ));
-                        }
-                    }
-                }
-            }
         }
 
         // Load search items incrementally
@@ -5610,6 +5499,7 @@ impl Tab {
         }
 
         subscriptions.extend(folder_sizes);
+        subscriptions.extend(self.dir_size_subscriptions());
         Subscription::batch(subscriptions)
     }
 
@@ -7064,18 +6954,17 @@ mod tests {
         _outside: TempDir,
         /// Sum of regular file sizes below `root`.
         bytes: u64,
-        /// Entries below `root`, symlinks included.
-        items: u64,
+        /// Regular files below `root`.
+        files: u64,
     }
 
     fn dir_size_fixture() -> io::Result<DirSizeFixture> {
         let root = tempfile::tempdir()?;
         let mut bytes = 0;
-        let mut items = 0;
+        let mut files = 0;
         for d in 0..4 {
             let dir = root.path().join(format!("dir{d}")).join("nested");
             fs::create_dir_all(&dir)?;
-            items += 2;
             for f in 0..25 {
                 let len = d * 100 + f + 1;
                 fs::write(dir.join(format!("f{f}")), vec![b'x'; len])?;
@@ -7084,7 +6973,7 @@ mod tests {
                     vec![b'y'; len * 2],
                 )?;
                 bytes += (len * 3) as u64;
-                items += 2;
+                files += 2;
             }
         }
         let outside = tempfile::tempdir()?;
@@ -7093,13 +6982,12 @@ mod tests {
         {
             std::os::unix::fs::symlink(outside.path(), root.path().join("link_dir"))?;
             std::os::unix::fs::symlink(outside.path().join("big"), root.path().join("link"))?;
-            items += 2;
         }
         Ok(DirSizeFixture {
             root,
             _outside: outside,
             bytes,
-            items,
+            files,
         })
     }
 
@@ -7119,7 +7007,7 @@ mod tests {
     #[tokio::test]
     async fn dir_size_reports_monotonic_progress_ending_at_final_size() -> io::Result<()> {
         let fixture = dir_size_fixture()?;
-        let (root, bytes, items) = (fixture.root.path(), fixture.bytes, fixture.items);
+        let (root, bytes, files) = (fixture.root.path(), fixture.bytes, fixture.files);
         #[cfg(unix)]
         {
             // The links resolve now, so counting them would show in the totals.
@@ -7127,7 +7015,7 @@ mod tests {
             assert!(root.join("link_dir/big").is_file());
         }
         let mut seen = Vec::new();
-        let total = super::calculate_dir_size(
+        let total = crate::dir_size::calculate_dir_size(
             root,
             crate::operation::Controller::default(),
             Duration::ZERO,
@@ -7139,9 +7027,11 @@ mod tests {
         .await
         .expect("walk should finish");
 
+        assert!(!total.incomplete);
+        let total = total.progress;
         assert_eq!(total.bytes, bytes);
         assert_eq!(total.bytes, legacy_dir_size(root));
-        assert_eq!(total.items, items);
+        assert_eq!(total.files, files);
         assert!(
             seen.len() > 10,
             "expected intermediate totals, got {seen:?}"
@@ -7151,7 +7041,7 @@ mod tests {
             "expected a partial total"
         );
         for pair in seen.windows(2) {
-            assert!(pair[0].bytes <= pair[1].bytes && pair[0].items <= pair[1].items);
+            assert!(pair[0].bytes <= pair[1].bytes && pair[0].files <= pair[1].files);
         }
         assert_eq!(seen.last(), Some(&total));
         Ok(())
@@ -7164,7 +7054,7 @@ mod tests {
 
         // Nothing is due before the interval passes; only the final totals arrive.
         let mut seen = Vec::new();
-        let total = super::calculate_dir_size(
+        let total = crate::dir_size::calculate_dir_size(
             root,
             crate::operation::Controller::default(),
             Duration::from_secs(3600),
@@ -7175,13 +7065,13 @@ mod tests {
         )
         .await
         .expect("walk should finish");
-        assert_eq!(seen, vec![total]);
+        assert_eq!(seen, vec![total.progress]);
 
         // With a short interval the count follows elapsed time, not entries walked.
         let interval = Duration::from_millis(20);
         let mut calls = 0u128;
         let start = Instant::now();
-        super::calculate_dir_size(
+        crate::dir_size::calculate_dir_size(
             root,
             crate::operation::Controller::default(),
             interval,
@@ -7206,7 +7096,7 @@ mod tests {
         let controller = crate::operation::Controller::default();
         controller.cancel();
         let mut calls = 0;
-        let result = super::calculate_dir_size(root, controller, Duration::ZERO, |_| {
+        let result = crate::dir_size::calculate_dir_size(root, controller, Duration::ZERO, |_| {
             calls += 1;
             true
         })
@@ -7218,7 +7108,7 @@ mod tests {
         let controller = crate::operation::Controller::default();
         let handle = controller.clone();
         let mut calls = 0;
-        let result = super::calculate_dir_size(root, controller, Duration::ZERO, |_| {
+        let result = crate::dir_size::calculate_dir_size(root, controller, Duration::ZERO, |_| {
             calls += 1;
             handle.cancel();
             true
@@ -7236,7 +7126,7 @@ mod tests {
 
         // A sink that no longer wants updates ends the walk.
         let mut calls = 0;
-        let result = super::calculate_dir_size(
+        let result = crate::dir_size::calculate_dir_size(
             root,
             crate::operation::Controller::default(),
             Duration::ZERO,
@@ -7251,12 +7141,11 @@ mod tests {
 
         // Dropping the receiving end (subscription replaced) is detected on send.
         let (mut sender, receiver) = cosmic::iced::futures::channel::mpsc::channel(1);
-        let path = root.to_path_buf();
-        let result = super::calculate_dir_size(
+        let result = crate::dir_size::calculate_dir_size(
             root,
             crate::operation::Controller::default(),
             Duration::ZERO,
-            |p| super::send_dir_progress(&mut sender, &path, p),
+            |p| super::dir_sizes::send_dir_progress(&mut sender, 0, p),
         )
         .await;
         assert!(
@@ -7268,13 +7157,13 @@ mod tests {
         let (mut sender, receiver) = cosmic::iced::futures::channel::mpsc::channel(1);
         drop(receiver);
         let mut calls = 0;
-        let result = super::calculate_dir_size(
+        let result = crate::dir_size::calculate_dir_size(
             root,
             crate::operation::Controller::default(),
             Duration::ZERO,
             |p| {
                 calls += 1;
-                super::send_dir_progress(&mut sender, &path, p)
+                super::dir_sizes::send_dir_progress(&mut sender, 0, p)
             },
         )
         .await;
@@ -7286,53 +7175,76 @@ mod tests {
     #[test]
     fn directory_size_progress_updates_only_unfinished_folders() -> io::Result<()> {
         let (_fs, mut tab) = tab_click_new(NUM_FILES, NUM_NESTED, NUM_DIRS, NUM_NESTED, NAME_LEN)?;
-        let dir_i = tab
+        let folder = tab
             .items_opt()
             .expect("tab should be populated with items")
             .iter()
-            .position(|item| matches!(item.dir_size, DirSize::Calculating(..)))
-            .expect("a folder should be counting");
-        let path = tab.items_opt().expect("items")[dir_i]
-            .path_opt()
-            .expect("path")
+            .find(|item| item.countable)
+            .expect("a local folder")
             .clone();
+        let path = folder.path_opt().expect("path").clone();
+        assert_eq!(tab.dir_size(&folder), None, "nothing is counted unasked");
 
-        let partial = DirProgress {
+        let calculate = |tab: &mut Tab| {
+            tab.update(
+                Message::CalculateDirSizes(vec![path.clone()]),
+                Modifiers::empty(),
+            );
+            match tab.dir_size(&folder) {
+                Some(&DirSize::Calculating(id, progress)) => (id, progress),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let (id, _) = calculate(&mut tab);
+        let running = DirProgress {
             bytes: 1500,
-            items: 1,
+            files: 1,
         };
         tab.update(
-            Message::DirectorySizeProgress(path.clone(), partial),
+            Message::DirectorySizeProgress(id, running),
             Modifiers::empty(),
         );
-        match &tab.items_opt().expect("items")[dir_i].dir_size {
-            DirSize::Calculating(_, p) => assert_eq!(*p, partial),
-            other => panic!("unexpected {other:?}"),
-        }
+        // Asking again for a folder being counted does not start over
+        assert_eq!(calculate(&mut tab), (id, running));
+
         // Fluent wraps placeables in bidi isolation marks.
         let plain = |s: String| s.replace(['\u{2068}', '\u{2069}'], "");
-        let label = plain(partial.label());
+        let label = plain(running.label());
         assert!(
             label.contains("1.5 kB") || label.contains("1.5 KB"),
             "{label}"
         );
         assert!(
-            label.contains("1 item") && !label.contains("1 items"),
+            label.contains("1 file") && !label.contains("1 files"),
             "{label}"
         );
-        assert!(plain(DirProgress { bytes: 0, items: 2 }.label()).contains("2 items"));
+        assert!(plain(DirProgress { bytes: 0, files: 2 }.label()).contains("2 files"));
 
+        let finished = DirSize::Directory {
+            counted: DirProgress {
+                bytes: 2000,
+                files: 2,
+            },
+            partial: false,
+        };
         tab.update(
-            Message::DirectorySize(path.clone(), DirSize::Directory(2000)),
+            Message::DirectorySize(id, finished.clone()),
             Modifiers::empty(),
         );
         tab.update(
-            Message::DirectorySizeProgress(path, DirProgress { bytes: 9, items: 9 }),
+            Message::DirectorySizeProgress(id, running),
             Modifiers::empty(),
         );
+        assert_eq!(tab.dir_size(&folder), Some(&finished));
+
+        // Counting again ignores what the earlier walk may still deliver
+        let (again, progress) = calculate(&mut tab);
+        assert_ne!(again, id);
+        assert_eq!(progress, DirProgress::default());
+        tab.update(Message::DirectorySize(id, finished), Modifiers::empty());
         assert!(matches!(
-            tab.items_opt().expect("items")[dir_i].dir_size,
-            DirSize::Directory(2000)
+            tab.dir_size(&folder),
+            Some(&DirSize::Calculating(i, _)) if i == again
         ));
         Ok(())
     }
@@ -7404,7 +7316,7 @@ mod tests {
         /// Delivers messages until the tab has nothing left to count.
         async fn finish(&mut self, tab: &mut Tab) {
             loop {
-                self.track(tab.subscription(false));
+                self.track(tab.subscription());
                 if tab.folder_sizes.borrow().counting().is_empty() {
                     break;
                 }
@@ -7535,6 +7447,211 @@ mod tests {
         }
     }
 
+    /// Draws the Details of the selection, as the pane does, and presses `button`.
+    fn press_in_details(tab: &Tab, button: &str, shown: &[String], render: &str) -> Message {
+        let selected: Vec<_> = tab
+            .items_opt()
+            .expect("items")
+            .iter()
+            .filter(|item| item.state.selected)
+            .collect();
+        let element = match selected[..] {
+            [item] => item.preview_view(None, false, tab.dir_size(item)),
+            _ => tab.multi_preview_view(None),
+        };
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            cosmic::iced::Size::new(360.0, 760.0),
+            element,
+        );
+        for text in shown {
+            text_bounds(&mut ui, text);
+        }
+        save_render(&mut ui, render);
+        ui.click(button)
+            .unwrap_or_else(|err| panic!("{button:?} should be shown: {err:?}"));
+        let mut messages: Vec<Message> = ui.into_messages().collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        messages.remove(0)
+    }
+
+    fn size_line(size: String) -> String {
+        crate::fl!("item-size", size = size)
+    }
+
+    /// Delivers the news of Details walks until none is running.
+    async fn finish_details(subscriptions: &mut Subscriptions, tab: &mut Tab) {
+        loop {
+            subscriptions.track(tab.subscription());
+            if subscriptions.running.is_empty() {
+                break;
+            }
+            let message = subscriptions.next().await;
+            tab.update(message, Modifiers::empty());
+        }
+        subscriptions.ended().await;
+    }
+
+    fn walk_ids(subscriptions: &Subscriptions) -> Vec<u64> {
+        let mut ids: Vec<u64> = subscriptions.running.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn details_count_a_folder_only_when_asked() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = size_fixture(&[("a", 1, 100), ("b", 1, 7)])?;
+        let a = dir.path().join("a");
+        fs::create_dir_all(a.join("nested/deeper"))?;
+        fs::write(a.join("nested/two"), vec![0; 200])?;
+        fs::write(a.join("nested/deeper/.three"), vec![0; 300])?;
+        std::os::unix::fs::symlink(dir.path().join("b"), a.join("link"))?;
+        let locked = a.join("nested/locked");
+        fs::create_dir(&locked)?;
+        fs::write(locked.join("four"), vec![0; 400])?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        // Root reads the folder anyway
+        let denied = fs::read_dir(&locked).is_err();
+
+        let mut tab = size_tab(dir.path(), TabConfig::default());
+        let mut subscriptions = Subscriptions::new();
+        for name in ["a", "b", "a"] {
+            click_item(&mut tab, name, Modifiers::empty());
+            subscriptions.track(tab.subscription());
+            assert!(subscriptions.running.is_empty(), "selecting {name} walked");
+            assert_eq!(tab.dir_size(item_named(&tab, name)), None);
+        }
+
+        let click = press_in_details(
+            &tab,
+            &crate::fl!("calculate"),
+            &[size_line(crate::fl!("dir-size-not-calculated"))],
+            "details-not-calculated",
+        );
+        tab.update(click, Modifiers::empty());
+        subscriptions.track(tab.subscription());
+        let walk = walk_ids(&subscriptions);
+        assert_eq!(walk.len(), 1, "one click, one walk");
+        // Looking elsewhere meanwhile neither stops nor repeats it
+        for name in ["b", "a"] {
+            click_item(&mut tab, name, Modifiers::empty());
+            subscriptions.track(tab.subscription());
+            assert_eq!(walk_ids(&subscriptions), walk);
+            assert!(subscriptions.cancelled.is_empty());
+        }
+        finish_details(&mut subscriptions, &mut tab).await;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+
+        let counted = if denied {
+            DirProgress {
+                bytes: 600,
+                files: 3,
+            }
+        } else {
+            DirProgress {
+                bytes: 1000,
+                files: 4,
+            }
+        };
+        let result = DirSize::Directory {
+            counted,
+            partial: denied,
+        };
+        assert_eq!(tab.dir_size(item_named(&tab, "a")), Some(&result));
+        assert_eq!(tab.dir_size(item_named(&tab, "b")), None);
+        if denied {
+            assert!(result.label().contains("Partial"), "{}", result.label());
+        }
+
+        // The result stays through other selections and rescans, with no new walk
+        click_item(&mut tab, "b", Modifiers::empty());
+        click_item(&mut tab, "a", Modifiers::empty());
+        rescan(&mut tab);
+        subscriptions.track(tab.subscription());
+        assert!(subscriptions.running.is_empty());
+        assert_eq!(tab.dir_size(item_named(&tab, "a")), Some(&result));
+
+        let click = press_in_details(
+            &tab,
+            &crate::fl!("recalculate"),
+            &[size_line(result.label())],
+            "details-partial",
+        );
+        tab.update(click, Modifiers::empty());
+        finish_details(&mut subscriptions, &mut tab).await;
+        let complete = DirSize::Directory {
+            counted: DirProgress {
+                bytes: 1000,
+                files: 4,
+            },
+            partial: false,
+        };
+        assert_eq!(tab.dir_size(item_named(&tab, "a")), Some(&complete));
+
+        // Leaving stops a walk, and coming back does not repeat it
+        let click = press_in_details(
+            &tab,
+            &crate::fl!("recalculate"),
+            &[size_line(complete.label())],
+            "details-complete",
+        );
+        tab.update(click, Modifiers::empty());
+        subscriptions.track(tab.subscription());
+        assert_eq!(subscriptions.running.len(), 1);
+        let late = subscriptions.next().await;
+        go_to(&mut tab, &dir.path().join("b"));
+        subscriptions.track(tab.subscription());
+        assert!(subscriptions.running.is_empty());
+        subscriptions.ended().await;
+        go_to(&mut tab, dir.path());
+        tab.update(late, Modifiers::empty());
+        subscriptions.track(tab.subscription());
+        assert!(subscriptions.running.is_empty());
+        assert_eq!(tab.dir_size(item_named(&tab, "a")), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn details_count_the_selected_folders_with_one_click() -> io::Result<()> {
+        let dir = size_fixture(&[("a", 2, 100), ("b", 1, 7)])?;
+        fs::write(dir.path().join("c.bin"), vec![0; 1000])?;
+        let mut tab = size_tab(dir.path(), TabConfig::default());
+        let mut subscriptions = Subscriptions::new();
+        tab.update(Message::SelectAll, Modifiers::empty());
+        subscriptions.track(tab.subscription());
+        assert!(subscriptions.running.is_empty());
+
+        let click = press_in_details(
+            &tab,
+            &crate::fl!("calculate"),
+            &[size_line(crate::fl!("dir-size-not-calculated"))],
+            "details-multi-not-calculated",
+        );
+        tab.update(click, Modifiers::empty());
+        subscriptions.track(tab.subscription());
+        assert_eq!(subscriptions.running.len(), 2);
+        finish_details(&mut subscriptions, &mut tab).await;
+
+        let total = DirProgress {
+            bytes: 1207,
+            files: 4,
+        };
+        let click = press_in_details(
+            &tab,
+            &crate::fl!("recalculate"),
+            &[size_line(total.counted_label(false))],
+            "details-multi-complete",
+        );
+        match click {
+            Message::CalculateDirSizes(paths) => assert_eq!(paths.len(), 2),
+            other => panic!("unexpected {other:?}"),
+        }
+        Ok(())
+    }
+
     fn click_item(tab: &mut Tab, name: &str, modifiers: Modifiers) {
         let index = tab
             .items_opt()
@@ -7554,7 +7671,7 @@ mod tests {
         fs::write(dir.path().join(".hidden"), vec![0; 7000])?;
         let mut tab = size_tab(dir.path(), TabConfig::default());
         let mut subscriptions = Subscriptions::new();
-        subscriptions.track(tab.subscription(false));
+        subscriptions.track(tab.subscription());
 
         assert_eq!(status(&tab), "3 items (≥ 2.0 KB)");
         assert_status_bar(&tab, None, "status-bar-no-selection");
@@ -7576,14 +7693,11 @@ mod tests {
         assert_status_bar(&tab, Some("12.3 GB"), "status-bar-all-selected");
 
         // Selecting started no walk, of the list's kind or of the details pane's
-        subscriptions.track(tab.subscription(false));
+        subscriptions.track(tab.subscription());
         assert!(subscriptions.running.is_empty());
         assert!(tab.folder_sizes.borrow().counting().is_empty());
         assert_eq!(walks_started(&tab), 0);
-        assert!(matches!(
-            &item_named(&tab, "folder").dir_size,
-            DirSize::Calculating(_, progress) if progress.bytes == 0
-        ));
+        assert_eq!(tab.dir_size(item_named(&tab, "folder")), None);
 
         assert!(tab.select_none());
         assert_eq!(status(&tab), "3 items (≥ 2.0 KB)");
@@ -7604,7 +7718,7 @@ mod tests {
         assert_eq!(status(&tab), "2 items · 1 selected (8.0 KB)");
         tab.update(Message::SelectAll, Modifiers::empty());
         assert_eq!(status(&tab), "2 items · 2 selected (9.5 KB)");
-        subscriptions.track(tab.subscription(false));
+        subscriptions.track(tab.subscription());
         assert!(tab.folder_sizes.borrow().counting().is_empty());
         assert_eq!(walks_started(&tab), 1);
         Ok(())
@@ -7711,9 +7825,9 @@ mod tests {
         let mut tab = size_tab(dir.path(), TabConfig::default());
         tab.sort_name = HeadingOptions::Size;
         let mut subscriptions = Subscriptions::new();
-        subscriptions.track(tab.subscription(false));
+        subscriptions.track(tab.subscription());
         tab.update(Message::SelectAll, Modifiers::empty());
-        subscriptions.track(tab.subscription(false));
+        subscriptions.track(tab.subscription());
 
         assert!(subscriptions.running.is_empty());
         assert!(tab.folder_sizes.borrow().counting().is_empty());
@@ -7753,7 +7867,7 @@ mod tests {
         fs::write(dir.path().join("file"), "x")?;
         let mut tab = size_tab(dir.path(), folder_size_config());
         let counted = |tab: &Tab| {
-            drop(tab.subscription(false));
+            drop(tab.subscription());
             counting_names(tab)
         };
         assert_eq!(counted(&tab), ["folder"]);
@@ -7824,7 +7938,7 @@ mod tests {
             )));
         }
         tab.scroll_opt = Some(cosmic::iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 80.0 });
-        drop(tab.subscription(false));
+        drop(tab.subscription());
         assert_eq!(counting_names(&tab), ["c", "d"]);
 
         // A finished walk makes room for the next one, from the top
@@ -7833,7 +7947,7 @@ mod tests {
             Message::FolderSizeCounted(id, FolderSize::Complete(0)),
             Modifiers::empty(),
         );
-        drop(tab.subscription(false));
+        drop(tab.subscription());
         assert_eq!(counting_names(&tab).len(), MAX_JOBS);
         assert!(counting_names(&tab).contains(&"a".to_owned()));
         assert_eq!(cell(&tab, "e"), Some(SizeCell::Waiting));
@@ -7858,7 +7972,7 @@ mod tests {
         tab.scroll_opt = Some(scroll);
 
         let finish = |tab: &mut Tab, name: &str, bytes| {
-            drop(tab.subscription(false));
+            drop(tab.subscription());
             let (id, _) = tab
                 .folder_sizes
                 .borrow()
@@ -7875,10 +7989,10 @@ mod tests {
         finish(&mut tab, "beta", 900);
         assert_eq!(sorted_names(&tab), ["middle.bin", "beta", "alpha", "gamma"]);
         // A running total does not move a folder
-        drop(tab.subscription(false));
+        drop(tab.subscription());
         let (id, _) = tab.folder_sizes.borrow().counting()[0].clone();
         tab.update(
-            Message::FolderSizeProgress(id, DirProgress { bytes: 1, items: 1 }),
+            Message::FolderSizeProgress(id, DirProgress { bytes: 1, files: 1 }),
             Modifiers::empty(),
         );
         assert_eq!(sorted_names(&tab), ["middle.bin", "beta", "alpha", "gamma"]);
@@ -7917,7 +8031,7 @@ mod tests {
             ("grid view", |tab, _| {
                 tab.config.view = super::View::Grid;
                 // Noticed when the subscriptions are next built
-                drop(tab.subscription(false));
+                drop(tab.subscription());
             }),
         ];
 
@@ -7927,7 +8041,7 @@ mod tests {
             tab.folder_sizes.get_mut().throttle = Duration::from_millis(50);
             let slots = tab.folder_sizes.borrow().slots.clone();
             let mut subscriptions = Subscriptions::new();
-            subscriptions.track(tab.subscription(false));
+            subscriptions.track(tab.subscription());
             assert_eq!(subscriptions.running.len(), MAX_JOBS, "{name}");
             tokio::time::timeout(Duration::from_secs(10), async {
                 while slots.available_permits() > 0 {
@@ -7960,7 +8074,7 @@ mod tests {
 
             // And no task is left behind
             match &tab {
-                Some(tab) => subscriptions.track(tab.subscription(false)),
+                Some(tab) => subscriptions.track(tab.subscription()),
                 None => subscriptions.track(cosmic::iced::Subscription::none()),
             }
             assert!(subscriptions.running.is_empty(), "{name}");
@@ -8031,7 +8145,7 @@ mod tests {
         tab.folder_sizes.get_mut().throttle = Duration::from_millis(40);
         let mut subscriptions = Subscriptions::new();
         loop {
-            subscriptions.track(tab.subscription(false));
+            subscriptions.track(tab.subscription());
             let done = |name| {
                 matches!(
                     cell(&tab, name),
