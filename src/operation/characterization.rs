@@ -1649,6 +1649,94 @@ async fn compress_failing_part_way_leaves_no_archive_or_staging_file() {
     }
 }
 
+mod final_write_failure {
+    //! A real write error on the last byte of an archive, from the kernel's file size limit. The
+    //! limit applies to a whole process, so the failing compression runs in a child copy of this
+    //! test binary.
+
+    use test_log::test;
+
+    use super::*;
+
+    const ARCHIVE_VAR: &str = "ASTROFARER_TEST_SIZE_LIMITED_ARCHIVE";
+    const LIMIT_VAR: &str = "ASTROFARER_TEST_SIZE_LIMIT";
+
+    #[test(compio::test)]
+    async fn compress_failing_on_its_last_byte_publishes_nothing_and_can_be_retried() {
+        for archive_type in ArchiveType::all() {
+            let tmp = tempdir().unwrap();
+            let source = tmp.path().join("a.txt");
+            write(&source, "a", 0o644);
+            let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+            let compress = || perform(compress_op(&[&source], &archive, *archive_type));
+
+            // Learn how long the finished archive is.
+            compress().await.ok();
+            let size = fs::metadata(&archive).unwrap().len();
+            fs::remove_file(&archive).unwrap();
+            let before = snapshot(tmp.path());
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--test-threads=1", "--nocapture", "size_limited_child_"])
+                .env(ARCHIVE_VAR, &archive)
+                .env(LIMIT_VAR, (size - 1).to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{archive_type:?}: child failed:\n{stdout}\n{stderr}"
+            );
+            // Neither the archive nor its staging file is left.
+            assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
+
+            compress().await.ok();
+            assert_eq!(fs::metadata(&archive).unwrap().len(), size);
+        }
+    }
+
+    /// Only meaningful inside the child process started above; a no-op otherwise.
+    #[test(compio::test)]
+    async fn size_limited_child_compress() {
+        let Some(archive) = std::env::var_os(ARCHIVE_VAR).map(PathBuf::from) else {
+            return;
+        };
+        let limit: libc::rlim_t = std::env::var(LIMIT_VAR).unwrap().parse().unwrap();
+        let name = archive.file_name().unwrap().to_str().unwrap();
+        let archive_type = *ArchiveType::all()
+            .iter()
+            .find(|archive_type| name.ends_with(archive_type.extension()))
+            .unwrap();
+
+        let mut unlimited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only change how this child process is limited, and the pointers are
+        // to live `rlimit` values. Ignoring SIGXFSZ turns an oversized write into an error.
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut unlimited), 0);
+            let limited = libc::rlimit {
+                rlim_cur: limit,
+                ..unlimited
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limited), 0);
+        }
+
+        let source = archive.with_file_name("a.txt");
+        let out = perform(compress_op(&[&source], &archive, archive_type)).await;
+
+        // SAFETY: as above; lets the test harness write files again.
+        unsafe {
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &unlimited), 0);
+        }
+        let msg = out.err();
+        assert!(msg.contains("File too large"), "{msg}");
+    }
+}
+
 #[test(compio::test)]
 async fn compress_cancelled_leaves_no_archive_or_staging_file() {
     for archive_type in ArchiveType::all() {
