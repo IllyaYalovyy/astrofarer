@@ -1,5 +1,6 @@
 use crate::fl;
 use crate::mime_icon::{is_mime_subclass_of, mime_for_path};
+use crate::operation::destination::{self, FirstError, Recorded, Stage};
 use crate::operation::{
     ARCHIVE_CHUNK, Controlled, Controller, OpReader, OperationError, OperationErrorType,
     SYNC_BATCH, checkpoint,
@@ -131,9 +132,12 @@ pub fn can_extract(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
     !container && file.is_some_and(|(path, metadata)| holds_archive(path, metadata))
 }
 
+/// Unpacks the archive at `path` into the empty folder `new_dir`. A failure to write there is
+/// reported as one of `destination`, the folder the user chose.
 pub fn extract(
     path: &Path,
     new_dir: &Path,
+    destination: &Path,
     password: &Option<String>,
     controller: &Controller,
 ) -> Result<(), OperationError> {
@@ -145,27 +149,34 @@ pub fn extract(
             .to_string_lossy()
             .into_owned()
     };
+    // Tells errors of reading the archive from errors of writing what it holds
+    let source = FirstError::default();
+    let open = || {
+        OpReader::new(path, controller.clone())
+            .map(|reader| io::BufReader::new(Recorded::new(reader, source.clone())))
+            .map_err(|e| OperationError::from_err(e, controller))
+    };
+    let unpack = |reader: &mut dyn Read, other: &dyn Fn(io::Error) -> OperationError| {
+        unpack_tar(reader, new_dir, controller).map_err(|e| {
+            write_failure(&e, &source, destination, controller).unwrap_or_else(|| other(e))
+        })
+    };
+    let plain = |e: io::Error| OperationError::from_err(e, controller);
     // The content decides over the reported type, which follows the name and can be wrong
     match Content::of(path).map_or_else(|| mime.essence_str(), |content| content.mime_type()) {
         "application/gzip" | "application/x-compressed-tar" => {
             let invalid = || fl!("extract-invalid-gzip-tar", name = name());
             // Look at the first header before anything is created in the destination
             check_gzip_tar(path).map_err(|e| read_error(e, invalid, controller))?;
-            OpReader::new(path, controller.clone())
-                .map(io::BufReader::new)
-                .map(flate2::read::GzDecoder::new)
-                .and_then(|reader| unpack_tar(reader, new_dir, controller))
-                .map_err(|e| read_error(e, invalid, controller))
+            let mut reader = flate2::read::GzDecoder::new(open()?);
+            unpack(&mut reader, &|e| read_error(e, invalid, controller))
         }
-        "application/x-tar" => OpReader::new(path, controller.clone())
-            .map(io::BufReader::new)
-            .and_then(|reader| unpack_tar(reader, new_dir, controller))
-            .map_err(|e| OperationError::from_err(e, controller)),
+        "application/x-tar" => unpack(&mut open()?, &plain),
         "application/zip" => {
             let invalid = || fl!("extract-invalid-zip", name = name());
             let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
             // Listing a large archive reads a lot, so that can be cancelled too
-            let file = Controlled::new(file, controller.clone());
+            let file = Recorded::new(Controlled::new(file, controller.clone()), source.clone());
             let mut archive =
                 zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| match e {
                     // A read refused by a cancellation can look like a missing record
@@ -176,6 +187,11 @@ pub fn extract(
                     _ => OperationError::from_err(e, controller),
                 })?;
             zip_extract(&mut archive, new_dir, password, controller.clone()).map_err(|e| match e {
+                ZipError::Io(ref cause)
+                    if let Some(error) = write_failure(cause, &source, destination, controller) =>
+                {
+                    error
+                }
                 ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)
                 | ZipError::InvalidPassword => {
                     OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
@@ -189,18 +205,12 @@ pub fn extract(
         "application/x-bzip"
         | "application/x-bzip-compressed-tar"
         | "application/x-bzip2"
-        | "application/x-bzip2-compressed-tar" => OpReader::new(path, controller.clone())
-            .map(io::BufReader::new)
-            .map(bzip2::read::BzDecoder::new)
-            .and_then(|reader| unpack_tar(reader, new_dir, controller))
-            .map_err(|e| OperationError::from_err(e, controller)),
+        | "application/x-bzip2-compressed-tar" => {
+            unpack(&mut bzip2::read::BzDecoder::new(open()?), &plain)
+        }
         #[cfg(feature = "lzma-rust2")]
         "application/x-xz" | "application/x-xz-compressed-tar" => {
-            OpReader::new(path, controller.clone())
-                .map(io::BufReader::new)
-                .map(|reader| lzma_rust2::XzReader::new(reader, true))
-                .and_then(|reader| unpack_tar(reader, new_dir, controller))
-                .map_err(|e| OperationError::from_err(e, controller))
+            unpack(&mut lzma_rust2::XzReader::new(open()?, true), &plain)
         }
         _ => Err(OperationError::from_err(
             fl!("extract-unsupported", name = name()),
@@ -236,28 +246,72 @@ fn read_error(
     invalid: impl FnOnce() -> String,
     controller: &Controller,
 ) -> OperationError {
-    if controller.is_cancelled() || controller.is_failed() || is_system_error(&error) {
+    if controller.is_cancelled() || controller.is_failed() || system_cause(&error).is_some() {
         return OperationError::from_err(error, controller);
     }
     log::warn!("invalid archive: {error:?}");
     OperationError::from_err(invalid(), controller)
 }
 
-/// Whether the operating system reported `error`, possibly wrapped by an archive reader.
-fn is_system_error(error: &io::Error) -> bool {
+/// What the operating system reported, if `error` came from it, possibly wrapped by an archive
+/// library.
+fn system_cause(error: &io::Error) -> Option<&io::Error> {
     if error.raw_os_error().is_some() {
-        return true;
+        return Some(error);
     }
     let mut cause = error
         .get_ref()
         .map(|e| e as &(dyn std::error::Error + 'static));
     while let Some(e) = cause {
         if let Some(e) = e.downcast_ref::<io::Error>() {
-            return is_system_error(e);
+            return system_cause(e);
         }
         cause = e.source();
     }
-    false
+    None
+}
+
+/// The failure to report if `error`, met while unpacking, is one of the destination: the system
+/// reported it, and reading the archive did not fail.
+fn write_failure(
+    error: &io::Error,
+    source: &FirstError,
+    destination: &Path,
+    controller: &Controller,
+) -> Option<OperationError> {
+    if controller.is_cancelled() || source.get().is_some() {
+        return None;
+    }
+    let cause = system_cause(error)?;
+    let stage = if error.get_ref().is_some_and(|e| e.is::<Unsaved>()) {
+        Stage::Save
+    } else {
+        Stage::Write
+    };
+    Some(stage.error(destination, cause, controller))
+}
+
+/// An error from flushing an unpacked file to storage.
+#[derive(Debug)]
+struct Unsaved(io::Error);
+
+impl std::fmt::Display for Unsaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Unsaved {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Flushes `file`, which is in or below `directory`, to storage.
+fn save(file: &fs::File, directory: &Path) -> io::Result<()> {
+    destination::reach(Stage::Save, directory)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io::Error::other(Unsaved(e)))
 }
 
 /// Upper bound for a symlink target stored in an archive (Linux PATH_MAX).
@@ -486,6 +540,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             if count == 0 {
                 break;
             }
+            destination::reach(Stage::Write, &outpath)?;
             outfile.write_all(&buffer[..count])?;
             current += count as u64;
 
@@ -509,7 +564,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         dirty_fds.push(outfile);
         if dirty_fds.len() >= SYNC_BATCH {
             for fd in dirty_fds.drain(..) {
-                fd.sync_all()?;
+                save(&fd, directory.as_ref())?;
             }
         }
     }
@@ -543,11 +598,11 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
 
     for fd in dirty_fds {
         check()?;
-        fd.sync_all()?;
+        save(&fd, directory.as_ref())?;
     }
     for dir in target_dirs {
         check()?;
-        fs::File::open(dir)?.sync_all()?;
+        save(&fs::File::open(dir)?, directory.as_ref())?;
     }
 
     Ok(())
@@ -769,14 +824,16 @@ mod tests {
             fs::write(&archive, bytes).unwrap();
 
             // The destination cannot be created below a file
-            let error = extract(&archive, &file.join("out"), &None, &Controller::default())
+            let out = file.join("out");
+            let error = extract(&archive, &out, &file, &None, &Controller::default())
                 .unwrap_err()
                 .to_string();
             assert!(!error.contains("damaged"), "{name}: {error}");
 
             let controller = Controller::default();
             controller.cancel();
-            let error = extract(&archive, &root.path().join("out"), &None, &controller)
+            let out = root.path().join("out");
+            let error = extract(&archive, &out, root.path(), &None, &controller)
                 .unwrap_err()
                 .to_string();
             assert!(!error.contains("damaged"), "{name}: {error}");

@@ -30,6 +30,9 @@ pub use self::reader::OpReader;
 pub(crate) use self::reader::{Controlled, checkpoint};
 pub mod reader;
 
+pub(crate) mod destination;
+use self::destination::{FirstError, Recorded, Stage, StagedFile};
+
 pub(crate) mod extraction;
 
 pub mod progress_text;
@@ -427,6 +430,7 @@ fn unique_path(from: &Path, to: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf
 /// Create a hidden, uniquely named staging file in `dir` (mode `0666` minus the umask, like a
 /// normal file creation).
 fn create_staging_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    destination::reach(Stage::Create, dir)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".astrofarer-archive-").suffix(".part");
     #[cfg(unix)]
@@ -474,17 +478,195 @@ fn archive_exists_message(to: &Path) -> String {
     fl!("archive-already-exists", name = file_name(to))
 }
 
+/// Remove the staging file of an archive that will not be published.
+fn remove_staging_file(staging: tempfile::NamedTempFile) -> io::Result<()> {
+    if let Err(err) = destination::connected(staging.path()) {
+        // Dropping it would try again, which a lost destination cannot do either
+        let _ = staging.keep();
+        return Err(err);
+    }
+    staging.close()
+}
+
+/// `error`, after removing the staging file it leaves unpublished.
+fn discard_staging_file(staging: tempfile::NamedTempFile, error: OperationError) -> OperationError {
+    let path = staging.path().to_path_buf();
+    destination::discarded(error, &path, remove_staging_file(staging))
+}
+
 /// Move a completed staging file to `to`. Fails, removing the staging file, if anything has that
 /// name by now; an existing file is never replaced.
-fn publish_staging_file(staging: tempfile::NamedTempFile, to: &Path) -> io::Result<()> {
-    match staging.persist_noclobber(to) {
-        Ok(_) => Ok(()),
-        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            archive_exists_message(to),
-        )),
-        Err(err) => Err(err.error),
+fn publish_staging_file(
+    staging: tempfile::NamedTempFile,
+    to: &Path,
+    controller: &Controller,
+) -> Result<(), OperationError> {
+    let published = match destination::reach(Stage::Publish, to) {
+        Ok(()) => staging
+            .persist_noclobber(to)
+            .map_err(|err| (err.error, err.file)),
+        Err(err) => Err((err, staging)),
+    };
+    let Err((cause, staging)) = published else {
+        return Ok(());
+    };
+    let error = if cause.kind() == io::ErrorKind::AlreadyExists {
+        OperationError::from_err(archive_exists_message(to), controller)
+    } else {
+        Stage::Publish.error(to, &cause, controller)
+    };
+    Err(discard_staging_file(staging, error))
+}
+
+/// Writes the archive of `paths` into `file`, its staging file, and saves it to storage. A failure
+/// of that file is reported as one of the destination `to`; the sources are only read.
+fn write_archive(
+    file: StagedFile,
+    to: &Path,
+    paths: &[PathBuf],
+    base: &Path,
+    archive_type: ArchiveType,
+    password: &Option<String>,
+    controller: &Controller,
+) -> Result<(), OperationError> {
+    let written = FirstError::default();
+    let output = Recorded::new(file, written.clone());
+    // An archive library can read a source and write the archive in one call
+    let failed = |e: &dyn Display| match written.get() {
+        Some(cause) => Stage::Write.error(to, cause, controller),
+        None => OperationError::from_err(e, controller),
+    };
+
+    match archive_type {
+        ArchiveType::Tgz => {
+            let mut archive = tgz_builder(output, controller.clone());
+
+            let total_paths = paths.len();
+            let sizes = file_sizes(paths, controller)?;
+            let mut bytes_done = 0u64;
+            let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
+            for (i, path) in paths.iter().enumerate() {
+                checkpoint(controller)?;
+
+                controller.set_progress((i as f32) / total_paths as f32);
+                report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
+
+                if let Some(relative_path) = path
+                    .strip_prefix(base)
+                    .map_err(|e| OperationError::from_err(e, controller))?
+                    .to_str()
+                {
+                    archive
+                        .append_path_with_name(path, relative_path)
+                        .map_err(|e| failed(&e))?;
+                }
+                bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
+            }
+
+            let file = finish_tgz(archive).map_err(|e| failed(&e))?;
+            file.get_ref()
+                .sync()
+                .map_err(|e| Stage::Save.error(to, &e, controller))?;
+        }
+        ArchiveType::Zip => {
+            let mut archive = zip::ZipWriter::new(io::BufWriter::new(output));
+
+            let total_paths = paths.len();
+            let sizes = file_sizes(paths, controller)?;
+            let mut bytes_done = 0u64;
+            let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
+            let mut buffer = vec![0; ARCHIVE_CHUNK];
+            for (i, path) in paths.iter().enumerate() {
+                checkpoint(controller)?;
+
+                controller.set_progress((i as f32) / total_paths as f32);
+                report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
+
+                let mut zip_options = zip::write::SimpleFileOptions::default();
+                if password.is_some() {
+                    zip_options =
+                        zip_options.with_aes_encryption(Aes256, password.as_deref().unwrap());
+                }
+                if let Some(relative_path) = path
+                    .strip_prefix(base)
+                    .map_err(|e| OperationError::from_err(e, controller))?
+                    .to_str()
+                {
+                    let mut file = fs::File::open(path)
+                        .map_err(|e| OperationError::from_err(e, controller))?;
+                    let metadata = file
+                        .metadata()
+                        .map_err(|e| OperationError::from_err(e, controller))?;
+
+                    if let Ok(modified) = metadata.modified()
+                        && let Some(last_modified) = archive::system_time_to_zip_date_time(modified)
+                    {
+                        zip_options = zip_options.last_modified_time(last_modified);
+                    }
+
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let mode = metadata.mode();
+                        zip_options = zip_options.unix_permissions(mode);
+                    }
+
+                    if path.is_file() {
+                        let total = metadata.len();
+                        if total >= 4 * 1024 * 1024 * 1024 {
+                            // The large file option must be enabled for files above 4 GiB
+                            zip_options = zip_options.large_file(true);
+                        }
+                        archive
+                            .start_file(relative_path, zip_options)
+                            .map_err(|e| failed(&e))?;
+                        let mut current = 0;
+                        loop {
+                            checkpoint(controller)?;
+
+                            let count = file
+                                .read(&mut buffer)
+                                .map_err(|e| OperationError::from_err(e, controller))?;
+                            if count == 0 {
+                                break;
+                            }
+                            archive
+                                .write_all(&buffer[..count])
+                                .map_err(|e| failed(&e))?;
+                            current += count;
+
+                            let file_progress = current as f32 / total as f32;
+                            let total_progress = (i as f32 + file_progress) / total_paths as f32;
+                            controller.set_progress(total_progress);
+                            // The file may grow while it is read; its listed
+                            // size keeps the count within the total.
+                            let listed = sizes.as_ref().map_or(0, |s| s[i]);
+                            report_archive_progress(
+                                controller,
+                                i,
+                                total_paths,
+                                bytes_done + (current as u64).min(listed),
+                                total_bytes,
+                                path,
+                            );
+                        }
+                    } else {
+                        archive
+                            .add_directory(relative_path, zip_options)
+                            .map_err(|e| failed(&e))?;
+                    }
+                }
+                bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
+            }
+
+            let file = finish_zip(archive).map_err(|e| failed(&e))?;
+            file.get_ref()
+                .sync()
+                .map_err(|e| Stage::Save.error(to, &e, controller))?;
+        }
     }
+
+    Ok(())
 }
 
 /// The deepest folder holding every selected root. Archive entry names are relative to it, so
@@ -728,6 +910,9 @@ impl fmt::Debug for Operation {
 pub enum OperationErrorType {
     Generic(String),
     PasswordRequired,
+    /// A failure or cancellation that could not remove its temporary data. The message names
+    /// what remains, so it is shown even after a cancellation.
+    LeftBehind(String),
 }
 #[derive(Clone, Debug)]
 pub struct OperationError {
@@ -774,7 +959,7 @@ impl std::error::Error for OperationError {}
 impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
-            OperationErrorType::Generic(s) => s.fmt(f),
+            OperationErrorType::Generic(s) | OperationErrorType::LeftBehind(s) => s.fmt(f),
             OperationErrorType::PasswordRequired => f.write_str("Password required"),
         }
     }
@@ -1063,174 +1248,29 @@ impl Operation {
                         }
 
                         // Write to a staging file next to the destination and only publish it
-                        // once complete. Dropping `staging` on any early return (error or
-                        // cancellation) removes the partial archive.
+                        // once complete. An early return removes the partial archive, or names
+                        // it if that fails.
                         let staging = create_staging_file(output_dir)
-                            .map_err(|e| OperationError::from_err(e, &controller))?;
-                        let staging_file = staging
-                            .as_file()
-                            .try_clone()
-                            .map_err(|e| OperationError::from_err(e, &controller))?;
-
-                        match archive_type {
-                            ArchiveType::Tgz => {
-                                let mut archive = tgz_builder(staging_file, controller.clone());
-
-                                let total_paths = paths.len();
-                                let sizes = file_sizes(&paths, &controller)?;
-                                let mut bytes_done = 0u64;
-                                let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
-                                for (i, path) in paths.iter().enumerate() {
-                                    checkpoint(&controller)?;
-
-                                    controller.set_progress((i as f32) / total_paths as f32);
-                                    report_archive_progress(
-                                        &controller,
-                                        i,
-                                        total_paths,
-                                        bytes_done,
-                                        total_bytes,
-                                        path,
-                                    );
-
-                                    if let Some(relative_path) = path
-                                        .strip_prefix(&base)
-                                        .map_err(|e| OperationError::from_err(e, &controller))?
-                                        .to_str()
-                                    {
-                                        archive
-                                            .append_path_with_name(path, relative_path)
-                                            .map_err(|e| {
-                                                OperationError::from_err(e, &controller)
-                                            })?;
-                                    }
-                                    bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
-                                }
-
-                                finish_tgz(archive)
-                                    .and_then(|file| file.sync_all())
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
-                            }
-                            ArchiveType::Zip => {
-                                let mut archive =
-                                    zip::ZipWriter::new(io::BufWriter::new(staging_file));
-
-                                let total_paths = paths.len();
-                                let sizes = file_sizes(&paths, &controller)?;
-                                let mut bytes_done = 0u64;
-                                let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
-                                let mut buffer = vec![0; ARCHIVE_CHUNK];
-                                for (i, path) in paths.iter().enumerate() {
-                                    checkpoint(&controller)?;
-
-                                    controller.set_progress((i as f32) / total_paths as f32);
-                                    report_archive_progress(
-                                        &controller,
-                                        i,
-                                        total_paths,
-                                        bytes_done,
-                                        total_bytes,
-                                        path,
-                                    );
-
-                                    let mut zip_options = zip::write::SimpleFileOptions::default();
-                                    if password.is_some() {
-                                        zip_options = zip_options.with_aes_encryption(
-                                            Aes256,
-                                            password.as_deref().unwrap(),
-                                        );
-                                    }
-                                    if let Some(relative_path) = path
-                                        .strip_prefix(&base)
-                                        .map_err(|e| OperationError::from_err(e, &controller))?
-                                        .to_str()
-                                    {
-                                        let mut file = fs::File::open(path).map_err(|e| {
-                                            OperationError::from_err(e, &controller)
-                                        })?;
-                                        let metadata = file.metadata().map_err(|e| {
-                                            OperationError::from_err(e, &controller)
-                                        })?;
-
-                                        if let Ok(modified) = metadata.modified()
-                                            && let Some(last_modified) =
-                                                archive::system_time_to_zip_date_time(modified)
-                                        {
-                                            zip_options =
-                                                zip_options.last_modified_time(last_modified);
-                                        }
-
-                                        #[cfg(unix)]
-                                        {
-                                            use std::os::unix::fs::MetadataExt;
-                                            let mode = metadata.mode();
-                                            zip_options = zip_options.unix_permissions(mode);
-                                        }
-
-                                        if path.is_file() {
-                                            let total = metadata.len();
-                                            if total >= 4 * 1024 * 1024 * 1024 {
-                                                // The large file option must be enabled for files above 4 GiB
-                                                zip_options = zip_options.large_file(true);
-                                            }
-                                            archive
-                                                .start_file(relative_path, zip_options)
-                                                .map_err(|e| {
-                                                    OperationError::from_err(e, &controller)
-                                                })?;
-                                            let mut current = 0;
-                                            loop {
-                                                checkpoint(&controller)?;
-
-                                                let count =
-                                                    file.read(&mut buffer).map_err(|e| {
-                                                        OperationError::from_err(e, &controller)
-                                                    })?;
-                                                if count == 0 {
-                                                    break;
-                                                }
-                                                archive.write_all(&buffer[..count]).map_err(
-                                                    |e| OperationError::from_err(e, &controller),
-                                                )?;
-                                                current += count;
-
-                                                let file_progress = current as f32 / total as f32;
-                                                let total_progress =
-                                                    (i as f32 + file_progress) / total_paths as f32;
-                                                controller.set_progress(total_progress);
-                                                // The file may grow while it is read; its listed
-                                                // size keeps the count within the total.
-                                                let listed = sizes.as_ref().map_or(0, |s| s[i]);
-                                                report_archive_progress(
-                                                    &controller,
-                                                    i,
-                                                    total_paths,
-                                                    bytes_done + (current as u64).min(listed),
-                                                    total_bytes,
-                                                    path,
-                                                );
-                                            }
-                                        } else {
-                                            archive
-                                                .add_directory(relative_path, zip_options)
-                                                .map_err(|e| {
-                                                    OperationError::from_err(e, &controller)
-                                                })?;
-                                        }
-                                    }
-                                    bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
-                                }
-
-                                finish_zip(archive)
-                                    .and_then(|file| file.sync_all())
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
-                            }
+                            .map_err(|e| Stage::Create.error(&to, &e, &controller))?;
+                        let written = StagedFile::open(&staging)
+                            .map_err(|e| Stage::Create.error(&to, &e, &controller))
+                            .and_then(|file| {
+                                write_archive(
+                                    file,
+                                    &to,
+                                    &paths,
+                                    &base,
+                                    archive_type,
+                                    &password,
+                                    &controller,
+                                )
+                            })
+                            // A cancellation that arrived while finishing still counts
+                            .and_then(|()| checkpoint(&controller));
+                        if let Err(error) = written {
+                            return Err(discard_staging_file(staging, error));
                         }
-
-                        // A cancellation that arrived while finishing still counts
-                        checkpoint(&controller)?;
-                        publish_staging_file(staging, &to)
-                            .map_err(|e| OperationError::from_err(e, &controller))?;
+                        publish_staging_file(staging, &to, &controller)?;
                         Ok(OperationSelection {
                             ignored,
                             selected: vec![to],
@@ -1380,7 +1420,7 @@ impl Operation {
                                     &to,
                                     get_directory_name(file_name),
                                     &controller,
-                                    |dir| archive::extract(path, dir, &password, &controller),
+                                    |dir| archive::extract(path, dir, &to, &password, &controller),
                                 )?;
 
                                 op_sel.ignored.push(path.clone());

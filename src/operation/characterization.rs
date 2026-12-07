@@ -19,6 +19,7 @@ use test_log::test;
 use tokio::sync::Mutex as TokioMutex;
 use walkdir::WalkDir;
 
+use super::destination::{Stage, fault::Disconnect};
 use super::reader::throttle::Throttle;
 use super::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
@@ -1642,10 +1643,135 @@ async fn compress_failing_part_way_leaves_no_archive_or_staging_file() {
     }
 }
 
+/// The one temporary file or folder left in `dir`.
+fn leftover(dir: &Path) -> PathBuf {
+    let left: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".part"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    left[0].clone()
+}
+
+/// The error of an operation that lost `destination` at `stage`, which names both.
+fn assert_names_stage(message: &str, stage: Stage, destination: &Path) {
+    let start = match stage {
+        Stage::Create => "Couldn't create temporary data for",
+        Stage::Write => "Writing to",
+        Stage::Save => "Saving",
+        Stage::Publish => "Moving the finished result to",
+    };
+    let first = plain(message.lines().next().unwrap());
+    assert!(first.starts_with(start), "{stage:?}: {message}");
+    let quoted = format!("\"{}\"", destination.display());
+    assert!(first.contains(&quoted), "{stage:?}: {message}");
+    assert!(
+        first.contains("Transport endpoint is not connected"),
+        "{stage:?}: {message}"
+    );
+}
+
+/// The message of `result`, which has to tell that exactly `left` remains.
+fn assert_reports_leftover(result: Selection, left: &Path) -> String {
+    let error = result.expect_err("the operation must fail");
+    let OperationErrorType::LeftBehind(message) = error.kind else {
+        panic!("no leftover reported: {error}");
+    };
+    let note = fl!("temporary-left-behind", path = left.display().to_string());
+    assert_eq!(message.lines().skip(1).collect::<Vec<_>>(), [note]);
+    message
+}
+
+#[test(compio::test)]
+async fn disconnect_during_compression_keeps_sources_and_names_the_leftover() {
+    for archive_type in ArchiveType::all() {
+        for stage in [Stage::Create, Stage::Write, Stage::Save, Stage::Publish] {
+            let case = format!("{archive_type:?} {stage:?}");
+            let tmp = tempdir().unwrap();
+            let proj = project_tree(tmp.path());
+            let before = snapshot(&proj);
+            let mounted = tmp.path().join("mounted");
+            fs::create_dir(&mounted).unwrap();
+            let archive = mounted.join(format!("proj{}", archive_type.extension()));
+            let op = compress_op(&[&proj], &archive, *archive_type);
+
+            let storage = Disconnect::at(stage, &mounted);
+            let result = perform(op.clone()).await.result;
+            assert!(storage.happened(), "{case}");
+
+            assert_eq!(snapshot(&proj), before, "{case}: sources changed");
+            assert!(!archive.exists(), "{case}");
+            let message = if stage == Stage::Create {
+                assert!(snapshot(&mounted).is_empty(), "{case}");
+                result.expect_err(&case).to_string()
+            } else {
+                assert_reports_leftover(result, &leftover(&mounted))
+            };
+            assert_names_stage(&message, stage, &archive);
+
+            // Once the storage is back, running it again works and leaves the old file alone
+            drop(storage);
+            let left = snapshot(&mounted);
+            perform(op).await.ok();
+            assert!(archive.is_file(), "{case}");
+            let mut after = snapshot(&mounted);
+            after.remove(Path::new(archive.file_name().unwrap()));
+            assert_eq!(after, left, "{case}");
+            assert_eq!(snapshot(&proj), before, "{case}");
+        }
+    }
+}
+
+#[test(compio::test)]
+async fn disconnect_during_extraction_keeps_the_archive_and_names_the_leftover() {
+    use Stage::{Create, Publish, Save, Write};
+
+    // The files of a TAR are written inside the library, where no disconnect can be simulated.
+    // `extract_write_failure_names_the_destination` covers those with a real error.
+    for (archive_type, stages) in [
+        (ArchiveType::Zip, &[Create, Write, Save, Publish][..]),
+        (ArchiveType::Tgz, &[Create, Publish][..]),
+    ] {
+        for &stage in stages {
+            let case = format!("{archive_type:?} {stage:?}");
+            let tmp = tempdir().unwrap();
+            let proj = project_tree(tmp.path());
+            let archive = tmp.path().join(format!("proj{}", archive_type.extension()));
+            perform(compress_op(&[&proj], &archive, archive_type))
+                .await
+                .ok();
+            let bytes = fs::read(&archive).unwrap();
+            let mounted = tmp.path().join("mounted");
+            fs::create_dir(&mounted).unwrap();
+            let op = extract_op(&archive, &mounted, None);
+
+            let storage = Disconnect::at(stage, &mounted);
+            let result = perform(op.clone()).await.result;
+            assert!(storage.happened(), "{case}");
+
+            assert_eq!(fs::read(&archive).unwrap(), bytes, "{case}");
+            assert!(!mounted.join("proj").exists(), "{case}");
+            let message = if stage == Create {
+                assert!(snapshot(&mounted).is_empty(), "{case}");
+                result.expect_err(&case).to_string()
+            } else {
+                assert_reports_leftover(result, &leftover(&mounted))
+            };
+            assert_names_stage(&message, stage, &mounted);
+
+            drop(storage);
+            let sel = perform(op).await.ok();
+            assert_eq!(sel.selected, vec![mounted.join("proj")], "{case}");
+            assert_eq!(snapshot(&mounted.join("proj/proj")), snapshot(&proj));
+        }
+    }
+}
+
 mod final_write_failure {
-    //! A real write error on the last byte of an archive, from the kernel's file size limit. The
-    //! limit applies to a whole process, so the failing compression runs in a child copy of this
-    //! test binary.
+    //! Real write errors from the kernel's file size limit, such as on the last byte of an
+    //! archive. The limit applies to a whole process, so the failing operation runs in a child copy
+    //! of this test binary.
 
     use test_log::test;
 
@@ -1669,18 +1795,7 @@ mod final_write_failure {
             fs::remove_file(&archive).unwrap();
             let before = snapshot(tmp.path());
 
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--test-threads=1", "--nocapture", "size_limited_child_"])
-                .env(ARCHIVE_VAR, &archive)
-                .env(LIMIT_VAR, (size - 1).to_string())
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{archive_type:?}: child failed:\n{stdout}\n{stderr}"
-            );
+            run_limited("size_limited_child_compress", &archive, size - 1);
             // Neither the archive nor its staging file is left.
             assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
 
@@ -1689,19 +1804,25 @@ mod final_write_failure {
         }
     }
 
-    /// Only meaningful inside the child process started above; a no-op otherwise.
-    #[test(compio::test)]
-    async fn size_limited_child_compress() {
-        let Some(archive) = std::env::var_os(ARCHIVE_VAR).map(PathBuf::from) else {
-            return;
-        };
-        let limit: libc::rlim_t = std::env::var(LIMIT_VAR).unwrap().parse().unwrap();
-        let name = archive.file_name().unwrap().to_str().unwrap();
-        let archive_type = *ArchiveType::all()
-            .iter()
-            .find(|archive_type| name.ends_with(archive_type.extension()))
+    /// Runs `child` in a copy of this test binary, with `path` and `limit` in its environment.
+    fn run_limited(child: &str, path: &Path, limit: u64) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--test-threads=1", "--nocapture", child])
+            .env(ARCHIVE_VAR, path)
+            .env(LIMIT_VAR, limit.to_string())
+            .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{child} {path:?}: child failed:\n{stdout}\n{stderr}"
+        );
+    }
 
+    /// Performs `op` while no file can grow past `LIMIT_VAR` bytes.
+    async fn perform_limited(op: Operation) -> Outcome {
+        let limit: libc::rlim_t = std::env::var(LIMIT_VAR).unwrap().parse().unwrap();
         let mut unlimited = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -1718,14 +1839,71 @@ mod final_write_failure {
             assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limited), 0);
         }
 
-        let source = archive.with_file_name("a.txt");
-        let out = perform(compress_op(&[&source], &archive, archive_type)).await;
+        let out = perform(op).await;
 
         // SAFETY: as above; lets the test harness write files again.
         unsafe {
             assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &unlimited), 0);
         }
+        out
+    }
+
+    #[test(compio::test)]
+    async fn extract_write_failure_names_the_destination() {
+        for archive_type in ArchiveType::all() {
+            let tmp = tempdir().unwrap();
+            let source = tmp.path().join("a.txt");
+            write(&source, &"a".repeat(4096), 0o644);
+            let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+            perform(compress_op(&[&source], &archive, *archive_type))
+                .await
+                .ok();
+            fs::create_dir(tmp.path().join("out")).unwrap();
+            let before = snapshot(tmp.path());
+
+            run_limited("size_limited_child_extract", &archive, 1000);
+
+            assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
+        }
+    }
+
+    /// Only meaningful inside the child process started above; a no-op otherwise.
+    #[test(compio::test)]
+    async fn size_limited_child_extract() {
+        let Some(archive) = std::env::var_os(ARCHIVE_VAR).map(PathBuf::from) else {
+            return;
+        };
+        let out = archive.with_file_name("out");
+
+        let msg = perform_limited(extract_op(&archive, &out, None))
+            .await
+            .err();
+
+        let expected = fl!(
+            "destination-write-failed",
+            path = out.display().to_string(),
+            error = std::io::Error::from_raw_os_error(libc::EFBIG).to_string()
+        );
+        assert_eq!(msg, expected);
+    }
+
+    /// Only meaningful inside the child process started above; a no-op otherwise.
+    #[test(compio::test)]
+    async fn size_limited_child_compress() {
+        let Some(archive) = std::env::var_os(ARCHIVE_VAR).map(PathBuf::from) else {
+            return;
+        };
+        let name = archive.file_name().unwrap().to_str().unwrap();
+        let archive_type = *ArchiveType::all()
+            .iter()
+            .find(|archive_type| name.ends_with(archive_type.extension()))
+            .unwrap();
+
+        let source = archive.with_file_name("a.txt");
+        let out = perform_limited(compress_op(&[&source], &archive, archive_type)).await;
+
         let msg = out.err();
+        assert!(plain(&msg).starts_with("Writing to \""), "{msg}");
         assert!(msg.contains("File too large"), "{msg}");
     }
 }

@@ -1448,16 +1448,17 @@ impl App {
                 for path in folder_size::changed_by(&op) {
                     folder_size::session_cache().invalidate(&path);
                 }
-                // Only show dialog if not cancelled
-                if !controller.is_cancelled() {
-                    match err.kind {
-                        OperationErrorType::Generic(_) => failed.push(id),
-                        OperationErrorType::PasswordRequired => {
-                            tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
-                                id,
-                                password: String::new(),
-                            }));
-                        }
+                match err.kind {
+                    // The user has to learn what stayed behind, even after cancelling
+                    OperationErrorType::LeftBehind(_) => failed.push(id),
+                    // Only show dialog if not cancelled
+                    _ if controller.is_cancelled() => {}
+                    OperationErrorType::Generic(_) => failed.push(id),
+                    OperationErrorType::PasswordRequired => {
+                        tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
+                            id,
+                            password: String::new(),
+                        }));
                     }
                 }
 
@@ -7898,6 +7899,51 @@ mod compress_dialog_tests {
         }
     }
 
+    #[test]
+    fn disconnect_while_compressing_is_shown_with_the_stage_and_leftover() {
+        use crate::operation::destination::{Stage, fault::Disconnect};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("hello.txt"), "mine").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(dir);
+        let _storage = Disconnect::at(Stage::Write, dir);
+
+        let body = fail_to_compress(
+            &mut app,
+            dir,
+            &[dir.join("hello.txt")],
+            "compress-disconnected.png",
+        );
+
+        let left: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".part"))
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let plain = body.replace(['\u{2068}', '\u{2069}'], "");
+        assert_eq!(
+            plain.lines().collect::<Vec<_>>(),
+            [
+                "Couldn't compress \"hello.txt\"".to_string(),
+                format!(
+                    "Writing to \"{}\" failed: {}",
+                    dir.join("photos.zip").display(),
+                    std::io::Error::from_raw_os_error(libc::ENOTCONN)
+                ),
+                format!(
+                    "Temporary data couldn't be removed and may remain at \"{}\".",
+                    left[0].display()
+                ),
+            ]
+        );
+        assert_eq!(fs::read(dir.join("hello.txt")).unwrap(), b"mine");
+        assert!(!dir.join("photos.zip").exists());
+    }
+
     /// Confirms the "Create archive" dialog for `paths`, runs the queued operation and hands its
     /// error back to the app, then draws the dialog the user is left with. Saved to
     /// `KTASK_ARTIFACT_DIR` as `render` when set; use `ICED_TEST_BACKEND=tiny-skia`.
@@ -8011,6 +8057,35 @@ mod extract_tests {
         for item in tab.items_opt.iter_mut().flatten() {
             item.state.selected = item.name == name;
         }
+    }
+
+    #[test]
+    fn leftover_of_a_cancelled_operation_is_still_shown() {
+        use crate::operation::destination::left_behind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("a.zip"), "").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(dir);
+        select(&mut app, dir, "a.zip");
+
+        let id = app.pending_operation_id;
+        let _queued = app.update(Message::ExtractHere(None));
+        let (_, controller) = app.pending_operations[&id].clone();
+        let _ = app.update(Message::PendingCancel(id));
+        let error = left_behind(
+            OperationError::from_state(crate::operation::ControllerState::Cancelled, &controller),
+            &dir.join(".left.part"),
+        );
+        let _ = app.update(Message::PendingError(id, error));
+
+        let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+            panic!("the leftover is not shown");
+        };
+        assert_eq!(ids, &[id]);
+        assert!(app.failed_operations[&id].2.contains(".left.part"));
     }
 
     /// Whether the context menu of the selection has an entry that extracts it. The tab is
