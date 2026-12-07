@@ -11,6 +11,7 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use mime_guess::Mime;
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -240,7 +241,13 @@ pub fn verify(
 ) -> Result<(), OperationError> {
     let name = || display_name(path);
     let unsupported =
-        || OperationError::from_err(fl!("extract-unsupported", name = name()), controller);
+        || OperationError::from_err(fl!("test-unsupported", name = name()), controller);
+    // Set where an error is explained as damage, which no other error may be taken for
+    let damaged = Cell::new(false);
+    let found_damage = |message: String| {
+        damaged.set(true);
+        message
+    };
     // Opening a pipe or a device could block
     if !fs::metadata(path)
         .map_err(|e| OperationError::from_err(e, controller))?
@@ -248,19 +255,45 @@ pub fn verify(
     {
         return Err(unsupported());
     }
-    match archive_type(path).as_str() {
+    let result = match archive_type(path).as_str() {
         "application/gzip" | "application/x-compressed-tar" => {
-            let invalid = || fl!("extract-invalid-gzip-tar", name = name());
-            verify_gzip_tar(path, controller).map_err(|e| read_error(e, invalid, controller))?;
+            let invalid = || found_damage(fl!("extract-invalid-gzip-tar", name = name()));
+            // gzip also compresses single files, and those cannot be tested
+            let named_tar = mime_for_path(path, None, false) == "application/x-compressed-tar";
+            match verify_gzip_tar(path, controller) {
+                Ok(0) if !named_tar => Err(unsupported()),
+                Ok(_) => Ok(()),
+                Err(_) if !named_tar && is_other_gzip(path, controller) => Err(unsupported()),
+                Err(e) => Err(read_error(e, invalid, controller)),
+            }
         }
         "application/zip" => {
-            let invalid = || fl!("extract-invalid-zip", name = name());
-            verify_zip(path, password.as_deref(), invalid, controller)?;
+            let invalid = || found_damage(fl!("extract-invalid-zip", name = name()));
+            verify_zip(path, password.as_deref(), invalid, controller)
         }
-        _ => return Err(unsupported()),
-    }
+        _ => Err(unsupported()),
+    };
+    result.map_err(|error| {
+        if damaged.get() {
+            OperationError {
+                kind: OperationErrorType::Damaged(error.to_string()),
+            }
+        } else {
+            error
+        }
+    })?;
     // A check that was cancelled must not report that the archive passed
     checkpoint(controller)
+}
+
+/// Whether `path` is an intact gzip file that does not even start like a TAR.
+fn is_other_gzip(path: &Path, controller: &Controller) -> bool {
+    let read_all = || -> io::Result<u64> {
+        let file = io::BufReader::new(fs::File::open(path)?);
+        let mut reader = GzipMembers::new(file);
+        consume(&mut reader, &mut vec![0; ARCHIVE_CHUNK], controller, |_| {})
+    };
+    check_gzip_tar(path).is_err() && read_all().is_ok()
 }
 
 fn verify_zip(
@@ -272,12 +305,26 @@ fn verify_zip(
     let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
     let file = io::BufReader::new(Controlled::new(file, controller.clone()));
     let mut archive = zip::ZipArchive::new(file).map_err(|e| zip_error(e, &invalid, controller))?;
-    check_zip(&mut archive, password, controller).map_err(|e| match e {
+    let mut encrypted = false;
+    check_zip(&mut archive, password, &mut encrypted, controller).map_err(|e| match e {
         ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) | ZipError::InvalidPassword => {
             OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
         }
-        // A wrong password can also look like damage, so then the cause is kept
-        ZipError::Io(_) if password.is_some() => OperationError::from_err(e, controller),
+        // A compression method that is not built in says nothing about damage
+        ZipError::Io(ref cause) if cause.kind() == io::ErrorKind::Unsupported => {
+            let message = fl!("test-unsupported", name = display_name(path));
+            OperationError::from_err(message, controller)
+        }
+        // A wrong password can also look like damage, so then neither is claimed
+        ZipError::Io(ref cause)
+            if encrypted
+                && password.is_some()
+                && !controller.is_cancelled()
+                && system_cause(cause).is_none() =>
+        {
+            log::warn!("encrypted entry failed: {e:?}");
+            OperationError::from_err(fl!("test-password-or-damage"), controller)
+        }
         e => zip_error(e, &invalid, controller),
     })
 }
@@ -302,6 +349,8 @@ fn zip_error(
 fn check_zip<R: io::Read + io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     password: Option<&str>,
+    // Set to whether the entry being read is encrypted
+    encrypted: &mut bool,
     controller: &Controller,
 ) -> zip::result::ZipResult<()> {
     // The header in front of each entry has to agree with the list at the end. This also finds
@@ -317,6 +366,7 @@ fn check_zip<R: io::Read + io::Seek>(
     let mut bytes_before = 0u64;
     for i in 0..total_files {
         checkpoint(controller).map_err(io::Error::other)?;
+        *encrypted = archive.by_index_data(i)?.encrypted();
         let mut entry = match password {
             None => archive.by_index(i),
             Some(password) => archive.by_index_decrypt(i, password.as_bytes()),
@@ -346,21 +396,24 @@ fn check_zip<R: io::Read + io::Seek>(
 
 /// Reads every entry of the gzip-compressed TAR at `path`, and then the rest of the file. TAR
 /// checks only its headers; the data is covered by the checksum that ends each gzip member.
-fn verify_gzip_tar(path: &Path, controller: &Controller) -> io::Result<()> {
+/// Returns the number of entries.
+fn verify_gzip_tar(path: &Path, controller: &Controller) -> io::Result<u64> {
     let file = io::BufReader::new(OpReader::new(path, controller.clone())?);
     // The checks for cancellation are on the unpacked side, as in `unpack_tar`
     let reader = Controlled::new(GzipMembers::new(file), controller.clone());
     let mut archive = tar::Archive::new(reader);
     let mut buffer = vec![0; ARCHIVE_CHUNK];
+    let mut entries = 0;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        entries += 1;
         let size = entry.size();
         if consume(&mut entry, &mut buffer, controller, |_| {})? != size {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
     consume(&mut archive.into_inner(), &mut buffer, controller, |_| {})?;
-    Ok(())
+    Ok(entries)
 }
 
 /// Reads `reader` to its end in bounded pieces, telling `report` how much was read so far.
@@ -1174,8 +1227,24 @@ mod verify_tests {
 
     #[track_caller]
     fn fails(name: &str, bytes: &[u8]) {
-        let error = check(name, bytes, None).expect_err(name).to_string();
+        let error = check(name, bytes, None).expect_err(name);
+        assert!(
+            matches!(error.kind, OperationErrorType::Damaged(_)),
+            "{name}: {error:?}"
+        );
+        let error = error.to_string();
         assert!(error.contains("is damaged or is not"), "{name}: {error}");
+    }
+
+    /// The test could not tell, so it neither passes nor claims damage.
+    #[track_caller]
+    fn incomplete(name: &str, bytes: &[u8], password: Option<&str>) -> String {
+        let error = check(name, bytes, password).expect_err(name);
+        assert!(
+            !matches!(error.kind, OperationErrorType::Damaged(_)),
+            "{name}: {error:?}"
+        );
+        error.to_string()
     }
 
     fn zip_of(entries: &[(&str, &[u8])], options: SimpleFileOptions) -> Vec<u8> {
@@ -1349,7 +1418,35 @@ mod verify_tests {
         fails("short-entry.tgz", &gzip(&tar[..100_000], 6));
         let second = position(&tar, b"second");
         fails("second-header.tgz", &gzip(&flipped(&tar, second), 6));
-        fails("not-a-tar.gz", &gzip(b"a single compressed file", 6));
+        fails("not-a-tar.tgz", &gzip(b"a single compressed file", 6));
+    }
+
+    #[test]
+    fn formats_that_cannot_be_tested_are_incomplete() {
+        let text = gzip(b"a single compressed file", 6);
+        // Disk images start with zeros, which would end a TAR before its first entry
+        let image = gzip(&[&[0; 2048][..], b"file system"].concat(), 6);
+        for (name, bytes) in [
+            ("notes.gz", &text[..]),
+            ("image.gz", &image),
+            ("empty.gz", &gzip(b"", 6)),
+            ("old.tar", &[0; 1024]),
+            ("a.tar.xz", b"\xfd7zXZ\0 and more"),
+            ("a.tar.bz2", b"BZh9 and more"),
+            ("a.7z", b"7z\xbc\xaf\x27\x1c"),
+        ] {
+            let error = incomplete(name, bytes, None);
+            assert!(error.contains("cannot be tested"), "{name}: {error}");
+        }
+        // Damage to a single compressed file is still found
+        fails("cut.gz", &text[..text.len() - 4]);
+
+        // A compression method this build does not know
+        let mut unknown = zip_of(&[("one", b"contents")], stored());
+        let central = position(&unknown, b"PK\x01\x02");
+        unknown[8] = 77;
+        unknown[central + 10] = 77;
+        incomplete("method.zip", &unknown, None);
     }
 
     #[test]
@@ -1369,11 +1466,19 @@ mod verify_tests {
                 );
             }
             check("secret.zip", &bytes, Some("right")).unwrap();
+            // With a password, damage to encrypted data cannot be told from a wrong one
             let damaged = flipped(&bytes, position(&bytes, b"PK\x01\x02") - 40);
-            check("secret.zip", &damaged, Some("right")).unwrap_err();
+            let error = incomplete("secret.zip", &damaged, Some("right"));
+            assert!(error.contains("password may be wrong"), "{error}");
         }
         // A password does not get in the way of entries without one
         check("plain.zip", ZIP, Some("unused")).unwrap();
+        let damaged = flipped(ZIP, position(ZIP, b"nested data\n"));
+        let error = check("plain.zip", &damaged, Some("unused")).unwrap_err();
+        assert!(
+            matches!(error.kind, OperationErrorType::Damaged(_)),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1398,10 +1503,7 @@ mod verify_tests {
                 fs::write(&path, [0; 1024]).unwrap();
             }
             let error = verify(&path, &None, &Controller::default()).unwrap_err();
-            assert!(
-                error.to_string().contains("not a supported archive"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("cannot be tested"), "{error}");
         }
     }
 }

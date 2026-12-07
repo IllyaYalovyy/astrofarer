@@ -323,13 +323,13 @@ pub fn context_menu(
                 children.push(menu_item(fl!("copy-to"), Action::CopyTo));
 
                 children.push(menu::Item::Divider);
-                // Whether `offer` holds for every selected item
-                let all_selected = |offer: fn(&Mime, Option<(&Path, &Metadata)>) -> bool| {
+                // What `offer` says about each selected item
+                let offered = |offer: fn(&Mime, Option<(&Path, &Metadata)>) -> bool| {
                     tab.items_opt()
                         .into_iter()
                         .flatten()
                         .filter(|item| item.state.selected)
-                        .all(|item| {
+                        .map(move |item| {
                             // Reading a remote file here could stall the window
                             let file = match &item.metadata {
                                 ItemMetadata::Path { metadata, .. }
@@ -342,12 +342,14 @@ pub fn context_menu(
                             offer(&item.mime, file)
                         })
                 };
-                if all_selected(crate::archive::can_extract) {
+                if offered(crate::archive::can_extract).all(|yes| yes) {
                     children.push(menu_item(fl!("extract-here"), Action::ExtractHere));
                     children.push(menu_item(fl!("extract-to"), Action::ExtractTo));
-                }
-                if all_selected(crate::archive::can_verify) {
-                    children.push(menu_item(fl!("verify-archive"), Action::VerifyArchive));
+                    // Archives that cannot be tested are reported as incomplete next to those
+                    // that can
+                    if offered(crate::archive::can_verify).any(|yes| yes) {
+                        children.push(menu_item(fl!("verify-archive"), Action::VerifyArchive));
+                    }
                 }
                 children.push(menu_item(fl!("compress"), Action::Compress));
                 children.push(menu::Item::Divider);

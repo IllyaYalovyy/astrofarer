@@ -549,6 +549,38 @@ impl AsRef<str> for ArchiveType {
     }
 }
 
+/// Outcome of testing one archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TestVerdict {
+    Passed,
+    Failed,
+    /// The test could not tell: cancelled, not testable, unreadable or without its password
+    Incomplete,
+}
+
+#[derive(Clone, Debug)]
+struct ArchiveTest {
+    path: PathBuf,
+    verdict: TestVerdict,
+    reason: Option<String>,
+}
+
+impl ArchiveTest {
+    fn text(&self) -> String {
+        let name = self.path.file_name().unwrap_or(self.path.as_os_str());
+        let name = name.to_string_lossy().into_owned();
+        let verdict = match self.verdict {
+            TestVerdict::Passed => fl!("test-passed", name = name),
+            TestVerdict::Failed => fl!("test-failed", name = name),
+            TestVerdict::Incomplete => fl!("test-incomplete", name = name),
+        };
+        match &self.reason {
+            Some(reason) => format!("{verdict}\n{reason}"),
+            None => verdict,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum DialogPage {
     Compress {
@@ -561,6 +593,8 @@ pub enum DialogPage {
     EmptyTrash,
     FailedOperation(u64),
     FailedOperations(Vec<u64>),
+    /// Verdicts of the archive tests with these operation ids
+    TestResults(Vec<u64>),
     ExtractPassword {
         id: u64,
         password: String,
@@ -777,6 +811,9 @@ pub struct App {
     progress_trackers: BTreeMap<u64, ProgressTracker>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
+    archive_tests: BTreeMap<u64, ArchiveTest>,
+    /// Archive tests whose verdicts have not been put in a dialog yet
+    unshown_tests: BTreeSet<u64>,
     scrollable_id: widget::Id,
     search_id: widget::Id,
     size: Option<Size>,
@@ -1419,9 +1456,14 @@ impl App {
                     commands.push(self.rescan_recents());
                 }
 
+                if let Operation::Verify { path, .. } = &op {
+                    self.finish_test(id, path, TestVerdict::Passed, None);
+                }
+
                 self.complete_operations.insert(id, op);
             }
         }
+        commands.push(self.show_test_results());
         // Close progress notification if all relevant operations are finished
         if !self
             .pending_operations
@@ -1451,12 +1493,39 @@ impl App {
                 for path in folder_size::changed_by(&op) {
                     folder_size::session_cache().invalidate(&path);
                 }
+                let test = match &op {
+                    Operation::Verify { path, .. } => Some(path),
+                    _ => None,
+                };
                 match err.kind {
+                    // A test has its verdict from cancelling, or is still waiting for one
+                    OperationErrorType::PasswordRequired
+                        if test.is_some() && !self.archive_tests.contains_key(&id) =>
+                    {
+                        tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
+                            id,
+                            password: String::new(),
+                        }));
+                    }
+                    _ if let Some(path) = test => {
+                        let verdict = match err.kind {
+                            OperationErrorType::Damaged(_) => TestVerdict::Failed,
+                            _ => TestVerdict::Incomplete,
+                        };
+                        let reason = if controller.is_cancelled() {
+                            fl!("test-cancelled")
+                        } else {
+                            err.to_string()
+                        };
+                        self.finish_test(id, path, verdict, Some(reason));
+                    }
                     // The user has to learn what stayed behind, even after cancelling
                     OperationErrorType::LeftBehind(_) => failed.push(id),
                     // Only show dialog if not cancelled
                     _ if controller.is_cancelled() => {}
-                    OperationErrorType::Generic(_) => failed.push(id),
+                    OperationErrorType::Generic(_) | OperationErrorType::Damaged(_) => {
+                        failed.push(id);
+                    }
                     OperationErrorType::PasswordRequired => {
                         tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
@@ -1488,7 +1557,65 @@ impl App {
         {
             self.progress_operations.clear();
         }
+        tasks.push(self.show_test_results());
         Task::batch(tasks)
+    }
+
+    /// Records the verdict of the archive test `id`. The first verdict stays, so that a result
+    /// arriving after the user cancelled does not replace the cancellation.
+    fn finish_test(&mut self, id: u64, path: &Path, verdict: TestVerdict, reason: Option<String>) {
+        self.archive_tests.entry(id).or_insert_with(|| ArchiveTest {
+            path: path.to_path_buf(),
+            verdict,
+            reason,
+        });
+        self.unshown_tests.insert(id);
+    }
+
+    /// Cancels the operation `id`. A test is incomplete from now on, even if its work was already
+    /// done and only the result is still on the way.
+    fn cancel_operation(&mut self, id: u64) {
+        let Some((operation, controller)) = self.pending_operations.get(&id) else {
+            return;
+        };
+        controller.cancel();
+        self.progress_operations.remove(&id);
+        if let Operation::Verify { path, .. } = operation {
+            self.archive_tests.entry(id).or_insert_with(|| ArchiveTest {
+                path: path.clone(),
+                verdict: TestVerdict::Incomplete,
+                reason: Some(fl!("test-cancelled")),
+            });
+        }
+    }
+
+    /// Shows the new verdicts together, once no test is running or waiting for its password.
+    fn show_test_results(&mut self) -> Task<Message> {
+        let testing = |operation: &Operation| matches!(operation, Operation::Verify { .. });
+        let waiting = self.pending_operations.values().any(|(op, _)| testing(op))
+            || self.dialog_pages.pages.iter().any(|page| {
+                matches!(page, DialogPage::ExtractPassword { id, .. }
+                    if self.failed_operations.get(id).is_some_and(|(op, ..)| testing(op)))
+            });
+        if waiting || self.unshown_tests.is_empty() {
+            return Task::none();
+        }
+        let ids = std::mem::take(&mut self.unshown_tests);
+        self.dialog_pages
+            .push_back(DialogPage::TestResults(ids.into_iter().collect()))
+    }
+
+    /// Handles a dialog closed without being confirmed.
+    fn dialog_dismissed(&mut self, page: &DialogPage) -> Task<Message> {
+        if let DialogPage::ExtractPassword { id, .. } = page
+            && let Some((Operation::Verify { path, .. }, ..)) = self.failed_operations.get(id)
+        {
+            let path = path.clone();
+            let reason = Some(fl!("test-no-password"));
+            self.finish_test(*id, &path, TestVerdict::Incomplete, reason);
+            return self.show_test_results();
+        }
+        Task::none()
     }
 
     /// Makes every tab look up folder sizes again after files changed.
@@ -2127,9 +2254,23 @@ impl App {
             children.push(section.into());
         }
 
-        if !self.failed_operations.is_empty() {
+        // Archive tests are listed by verdict instead of as failed or complete operations
+        let is_test = |op: &Operation| matches!(op, Operation::Verify { .. });
+
+        if !self.archive_tests.is_empty() {
+            let mut section = widget::settings::section().title(fl!("test-history"));
+            for test in self.archive_tests.values().rev() {
+                section = section.add(widget::text::body(test.text()));
+            }
+            children.push(section.into());
+        }
+
+        if self.failed_operations.values().any(|(op, ..)| !is_test(op)) {
             let mut section = widget::settings::section().title(fl!("failed"));
             for (op, controller, error) in self.failed_operations.values().rev() {
+                if is_test(op) {
+                    continue;
+                }
                 let progress = controller.progress();
                 section = section.add(widget::column::with_children([
                     widget::text::body(op.pending_text(progress, controller.state())).into(),
@@ -2139,9 +2280,14 @@ impl App {
             children.push(section.into());
         }
 
-        if !self.complete_operations.is_empty() {
+        if self.complete_operations.values().any(|op| !is_test(op)) {
             let mut section = widget::settings::section().title(fl!("complete"));
-            for op in self.complete_operations.values().rev() {
+            for op in self
+                .complete_operations
+                .values()
+                .rev()
+                .filter(|op| !is_test(op))
+            {
                 section = section.add(widget::text::body(op.completed_text()));
             }
             children.push(section.into());
@@ -2753,6 +2899,8 @@ impl Application for App {
             progress_trackers: BTreeMap::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            archive_tests: BTreeMap::new(),
+            unshown_tests: BTreeSet::new(),
             scrollable_id: widget::Id::new("File Scrollable"),
             search_id: widget::Id::new("File Search"),
             size: None,
@@ -3156,8 +3304,8 @@ impl Application for App {
         let entity = self.tab_model.active();
 
         // Close dialog if open
-        if let Some((_page, task)) = self.dialog_pages.pop_front() {
-            return task;
+        if let Some((page, task)) = self.dialog_pages.pop_front() {
+            return Task::batch([task, self.dialog_dismissed(&page)]);
         }
 
         // Close gallery mode if open
@@ -3494,6 +3642,7 @@ impl Application for App {
             }
             Message::DialogCancel => {
                 if let Some((page, task)) = self.dialog_pages.pop_front() {
+                    let task = Task::batch([task, self.dialog_dismissed(&page)]);
                     if matches!(page, DialogPage::OpenWith { .. }) {
                         close_open_with(
                             &mut self.mime_app_cache,
@@ -3536,6 +3685,7 @@ impl Application for App {
                         DialogPage::FailedOperations(_ids) => {
                             log::warn!("TODO: retry operations");
                         }
+                        DialogPage::TestResults(_ids) => {}
                         DialogPage::ExtractPassword { id, password } => {
                             let (operation, _, _err) = self.failed_operations.get(&id).unwrap();
                             let new_op = match &operation {
@@ -4527,15 +4677,12 @@ impl Application for App {
                 self.clipboard_cache = cache;
             }
             Message::PendingCancel(id) => {
-                if let Some((_, controller)) = self.pending_operations.get(&id) {
-                    controller.cancel();
-                    self.progress_operations.remove(&id);
-                }
+                self.cancel_operation(id);
             }
             Message::PendingCancelAll => {
-                for (id, (_, controller)) in &self.pending_operations {
-                    controller.cancel();
-                    self.progress_operations.remove(id);
+                let ids: Vec<_> = self.pending_operations.keys().copied().collect();
+                for id in ids {
+                    self.cancel_operation(id);
                 }
             }
             Message::PendingComplete(id, op_sel) => {
@@ -6117,6 +6264,23 @@ impl Application for App {
                     //TODO: retry action
                     .primary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
+            DialogPage::TestResults(ids) => {
+                let results = ids
+                    .iter()
+                    .filter_map(|id| self.archive_tests.get(id))
+                    .map(|test| widget::text::body(test.text()).into());
+                let list = widget::column::with_children(results.collect::<Vec<_>>())
+                    .spacing(space_s)
+                    .width(Length::Fill);
+
+                widget::dialog()
+                    .title(fl!("test-results"))
+                    .control(widget::container(widget::scrollable(list)).max_height(320.0))
+                    .primary_action(
+                        widget::button::suggested(fl!("test-close"))
+                            .on_press(Message::DialogCancel),
                     )
             }
             DialogPage::ExtractPassword { id, password } => widget::dialog()
@@ -8177,8 +8341,47 @@ mod extract_tests {
         let _ = app.update(Message::PendingResults(completed, errors));
     }
 
+    /// Selects exactly `names` among the items of the active tab.
+    fn select_all(app: &mut App, dir: &Path, names: &[&str]) {
+        select(app, dir, "");
+        let tab = app.tab_model.active_data_mut::<Tab>().unwrap();
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = names.contains(&&*item.name);
+        }
+    }
+
+    /// The lines of the results dialog in front, which is drawn and saved to
+    /// `KTASK_ARTIFACT_DIR` as `render` when set, and then closed.
+    fn close_results(app: &mut App, render: Option<&str>) -> Vec<String> {
+        let Some(DialogPage::TestResults(ids)) = app.dialog_pages.front() else {
+            panic!("no results dialog: {:?}", app.dialog_pages.front());
+        };
+        let mut lines: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let text = app.archive_tests[id].text();
+                text.replace(['\u{2068}', '\u{2069}'], "")
+            })
+            .collect();
+        lines.sort();
+        if let Some((name, artifacts)) = render.zip(std::env::var_os("KTASK_ARTIFACT_DIR")) {
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                Size::new(640.0, 520.0),
+                Application::dialog(app).expect("the results are shown"),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .expect("render the dialog")
+            .matches_image(PathBuf::from(artifacts).join(name))
+            .expect("write the dialog render");
+        }
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog_pages.front().is_none(), "one dialog for all");
+        lines
+    }
+
     #[test]
-    fn verifying_from_the_menu_reports_each_archive_and_creates_nothing() {
+    fn testing_from_the_menu_gives_each_selection_a_verdict_and_creates_nothing() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -8192,61 +8395,98 @@ mod extract_tests {
         fs::write(dir.join("old.tar"), [0; 1024]).unwrap();
         fs::write(dir.join("notes.txt"), "just text").unwrap();
         let mut app = app_in(dir);
-        for (name, offered) in [
-            ("good.zip", true),
-            ("download.bin", true),
-            ("cut.tgz", true),
-            ("old.tar", false),
-            ("notes.txt", false),
+        for (names, offered) in [
+            (&["good.zip"][..], true),
+            (&["download.bin"], true),
+            (&["cut.tgz"], true),
+            (&["old.tar"], false),
+            (&["notes.txt"], false),
+            (&["good.zip", "notes.txt"], false),
+            (&["good.zip", "old.tar"], true),
         ] {
-            select(&mut app, dir, name);
-            let render = (name == "good.zip").then_some("verify-menu.png");
+            select_all(&mut app, dir, names);
+            let render = (names == ["good.zip"]).then_some("test-archive-menu.png");
             assert_eq!(
                 menu_offers(&app, Action::VerifyArchive, render),
                 offered,
-                "{name}"
+                "{names:?}"
             );
         }
 
-        select(&mut app, dir, "good.zip");
-        let tab = app.tab_model.active_data_mut::<Tab>().unwrap();
-        for item in tab.items_opt.iter_mut().flatten() {
-            item.state.selected = ["good.zip", "download.bin", "cut.tgz"].contains(&&*item.name);
-        }
+        select_all(
+            &mut app,
+            dir,
+            &["good.zip", "download.bin", "cut.tgz", "old.tar"],
+        );
         let first = app.pending_operation_id;
         let _queued = app.update(Action::VerifyArchive.message(None));
-        assert_eq!(app.pending_operations.len(), 3);
+        assert_eq!(app.pending_operations.len(), 4);
         run_queued(&mut app, first);
 
         assert!(app.pending_operations.is_empty());
-        let mut passed: Vec<_> = app
-            .complete_operations
-            .values()
-            .map(|op| op.completed_text().replace(['\u{2068}', '\u{2069}'], ""))
-            .collect();
-        passed.sort();
         assert_eq!(
-            passed,
+            close_results(&mut app, Some("test-archive-results.png")),
             [
-                "No errors found in \"download.bin\"",
-                "No errors found in \"good.zip\"",
+                "Failed: \"cut.tgz\"\n\
+                 \"cut.tgz\" is damaged or is not a gzip-compressed TAR archive.",
+                "Incomplete: \"old.tar\"\n\
+                 \"old.tar\" is in a format that cannot be tested.",
+                "Passed: \"download.bin\"",
+                "Passed: \"good.zip\"",
             ]
         );
-        let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
-            panic!("no failure dialog");
-        };
-        let [id] = ids[..] else {
-            panic!("one archive is damaged: {ids:?}");
-        };
-        let (operation, _, error) = &app.failed_operations[&id];
-        assert_eq!(
-            operation
-                .failed_message(error)
-                .replace(['\u{2068}', '\u{2069}'], ""),
-            "Couldn't verify \"cut.tgz\"\n\
-             \"cut.tgz\" is damaged or is not a gzip-compressed TAR archive."
-        );
         assert_eq!(fs::read_dir(dir).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn a_cancelled_test_is_incomplete_even_if_its_work_was_done() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("a.zip"), ZIP).unwrap();
+        fs::write(dir.join("b.zip"), ZIP).unwrap();
+        let mut app = app_in(dir);
+        select_all(&mut app, dir, &["a.zip", "b.zip"]);
+        let cancelled = [
+            "Incomplete: \"a.zip\"\nThe test was cancelled.",
+            "Incomplete: \"b.zip\"\nThe test was cancelled.",
+        ];
+
+        // Cancelled before the work starts
+        let first = app.pending_operation_id;
+        let _queued = app.update(Message::VerifyArchive(None));
+        let _ = app.update(Message::PendingCancelAll);
+        run_queued(&mut app, first);
+        assert_eq!(close_results(&mut app, None), cancelled);
+
+        // Cancelled after the work succeeded, before the result arrived
+        let first = app.pending_operation_id;
+        let _queued = app.update(Message::VerifyArchive(None));
+        let compio = compio::runtime::Runtime::new().unwrap();
+        let mut completed = Vec::new();
+        for (id, (operation, controller)) in app.pending_operations.clone() {
+            let (tx, _rx) = mpsc::channel(1);
+            let tx = Arc::new(tokio::sync::Mutex::new(tx));
+            let selection = compio.block_on(operation.perform(&tx, controller));
+            completed.push((id, selection.expect("the archive is intact")));
+        }
+        let _ = app.update(Message::PendingCancel(first));
+        let _ = app.update(Message::PendingCancel(first + 1));
+        let _ = app.update(Message::PendingResults(completed, Vec::new()));
+        assert_eq!(close_results(&mut app, None), cancelled);
+
+        // Running again after that gives a fresh verdict
+        let first = app.pending_operation_id;
+        let _queued = app.update(Message::VerifyArchive(None));
+        run_queued(&mut app, first);
+        assert_eq!(
+            close_results(&mut app, None),
+            ["Passed: \"a.zip\"", "Passed: \"b.zip\""]
+        );
     }
 
     #[test]
@@ -8280,12 +8520,28 @@ mod extract_tests {
         }));
         run_queued(&mut app, retry);
 
-        assert!(app.dialog_pages.front().is_none());
-        assert!(matches!(
-            app.complete_operations.get(&retry),
-            Some(Operation::Verify { .. })
-        ));
+        assert_eq!(close_results(&mut app, None), ["Passed: \"a.zip\""]);
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+
+        // Closing the password dialog, by button or Escape, leaves the test incomplete
+        for escape in [false, true] {
+            let first = app.pending_operation_id;
+            let _queued = app.update(Message::VerifyArchive(None));
+            run_queued(&mut app, first);
+            assert!(matches!(
+                app.dialog_pages.front(),
+                Some(DialogPage::ExtractPassword { .. })
+            ));
+            if escape {
+                let _ = Application::on_escape(&mut app);
+            } else {
+                let _ = app.update(Message::DialogCancel);
+            }
+            assert_eq!(
+                close_results(&mut app, None),
+                ["Incomplete: \"a.zip\"\nNo password was given."]
+            );
+        }
     }
 
     /// Extracts the selection here and runs the queued operation, handing an error to the app.

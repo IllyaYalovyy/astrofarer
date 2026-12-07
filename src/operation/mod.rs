@@ -923,6 +923,9 @@ pub enum OperationErrorType {
     /// A failure or cancellation that could not remove its temporary data. The message names
     /// what remains, so it is shown even after a cancellation.
     LeftBehind(String),
+    /// An archive test read the archive and found it damaged. Any other error leaves the test
+    /// incomplete.
+    Damaged(String),
 }
 #[derive(Clone, Debug)]
 pub struct OperationError {
@@ -969,7 +972,9 @@ impl std::error::Error for OperationError {}
 impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
-            OperationErrorType::Generic(s) | OperationErrorType::LeftBehind(s) => s.fmt(f),
+            OperationErrorType::Generic(s)
+            | OperationErrorType::LeftBehind(s)
+            | OperationErrorType::Damaged(s) => s.fmt(f),
             OperationErrorType::PasswordRequired => f.write_str("Password required"),
         }
     }
@@ -1168,7 +1173,7 @@ impl Operation {
                     mode = format!("{:#03o}", mode)
                 )
             }
-            Self::Verify { path, .. } => fl!("verified", name = file_name(path)),
+            Self::Verify { path, .. } => fl!("test-passed", name = file_name(path)),
         }
     }
 
@@ -1199,7 +1204,6 @@ impl Operation {
             Self::Compress { .. } => Some(self.completed_text()),
             Self::Delete { .. } => Some(self.completed_text()),
             Self::Extract { .. } => Some(self.completed_text()),
-            Self::Verify { .. } => Some(self.completed_text()),
             //TODO: more toasts
             _ => None,
         }

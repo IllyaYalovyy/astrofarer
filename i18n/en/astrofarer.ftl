@@ -64,6 +64,18 @@ extract-invalid-zip = "{$name}" is damaged or is not a valid ZIP archive.
 extract-invalid-gzip-tar = "{$name}" is damaged or is not a gzip-compressed TAR archive.
 extract-unsupported = "{$name}" is not a supported archive.
 
+## Archive test results
+test-results = Archive test results
+test-history = Archive tests
+test-passed = Passed: "{$name}"
+test-failed = Failed: "{$name}"
+test-incomplete = Incomplete: "{$name}"
+test-cancelled = The test was cancelled.
+test-no-password = No password was given.
+test-password-or-damage = The password may be wrong, or the archive is damaged.
+test-unsupported = "{$name}" is in a format that cannot be tested.
+test-close = Close
+
 ## Empty Trash Dialog
 empty-trash = Empty trash
 empty-trash-title = Empty trash?
@@ -260,7 +272,7 @@ failed-rename = Couldn't rename {$name}
 failed-restore = Couldn't restore {$name}
 failed-launch = Couldn't launch {$name}
 failed-set-permissions = Couldn't set permissions for {$name}
-failed-verify = Couldn't verify {$name}
+failed-verify = Couldn't test {$name}
 complete = Complete
 compressing = Compressing {$items} {$items ->
         [one] item
@@ -302,8 +314,7 @@ extracted = Extracted {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
-verifying = Verifying "{$name}" ({$progress})...
-verified = No errors found in "{$name}"
+verifying = Testing "{$name}" ({$progress})...
 setting-executable-and-launching = Setting "{$name}" as executable and launching
 set-executable-and-launched = Set "{$name}" as executable and launched
 setting-permissions = Setting permissions for "{$name}" to {$mode}
@@ -393,7 +404,7 @@ copy-to = Copy to...
 delete-permanently = Delete permanently
 eject = Eject
 extract-here = Extract
-verify-archive = Verify archive
+verify-archive = Test archive
 new-file = New file...
 new-folder = New folder...
 open-in-terminal = Open in terminal
