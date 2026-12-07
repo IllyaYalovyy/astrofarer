@@ -7,6 +7,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- A status bar below the files shows the number of items and selected items,
+  their size, and the available space of the drive when it is known. Folders add
+  to the size only once something else has counted them; `≥` marks a total
+  that is not complete.
 - Added Latvian translations and expanded Georgian and Vietnamese coverage.
 - **Test archive** in the context menu checks ZIP and gzip-compressed TAR
   files for damage by reading every entry, without extracting anything. Each

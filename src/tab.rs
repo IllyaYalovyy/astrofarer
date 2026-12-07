@@ -68,6 +68,9 @@ use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
 
 mod list_groups;
+mod status_bar;
+
+pub(crate) use self::status_bar::available_space;
 use list_groups::{GROUP_HEADER_HEIGHT, ListEntry, ListMetrics, Motion};
 
 pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(500);
@@ -618,6 +621,8 @@ pub struct Tab {
     /// Total folder sizes of the list view; interior mutability lets drawing read the
     /// mounts and building the subscriptions start walks.
     pub(crate) folder_sizes: RefCell<FolderSizes>,
+    /// Last answer about available space, with the folder it was asked for
+    available_space: Option<(PathBuf, u64)>,
 }
 
 /// Longest a partial directory size is withheld from the UI.
@@ -724,6 +729,7 @@ impl Tab {
             window_id,
             large_image_manager: LargeImageManager::new(),
             folder_sizes: RefCell::default(),
+            available_space: None,
         }
     }
 
@@ -4583,8 +4589,13 @@ impl Tab {
         clipboard_paste_available: bool,
         context_actions: &'a [ContextActionPreset],
     ) -> Element<'a, Message> {
-        // Update cached size
-        self.size_opt.set(Some(size));
+        // Update cached size, which the item views fill: the status bar is not theirs
+        let status_bar = matches!(self.mode, Mode::App);
+        let mut view_size = size;
+        if status_bar {
+            view_size.height = (view_size.height - status_bar::STATUS_BAR_HEIGHT).max(0.0);
+        }
+        self.size_opt.set(Some(view_size));
 
         let cosmic_theme::Spacing {
             space_xxxs,
@@ -4693,11 +4704,16 @@ impl Tab {
             context_menu = context_menu.window_id(window_id);
         }
 
-        let mut tab_column = widget::column::with_capacity(3);
+        let mut tab_column = widget::column::with_capacity(4);
         if let Some(location_view) = location_view_opt {
             tab_column = tab_column.push(location_view);
         }
-        tab_column = tab_column.push(context_menu);
+        tab_column = if status_bar {
+            // Keeps the status bar at the bottom whatever the items need
+            tab_column.push(widget::container(context_menu).height(Length::Fill))
+        } else {
+            tab_column.push(context_menu)
+        };
         match &self.location {
             Location::Trash | Location::Search(SearchLocation::Trash, ..) => {
                 if let Some(items) = self.items_opt()
@@ -4750,6 +4766,9 @@ impl Tab {
                 );
             }
             _ => {}
+        }
+        if status_bar {
+            tab_column = tab_column.push(self.status_bar());
         }
         let mut tab_view = widget::container(tab_column)
             .height(Length::Fill)
@@ -7479,6 +7498,206 @@ mod tests {
 
     fn walks_started(tab: &Tab) -> u64 {
         tab.folder_sizes.borrow().cache.walks_started()
+    }
+
+    /// The status bar summary without the direction marks around translated values.
+    fn status(tab: &Tab) -> String {
+        let mut label = tab.status_summary().expect("loaded").label();
+        label.retain(|c| !matches!(c, '\u{2068}' | '\u{2069}'));
+        label
+    }
+
+    /// Draws the tab and finds the text of the status bar below the files.
+    fn assert_status_bar(tab: &Tab, space: Option<&str>, render: &str) {
+        let mut texts = vec![tab.status_summary().expect("loaded").label()];
+        texts.extend(space.map(|size| crate::fl!("status-available", size = size)));
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                COLUMNS_FRAME,
+                tab.view(&key_binds, &modifiers, false, &[]),
+            );
+            for text in texts {
+                let bounds = text_bounds(&mut ui, &text);
+                assert!(
+                    bounds.y > COLUMNS_FRAME.height - 40.0
+                        && bounds.y + bounds.height <= COLUMNS_FRAME.height,
+                    "{text:?} at {bounds:?}"
+                );
+            }
+            save_render(&mut ui, render);
+        }
+        // Drawn rows would also start thumbnail subscriptions
+        for item in tab.items_opt().expect("items") {
+            item.state.rect_opt.set(None);
+        }
+    }
+
+    fn click_item(tab: &mut Tab, name: &str, modifiers: Modifiers) {
+        let index = tab
+            .items_opt()
+            .expect("items")
+            .iter()
+            .position(|item| item.name == name)
+            .expect("item");
+        tab.update(Message::Click(Some(index)), modifiers);
+        tab.update(Message::ClickRelease(Some(index)), modifiers);
+    }
+
+    #[tokio::test]
+    async fn status_bar_follows_selection_without_counting_folders() -> io::Result<()> {
+        let dir = size_fixture(&[("folder", 2, 4000)])?;
+        fs::write(dir.path().join("a.bin"), vec![0; 1500])?;
+        fs::write(dir.path().join("b.bin"), vec![0; 500])?;
+        fs::write(dir.path().join(".hidden"), vec![0; 7000])?;
+        let mut tab = size_tab(dir.path(), TabConfig::default());
+        let mut subscriptions = Subscriptions::new();
+        subscriptions.track(tab.subscription(false));
+
+        assert_eq!(status(&tab), "3 items (≥ 2.0 KB)");
+        assert_status_bar(&tab, None, "status-bar-no-selection");
+
+        click_item(&mut tab, "a.bin", Modifiers::empty());
+        assert_eq!(status(&tab), "3 items · 1 selected (1.5 KB)");
+        assert_status_bar(&tab, None, "status-bar-one-file");
+
+        click_item(&mut tab, "b.bin", Modifiers::CTRL);
+        assert_eq!(status(&tab), "3 items · 2 selected (2.0 KB)");
+
+        // Nothing is known about the folder alone, so no size is claimed
+        click_item(&mut tab, "folder", Modifiers::empty());
+        assert_eq!(status(&tab), "3 items · 1 selected");
+
+        tab.update(Message::SelectAll, Modifiers::empty());
+        assert_eq!(status(&tab), "3 items · 3 selected (≥ 2.0 KB)");
+        tab.set_available_space(dir.path().to_path_buf(), Some(12_300_000_000));
+        assert_status_bar(&tab, Some("12.3 GB"), "status-bar-all-selected");
+
+        // Selecting started no walk, of the list's kind or of the details pane's
+        subscriptions.track(tab.subscription(false));
+        assert!(subscriptions.running.is_empty());
+        assert!(tab.folder_sizes.borrow().counting().is_empty());
+        assert_eq!(walks_started(&tab), 0);
+        assert!(matches!(
+            &item_named(&tab, "folder").dir_size,
+            DirSize::Calculating(_, progress) if progress.bytes == 0
+        ));
+
+        assert!(tab.select_none());
+        assert_eq!(status(&tab), "3 items (≥ 2.0 KB)");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_bar_uses_folder_sizes_that_were_already_counted() -> io::Result<()> {
+        let dir = size_fixture(&[("folder", 2, 4000)])?;
+        fs::write(dir.path().join("a.bin"), vec![0; 1500])?;
+        let mut tab = size_tab(dir.path(), folder_size_config());
+        let mut subscriptions = Subscriptions::new();
+        subscriptions.finish(&mut tab).await;
+        assert_eq!(walks_started(&tab), 1);
+
+        assert_eq!(status(&tab), "2 items (9.5 KB)");
+        click_item(&mut tab, "folder", Modifiers::empty());
+        assert_eq!(status(&tab), "2 items · 1 selected (8.0 KB)");
+        tab.update(Message::SelectAll, Modifiers::empty());
+        assert_eq!(status(&tab), "2 items · 2 selected (9.5 KB)");
+        subscriptions.track(tab.subscription(false));
+        assert!(tab.folder_sizes.borrow().counting().is_empty());
+        assert_eq!(walks_started(&tab), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn status_bar_counts_listed_and_selected_hidden_items() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("shown"), vec![0; 100])?;
+        fs::write(dir.path().join(".hidden"), vec![0; 200])?;
+        let mut config = TabConfig {
+            show_hidden: true,
+            ..TabConfig::default()
+        };
+        let mut tab = size_tab(dir.path(), config);
+        assert_eq!(status(&tab), "2 items (300 B)");
+        tab.update(Message::SelectAll, Modifiers::empty());
+
+        // File actions would still apply to the hidden file, so it stays counted
+        config.show_hidden = false;
+        tab.update(Message::Config(config), Modifiers::empty());
+        assert_eq!(status(&tab), "1 item · 2 selected (300 B)");
+        tab.select_none();
+        assert_eq!(status(&tab), "1 item (100 B)");
+
+        fs::remove_file(dir.path().join("shown"))?;
+        rescan(&mut tab);
+        assert_eq!(status(&tab), "0 items");
+
+        tab.change_location(&Location::Path(dir.path().join("elsewhere")), None);
+        assert_eq!(tab.status_summary(), None, "loading");
+        Ok(())
+    }
+
+    #[test]
+    fn status_bar_leaves_a_short_folder_without_scrolling() -> io::Result<()> {
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        for view in [super::View::List, super::View::Grid] {
+            let config = TabConfig {
+                view,
+                ..TabConfig::default()
+            };
+            let (_dir, tab) = columns_tab(config)?;
+            // The grid sizes its spacer from where the items were last drawn
+            for _ in 0..2 {
+                let mut ui = iced_test::Simulator::with_size(
+                    iced_test::core::Settings::default(),
+                    COLUMNS_FRAME,
+                    tab.view(&key_binds, &modifiers, false, &[]),
+                );
+                ui.point_at(cosmic::iced::Point::new(400.0, 250.0));
+                ui.simulate([cosmic::iced::Event::Mouse(
+                    cosmic::iced::mouse::Event::WheelScrolled {
+                        delta: cosmic::iced::mouse::ScrollDelta::Lines { x: 0.0, y: -10.0 },
+                    },
+                )]);
+                for message in ui.into_messages() {
+                    if let Message::Scroll(viewport) = message {
+                        assert_eq!(viewport.absolute_offset().y, 0.0, "{view:?} scrolls");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn available_space_belongs_to_the_shown_folder() -> io::Result<()> {
+        let dir = size_fixture(&[("inner", 0, 0)])?;
+        let inner = dir.path().join("inner");
+        assert!(super::available_space(dir.path()).is_some());
+        assert_eq!(super::available_space(&dir.path().join("missing")), None);
+
+        let mut tab = size_tab(dir.path(), TabConfig::default());
+        assert_eq!(tab.available_space(), None);
+        tab.set_available_space(dir.path().to_path_buf(), Some(1));
+        assert_eq!(tab.available_space(), Some(1));
+
+        go_to(&mut tab, &inner);
+        assert_eq!(tab.available_space(), None, "not asked for this folder");
+        tab.set_available_space(inner.clone(), Some(2));
+        // A late answer for the folder that was left
+        tab.set_available_space(dir.path().to_path_buf(), Some(3));
+        assert_eq!(tab.available_space(), Some(2));
+
+        // A later query that gets no answer does not leave the old one
+        tab.set_available_space(inner, None);
+        assert_eq!(tab.available_space(), None);
+
+        tab.change_location(&Location::Trash, None);
+        assert_eq!(tab.available_space(), None);
+        Ok(())
     }
 
     #[tokio::test]

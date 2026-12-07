@@ -101,6 +101,10 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Cutting, copying, and pasting files works.
 - [ ] F5 reloads current directory.
 - [ ] Left sidebar can be collapsed and expanded.
+- [ ] Status bar: item and selected counts and sizes follow mouse, keyboard and rubber-band selection, hidden
+      files, and tabs. Folders show no size of their own (`≥` totals) until folder sizes or the details pane
+      counted them, and selecting causes no disk activity. Available space matches `df`, follows navigation and a
+      copy or delete, and is absent in Trash, Recents and Networks. File dialogs and the desktop have no bar.
 
 ### External filesystems
 

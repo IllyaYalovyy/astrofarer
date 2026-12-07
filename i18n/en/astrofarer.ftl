@@ -33,6 +33,14 @@ column-created = Created
 type-folder = Folder
 columns = Columns
 
+# Status bar
+status-items = {$items} {$items ->
+    [one] item
+    *[other] items
+  }
+status-selected = {$selected} selected
+status-available = {$size} available
+
 # Progress footer
 details = Details
 dismiss = Dismiss message

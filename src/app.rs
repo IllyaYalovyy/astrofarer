@@ -355,6 +355,7 @@ impl MenuAction for NavMenuAction {
 pub enum Message {
     AddToSidebar(Option<Entity>),
     AppTheme(AppTheme),
+    AvailableSpace(Entity, PathBuf, Option<u64>),
     CloseToast(widget::ToastId),
     Compress(Option<Entity>),
     Config(Config),
@@ -1518,6 +1519,7 @@ impl App {
         commands.push(self.update_notification());
         // Rescan and select based on operation
         commands.push(self.rescan_operation_selection(op_sel));
+        commands.push(self.query_all_available_space());
 
         Task::batch(commands)
     }
@@ -1596,6 +1598,8 @@ impl App {
             self.progress_operations.clear();
         }
         tasks.push(self.show_test_results());
+        // A failed or cancelled operation may have written or removed something
+        tasks.push(self.query_all_available_space());
         Task::batch(tasks)
     }
 
@@ -1722,8 +1726,10 @@ impl App {
         log::info!("rescan_tab {entity:?} {location:?} {selection_paths:?}");
         let icon_sizes = self.config.tab.icon_sizes;
         let mounter_items = self.mounter_items.clone();
+        // Asked apart from the scan so that neither waits for the other
+        let space = self.query_available_space(entity);
 
-        Task::future(async move {
+        let scan = Task::future(async move {
             let location2 = location.clone();
             match tokio::task::spawn_blocking(move || location2.scan(icon_sizes)).await {
                 Ok((parent_item_opt, mut items)) => {
@@ -1755,7 +1761,39 @@ impl App {
                     cosmic::action::none()
                 }
             }
+        });
+        Task::batch([space, scan])
+    }
+
+    /// Asks for the available space shown in the status bar of a tab.
+    fn query_available_space(&self, entity: Entity) -> Task<Message> {
+        let Some(path) = self
+            .tab_model
+            .data::<Tab>(entity)
+            .filter(|tab| matches!(tab.mode, tab::Mode::App))
+            .and_then(|tab| tab.location.path_opt().cloned())
+        else {
+            return Task::none();
+        };
+        Task::future(async move {
+            let query = path.clone();
+            match tokio::task::spawn_blocking(move || tab::available_space(&query)).await {
+                Ok(space) => cosmic::action::app(Message::AvailableSpace(entity, path, space)),
+                Err(err) => {
+                    log::warn!("failed to get available space: {err}");
+                    cosmic::action::none()
+                }
+            }
         })
+    }
+
+    /// An operation may change the space of any filesystem that a tab shows.
+    fn query_all_available_space(&self) -> Task<Message> {
+        Task::batch(
+            self.tab_model
+                .iter()
+                .map(|entity| self.query_available_space(entity)),
+        )
     }
 
     fn rescan_trash(&mut self) -> Task<Message> {
@@ -3416,6 +3454,11 @@ impl Application for App {
         }
 
         match message {
+            Message::AvailableSpace(entity, path, space) => {
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                    tab.set_available_space(path, space);
+                }
+            }
             Message::AddToSidebar(entity_opt) => {
                 let mut favorites = self.config.favorites.clone();
                 // check if the selected entity is in the current tab
@@ -4244,15 +4287,19 @@ impl Application for App {
                 folder_size::session_cache().invalidate_events(&events);
 
                 let mut needs_reload = Vec::new();
+                // Files that only grew or shrank change the available space too
+                let mut changed_in_place = Vec::new();
                 let entities: Box<[_]> = self.tab_model.iter().collect();
                 for entity in entities {
                     if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
                         && let Some(path) = tab.location.path_opt()
                     {
                         let mut contains_change = false;
+                        let mut touched = false;
                         for event in &events {
                             for event_path in &event.paths {
                                 if event_path.starts_with(path) {
+                                    touched = true;
                                     if let notify::EventKind::Modify(
                                         notify::event::ModifyKind::Metadata(_)
                                         | notify::event::ModifyKind::Data(_),
@@ -4300,13 +4347,21 @@ impl Application for App {
                         tab.deselect_collapsed();
                         if contains_change {
                             needs_reload.push((entity, tab.location.clone()));
+                        } else if touched {
+                            changed_in_place.push(entity);
                         }
                     }
                 }
 
-                let commands = needs_reload
+                let mut commands: Vec<_> = changed_in_place
                     .into_iter()
-                    .map(|(entity, location)| self.update_tab(entity, location, None));
+                    .map(|entity| self.query_available_space(entity))
+                    .collect();
+                commands.extend(
+                    needs_reload
+                        .into_iter()
+                        .map(|(entity, location)| self.update_tab(entity, location, None)),
+                );
                 return Task::batch(commands);
             }
             Message::NotifyWatcher(mut watcher_wrapper) => match watcher_wrapper.watcher_opt.take()
