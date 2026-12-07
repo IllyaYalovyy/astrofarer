@@ -3283,10 +3283,16 @@ impl Application for App {
             Message::Compress(entity_opt) => {
                 let paths: Box<[_]> = self.selected_paths(entity_opt).collect();
                 if let Some(current_path) = paths.first()
-                    && let Some(destination) = current_path.parent().zip(current_path.file_stem())
+                    && let Some(parent) = current_path.parent()
+                    // A dot in a folder name does not start an extension
+                    && let Some(suggested) = if current_path.is_dir() {
+                        current_path.file_name()
+                    } else {
+                        current_path.file_stem()
+                    }
                 {
-                    let to = destination.0.to_path_buf();
-                    let name = destination.1.to_str().unwrap_or_default().to_string();
+                    let to = parent.to_path_buf();
+                    let name = suggested.to_str().unwrap_or_default().to_string();
                     let archive_type = ArchiveType::default();
                     return self.push_dialog(
                         DialogPage::Compress {
@@ -3513,7 +3519,8 @@ impl Application for App {
                                 paths: paths.into_vec(),
                                 to,
                                 archive_type,
-                                password,
+                                // A password typed and then erased means no password
+                                password: password.filter(|password| !password.is_empty()),
                             }));
                         }
                         DialogPage::EmptyTrash => {
@@ -7764,9 +7771,132 @@ mod open_with_tests {
 }
 
 #[cfg(test)]
-mod compress_collision_tests {
+mod compress_dialog_tests {
     use super::*;
+    use crate::config::IconSizes;
     use cosmic::iced::futures::channel::mpsc;
+    use std::io::Read;
+
+    /// The app showing `dir`, without a settings store. Needs an entered tokio runtime.
+    fn app_in(dir: &Path) -> App {
+        let (app, _) = App::init(
+            Core::default(),
+            Flags {
+                config_handler: None,
+                config: Config::default(),
+                state_handler: None,
+                state: State::default(),
+                mode: Mode::App,
+                locations: vec![Location::Path(dir.to_path_buf())],
+                uris: Vec::new(),
+            },
+        );
+        app
+    }
+
+    /// Selects only `name` in the active tab and asks to compress it.
+    fn compress(app: &mut App, dir: &Path, name: &str) {
+        let entity = app.tab_model.active();
+        let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+        let (_, items) = Location::Path(dir.to_path_buf()).scan(IconSizes::default());
+        tab.set_items(items);
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = item.name == name;
+        }
+        let _ = app.update(Message::Compress(None));
+    }
+
+    fn suggested_name(app: &App) -> &str {
+        let Some(DialogPage::Compress { name, .. }) = app.dialog_pages.front() else {
+            panic!("no archive dialog");
+        };
+        name
+    }
+
+    #[test]
+    fn a_selected_folder_is_archived_under_its_whole_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir_all(dir.join("release-1.2/docs")).unwrap();
+        fs::write(dir.join("release-1.2/docs/readme"), "read me").unwrap();
+        fs::write(dir.join("notes.txt"), "not selected").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(dir);
+
+        // A file still loses its extension
+        compress(&mut app, dir, "notes.txt");
+        assert_eq!(suggested_name(&app), "notes");
+        let _ = app.update(Message::DialogCancel);
+
+        for &archive_type in ArchiveType::all() {
+            compress(&mut app, dir, "release-1.2");
+            assert_eq!(suggested_name(&app), "release-1.2");
+            let mut page = app.dialog_pages.front().unwrap().clone();
+            if let DialogPage::Compress {
+                archive_type: chosen,
+                password,
+                ..
+            } = &mut page
+            {
+                *chosen = archive_type;
+                // What the password field holds after typing and erasing
+                *password = Some(String::new());
+            }
+            let _ = app.update(Message::DialogUpdate(page));
+            let id = app.pending_operation_id;
+            // The unrun task owns the primary controller: dropping it would cancel the operation
+            let _queued = app.update(Message::DialogComplete);
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let (tx, _rx) = mpsc::channel(1);
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+                .unwrap();
+
+            let archive = dir.join(format!("release-1.2{}", archive_type.extension()));
+            let file = fs::File::open(archive).unwrap();
+            let mut names = Vec::new();
+            let mut contents = String::new();
+            match archive_type {
+                ArchiveType::Zip => {
+                    let mut zip = zip::ZipArchive::new(file).unwrap();
+                    names.extend(zip.file_names().map(|name| name.unwrap().into_owned()));
+                    // Fails for an encrypted entry
+                    zip.by_name("release-1.2/docs/readme")
+                        .unwrap()
+                        .read_to_string(&mut contents)
+                        .unwrap();
+                }
+                ArchiveType::Tgz => {
+                    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+                    for entry in tar.entries().unwrap() {
+                        let mut entry = entry.unwrap();
+                        let mut name = entry.path().unwrap().to_str().unwrap().to_string();
+                        if entry.header().entry_type().is_dir() {
+                            name.push('/');
+                        } else {
+                            entry.read_to_string(&mut contents).unwrap();
+                        }
+                        names.push(name);
+                    }
+                }
+            }
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "release-1.2/",
+                    "release-1.2/docs/",
+                    "release-1.2/docs/readme"
+                ]
+            );
+            assert_eq!(contents, "read me");
+        }
+    }
 
     /// Confirms the "Create archive" dialog for `paths`, runs the queued operation and hands its
     /// error back to the app, then draws the dialog the user is left with. Saved to
@@ -7828,18 +7958,7 @@ mod compress_collision_tests {
             .build()
             .unwrap();
         let _runtime = runtime.enter();
-        let (mut app, _) = App::init(
-            Core::default(),
-            Flags {
-                config_handler: None,
-                config: Config::default(),
-                state_handler: None,
-                state: State::default(),
-                mode: Mode::App,
-                locations: vec![Location::Path(dir.to_path_buf())],
-                uris: Vec::new(),
-            },
-        );
+        let mut app = app_in(dir);
 
         let body = fail_to_compress(
             &mut app,

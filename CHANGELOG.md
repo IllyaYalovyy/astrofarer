@@ -28,6 +28,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is saved in, such as results from several folders.
 - Creating an archive stops with a message if its name is already taken, instead
   of saving it as a copy, or if the selection would add an item to it twice.
+- Compressing a folder with a dot in its name, such as `release-1.2`, suggests
+  the whole name for the archive.
+- A ZIP archive is no longer encrypted if a password is typed and then erased.
 
 ## [1.11.0] - 2026-11-27
 
