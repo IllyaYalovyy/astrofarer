@@ -24,6 +24,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Extracting archives selected from different folders, as in search results or
+  Recents, puts each one next to its archive instead of all in one folder.
 - When compression or extraction cannot write its result, for example because a
   network share or drive was disconnected, the error names the failed step and
   the destination, and any temporary file or folder that could not be removed.

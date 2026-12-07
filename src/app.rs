@@ -3668,17 +3668,26 @@ impl Application for App {
                 ]);
             }
             Message::ExtractHere(entity_opt) => {
-                let paths: Box<[_]> = self.selected_paths(entity_opt).collect();
-                if let Some(destination) = paths
-                    .first()
-                    .and_then(|first| first.parent())
-                    .map(Path::to_path_buf)
-                {
-                    return self.operation(Operation::Extract {
-                        paths,
-                        to: destination,
-                        password: None,
-                    });
+                // Each archive is extracted next to itself. Search results and Recents list
+                // files from several folders.
+                let mut folders = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+                for path in self.selected_paths(entity_opt) {
+                    if let Some(parent) = path.parent() {
+                        folders.entry(parent.to_path_buf()).or_default().push(path);
+                    }
+                }
+                if !folders.is_empty() {
+                    let operations = folders
+                        .into_iter()
+                        .map(|(to, paths)| Operation::Extract {
+                            paths: paths.into(),
+                            to,
+                            password: None,
+                        })
+                        .collect();
+                    // Joined: completing one at a time, each would find the other's archive
+                    // still selected and leave the view as it is
+                    return self.join_operations(operations);
                 }
             }
             Message::ExtractTo(entity_opt) => {
@@ -8181,6 +8190,70 @@ mod extract_tests {
                 assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
             }
         }
+    }
+
+    // Search results and Recents can select archives that are in different folders
+    #[test]
+    fn archives_from_several_folders_extract_next_to_themselves() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut items = Vec::new();
+        for (folder, name, bytes) in [
+            ("broken", "bad.zip", &b"not an archive"[..]),
+            ("left", "one.zip", ZIP),
+            ("right", "two.tar.gz", TGZ),
+        ] {
+            let folder = dir.join(folder);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(name), bytes).unwrap();
+            items.extend(Location::Path(folder).scan(IconSizes::default()).1);
+        }
+        let mut app = app_in(dir);
+        let tab = app.tab_model.active_data_mut::<Tab>().unwrap();
+        tab.set_items(items);
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = true;
+        }
+
+        let _queued = app.update(Message::ExtractHere(None));
+        let compio = compio::runtime::Runtime::new().unwrap();
+        let (mut completed, mut errors) = (Vec::new(), Vec::new());
+        for (id, (operation, controller)) in app.pending_operations.clone() {
+            let (tx, _rx) = mpsc::channel(1);
+            let tx = Arc::new(tokio::sync::Mutex::new(tx));
+            match compio.block_on(operation.perform(&tx, controller)) {
+                Ok(selection) => completed.push((id, selection)),
+                Err(err) => errors.push((id, err)),
+            }
+        }
+
+        let mut selected: Vec<_> = completed
+            .iter()
+            .flat_map(|(_, selection)| selection.selected.clone())
+            .collect();
+        selected.sort();
+        assert_eq!(selected, [dir.join("left/one"), dir.join("right/two")]);
+        for out in selected {
+            assert_eq!(fs::read(out.join("hello.txt")).unwrap(), b"hello\n");
+            assert_eq!(
+                fs::read(out.join("nested/data.txt")).unwrap(),
+                b"nested data\n"
+            );
+        }
+        // A bad archive in one folder does not keep the others from being extracted
+        let failed: Vec<_> = errors.iter().map(|(id, _)| *id).collect();
+        let _ = app.update(Message::PendingResults(completed, errors));
+        assert!(app.pending_operations.is_empty());
+        let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+            panic!("no failure dialog");
+        };
+        assert_eq!(ids, &failed);
+        assert_eq!(fs::read_dir(dir.join("broken")).unwrap().count(), 1);
     }
 
     // Opening a file extracts it if its reported type is a supported archive. For a generic
