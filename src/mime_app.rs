@@ -1,8 +1,9 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::app::App;
 use bstr::{BString, ByteSlice, ByteVec};
-use cosmic::widget;
+use cosmic::{Application, widget};
 pub use mime_guess::Mime;
 #[cfg(feature = "desktop")]
 use notify_debouncer_full::notify;
@@ -263,6 +264,24 @@ impl MimeApp {
         }
     }
 
+    /// Whether this application is offered to open a file of type `mime`. Astrofarer is not
+    /// for archives: launched with one, it only shows it in its folder.
+    pub fn can_open(&self, mime: &Mime) -> bool {
+        !crate::archive::SUPPORTED_ARCHIVE_TYPES.contains(&mime.essence_str())
+            || !self.is_astrofarer()
+    }
+
+    /// Whether this is Astrofarer, by its own desktop entry or another one that runs it.
+    fn is_astrofarer(&self) -> bool {
+        self.id == App::APP_ID
+            || self
+                .exec
+                .as_deref()
+                .and_then(shlex::split)
+                .and_then(|arguments| arguments.into_iter().next())
+                .is_some_and(|program| Path::new(&program).ends_with("astrofarer"))
+    }
+
     pub fn is_default(&self, mime: &Mime) -> bool {
         self.is_default.read().unwrap().contains(mime.essence_str())
     }
@@ -377,6 +396,7 @@ impl MimeAppCache {
             });
         }
 
+        results.retain(|(app, _)| app.can_open(mime_type));
         results
     }
 
@@ -818,23 +838,42 @@ pub(crate) mod test_support {
             if let Err(err) = fs::remove_dir_all(sandbox.applications()) {
                 assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
             }
-            // The MIME database of the child: a log is a kind of plain text
+            // The MIME database of the child: a log is a kind of plain text, a TGZ of gzip
             let mime = sandbox.root.join("data-dirs").join("mime");
             fs::create_dir_all(&mime).unwrap();
-            fs::write(mime.join("subclasses"), "text/x-log text/plain\n").unwrap();
+            fs::write(
+                mime.join("subclasses"),
+                "text/x-log text/plain\napplication/x-compressed-tar application/gzip\n",
+            )
+            .unwrap();
+            fs::write(
+                mime.join("globs2"),
+                "50:application/zip:*.zip\n50:application/x-compressed-tar:*.tar.gz\n",
+            )
+            .unwrap();
 
             Some(sandbox)
         }
 
         /// Installs an application declaring `mime_types`, a `;` separated list.
         pub(crate) fn install_app(&self, id: &str, mime_types: &str) {
+            self.install_command(id, &format!("/usr/bin/{id} %f"), mime_types);
+        }
+
+        /// Like [`Self::install_app`], running `exec`.
+        pub(crate) fn install_command(&self, id: &str, exec: &str, mime_types: &str) {
             let applications = self.applications();
             fs::create_dir_all(&applications).unwrap();
             let entry = format!(
-                "[Desktop Entry]\nType=Application\nName={id}\nExec=/usr/bin/{id} %f\n\
+                "[Desktop Entry]\nType=Application\nName={id}\nExec={exec}\n\
                  MimeType={mime_types}\n"
             );
             fs::write(applications.join(format!("{id}.desktop")), entry).unwrap();
+        }
+
+        /// The directory removed when the child ends.
+        pub(crate) fn root(&self) -> &std::path::Path {
+            &self.root
         }
 
         pub(crate) fn list(&self) -> String {
@@ -1190,7 +1229,7 @@ mod tests {
         /// Runs every `sandboxed_child_` scenario, here and in `app`.
         #[test]
         fn open_with_scenarios_pass_with_private_xdg_directories() {
-            run_child_scenarios(8);
+            run_child_scenarios(10);
         }
 
         #[test]

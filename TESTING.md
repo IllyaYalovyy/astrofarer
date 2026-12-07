@@ -31,6 +31,9 @@ This document provides a regression testing checklist for Astrofarer.
       Open with another app with it on: the file opens, `mimeapps.list` gains the association (other
       entries and comments stay), double-clicking another PNG uses that app, and the details pane
       dropdown shows it. With it off, or after Cancel, `mimeapps.list` does not change.
+- [ ] Double-click a disposable ZIP and TGZ with an archive manager installed: it opens them and nothing
+      is extracted. Without one (even with Astrofarer set as the ZIP default in `mimeapps.list`), Open
+      With appears, does not list Astrofarer, and no new Astrofarer window opens.
 - [ ] Select a disposable ZIP, TGZ, TGZ cut short and `.tar` -> Test archive: one dialog reports Passed,
       Passed, Failed and Incomplete, and no file or folder appears. An encrypted ZIP asks for its password;
       closing that prompt, or cancelling a running test, reports Incomplete.

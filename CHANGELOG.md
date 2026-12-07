@@ -14,6 +14,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Opening an archive starts the application registered for its type, as for
+  other files, instead of asking where to extract it. Without one, **Open With**
+  appears. **Extract here**, **Extract to** and **Test archive** stay in the
+  context menu.
 - Astrofarer has a new blue folder launcher icon with a small star.
 - Updated translations in nine other languages from [COSMIC Files #2129](https://github.com/pop-os/cosmic-files/pull/2129).
 - Astrofarer has its own launcher, settings, and packages. Use `astrofarer`
