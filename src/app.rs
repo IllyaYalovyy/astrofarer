@@ -5957,7 +5957,8 @@ impl Application for App {
                     let extension = archive_type.extension();
                     let name = format!("{name}{extension}");
                     let path = to.join(&name);
-                    if path.exists() {
+                    // A broken link also takes the name
+                    if path.symlink_metadata().is_ok() {
                         dialog =
                             dialog.tertiary_action(widget::text::body(fl!("file-already-exists")));
                         None
@@ -7759,6 +7760,112 @@ mod open_with_tests {
             "{messages:?}"
         );
         assert_eq!(statuses, [cosmic::iced::event::Status::Captured]);
+    }
+}
+
+#[cfg(test)]
+mod compress_collision_tests {
+    use super::*;
+    use cosmic::iced::futures::channel::mpsc;
+
+    /// Confirms the "Create archive" dialog for `paths`, runs the queued operation and hands its
+    /// error back to the app, then draws the dialog the user is left with. Saved to
+    /// `KTASK_ARTIFACT_DIR` as `render` when set; use `ICED_TEST_BACKEND=tiny-skia`.
+    fn fail_to_compress(app: &mut App, dir: &Path, paths: &[PathBuf], render: &str) -> String {
+        let _ = app.update(Message::DialogPush(
+            DialogPage::Compress {
+                paths: paths.into(),
+                to: dir.to_path_buf(),
+                name: "photos".into(),
+                archive_type: ArchiveType::Zip,
+                password: None,
+            },
+            None,
+        ));
+        let id = app.pending_operation_id;
+        // The unrun task owns the primary controller: dropping it would cancel the operation
+        let _queued = app.update(Message::DialogComplete);
+        let (operation, controller) = app.pending_operations[&id].clone();
+
+        let (tx, _rx) = mpsc::channel(1);
+        let err = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+            .expect_err("the archive must not be created");
+        let _ = app.update(Message::PendingError(id, err));
+
+        let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+            panic!("no failure dialog");
+        };
+        assert_eq!(ids, &[id]);
+        let (operation, _, cause) = &app.failed_operations[&id];
+        let body = operation.failed_message(cause);
+
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(640.0, 360.0),
+                Application::dialog(app).expect("the failure dialog is shown"),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .expect("render the dialog")
+            .matches_image(PathBuf::from(artifacts).join(render))
+            .expect("write the dialog render");
+        }
+        let _ = app.update(Message::DialogCancel);
+        body.replace(['\u{2068}', '\u{2069}'], "")
+    }
+
+    #[test]
+    fn collisions_reach_the_failure_dialog_and_keep_existing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let photos = dir.join("photos");
+        fs::create_dir(&photos).unwrap();
+        fs::write(photos.join("one.jpg"), "1").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let (mut app, _) = App::init(
+            Core::default(),
+            Flags {
+                config_handler: None,
+                config: Config::default(),
+                state_handler: None,
+                state: State::default(),
+                mode: Mode::App,
+                locations: vec![Location::Path(dir.to_path_buf())],
+                uris: Vec::new(),
+            },
+        );
+
+        let body = fail_to_compress(
+            &mut app,
+            dir,
+            &[photos.clone(), photos.join("one.jpg")],
+            "compress-duplicate-entry.png",
+        );
+        assert!(
+            body.starts_with(
+                "Couldn't compress \"photos\" and 1 more\n\
+                 \"photos/one.jpg\" would be added to the archive more than once."
+            ),
+            "{body}"
+        );
+        assert!(!dir.join("photos.zip").exists());
+
+        // The name was free when the dialog offered "Create" and is taken by now.
+        fs::write(dir.join("photos.zip"), "keep me").unwrap();
+        let body = fail_to_compress(&mut app, dir, &[photos], "compress-existing-output.png");
+        assert_eq!(
+            body,
+            "Couldn't compress \"photos\"\n\
+             \"photos.zip\" already exists and was not replaced. Choose another archive name."
+        );
+        assert_eq!(fs::read(dir.join("photos.zip")).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
     }
 }
 

@@ -3,6 +3,7 @@ use compio::runtime::JoinError;
 use cosmic::iced::futures::channel::mpsc::Sender;
 use cosmic::iced::futures::{self, SinkExt, StreamExt, stream};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -422,26 +423,22 @@ fn finish_zip<W: io::Write + io::Seek>(archive: zip::ZipWriter<io::BufWriter<W>>
         .map_err(io::IntoInnerError::into_error)
 }
 
-/// Move a completed staging file to `to` without ever replacing an existing file. When `to` is
-/// taken, a free "(copy N)" name next to it is used instead. Returns the published path.
-fn publish_staging_file(mut staging: tempfile::NamedTempFile, to: &Path) -> io::Result<PathBuf> {
-    let parent = to.parent().unwrap_or_else(|| Path::new(""));
-    let mut target = to.to_owned();
-    // Another process can take a free name between the check and the publish, so retry.
-    for _ in 0..1000 {
-        match staging.persist_noclobber(&target) {
-            Ok(_) => return Ok(target),
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
-                staging = err.file;
-                target = copy_unique_path(to, parent);
-            }
-            Err(err) => return Err(err.error),
-        }
+/// Why an archive cannot be written to `to`: something already has that name.
+fn archive_exists_message(to: &Path) -> String {
+    fl!("archive-already-exists", name = file_name(to))
+}
+
+/// Move a completed staging file to `to`. Fails, removing the staging file, if anything has that
+/// name by now; an existing file is never replaced.
+fn publish_staging_file(staging: tempfile::NamedTempFile, to: &Path) -> io::Result<()> {
+    match staging.persist_noclobber(to) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            archive_exists_message(to),
+        )),
+        Err(err) => Err(err.error),
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("no free name found for {}", to.display()),
-    ))
 }
 
 /// The deepest folder holding every selected root. Archive entry names are relative to it, so
@@ -454,6 +451,15 @@ fn archive_base(roots: &[PathBuf]) -> PathBuf {
         while !parent.starts_with(&base) && base.pop() {}
     }
     base
+}
+
+/// An entry name, relative to `base`, that `paths` would add to an archive more than once.
+fn duplicate_entry<'a>(paths: &'a [PathBuf], base: &Path) -> Option<&'a Path> {
+    let mut names = HashSet::new();
+    paths
+        .iter()
+        .filter_map(|path| path.strip_prefix(base).ok())
+        .find(|name| !names.insert(*name))
 }
 
 fn file_name(path: &Path) -> Cow<'_, str> {
@@ -977,6 +983,15 @@ impl Operation {
                             ));
                         };
 
+                        // Report a taken name before reading any source. Publishing checks
+                        // again, for a name taken while the archive is being written.
+                        if to.symlink_metadata().is_ok() {
+                            return Err(OperationError::from_err(
+                                archive_exists_message(&to),
+                                &controller,
+                            ));
+                        }
+
                         let ignored = paths.clone();
                         let base = archive_base(&paths);
 
@@ -990,6 +1005,14 @@ impl Operation {
                                     paths.push(entry.into_path());
                                 }
                             }
+                        }
+
+                        // A selected folder and an item inside it, or one item listed twice
+                        if let Some(name) = duplicate_entry(&paths, &base) {
+                            return Err(OperationError::from_err(
+                                fl!("archive-duplicate-entry", name = name.to_string_lossy()),
+                                &controller,
+                            ));
                         }
 
                         // Write to a staging file next to the destination and only publish it
@@ -1172,11 +1195,11 @@ impl Operation {
                             }
                         }
 
-                        let published = publish_staging_file(staging, &to)
+                        publish_staging_file(staging, &to)
                             .map_err(|e| OperationError::from_err(e, &controller))?;
                         Ok(OperationSelection {
                             ignored,
-                            selected: vec![published],
+                            selected: vec![to],
                         })
                     },
                 )

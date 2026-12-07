@@ -1469,48 +1469,136 @@ async fn compress_to_free_name_round_trips_through_extract() {
     }
 }
 
+fn taken_message(name: &str) -> String {
+    format!("\"{name}\" already exists and was not replaced. Choose another archive name.")
+}
+
 #[test(compio::test)]
-async fn compress_over_existing_archive_never_replaces_it() {
+async fn compress_to_a_taken_name_fails_and_replaces_nothing() {
     for archive_type in ArchiveType::all() {
         let tmp = tempdir().unwrap();
-        write(&tmp.path().join("a.txt"), "a", 0o644);
-        let archive = tmp.path().join(format!("a{}", archive_type.extension()));
-        write(&archive, "not really an archive", 0o644);
+        let source = tmp.path().join("a.txt");
+        write(&source, "a", 0o644);
+        let name = format!("a{}", archive_type.extension());
+        let archive = tmp.path().join(&name);
+        let op = compress_op(&[&source], &archive, *archive_type);
 
-        let out = perform(compress_op(
-            &[&tmp.path().join("a.txt")],
-            &archive,
-            *archive_type,
-        ))
+        // A file, a folder and a link to nowhere all take the name.
+        for taken in ["file", "folder", "broken link"] {
+            match taken {
+                "file" => write(&archive, "not really an archive", 0o644),
+                "folder" => fs::create_dir(&archive).unwrap(),
+                _ => symlink("nowhere", &archive).unwrap(),
+            }
+            let before = snapshot(tmp.path());
+
+            let out = perform(op.clone()).await;
+            assert_eq!(out.replace_requests, 0);
+            let msg = out.err();
+
+            assert_eq!(plain(&msg), taken_message(&name), "{taken}");
+            assert_eq!(snapshot(tmp.path()), before, "{archive_type:?} {taken}");
+            if taken == "folder" {
+                fs::remove_dir(&archive).unwrap();
+            } else {
+                fs::remove_file(&archive).unwrap();
+            }
+        }
+
+        // The same request succeeds once the name is free.
+        let sel = perform(op).await.ok();
+        assert_eq!(sel.selected, vec![archive], "{archive_type:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn compress_name_taken_while_writing_is_not_replaced() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let source = tmp.path().join("a.txt");
+        write(&source, "a", 0o644);
+        let name = format!("a{}", archive_type.extension());
+        let archive = tmp.path().join(&name);
+
+        // Paused, the operation stops after creating its staging file. Take the name then.
+        let controller = Controller::default();
+        controller.pause();
+        let other = std::thread::spawn({
+            let (controller, dir, archive) = (
+                controller.clone(),
+                tmp.path().to_path_buf(),
+                archive.clone(),
+            );
+            move || {
+                let staging = || {
+                    fs::read_dir(&dir).unwrap().any(|entry| {
+                        let name = entry.unwrap().file_name();
+                        name.to_string_lossy().starts_with(".astrofarer-archive-")
+                    })
+                };
+                let started = std::time::Instant::now();
+                while !staging() && started.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let seen = staging();
+                write(&archive, "taken meanwhile", 0o644);
+                controller.unpause();
+                seen
+            }
+        });
+
+        let out = perform_controlled(
+            compress_op(&[&source], &archive, *archive_type),
+            ReplaceResult::Cancel,
+            controller,
+        )
         .await;
-        assert_eq!(out.replace_requests, 0);
-        let sel = out.ok();
 
-        // The existing file is untouched; the new archive is published under a free name.
-        assert_eq!(
-            fs::read(&archive).unwrap(),
-            b"not really an archive",
-            "{archive_type:?}"
-        );
-        let published = sel.selected.first().expect("published path is selected");
-        assert_eq!(sel.selected.len(), 1);
-        assert_ne!(published, &archive, "{archive_type:?}");
-        assert_eq!(published.parent(), archive.parent());
-        assert!(published.exists(), "{archive_type:?}");
+        assert!(other.join().unwrap(), "{archive_type:?}: no staging file");
+        assert_eq!(plain(&out.err()), taken_message(&name));
+        assert_eq!(fs::read(&archive).unwrap(), b"taken meanwhile");
+        // No staging file or "(copy N)" archive is left.
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+}
 
-        let got = extracted(tmp.path(), published).await;
-        let (_, entry) = got
-            .iter()
-            .find(|(path, _)| path.ends_with("a.txt"))
-            .unwrap_or_else(|| panic!("{archive_type:?}: {got:?}"));
-        assert_eq!(entry, &file("a", 0o644), "{archive_type:?}");
+#[test(compio::test)]
+async fn compress_rejects_an_item_selected_twice() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let proj = project_tree(tmp.path());
+        let readme = proj.join("readme.txt");
+        let sub = proj.join("sub");
+        let archive = tmp.path().join(format!("proj{}", archive_type.extension()));
+        let before = snapshot(tmp.path());
 
-        // Only the source, the original archive, the new archive and the extraction remain.
-        assert_eq!(
-            fs::read_dir(tmp.path()).unwrap().count(),
-            4,
-            "{archive_type:?}"
-        );
+        for (roots, duplicate) in [
+            (vec![&proj, &readme], "proj/readme.txt"),
+            (vec![&readme, &proj], "proj/readme.txt"),
+            (vec![&proj, &sub], "proj/sub"),
+            (vec![&readme, &readme], "readme.txt"),
+        ] {
+            let roots: Vec<&Path> = roots.into_iter().map(PathBuf::as_path).collect();
+            let msg = perform(compress_op(&roots, &archive, *archive_type))
+                .await
+                .err();
+
+            assert_eq!(
+                plain(&msg),
+                format!(
+                    "\"{duplicate}\" would be added to the archive more than once. Select each \
+                     item only once, without also selecting items inside a selected folder."
+                ),
+                "{archive_type:?}"
+            );
+            assert_eq!(snapshot(tmp.path()), before, "{archive_type:?} {duplicate}");
+        }
+
+        // Without the overlap the same name is still free to use.
+        let sel = perform(compress_op(&[&proj], &archive, *archive_type))
+            .await
+            .ok();
+        assert_eq!(sel.selected, vec![archive], "{archive_type:?}");
     }
 }
 

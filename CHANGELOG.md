@@ -26,6 +26,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - ZIP and TGZ archives can be created from items outside the folder the archive
   is saved in, such as results from several folders.
+- Creating an archive stops with a message if its name is already taken, instead
+  of saving it as a copy, or if the selection would add an item to it twice.
 
 ## [1.11.0] - 2026-11-27
 
