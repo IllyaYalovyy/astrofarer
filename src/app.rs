@@ -140,6 +140,7 @@ pub enum Action {
     AddToSidebar,
     CalculateAllFolderSizes,
     CalculateSelectedFolderSizes,
+    StopFolderSizes,
     Compress,
     Copy,
     CopyPath,
@@ -199,6 +200,7 @@ pub enum Action {
     TabViewGrid,
     TabViewList,
     ToggleColumn(HeadingOptions),
+    ToggleExactSizes,
     ToggleFoldersFirst,
     ToggleShowHidden,
     ToggleSort(HeadingOptions),
@@ -222,6 +224,7 @@ impl Action {
             Self::CalculateSelectedFolderSizes => {
                 Message::TabMessage(entity_opt, tab::Message::CalculateSelectedFolderSizes)
             }
+            Self::StopFolderSizes => Message::TabMessage(entity_opt, tab::Message::StopFolderSizes),
             Self::Compress => Message::Compress(entity_opt),
             Self::Copy => Message::Copy(entity_opt),
             Self::CopyPath => Message::CopyPath(entity_opt),
@@ -290,6 +293,7 @@ impl Action {
             Self::TabViewGrid => Message::TabView(entity_opt, tab::View::Grid),
             Self::TabViewList => Message::TabView(entity_opt, tab::View::List),
             Self::ToggleColumn(column) => Message::ToggleColumn(*column),
+            Self::ToggleExactSizes => Message::ToggleExactSizes,
             Self::ToggleFoldersFirst => Message::ToggleFoldersFirst,
             Self::ToggleShowHidden => Message::ToggleShowHidden,
             Self::ToggleSort(sort) => {
@@ -491,6 +495,7 @@ pub enum Message {
     TimeConfigChange(TimeConfig),
     ToggleContextPage(ContextPage),
     ToggleColumn(HeadingOptions),
+    ToggleExactSizes,
     ToggleFoldersFirst,
     ToggleShowHidden,
     Undo(usize),
@@ -5107,6 +5112,11 @@ impl Application for App {
                 config.columns.toggle(column);
                 return self.update(Message::TabConfig(config));
             }
+            Message::ToggleExactSizes => {
+                let mut config = self.config.tab;
+                config.exact_sizes = !config.exact_sizes;
+                return self.update(Message::TabConfig(config));
+            }
             Message::ToggleFoldersFirst => {
                 let mut config = self.config.tab;
                 config.folders_first = !config.folders_first;
@@ -8049,6 +8059,35 @@ mod compress_dialog_tests {
             panic!("no archive dialog");
         };
         name
+    }
+
+    #[test]
+    fn menu_actions_stop_folder_sizes_and_switch_them_to_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("folder")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(tmp.path());
+        let entity = app.tab_model.active();
+        let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+        tab.set_items(
+            Location::Path(tmp.path().to_path_buf())
+                .scan(IconSizes::default())
+                .1,
+        );
+        let mut perform = |action: Action| {
+            let _ = app.update(action.message(None));
+            let tab = app.tab_model.data::<Tab>(entity).unwrap();
+            (tab.can_stop_folder_sizes(), tab.config.exact_sizes)
+        };
+
+        assert_eq!(perform(Action::CalculateAllFolderSizes), (true, false));
+        assert_eq!(perform(Action::StopFolderSizes), (false, false));
+        assert_eq!(perform(Action::ToggleExactSizes), (false, true));
+        assert_eq!(perform(Action::ToggleExactSizes), (false, false));
     }
 
     #[test]

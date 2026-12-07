@@ -115,7 +115,7 @@ impl Tab {
         match folder_sizes.then(|| self.folder_size_cell(item)).flatten() {
             Some(SizeCell::Counted(bytes)) => return (bytes, true),
             Some(SizeCell::Counting(bytes) | SizeCell::Partial(bytes)) => return (bytes, false),
-            Some(SizeCell::Waiting | SizeCell::Unknown) | None => {}
+            Some(SizeCell::Waiting | SizeCell::Unknown | SizeCell::Stopped) | None => {}
         }
         match self.dir_size(item) {
             Some(DirSize::Directory { counted, partial }) => (counted.bytes, !partial),

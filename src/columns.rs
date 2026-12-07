@@ -19,6 +19,8 @@ use crate::tab::HeadingOptions;
 
 /// Narrowest a column can be made. Four of them still fit at [`CONDENSED_WIDTH`].
 pub const MIN_COLUMN_WIDTH: f32 = 64.0;
+/// Narrowest the Size column can be while it shows every byte, wide enough for terabytes.
+pub const EXACT_SIZE_WIDTH: f32 = 176.0;
 /// Narrower views use the condensed layout, which has no columns.
 pub const CONDENSED_WIDTH: f32 = 600.0;
 /// Space that widening other columns leaves to Name.
@@ -122,12 +124,15 @@ pub struct ListColumns {
     pub columns: Vec<(HeadingOptions, f32)>,
     /// Most the columns may take together.
     budget: f32,
+    /// Narrowest the Size column may be.
+    size_floor: f32,
 }
 
 impl ListColumns {
     /// `shown` are the columns in display order, `inset` the space on each side of a row and
     /// `gap` the space between row cells. Stored widths that do not fit are shrunk towards
     /// [`MIN_COLUMN_WIDTH`] without changing `config`.
+    #[cfg(test)]
     pub fn new(
         config: &ColumnConfig,
         shown: &[HeadingOptions],
@@ -135,25 +140,53 @@ impl ListColumns {
         inset: f32,
         gap: f32,
     ) -> Self {
+        Self::with_size_floor(config, shown, view_width, inset, gap, MIN_COLUMN_WIDTH)
+    }
+
+    /// As [`Self::new`], with a Size column that is never narrower than `size_floor`.
+    pub fn with_size_floor(
+        config: &ColumnConfig,
+        shown: &[HeadingOptions],
+        view_width: f32,
+        inset: f32,
+        gap: f32,
+        size_floor: f32,
+    ) -> Self {
         let count = shown.len() as f32;
         let budget =
             (view_width - 2.0 * inset - NAME_RESERVE - count * gap).max(DEFAULT_DATA_WIDTH);
+        let mut layout = Self {
+            columns: Vec::new(),
+            budget,
+            size_floor,
+        };
         let mut columns: Vec<_> = shown
             .iter()
             .map(|&column| {
-                let width = f32::from(config.width(column)).max(MIN_COLUMN_WIDTH);
+                let width = f32::from(config.width(column)).max(layout.floor(column));
                 (column, width)
             })
             .collect();
         let total: f32 = columns.iter().map(|(_, width)| width).sum();
         if total > budget {
-            let minimum = count * MIN_COLUMN_WIDTH;
+            let minimum: f32 = shown.iter().map(|&column| layout.floor(column)).sum();
             let scale = ((budget - minimum) / (total - minimum)).max(0.0);
-            for (_, width) in &mut columns {
-                *width = (MIN_COLUMN_WIDTH + (*width - MIN_COLUMN_WIDTH) * scale).floor();
+            for (column, width) in &mut columns {
+                let floor = layout.floor(*column);
+                *width = (floor + (*width - floor) * scale).floor();
             }
         }
-        Self { columns, budget }
+        layout.columns = columns;
+        layout
+    }
+
+    /// Narrowest `column` may be.
+    fn floor(&self, column: HeadingOptions) -> f32 {
+        if column == HeadingOptions::Size {
+            self.size_floor
+        } else {
+            MIN_COLUMN_WIDTH
+        }
     }
 
     /// Stores a new width for `column`, limited to what fits. The other columns keep the
@@ -169,8 +202,9 @@ impl ListColumns {
                 others += drawn;
             }
         }
-        let maximum = (self.budget - others).max(MIN_COLUMN_WIDTH);
-        config.set_width(column, width.clamp(MIN_COLUMN_WIDTH, maximum) as u16);
+        let minimum = self.floor(column);
+        let maximum = (self.budget - others).max(minimum);
+        config.set_width(column, width.clamp(minimum, maximum) as u16);
     }
 
     /// Widths of the header cells right of Name. Rows have a `gap` between their cells; the
@@ -505,6 +539,34 @@ mod tests {
         // With room, the stored widths are used as they are
         let layout = ListColumns::new(&config, &OPTIONAL_COLUMNS, 1200.0, 24.0, 8.0);
         assert_eq!(widths(&layout), [200.0, 200.0, 150.0, 100.0]);
+    }
+
+    #[test]
+    fn a_size_column_with_every_byte_is_not_shrunk_below_its_floor() {
+        let mut config = ColumnConfig::default();
+        for view_width in [CONDENSED_WIDTH, 800.0, 1200.0] {
+            for shown in [&[Modified, SizeColumn][..], &OPTIONAL_COLUMNS] {
+                let layout = ListColumns::with_size_floor(
+                    &config,
+                    shown,
+                    view_width,
+                    24.0,
+                    8.0,
+                    EXACT_SIZE_WIDTH,
+                );
+                let drawn = widths(&layout);
+                assert_eq!(drawn.last(), Some(&EXACT_SIZE_WIDTH), "{drawn:?}");
+                assert!(drawn.iter().all(|&width| width >= MIN_COLUMN_WIDTH));
+            }
+        }
+        // The stored width is kept for when the sizes are short again
+        assert_eq!(config, ColumnConfig::default());
+
+        let shown = [Modified, SizeColumn];
+        let layout =
+            ListColumns::with_size_floor(&config, &shown, 900.0, 24.0, 8.0, EXACT_SIZE_WIDTH);
+        layout.resize(&mut config, SizeColumn, 70.0);
+        assert_eq!(config.size_width, EXACT_SIZE_WIDTH as u16);
     }
 
     #[test]

@@ -95,6 +95,12 @@ take a screenshot or recording of the panel and the footer for each case.
       or `Unknown`. Sorting by Size orders them by bytes without counting again. Leaving the folder, grid
       view or hiding the Size column stops the disk activity, and returning starts none. Network shares,
       Trash, Recents and search results offer neither action.
+- [ ] Stop folder sizes: while large folders are counted, **Stop calculating folder sizes** (View and
+      right-click menus) ends the disk activity at once. Finished sizes stay, running and waiting folders
+      show `Stopped`, and calculating them again counts them. With nothing being counted the action is
+      disabled in View and absent from the right-click menu.
+- [ ] View -> Show sizes in bytes: list view shows all digits of file and folder sizes, also in a narrow
+      window; the choice survives a restart and turning it off restores the short sizes.
 - [ ] List view: View -> Group by and the right-click menu offer None, Date modified, Kind and Size. The choice
       is remembered per folder across restarts; other folders follow Settings -> Group list view by. Grid view,
       search results and file dialogs are not grouped; Trash offers Date deleted.

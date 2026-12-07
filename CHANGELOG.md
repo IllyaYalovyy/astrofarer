@@ -82,6 +82,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   sort by it. Folders on local storage are counted a few at a time with a running
   total; unreadable ones are marked as partial or unknown. Nothing is counted
   until asked, and sizes are forgotten on leaving or reloading the folder.
+- **Stop calculating folder sizes**, in the same menus while folders are being
+  counted, keeps the finished sizes and marks the other folders **Stopped**.
+- View > **Show sizes in bytes** shows every byte of the file and folder sizes
+  in list view.
 - List view has optional Type and Created columns that can be sorted by.
 - Right-click the list header, or use View > Columns, to show or hide Modified,
   Created, Type and Size. Drag a column divider to resize; double-click it to

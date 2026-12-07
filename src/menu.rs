@@ -362,6 +362,9 @@ pub fn context_menu(
                         Action::CalculateSelectedFolderSizes,
                     ));
                 }
+                if tab.can_stop_folder_sizes() {
+                    children.push(menu_item(fl!("stop-folder-sizes"), Action::StopFolderSizes));
+                }
                 if any_trash_item {
                     children.push(menu::Item::Divider);
                     children.push(menu_item(
@@ -442,6 +445,9 @@ pub fn context_menu(
                         fl!("calculate-all-folder-sizes"),
                         Action::CalculateAllFolderSizes,
                     ));
+                }
+                if tab.can_stop_folder_sizes() {
+                    children.push(menu_item(fl!("stop-folder-sizes"), Action::StopFolderSizes));
                 }
                 if matches!(tab.location, Location::Desktop(..)) {
                     children.push(menu::Item::Divider);
@@ -746,7 +752,22 @@ pub fn menu_bar<'a>(
                 Action::CalculateAllFolderSizes,
                 tab.can_calculate_folder_sizes(false),
             ),
+            menu_button_optional(
+                fl!("stop-folder-sizes"),
+                Action::StopFolderSizes,
+                tab.can_stop_folder_sizes(),
+            ),
         ]);
+    }
+    if let Some(tab) = tab_opt
+        && matches!(tab.config.view, tab::View::List)
+    {
+        view_items.push(menu::Item::CheckBox(
+            fl!("exact-sizes"),
+            None,
+            tab.config.exact_sizes,
+            Action::ToggleExactSizes,
+        ));
     }
     view_items.extend([
         menu::Item::Divider,
@@ -1183,6 +1204,53 @@ mod tests {
                 })
                 .collect();
             assert_eq!(chosen, [format!("{expected:?}")], "row {row}");
+        }
+
+        // Below them: stop, which needs something to stop, and the bytes option
+        for (row, busy, render) in [
+            (2u8, false, "view-menu-idle"),
+            (2, true, "view-menu-counting"),
+            (3, true, "view-menu-bytes"),
+        ] {
+            if busy {
+                tab.update(tab::Message::CalculateAllFolderSizes, Modifiers::empty());
+            }
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(900.0, 800.0),
+                menu_bar(&core, Some(&tab), &config, &modifiers, &key_binds, false),
+            );
+            let view = Point::new(130.0, 14.0);
+            ui.point_at(view);
+            let _ = ui.simulate([moved(view)]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            let _ = ui.simulate([moved(view)]);
+
+            let entry = Point::new(160.0, FIRST_CALCULATE_Y + 36.0 * f32::from(row));
+            ui.point_at(entry);
+            let _ = ui.simulate([moved(entry)]);
+            if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+                ui.snapshot(&cosmic::Theme::dark())
+                    .expect("render the View menu")
+                    .matches_image(std::path::PathBuf::from(dir).join(format!("{render}.png")))
+                    .expect("write the View menu render");
+            }
+            let _ = ui.simulate(iced_test::simulator::click());
+
+            let chosen: Vec<_> = ui
+                .into_messages()
+                .filter_map(|message| match message {
+                    Message::TabMessage(None, message) => Some(format!("{message:?}")),
+                    Message::ToggleExactSizes => Some("ToggleExactSizes".into()),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = match (row, busy) {
+                (2, true) => &["StopFolderSizes"],
+                (3, _) => &["ToggleExactSizes"],
+                _ => &[],
+            };
+            assert_eq!(chosen, expected, "{render}");
         }
         Ok(())
     }

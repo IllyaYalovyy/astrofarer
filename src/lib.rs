@@ -73,6 +73,26 @@ pub fn format_size(size: u64) -> String {
     }
 }
 
+/// A size as [`format_size`] writes it, or with every byte if `exact`.
+pub(crate) fn size_label(size: u64, exact: bool) -> String {
+    if exact {
+        format!("{} B", group_digits(&localize::LOCALE, size))
+    } else {
+        format_size(size)
+    }
+}
+
+/// `number` with its digits grouped as `locale` writes them.
+fn group_digits(locale: &icu::locale::Locale, number: u64) -> String {
+    use icu::decimal::DecimalFormatter;
+    use icu::decimal::input::Decimal;
+
+    DecimalFormatter::try_new(locale.into(), Default::default()).map_or_else(
+        |_| number.to_string(),
+        |formatter| formatter.format(&Decimal::from(number)).to_string(),
+    )
+}
+
 pub fn desktop_dir() -> PathBuf {
     if let Some(path) = dirs::desktop_dir() {
         path
@@ -261,4 +281,23 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     cosmic::app::run::<App>(settings, flags)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn exact_sizes_keep_every_byte() {
+        let locale = |tag| icu::locale::Locale::try_from_str(tag).expect("locale");
+        let number = 1_234_567_890_123;
+        assert_eq!(group_digits(&locale("en-US"), number), "1,234,567,890,123");
+        assert_eq!(group_digits(&locale("de-DE"), number), "1.234.567.890.123");
+        assert_eq!(group_digits(&locale("en-US"), 0), "0");
+        assert_eq!(size_label(999, true), "999 B");
+        assert_eq!(size_label(1500, false), "1.5 KB");
+        let mut digits = size_label(u64::MAX, true);
+        digits.retain(|c| c.is_ascii_digit());
+        assert_eq!(digits, u64::MAX.to_string());
+    }
 }

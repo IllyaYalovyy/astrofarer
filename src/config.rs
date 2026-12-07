@@ -310,6 +310,7 @@ impl Config {
             view: self.dialog.view,
             columns: ColumnConfig::DEFAULT,
             group_by: GroupBy::None,
+            exact_sizes: false,
         }
     }
 }
@@ -436,6 +437,8 @@ pub struct TabConfig {
     pub columns: ColumnConfig,
     /// List view grouping of folders without a choice of their own, see [`State::group_by`]
     pub group_by: GroupBy,
+    /// Show every byte of the sizes in the list view
+    pub exact_sizes: bool,
 }
 
 impl Default for TabConfig {
@@ -449,6 +452,7 @@ impl Default for TabConfig {
             view: View::List,
             columns: ColumnConfig::DEFAULT,
             group_by: GroupBy::None,
+            exact_sizes: false,
         }
     }
 }
@@ -524,6 +528,32 @@ mod tests {
     struct StoredTabConfig {
         show_hidden: bool,
         folder_sizes: bool,
+    }
+
+    #[test]
+    fn exact_sizes_are_off_for_old_settings_and_are_saved() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            cosmic_config::Config::with_custom_path(
+                "exact-sizes-test",
+                CONFIG_VERSION,
+                dir.path().to_path_buf(),
+            )
+            .expect("config directory")
+        };
+        let load = || Config::get_entry(&open()).unwrap_or_else(|(_, config)| config);
+
+        cosmic_config::ConfigSet::set(&open(), "tab", OldTabConfig { show_hidden: true })
+            .expect("write");
+        assert!(!load().tab.exact_sizes);
+
+        let mut tab = load().tab;
+        tab.exact_sizes = true;
+        cosmic_config::ConfigSet::set(&open(), "tab", tab).expect("write");
+        assert_eq!(load().tab, tab);
+        // Dialogs keep the short sizes
+        assert!(!load().dialog_tab().exact_sizes);
+        Ok(())
     }
 
     #[derive(Serialize)]

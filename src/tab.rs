@@ -43,7 +43,8 @@ use tokio::sync::mpsc;
 use crate::app::{Action, PreviewItem, PreviewKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
 use crate::columns::{
-    CONDENSED_WIDTH, ColumnConfig, ListColumns, OPTIONAL_COLUMNS, ResizableHeader,
+    CONDENSED_WIDTH, ColumnConfig, EXACT_SIZE_WIDTH, ListColumns, MIN_COLUMN_WIDTH,
+    OPTIONAL_COLUMNS, ResizableHeader,
 };
 use crate::config::{
     ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
@@ -63,7 +64,7 @@ use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
 use crate::scan::scan_search;
 use crate::trash::TrashItemSize;
-use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
+use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
 
 mod dir_sizes;
 mod list_groups;
@@ -474,6 +475,8 @@ pub enum Message {
     CalculateSelectedFolderSizes,
     /// Counts the sizes of all folders of the list view
     CalculateAllFolderSizes,
+    /// Stops counting folder sizes for the list, keeping those already counted.
+    StopFolderSizes,
     /// Running total of a folder size walk of the list view
     FolderSizeProgress(u64, DirProgress),
     FolderSizeCounted(u64, FolderSize),
@@ -2697,6 +2700,9 @@ impl Tab {
             Message::CalculateAllFolderSizes => {
                 self.calculate_folder_sizes(false);
             }
+            Message::StopFolderSizes => {
+                self.folder_sizes.get_mut().stop_counting();
+            }
             Message::FolderSizeProgress(id, progress) => {
                 self.folder_sizes.get_mut().progress(id, progress);
             }
@@ -2925,6 +2931,11 @@ impl Tab {
         self.folders_to_calculate(selected_only).next().is_some()
     }
 
+    /// Whether folder sizes are being counted for the list.
+    pub(crate) fn can_stop_folder_sizes(&self) -> bool {
+        self.folder_sizes_offered() && self.folder_sizes.borrow().is_busy()
+    }
+
     fn calculate_folder_sizes(&mut self, selected_only: bool) {
         let folders: Vec<_> = self
             .folders_to_calculate(selected_only)
@@ -3033,12 +3044,17 @@ impl Tab {
         };
         shown.retain(|&column| config.shows(column));
 
-        ListColumns::new(
+        ListColumns::with_size_floor(
             &config,
             &shown,
             self.size_opt.get().map_or(0.0, |size| size.width),
             f32::from(space_s + space_xxs),
             f32::from(space_xxs),
+            if self.config.exact_sizes {
+                EXACT_SIZE_WIDTH
+            } else {
+                MIN_COLUMN_WIDTH
+            },
         )
     }
 
@@ -4209,6 +4225,8 @@ impl Tab {
 
         let mut drag_items = Vec::new();
         let folder_sizes = self.folder_sizes_offered();
+        let exact_sizes = self.config.exact_sizes;
+        let bytes_label = |bytes| size_label(bytes, exact_sizes);
         if let Some(layout) = layout {
             if layout.entries.is_empty() {
                 return (None, self.empty_view(layout.hidden > 0), false);
@@ -4263,9 +4281,9 @@ impl Tab {
                     let folder_size = folder_sizes.then(|| self.folder_size_cell(item)).flatten();
                     let counting = matches!(folder_size, Some(SizeCell::Counting(_)));
                     let size_text = match &item.metadata {
-                        _ if folder_size.is_some() => {
-                            folder_size.map(SizeCell::label).unwrap_or_default()
-                        }
+                        _ if folder_size.is_some() => folder_size
+                            .map(|cell| cell.label(exact_sizes))
+                            .unwrap_or_default(),
                         ItemMetadata::Path {
                             metadata,
                             children_opt,
@@ -4282,7 +4300,7 @@ impl Tab {
                                     String::new()
                                 }
                             } else {
-                                format_size(metadata.len())
+                                bytes_label(metadata.len())
                             }
                         }
                         ItemMetadata::Trash { size, .. } => match size {
@@ -4294,7 +4312,7 @@ impl Tab {
                                     format!("{entries} items")
                                 }
                             }
-                            TrashItemSize::Bytes(bytes) => format_size(*bytes),
+                            TrashItemSize::Bytes(bytes) => bytes_label(*bytes),
                         },
                         ItemMetadata::SimpleDir { entries } => {
                             //TODO: translate
@@ -4304,7 +4322,7 @@ impl Tab {
                                 format!("{entries} items")
                             }
                         }
-                        ItemMetadata::SimpleFile { size } => format_size(*size),
+                        ItemMetadata::SimpleFile { size } => bytes_label(*size),
                         #[cfg(feature = "gvfs")]
                         ItemMetadata::GvfsPath {
                             size_opt,
@@ -4321,7 +4339,7 @@ impl Tab {
                                     None => String::new(),
                                 }
                             } else {
-                                format_size(size_opt.unwrap_or_default())
+                                bytes_label(size_opt.unwrap_or_default())
                             }
                         }
                     };
@@ -6894,10 +6912,15 @@ mod tests {
         let size = cosmic::iced::Size::new(900.0, 900.0);
         let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
         // Where each entry is drawn, from a right-click on the empty area or the folder
-        for (selected, entry_y, render) in [
-            (false, 653.0, "context-menu-calculate-all"),
-            (true, 547.0, "context-menu-calculate-selected"),
+        for (selected, busy, entry_y, render) in [
+            (false, false, 653.0, "context-menu-calculate-all"),
+            (true, false, 547.0, "context-menu-calculate-selected"),
+            (false, true, 685.0, "context-menu-stop"),
+            (true, true, 579.0, "context-menu-stop-selected"),
         ] {
+            if busy {
+                tab.update(Message::CalculateAllFolderSizes, Modifiers::empty());
+            }
             tab.select_none();
             if selected {
                 tab.select_name("projects");
@@ -6930,7 +6953,9 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let expected = if selected {
+            let expected = if busy {
+                Action::StopFolderSizes
+            } else if selected {
                 Action::CalculateSelectedFolderSizes
             } else {
                 Action::CalculateAllFolderSizes
@@ -8373,6 +8398,164 @@ mod tests {
         Ok(())
     }
 
+    /// Draws the list at `size` and checks that each of `texts` is on it.
+    fn assert_listed(tab: &Tab, size: cosmic::iced::Size, texts: &[String], render: &str) {
+        tab.size_opt.set(Some(size));
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                size,
+                tab.view(&key_binds, &modifiers, false, &[]),
+            );
+            for text in texts {
+                assert!(ui.find(text.as_str()).is_ok(), "{render}: {text}");
+            }
+            save_render(&mut ui, render);
+        }
+        // Drawn rows would also start thumbnail subscriptions
+        for item in tab.items_opt().expect("items") {
+            item.state.rect_opt.set(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_keeps_finished_totals_and_marks_the_other_rows() -> io::Result<()> {
+        let dir = size_fixture(&[
+            ("a-done", 1, 4321),
+            ("b-running", 400, 10),
+            ("c-running", 400, 10),
+            ("d-waiting", 1, 30),
+        ])?;
+        let mut tab = size_tab(dir.path(), TabConfig::default());
+        // Keeps the 400 files of the middle folders busy while the first finishes
+        tab.folder_sizes.get_mut().throttle = Duration::from_millis(40);
+        let slots = tab.folder_sizes.borrow().slots.clone();
+        let mut subscriptions = Subscriptions::new();
+        assert!(!tab.can_stop_folder_sizes(), "nothing to stop yet");
+        calculate_all(&mut tab);
+        loop {
+            subscriptions.track(tab.subscription());
+            if cell(&tab, "a-done") == Some(SizeCell::Counted(4321))
+                && matches!(cell(&tab, "b-running"), Some(SizeCell::Counting(bytes)) if bytes > 0)
+                && matches!(cell(&tab, "c-running"), Some(SizeCell::Counting(_)))
+            {
+                break;
+            }
+            let message = subscriptions.next().await;
+            tab.update(message, Modifiers::empty());
+        }
+        assert_eq!(cell(&tab, "d-waiting"), Some(SizeCell::Waiting));
+        assert!(tab.can_stop_folder_sizes());
+        let late = tab.folder_sizes.borrow().counting();
+        let started = walks_started(&tab);
+
+        tab.update(Message::StopFolderSizes, Modifiers::empty());
+
+        let assert_stopped = |tab: &Tab| {
+            assert_eq!(cell(tab, "a-done"), Some(SizeCell::Counted(4321)));
+            for name in ["b-running", "c-running", "d-waiting"] {
+                assert_eq!(cell(tab, name), Some(SizeCell::Stopped), "{name}");
+            }
+        };
+        assert_stopped(&tab);
+        assert!(!tab.can_stop_folder_sizes());
+        subscriptions.track(tab.subscription());
+        assert!(subscriptions.running.is_empty());
+        // The walker threads end long before their folders would be done
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slots.available_permits() < MAX_JOBS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the walks should be cancelled");
+        subscriptions.ended().await;
+
+        // Messages that were on their way change nothing
+        while let Ok(message) = subscriptions.messages.try_recv() {
+            tab.update(message, Modifiers::empty());
+        }
+        for (id, _) in late {
+            tab.update(
+                Message::FolderSizeCounted(id, FolderSize::Complete(1)),
+                Modifiers::empty(),
+            );
+        }
+        // Nor does a new listing of the folder, or a look at another view
+        rescan(&mut tab);
+        tab.config.view = super::View::Grid;
+        subscriptions.track(tab.subscription());
+        tab.config.view = super::View::List;
+        subscriptions.track(tab.subscription());
+        assert!(subscriptions.running.is_empty());
+        assert_eq!(walks_started(&tab), started);
+        assert_stopped(&tab);
+
+        // The marked rows have no size to sort by, and the total says it lacks them
+        tab.sort_name = HeadingOptions::Size;
+        tab.sort_direction = true;
+        assert_eq!(
+            sorted_names(&tab),
+            ["a-done", "b-running", "c-running", "d-waiting"]
+        );
+        assert!(status(&tab).contains("≥ 4.3 KB"), "{}", status(&tab));
+        let stopped = SizeCell::Stopped.label(false);
+        assert_listed(
+            &tab,
+            COLUMNS_FRAME,
+            &[stopped.clone(), crate::format_size(4321)],
+            "folder-sizes-stopped",
+        );
+
+        // In bytes, with a total of terabytes, as wide and as narrow as the columns go
+        tab.config.exact_sizes = true;
+        let exact = |bytes| crate::size_label(bytes, true);
+        for (width, render) in [
+            (900.0, "folder-sizes-bytes"),
+            (600.0, "folder-sizes-bytes-narrow"),
+        ] {
+            let size = cosmic::iced::Size::new(width, 420.0);
+            assert_listed(&tab, size, &[stopped.clone(), exact(4321)], render);
+        }
+
+        // Asking again counts the marked folders after all
+        tab.folder_sizes.get_mut().throttle = Duration::ZERO;
+        click_item(&mut tab, "b-running", Modifiers::empty());
+        click_item(&mut tab, "d-waiting", Modifiers::CTRL);
+        tab.update(Message::CalculateSelectedFolderSizes, Modifiers::empty());
+        subscriptions.finish(&mut tab).await;
+        assert_eq!(cell(&tab, "a-done"), Some(SizeCell::Counted(4321)));
+        assert_eq!(cell(&tab, "b-running"), Some(SizeCell::Counted(4000)));
+        assert_eq!(cell(&tab, "c-running"), Some(SizeCell::Stopped));
+        assert_eq!(cell(&tab, "d-waiting"), Some(SizeCell::Counted(30)));
+
+        // A very large total, delivered as a walk would, is still drawn whole
+        let large = 1_999_999_999_999;
+        click_item(&mut tab, "c-running", Modifiers::empty());
+        tab.update(Message::CalculateSelectedFolderSizes, Modifiers::empty());
+        drop(tab.subscription());
+        let (id, _) = tab.folder_sizes.borrow().counting()[0].clone();
+        tab.update(
+            Message::FolderSizeCounted(id, FolderSize::Partial(large)),
+            Modifiers::empty(),
+        );
+        assert_listed(
+            &tab,
+            cosmic::iced::Size::new(600.0, 420.0),
+            &[SizeCell::Partial(large).label(true), exact(30)],
+            "folder-sizes-bytes-large",
+        );
+
+        // Leaving forgets sizes and marks alike
+        let elsewhere = size_fixture(&[("other", 1, 1)])?;
+        go_to(&mut tab, elsewhere.path());
+        go_to(&mut tab, dir.path());
+        assert_eq!(cell(&tab, "c-running"), None);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn folder_sizes_render_counted_counting_and_unreadable_rows() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -8435,7 +8618,7 @@ mod tests {
             "c-unreadable",
             "d-partly-readable",
         ]
-        .map(|name| cell(&tab, name).expect("a size cell").label())
+        .map(|name| cell(&tab, name).expect("a size cell").label(false))
         .into();
         let key_binds = HashMap::new();
         let modifiers = Modifiers::empty();

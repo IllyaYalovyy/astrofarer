@@ -3,12 +3,13 @@
 //! Each tab counts at most [`MAX_JOBS`] of the folders asked for, visible ones
 //! first. Its walks are cancelled by dropping them, so none outlives the tab or the
 //! location. Sizes belong to the tab's current listing: leaving it forgets them,
-//! and so does a reported change below their folder.
+//! and so does a reported change below their folder. The user can stop the counting,
+//! which keeps the sizes counted so far and marks the folders left without one.
 
 use cosmic::iced::futures::{self, SinkExt};
 use cosmic::iced::{Subscription, stream};
 use notify_debouncer_full::DebouncedEvent;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use crate::dir_size::{Skips, Total, WalkOptions, calculate_dir_size_with};
 use crate::item::{DirProgress, FsKind};
 use crate::operation::{Controller, Operation};
 use crate::tab::Message;
-use crate::{fl, format_size};
+use crate::{fl, size_label};
 
 /// Most folders one tab counts at once, and most walked at once by all tabs together.
 pub(crate) const MAX_JOBS: usize = 2;
@@ -70,6 +71,8 @@ pub(crate) enum SizeCell {
     Counted(u64),
     Partial(u64),
     Unknown,
+    /// The user stopped the counting before this folder was done.
+    Stopped,
 }
 
 impl SizeCell {
@@ -77,17 +80,20 @@ impl SizeCell {
     pub fn bytes(self) -> Option<u64> {
         match self {
             Self::Counted(bytes) | Self::Partial(bytes) => Some(bytes),
-            Self::Waiting | Self::Counting(_) | Self::Unknown => None,
+            Self::Waiting | Self::Counting(_) | Self::Unknown | Self::Stopped => None,
         }
     }
 
-    pub fn label(self) -> String {
+    /// The text of the cell, with sizes as [`size_label`] writes them.
+    pub fn label(self, exact: bool) -> String {
+        let size = |bytes| size_label(bytes, exact);
         match self {
             Self::Waiting => fl!("folder-size-waiting"),
-            Self::Counting(bytes) => fl!("folder-size-counting", size = format_size(bytes)),
-            Self::Counted(bytes) => format_size(bytes),
-            Self::Partial(bytes) => fl!("folder-size-partial", size = format_size(bytes)),
+            Self::Counting(bytes) => fl!("folder-size-counting", size = size(bytes)),
+            Self::Counted(bytes) => size(bytes),
+            Self::Partial(bytes) => fl!("folder-size-partial", size = size(bytes)),
             Self::Unknown => fl!("folder-size-unknown"),
+            Self::Stopped => fl!("folder-size-stopped"),
         }
     }
 }
@@ -96,7 +102,7 @@ impl SizeCell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SizeKey {
     pub is_dir: bool,
-    /// `None` for a folder without a size: waiting, being counted or unknown.
+    /// `None` for a folder without a size: waiting, being counted, stopped or unknown.
     pub bytes: Option<u64>,
 }
 
@@ -284,6 +290,8 @@ pub(crate) struct FolderSizes {
     jobs: Vec<Job>,
     /// Size and the folder's own modification time when it was counted.
     results: FxHashMap<PathBuf, (FolderSize, Option<SystemTime>)>,
+    /// Folders asked for whose walk the user stopped. None is queued, walked or counted.
+    stopped: FxHashSet<PathBuf>,
 }
 
 impl Default for FolderSizes {
@@ -296,6 +304,7 @@ impl Default for FolderSizes {
             queued: FxHashMap::default(),
             jobs: Vec::new(),
             results: FxHashMap::default(),
+            stopped: FxHashSet::default(),
         }
     }
 }
@@ -329,6 +338,7 @@ impl FolderSizes {
     pub fn stop(&mut self) {
         self.cancel();
         self.results.clear();
+        self.stopped.clear();
         self.scope = None;
     }
 
@@ -336,6 +346,15 @@ impl FolderSizes {
     pub fn cancel(&mut self) {
         self.queued.clear();
         self.jobs.clear();
+    }
+
+    /// Stops counting at the user's request: counted sizes stay, and the folders
+    /// still running or waiting are marked as stopped until they are asked for again.
+    pub fn stop_counting(&mut self) {
+        let running = self.jobs.iter().map(|job| job.path.clone());
+        self.stopped.extend(running);
+        self.stopped.extend(self.queued.keys().cloned());
+        self.cancel();
     }
 
     /// Cancels the walks of folders that are no longer shown.
@@ -346,7 +365,7 @@ impl FolderSizes {
 
     /// Whether no size has been asked for or counted.
     pub fn is_empty(&self) -> bool {
-        !self.is_busy() && self.results.is_empty()
+        !self.is_busy() && self.results.is_empty() && self.stopped.is_empty()
     }
 
     /// Whether a walk is running or waiting.
@@ -358,6 +377,7 @@ impl FolderSizes {
     pub fn request(&mut self, path: &Path, modified: Option<SystemTime>) {
         if !self.jobs.iter().any(|job| job.path == path) {
             self.results.remove(path);
+            self.stopped.remove(path);
             self.queued.insert(path.to_path_buf(), modified);
         }
     }
@@ -390,6 +410,9 @@ impl FolderSizes {
     pub fn relist(&mut self, listed: &FxHashMap<&Path, Option<SystemTime>>) {
         self.results
             .retain(|path, &mut (_, counted_at)| listed.get(path.as_path()) == Some(&counted_at));
+        // A mark is not a size, so a change of the folder does not take it away
+        self.stopped
+            .retain(|path| listed.contains_key(path.as_path()));
         self.retain_walks(|path| listed.contains_key(path));
         for (path, modified) in &mut self.queued {
             if let Some(&now) = listed.get(path.as_path()) {
@@ -450,6 +473,9 @@ impl FolderSizes {
         }
         if self.is_queued(path) {
             return Some(SizeCell::Waiting);
+        }
+        if self.stopped.contains(path) {
+            return Some(SizeCell::Stopped);
         }
         match self.results.get(path)?.0 {
             FolderSize::Complete(bytes) => Some(SizeCell::Counted(bytes)),
@@ -660,7 +686,12 @@ mod tests {
     fn cells_sort_by_size_only_once_there_is_one() {
         assert_eq!(SizeCell::Counted(3).bytes(), Some(3));
         assert_eq!(SizeCell::Partial(2).bytes(), Some(2));
-        for cell in [SizeCell::Waiting, SizeCell::Counting(9), SizeCell::Unknown] {
+        for cell in [
+            SizeCell::Waiting,
+            SizeCell::Counting(9),
+            SizeCell::Unknown,
+            SizeCell::Stopped,
+        ] {
             assert_eq!(cell.bytes(), None, "{cell:?}");
         }
         let total = |incomplete, bytes| {
@@ -829,6 +860,64 @@ mod tests {
             sizes.counted(id, FolderSize::Complete(1));
         }
         sizes
+    }
+
+    #[test]
+    fn stopping_keeps_counted_sizes_and_marks_the_rest() {
+        let then = Some(SystemTime::UNIX_EPOCH);
+        let now = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        let [done, running, outdated, waiting] =
+            ["/done", "/running", "/outdated", "/waiting"].map(Path::new);
+        let mut sizes = counted_sizes(&[done], then);
+        for path in [running, outdated, waiting] {
+            sizes.request(path, then);
+        }
+        sizes.start(running);
+        sizes.start(outdated);
+        sizes.invalidate(outdated);
+        let late = sizes.counting();
+
+        sizes.stop_counting();
+
+        let unfinished = [running, outdated, waiting];
+        let assert_marked = |sizes: &FolderSizes| {
+            for path in unfinished {
+                assert_eq!(sizes.cell(path), Some(SizeCell::Stopped), "{path:?}");
+            }
+        };
+        assert!(!sizes.is_busy());
+        assert!(!sizes.is_empty());
+        assert_eq!(sizes.cell(done), Some(SizeCell::Counted(1)));
+        assert_marked(&sizes);
+
+        // What was already on its way changes nothing, and nothing starts over
+        for (id, _) in late {
+            sizes.progress(id, DirProgress { bytes: 9, files: 1 });
+            sizes.counted(id, FolderSize::Complete(9));
+        }
+        sizes.restart_outdated();
+        assert!(!sizes.is_busy());
+        assert_marked(&sizes);
+
+        // A change takes a size away but not a mark
+        sizes.invalidate(running);
+        sizes.relist(&FxHashMap::from_iter([
+            (done, then),
+            (running, now),
+            (outdated, then),
+            (waiting, then),
+        ]));
+        assert_eq!(sizes.cell(done), Some(SizeCell::Counted(1)));
+        assert_marked(&sizes);
+
+        // Asking again counts again, and a folder that is gone loses its mark
+        sizes.request(running, now);
+        assert_eq!(sizes.cell(running), Some(SizeCell::Waiting));
+        sizes.relist(&FxHashMap::from_iter([(done, then), (running, now)]));
+        assert_eq!(sizes.cell(outdated), None);
+        assert_eq!(sizes.cell(waiting), None);
+        sizes.stop();
+        assert!(sizes.is_empty());
     }
 
     #[test]
