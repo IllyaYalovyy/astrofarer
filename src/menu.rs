@@ -8,7 +8,6 @@ use cosmic::widget::menu::{self, ItemHeight, ItemWidth, MenuBar};
 use cosmic::widget::{self, responsive_menu_bar};
 use cosmic::{Element, theme};
 use i18n_embed::LanguageLoader;
-use mime_guess::Mime;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -17,7 +16,7 @@ use crate::columns::{ColumnConfig, OPTIONAL_COLUMNS};
 use crate::config::{Config, ContextActionPreset};
 use crate::fl;
 use crate::grouping::GroupBy;
-use crate::item::ItemMetadata;
+use crate::item::{FsKind, ItemMetadata};
 use crate::location::{Location, SearchLocation};
 use crate::tab::{self, HeadingOptions, LocationMenuAction, Tab};
 use crate::trash::{Trash, TrashExt};
@@ -183,7 +182,6 @@ pub fn context_menu(
     let mut selected = 0;
     let mut selected_trash_only = false;
     let mut selected_desktop_entry = None;
-    let mut selected_types: Vec<Mime> = vec![];
     let mut selected_mount_point = 0;
     let mut any_trash_item = false;
     if let Some(items) = tab.items_opt() {
@@ -209,12 +207,9 @@ pub fn context_menu(
                 if matches!(&item.metadata, ItemMetadata::Trash { .. }) {
                     any_trash_item = true;
                 }
-                selected_types.push(item.mime.clone());
             }
         }
     }
-    selected_types.sort_unstable();
-    selected_types.dedup();
     selected_trash_only = selected_trash_only && selected == 1;
     let context_action_items = |selected: usize, selected_dir: usize| {
         context_actions
@@ -325,9 +320,24 @@ pub fn context_menu(
                 children.push(menu_item(fl!("copy-to"), Action::CopyTo));
 
                 children.push(menu::Item::Divider);
-                let supported_archive_types = crate::archive::SUPPORTED_ARCHIVE_TYPES;
-                selected_types.retain(|t| supported_archive_types.iter().copied().all(|m| *t != m));
-                if selected_types.is_empty() {
+                let all_archives = tab
+                    .items_opt()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item.state.selected)
+                    .all(|item| {
+                        // Reading a remote file here could stall the window
+                        let file = match &item.metadata {
+                            ItemMetadata::Path { metadata, .. }
+                                if FsKind::new(metadata) == FsKind::Local =>
+                            {
+                                item.path_opt().map(|path| (path.as_path(), metadata))
+                            }
+                            _ => None,
+                        };
+                        crate::archive::can_extract(&item.mime, file)
+                    });
+                if all_archives {
                     children.push(menu_item(fl!("extract-here"), Action::ExtractHere));
                     children.push(menu_item(fl!("extract-to"), Action::ExtractTo));
                 }

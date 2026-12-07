@@ -1903,7 +1903,10 @@ async fn extract_missing_or_invalid_archives_fail() {
     let msg = perform(extract_op(&tmp.path().join("notes.txt"), &out, None))
         .await
         .err();
-    assert!(msg.contains("unsupported mime type"), "{msg}");
+    assert!(
+        plain(&msg).contains("\"notes.txt\" is not a supported archive."),
+        "{msg}"
+    );
 
     assert!(snapshot(&out).is_empty());
 }

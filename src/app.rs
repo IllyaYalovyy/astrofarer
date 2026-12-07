@@ -7778,7 +7778,7 @@ mod compress_dialog_tests {
     use std::io::Read;
 
     /// The app showing `dir`, without a settings store. Needs an entered tokio runtime.
-    fn app_in(dir: &Path) -> App {
+    pub(super) fn app_in(dir: &Path) -> App {
         let (app, _) = App::init(
             Core::default(),
             Flags {
@@ -7985,6 +7985,269 @@ mod compress_dialog_tests {
         );
         assert_eq!(fs::read(dir.join("photos.zip")).unwrap(), b"keep me");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::compress_dialog_tests::app_in;
+    use super::*;
+    use crate::config::IconSizes;
+    use cosmic::iced::futures::channel::mpsc;
+    use cosmic::iced::mouse::{Button, Event as MouseEvent};
+    use cosmic::iced::{Event, Point, Size};
+    use std::io::Write;
+
+    // Made by Info-ZIP and by GNU tar with gzip, not by the crates that read them
+    const ZIP: &[u8] = include_bytes!("../samples/archive/fixture.zip");
+    const TGZ: &[u8] = include_bytes!("../samples/archive/fixture.tar.gz");
+
+    /// Selects only `name` in the active tab.
+    fn select(app: &mut App, dir: &Path, name: &str) {
+        let entity = app.tab_model.active();
+        let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+        let (_, items) = Location::Path(dir.to_path_buf()).scan(IconSizes::default());
+        tab.set_items(items);
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = item.name == name;
+        }
+    }
+
+    /// Whether the context menu of the selection has an entry that extracts it. The tab is
+    /// right-clicked below its items. Menu labels cannot be searched for, so each height is
+    /// then clicked in turn.
+    fn menu_offers_extract(app: &App, render: Option<&str>) -> bool {
+        let tab = app.tab_model.active_data::<Tab>().unwrap();
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let moved = |position| Event::Mouse(MouseEvent::CursorMoved { position });
+        let anchor = Point::new(200.0, 150.0);
+        let mut render = render.zip(std::env::var_os("KTASK_ARTIFACT_DIR"));
+        (0u8..40).any(|step| {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                Size::new(800.0, 900.0),
+                tab.view(&key_binds, &modifiers, false, &[]),
+            );
+            ui.point_at(anchor);
+            let _ = ui.simulate([
+                Event::Mouse(MouseEvent::ButtonPressed(Button::Right)),
+                Event::Mouse(MouseEvent::ButtonReleased(Button::Right)),
+            ]);
+            let _ = ui.simulate([moved(anchor)]);
+            if let Some((name, artifacts)) = render.take() {
+                ui.snapshot(&cosmic::Theme::dark())
+                    .expect("render the context menu")
+                    .matches_image(PathBuf::from(artifacts).join(name))
+                    .expect("write the context menu render");
+            }
+            let entry = Point::new(anchor.x + 40.0, anchor.y + 18.0 + 18.0 * f32::from(step));
+            ui.point_at(entry);
+            let _ = ui.simulate([moved(entry)]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            ui.into_messages()
+                .any(|message| matches!(message, tab::Message::ContextAction(Action::ExtractHere)))
+        })
+    }
+
+    /// Extracts the selection here and runs the queued operation, handing an error to the app.
+    fn extract_here(app: &mut App) -> Result<(), u64> {
+        let id = app.pending_operation_id;
+        // The unrun task owns the primary controller: dropping it would cancel the operation
+        let _queued = app.update(Message::ExtractHere(None));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let (tx, _rx) = mpsc::channel(1);
+        let result = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller));
+        result.map(drop).map_err(|err| {
+            let _ = app.update(Message::PendingError(id, err));
+            id
+        })
+    }
+
+    #[test]
+    fn fixtures_extract_whatever_their_name_says() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+
+        for (kind, bytes) in [("zip", ZIP), ("tgz", TGZ)] {
+            // Name of the file and of the folder it extracts to
+            for (name, folder) in [
+                ("download", "download (Copy 1)"),
+                ("download.bin", "download"),
+                ("report.pdf", "report"),
+                ("notes.txt", "notes"),
+                ("photos.zip", "photos"),
+                ("photos.tar.gz", "photos"),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                fs::write(dir.join(name), bytes).unwrap();
+                let mut app = app_in(dir);
+                select(&mut app, dir, name);
+
+                let render = (name == "report.pdf").then(|| format!("extract-menu-{kind}.png"));
+                assert!(
+                    menu_offers_extract(&app, render.as_deref()),
+                    "{kind} as {name}"
+                );
+                assert_eq!(extract_here(&mut app), Ok(()), "{kind} as {name}");
+                let out = dir.join(folder);
+                assert_eq!(fs::read(out.join("hello.txt")).unwrap(), b"hello\n");
+                assert_eq!(
+                    fs::read(out.join("nested/data.txt")).unwrap(),
+                    b"nested data\n"
+                );
+                assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+                assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+            }
+        }
+    }
+
+    // Opening a file extracts it if its reported type is a supported archive. For a generic
+    // name the MIME database reads the content. (The destination dialog that opening shows
+    // cannot be built in a test.)
+    #[test]
+    fn generically_named_archives_are_reported_as_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (bytes, mime) in [(ZIP, "application/zip"), (TGZ, "application/gzip")] {
+            for name in ["download", "download.bin", "download.dat"] {
+                let path = tmp.path().join(name);
+                fs::write(&path, bytes).unwrap();
+                assert_eq!(mime_icon::mime_for_path(&path, None, false), mime, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn documents_and_plain_files_are_not_offered_for_extraction() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Documents built on ZIP are not archives to the user: OpenDocument names its type in
+        // a first entry, and Word documents are known to the MIME database as ZIP
+        let mut odt = zip::ZipWriter::new(fs::File::create(dir.join("letter.odt")).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        odt.start_file("mimetype", stored).unwrap();
+        odt.write_all(b"application/vnd.oasis.opendocument.text")
+            .unwrap();
+        odt.finish().unwrap();
+        fs::write(dir.join("memo.docx"), ZIP).unwrap();
+        fs::write(dir.join("notes.txt"), "just text").unwrap();
+        fs::write(dir.join("real.zip"), ZIP).unwrap();
+        let mut app = app_in(dir);
+        // The same clicks do find the entry of a plain archive
+        for (name, offered) in [
+            ("real.zip", true),
+            ("letter.odt", false),
+            ("memo.docx", false),
+            ("notes.txt", false),
+        ] {
+            select(&mut app, dir, name);
+            let render = (!offered).then(|| format!("extract-menu-{name}.png"));
+            assert_eq!(
+                menu_offers_extract(&app, render.as_deref()),
+                offered,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_input_gets_a_readable_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+
+        let gzip = |bytes: &[u8]| {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        };
+        // A TAR that breaks off inside its only file, after a good header
+        let cut_inside = {
+            let data: Vec<u8> = (0..100_000u32)
+                .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+                .collect();
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, "big", &data[..]).unwrap();
+            let mut bytes = gzip(&tar.into_inner().unwrap());
+            bytes.truncate(bytes.len() / 2);
+            bytes
+        };
+        // The stored contents no longer match their checksum
+        let mut altered = ZIP.to_vec();
+        let at = altered.windows(6).position(|w| w == b"hello\n").unwrap();
+        altered[at] = b'j';
+
+        let zip = "is damaged or is not a valid ZIP archive.";
+        let tgz = "is damaged or is not a gzip-compressed TAR archive.";
+        // Name, content, explanation, and whether it is known before anything is written
+        for (name, bytes, explanation, early) in [
+            ("broken.zip", &b"not an archive"[..], zip, true),
+            ("cut.zip", &ZIP[..ZIP.len() / 2], zip, true),
+            ("altered.zip", &altered[..], zip, false),
+            ("broken.tar.gz", &b"not an archive"[..], tgz, true),
+            (
+                "notes.gz",
+                &gzip(b"a single compressed file")[..],
+                tgz,
+                true,
+            ),
+            ("cut.bin", &TGZ[..20], tgz, true),
+            ("cut.tgz", &cut_inside[..], tgz, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            fs::write(dir.join(name), bytes).unwrap();
+            let mut app = app_in(dir);
+            select(&mut app, dir, name);
+
+            let id = extract_here(&mut app).expect_err(name);
+            let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+                panic!("no failure dialog for {name}");
+            };
+            assert_eq!(ids, &[id]);
+            let (operation, _, cause) = &app.failed_operations[&id];
+            assert_eq!(
+                operation
+                    .failed_message(cause)
+                    .replace(['\u{2068}', '\u{2069}'], ""),
+                format!("Couldn't extract \"{name}\"\n\"{name}\" {explanation}")
+            );
+            if early {
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "{name}");
+            }
+            assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+
+            if matches!(name, "cut.zip" | "notes.gz")
+                && let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR")
+            {
+                iced_test::Simulator::with_size(
+                    iced_test::core::Settings::default(),
+                    Size::new(640.0, 360.0),
+                    Application::dialog(&app).expect("the failure dialog is shown"),
+                )
+                .snapshot(&cosmic::Theme::dark())
+                .expect("render the dialog")
+                .matches_image(PathBuf::from(artifacts).join(format!("extract-error-{name}.png")))
+                .expect("write the dialog render");
+            }
+        }
     }
 }
 

@@ -87,7 +87,15 @@ fn get_directory_name(file_name: &str) -> &str {
             return stripped;
         }
     }
-    file_name
+    // An archive recognized by its content can have any extension. Drop it, so the folder is not
+    // named like the file itself; a number as in "release-1.2" is part of the name.
+    let path = Path::new(file_name);
+    match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) if ext.as_encoded_bytes().iter().any(u8::is_ascii_alphabetic) => {
+            stem.to_str().unwrap_or(file_name)
+        }
+        _ => file_name,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

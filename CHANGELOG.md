@@ -24,6 +24,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- ZIP and gzip-compressed TAR files can be extracted when their name suggests
+  another type, and a damaged or unsupported file now gets a plain explanation.
 - ZIP and TGZ archives can be created from items outside the folder the archive
   is saved in, such as results from several folders.
 - Creating an archive stops with a message if its name is already taken, instead

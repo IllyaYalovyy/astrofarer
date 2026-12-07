@@ -1,14 +1,18 @@
-use crate::mime_icon::mime_for_path;
+use crate::fl;
+use crate::mime_icon::{is_mime_subclass_of, mime_for_path};
 use crate::operation::{Controller, OpReader, OperationError, OperationErrorType, SYNC_BATCH};
 use astrofarer_core::progress::ProgressSnapshot;
 use cosmic::iced::futures;
 use jiff::Zoned;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
+use mime_guess::Mime;
+use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 use zip::result::ZipError;
 
@@ -41,6 +45,90 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".zip",
 ];
 
+/// Archive format told by the first bytes of a file, whatever its name claims.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Content {
+    Zip,
+    Gzip,
+}
+
+impl Content {
+    /// `None` for anything else, including what cannot be read.
+    fn of(path: &Path) -> Option<Self> {
+        Self::from_head(&head(path)?)
+    }
+
+    fn from_head(head: &[u8]) -> Option<Self> {
+        match head {
+            // The first entry of a ZIP, or the end record of an empty one
+            [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => Some(Self::Zip),
+            [0x1f, 0x8b, ..] => Some(Self::Gzip),
+            _ => None,
+        }
+    }
+
+    const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Zip => "application/zip",
+            Self::Gzip => "application/gzip",
+        }
+    }
+}
+
+/// The bytes of a regular file that tell its [`Content`].
+fn head(path: &Path) -> Option<Vec<u8>> {
+    // Opening a pipe or a device could block
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut head = Vec::with_capacity(38);
+    fs::File::open(path)
+        .ok()?
+        .take(38)
+        .read_to_end(&mut head)
+        .ok()?;
+    Some(head)
+}
+
+/// Whether the content of `path` is an archive to the user. Documents built on ZIP that name
+/// their own type in a first entry, such as OpenDocument and EPUB, are not.
+///
+/// The view asks on every redraw, so a file is read again only once it has changed.
+fn holds_archive(path: &Path, metadata: &fs::Metadata) -> bool {
+    type Seen = (Option<SystemTime>, u64, bool);
+    static CACHE: LazyLock<Mutex<FxHashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
+
+    let (modified, len) = (metadata.modified().ok(), metadata.len());
+    let mut cache = CACHE.lock().unwrap();
+    match cache.get(path) {
+        Some(&(m, l, archive)) if (m, l) == (modified, len) => archive,
+        _ => {
+            let archive = head(path).is_some_and(|head| {
+                Content::from_head(&head).is_some() && head.get(30..38) != Some(b"mimetype")
+            });
+            cache.insert(path.to_path_buf(), (modified, len, archive));
+            archive
+        }
+    }
+}
+
+/// Whether to offer extraction of a file reported as `mime`. `file` is read if the type alone
+/// does not tell; pass `None` when reading it could be slow.
+pub fn can_extract(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
+    if SUPPORTED_ARCHIVE_TYPES.iter().any(|t| *mime == *t) {
+        return true;
+    }
+    // Documents and packages built on ZIP or gzip are reported correctly and are not archives
+    // to the user.
+    let container = [Content::Zip, Content::Gzip].iter().any(|content| {
+        content
+            .mime_type()
+            .parse()
+            .is_ok_and(|base| is_mime_subclass_of(mime, &base))
+    });
+    !container && file.is_some_and(|(path, metadata)| holds_archive(path, metadata))
+}
+
 pub fn extract(
     path: &Path,
     new_dir: &Path,
@@ -49,14 +137,24 @@ pub fn extract(
 ) -> Result<(), OperationError> {
     let mime = mime_for_path(path, None, false);
     let password = password.as_deref();
-    match mime.essence_str() {
+    let name = || {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    };
+    // The content decides over the reported type, which follows the name and can be wrong
+    match Content::of(path).map_or_else(|| mime.essence_str(), |content| content.mime_type()) {
         "application/gzip" | "application/x-compressed-tar" => {
+            let invalid = || fl!("extract-invalid-gzip-tar", name = name());
+            // Look at the first header before anything is created in the destination
+            check_gzip_tar(path).map_err(|e| read_error(e, invalid, controller))?;
             OpReader::new(path, controller.clone())
                 .map(io::BufReader::new)
                 .map(flate2::read::GzDecoder::new)
                 .map(tar::Archive::new)
                 .and_then(|mut archive| archive.unpack(new_dir))
-                .map_err(|e| OperationError::from_err(e, controller))
+                .map_err(|e| read_error(e, invalid, controller))
                 .map(|_| Default::default())
         }
         "application/x-tar" => OpReader::new(path, controller.clone())
@@ -65,20 +163,25 @@ pub fn extract(
             .and_then(|mut archive| archive.unpack(new_dir))
             .map_err(|e| OperationError::from_err(e, controller))
             .map(|_| Default::default()),
-        "application/zip" => fs::File::open(path)
-            .map(io::BufReader::new)
-            .map(zip::ZipArchive::new)
-            .map_err(|e| OperationError::from_err(e, controller))?
-            .and_then(move |mut archive| {
-                zip_extract(&mut archive, new_dir, password, controller.clone())
-            })
-            .map_err(|e| match e {
+        "application/zip" => {
+            let invalid = || fl!("extract-invalid-zip", name = name());
+            let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
+            let mut archive =
+                zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| match e {
+                    ZipError::InvalidArchive(_) => OperationError::from_err(invalid(), controller),
+                    ZipError::Io(e) => read_error(e, invalid, controller),
+                    _ => OperationError::from_err(e, controller),
+                })?;
+            zip_extract(&mut archive, new_dir, password, controller.clone()).map_err(|e| match e {
                 ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)
                 | ZipError::InvalidPassword => {
                     OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
                 }
+                // A wrong password can also look like damage, so then the cause is kept
+                ZipError::Io(e) if password.is_none() => read_error(e, invalid, controller),
                 _ => OperationError::from_err(e, controller),
-            }),
+            })
+        }
         #[cfg(feature = "bzip2")]
         "application/x-bzip"
         | "application/x-bzip-compressed-tar"
@@ -101,10 +204,49 @@ pub fn extract(
                 .map(|_| Default::default())
         }
         _ => Err(OperationError::from_err(
-            format!("unsupported mime type {mime}"),
+            fl!("extract-unsupported", name = name()),
             controller,
         )),
     }
+}
+
+/// Fails unless `path` starts like a gzip-compressed TAR.
+fn check_gzip_tar(path: &Path) -> io::Result<()> {
+    let file = fs::File::open(path)?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(file)));
+    archive.entries()?.next().transpose()?;
+    Ok(())
+}
+
+/// Explains with `invalid` an error caused by what the archive holds. Errors of the system, such
+/// as a full disk, and a stopped operation keep their own message.
+fn read_error(
+    error: io::Error,
+    invalid: impl FnOnce() -> String,
+    controller: &Controller,
+) -> OperationError {
+    if controller.is_cancelled() || controller.is_failed() || is_system_error(&error) {
+        return OperationError::from_err(error, controller);
+    }
+    log::warn!("invalid archive: {error:?}");
+    OperationError::from_err(invalid(), controller)
+}
+
+/// Whether the operating system reported `error`, possibly wrapped by an archive reader.
+fn is_system_error(error: &io::Error) -> bool {
+    if error.raw_os_error().is_some() {
+        return true;
+    }
+    let mut cause = error
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(e) = cause {
+        if let Some(e) = e.downcast_ref::<io::Error>() {
+            return is_system_error(e);
+        }
+        cause = e.source();
+    }
+    false
 }
 
 /// Upper bound for a symlink target stored in an archive (Linux PATH_MAX).
@@ -595,6 +737,40 @@ mod tests {
         });
         assert!(zip_extract(&mut archive, &dest, None, Controller::default()).is_err());
         assert!(dest.join("link").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn system_errors_and_cancellation_are_not_blamed_on_the_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        fs::write(&file, "in the way").unwrap();
+        for (name, bytes) in [
+            (
+                "a.zip",
+                &include_bytes!("../samples/archive/fixture.zip")[..],
+            ),
+            (
+                "a.tar.gz",
+                &include_bytes!("../samples/archive/fixture.tar.gz")[..],
+            ),
+        ] {
+            let archive = root.path().join(name);
+            fs::write(&archive, bytes).unwrap();
+
+            // The destination cannot be created below a file
+            let error = extract(&archive, &file.join("out"), &None, &Controller::default())
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("damaged"), "{name}: {error}");
+
+            let controller = Controller::default();
+            controller.cancel();
+            let error = extract(&archive, &root.path().join("out"), &None, &controller)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("damaged"), "{name}: {error}");
+            assert!(controller.is_cancelled());
+        }
     }
 
     #[test]

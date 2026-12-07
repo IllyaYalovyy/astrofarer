@@ -60,6 +60,9 @@ copy-to-button-label = Copy
 extract-password-required = Password required
 extract-to = Extract To...
 extract-to-title = Extract to folder
+extract-invalid-zip = "{$name}" is damaged or is not a valid ZIP archive.
+extract-invalid-gzip-tar = "{$name}" is damaged or is not a gzip-compressed TAR archive.
+extract-unsupported = "{$name}" is not a supported archive.
 
 ## Empty Trash Dialog
 empty-trash = Empty trash
