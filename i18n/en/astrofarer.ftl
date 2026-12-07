@@ -234,6 +234,22 @@ time-left-days = more than {$days} {$days ->
         *[other] days
     } left
 failed = Failed
+failed-operation = Operation failed
+failed-operations = Operations failed
+item-and-others = "{$name}" and {$others} more
+failed-compress = Couldn't compress {$name}
+failed-copy = Couldn't copy {$name}
+failed-trash = Couldn't move {$name} to the trash
+failed-delete = Couldn't delete {$name}
+failed-empty-trash = Couldn't empty the trash
+failed-extract = Couldn't extract {$name}
+failed-move = Couldn't move {$name}
+failed-create = Couldn't create {$name}
+failed-remove-from-recents = Couldn't remove {$name} from recents
+failed-rename = Couldn't rename {$name}
+failed-restore = Couldn't restore {$name}
+failed-launch = Couldn't launch {$name}
+failed-set-permissions = Couldn't set permissions for {$name}
 complete = Complete
 compressing = Compressing {$items} {$items ->
         [one] item

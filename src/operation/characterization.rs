@@ -1708,3 +1708,72 @@ async fn extract_into_read_only_directory_fails() {
     }
     assert!(snapshot(&out).is_empty());
 }
+
+/// Drops the bidi isolation marks Fluent puts around arguments.
+fn plain(text: &str) -> String {
+    text.replace(['\u{2068}', '\u{2069}'], "")
+}
+
+#[test(compio::test)]
+async fn failed_encrypted_operations_show_action_item_and_cause_only() {
+    const PASSWORD: &str = "dummy-pw-4f9a";
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let archive = tmp.path().join("proj.zip");
+
+    let compress = Operation::Compress {
+        paths: vec![proj.clone()],
+        to: archive.clone(),
+        archive_type: ArchiveType::Zip,
+        password: Some(PASSWORD.into()),
+    };
+    assert_eq!(plain(&compress.failed_text()), "Couldn't compress \"proj\"");
+    perform(compress).await.ok();
+
+    // A wrong password is reported as "Password required", with the item named.
+    let wrong = extract_op(&archive, &out, Some("wrong"));
+    let cause = perform(wrong.clone()).await.err();
+    let text = plain(&wrong.failed_message(&cause));
+    assert_eq!(text, "Couldn't extract \"proj.zip\"\nPassword required");
+
+    // A real failure with the right password: only action, item and cause show.
+    read_only!(&out);
+    let op = extract_op(&archive, &out, Some(PASSWORD));
+    let cause = perform(op.clone()).await.err();
+    let text = plain(&op.failed_message(&cause));
+    assert!(
+        text.starts_with("Couldn't extract \"proj.zip\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("Permission denied"), "{text}");
+    for forbidden in [PASSWORD, "Extract {", "password", "paths:", "Some("] {
+        assert!(!text.contains(forbidden), "{forbidden:?} in {text}");
+    }
+    for debug in [format!("{op:?}"), format!("{op:#?}")] {
+        assert!(!debug.contains(PASSWORD), "{debug}");
+        assert!(debug.contains("password: Some(*)"), "{debug}");
+    }
+}
+
+#[test]
+fn failure_text_names_the_first_item_and_counts_the_rest() {
+    let op = Operation::Copy {
+        paths: vec![
+            "/a/one.txt".into(),
+            "/a/two.txt".into(),
+            "/a/three.txt".into(),
+        ],
+        to: "/b".into(),
+    };
+    assert_eq!(
+        plain(&op.failed_message("No space left on device")),
+        "Couldn't copy \"one.txt\" and 2 more\nNo space left on device"
+    );
+    let op = Operation::Rename {
+        from: "/a/old.txt".into(),
+        to: "/a/new.txt".into(),
+    };
+    assert_eq!(plain(&op.failed_text()), "Couldn't rename \"old.txt\"");
+}

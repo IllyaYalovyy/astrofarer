@@ -6057,10 +6057,9 @@ impl Application for App {
                 //TODO: try next dialog page (making sure index is used by Dialog messages)?
                 let (operation, _, err) = self.failed_operations.get(id)?;
 
-                //TODO: nice description of error
                 widget::dialog()
-                    .title("Failed operation")
-                    .body(format!("{operation:#?}\n{err}"))
+                    .title(fl!("failed-operation"))
+                    .body(operation.failed_message(err))
                     .icon(icon::from_name("dialog-error").size(64))
                     //TODO: retry action
                     .primary_action(
@@ -6071,14 +6070,13 @@ impl Application for App {
                 let errors: Vec<String> = ids
                     .iter()
                     .filter_map(|id| match self.failed_operations.get(id) {
-                        Some((operation, _, err)) => Some(format!("{operation:#?}\n{err}")),
+                        Some((operation, _, err)) => Some(operation.failed_message(err)),
                         _ => None,
                     })
                     .collect();
 
-                //TODO: nice description of error
                 widget::dialog()
-                    .title("Failed operations")
+                    .title(fl!("failed-operations"))
                     .body(errors.join("\n\n"))
                     .icon(icon::from_name("dialog-error").size(64))
                     //TODO: retry action

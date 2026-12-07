@@ -457,6 +457,30 @@ fn parent_name(path: &Path) -> Cow<'_, str> {
     file_name(parent)
 }
 
+/// Name of the first item, plus a count of the others when there are several.
+fn item_label(paths: &[PathBuf]) -> String {
+    let Some(first) = paths.first() else {
+        return fl!("unknown-folder");
+    };
+    label_with_others(&file_name(first), paths.len())
+}
+
+fn trash_item_label(items: &[TrashItem]) -> String {
+    let Some(first) = items.first() else {
+        return fl!("unknown-folder");
+    };
+    label_with_others(&first.name.to_string_lossy(), items.len())
+}
+
+fn label_with_others(name: &str, count: usize) -> String {
+    if count > 1 {
+        let others = count - 1;
+        fl!("item-and-others", name = name, others = others)
+    } else {
+        format!("\"{name}\"")
+    }
+}
+
 fn paths_parent_name(paths: &[PathBuf]) -> Cow<'_, str> {
     let Some(first_path) = paths.first() else {
         return fl!("unknown-folder").into();
@@ -484,7 +508,7 @@ pub struct OperationSelection {
     pub selected: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub enum Operation {
     /// Compress files
     Compress {
@@ -550,6 +574,90 @@ pub enum Operation {
         path: PathBuf,
         mode: u32,
     },
+}
+
+/// Shows whether a password is set without revealing it.
+struct RedactedPassword<'a>(&'a Option<String>);
+
+impl fmt::Debug for RedactedPassword<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(*)" } else { "None" })
+    }
+}
+
+// Custom debug for Operation to hide archive passwords
+impl fmt::Debug for Operation {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compress {
+                paths,
+                to,
+                archive_type,
+                password,
+            } => f
+                .debug_struct("Compress")
+                .field("paths", paths)
+                .field("to", to)
+                .field("archive_type", archive_type)
+                .field("password", &RedactedPassword(password))
+                .finish(),
+            Self::Copy { paths, to } => f
+                .debug_struct("Copy")
+                .field("paths", paths)
+                .field("to", to)
+                .finish(),
+            Self::Delete { paths } => f.debug_struct("Delete").field("paths", paths).finish(),
+            Self::DeleteTrash { items } => {
+                f.debug_struct("DeleteTrash").field("items", items).finish()
+            }
+            Self::EmptyTrash => f.write_str("EmptyTrash"),
+            Self::Extract {
+                paths,
+                to,
+                password,
+            } => f
+                .debug_struct("Extract")
+                .field("paths", paths)
+                .field("to", to)
+                .field("password", &RedactedPassword(password))
+                .finish(),
+            Self::Move {
+                paths,
+                to,
+                cross_device_copy,
+            } => f
+                .debug_struct("Move")
+                .field("paths", paths)
+                .field("to", to)
+                .field("cross_device_copy", cross_device_copy)
+                .finish(),
+            Self::NewFile { path } => f.debug_struct("NewFile").field("path", path).finish(),
+            Self::NewFolder { path } => f.debug_struct("NewFolder").field("path", path).finish(),
+            Self::PermanentlyDelete { paths } => f
+                .debug_struct("PermanentlyDelete")
+                .field("paths", paths)
+                .finish(),
+            Self::RemoveFromRecents { paths } => f
+                .debug_struct("RemoveFromRecents")
+                .field("paths", paths)
+                .finish(),
+            Self::Rename { from, to } => f
+                .debug_struct("Rename")
+                .field("from", from)
+                .field("to", to)
+                .finish(),
+            Self::Restore { items } => f.debug_struct("Restore").field("items", items).finish(),
+            Self::SetExecutableAndLaunch { path } => f
+                .debug_struct("SetExecutableAndLaunch")
+                .field("path", path)
+                .finish(),
+            Self::SetPermissions { path, mode } => f
+                .debug_struct("SetPermissions")
+                .field("path", path)
+                .field("mode", mode)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -688,6 +796,50 @@ impl Operation {
                 )
             }
         }
+    }
+
+    /// Short, translated description of a failed operation: what was attempted
+    /// and on which item, without paths or option values.
+    pub fn failed_text(&self) -> String {
+        let name = match self {
+            Self::Compress { paths, .. }
+            | Self::Copy { paths, .. }
+            | Self::Delete { paths }
+            | Self::Move { paths, .. } => item_label(paths),
+            Self::Extract { paths, .. }
+            | Self::PermanentlyDelete { paths }
+            | Self::RemoveFromRecents { paths } => item_label(paths),
+            Self::DeleteTrash { items } => trash_item_label(items),
+            Self::Restore { items } => trash_item_label(items),
+            Self::EmptyTrash => String::new(),
+            Self::NewFile { path }
+            | Self::NewFolder { path }
+            | Self::SetExecutableAndLaunch { path }
+            | Self::SetPermissions { path, .. } => label_with_others(&file_name(path), 1),
+            Self::Rename { from, .. } => label_with_others(&file_name(from), 1),
+        };
+        match self {
+            Self::Compress { .. } => fl!("failed-compress", name = name),
+            Self::Copy { .. } => fl!("failed-copy", name = name),
+            Self::Delete { .. } => fl!("failed-trash", name = name),
+            Self::DeleteTrash { .. } | Self::PermanentlyDelete { .. } => {
+                fl!("failed-delete", name = name)
+            }
+            Self::EmptyTrash => fl!("failed-empty-trash"),
+            Self::Extract { .. } => fl!("failed-extract", name = name),
+            Self::Move { .. } => fl!("failed-move", name = name),
+            Self::NewFile { .. } | Self::NewFolder { .. } => fl!("failed-create", name = name),
+            Self::RemoveFromRecents { .. } => fl!("failed-remove-from-recents", name = name),
+            Self::Rename { .. } => fl!("failed-rename", name = name),
+            Self::Restore { .. } => fl!("failed-restore", name = name),
+            Self::SetExecutableAndLaunch { .. } => fl!("failed-launch", name = name),
+            Self::SetPermissions { .. } => fl!("failed-set-permissions", name = name),
+        }
+    }
+
+    /// Dialog text for a failure: the action and item, then the cause.
+    pub fn failed_message(&self, cause: &str) -> String {
+        format!("{}\n{cause}", self.failed_text())
     }
 
     pub fn completed_text(&self) -> String {

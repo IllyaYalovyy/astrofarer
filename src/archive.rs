@@ -101,7 +101,7 @@ pub fn extract(
                 .map(|_| Default::default())
         }
         _ => Err(OperationError::from_err(
-            format!("unsupported mime type {mime:?}"),
+            format!("unsupported mime type {mime}"),
             controller,
         )),
     }
