@@ -1,6 +1,7 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
@@ -326,6 +327,7 @@ impl Context {
                         normal: Cell::new(false),
                         cleanup: Cell::new(false),
                         keep_source: keep_source.clone(),
+                        commit: Cell::default(),
                     }),
                     is_cleanup: false,
                     bytes,
@@ -388,6 +390,11 @@ impl Context {
             (self.on_progress)(&op, &progress);
             if op.is_cleanup && !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
                 self.sync(&mut dirty_fds, &mut dirty_dirs).await?;
+                // Saving takes a while, and a cancel during it still keeps the source
+                self.controller
+                    .check()
+                    .await
+                    .map_err(|s| OperationError::from_state(s, &self.controller))?;
             }
             let result = op.run(self, progress).await.map_err(|err| {
                 OperationError::from_err(
@@ -615,6 +622,8 @@ pub struct Skip {
     /// The whole source item is kept, so no cleanup of it may run. Shared by the item's
     /// operations; set when a move turns out to be a copy across devices.
     pub keep_source: Rc<Cell<bool>>,
+    /// How far the destination has come, which the removal of the source depends on.
+    commit: Cell<Commit>,
 }
 
 #[derive(Debug)]
@@ -693,12 +702,14 @@ impl Op {
                 } else {
                     self.to.clone()
                 };
+                let source = SourceStamp::of(&self.from)?;
                 // This is atomic and ensures `to` is not created by any other process
                 match compio::fs::hard_link(&self.from, &link).await {
                     Ok(()) => {
                         if overwrite {
                             self.rename_into_place(&link).await?;
                         }
+                        self.skipped.commit.set(Commit::Linked(source));
                     }
                     Err(err) => {
                         // https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
@@ -725,6 +736,13 @@ impl Op {
                 compio::fs::create_dir_all(&self.to).await?;
             }
             OpKind::Remove => {
+                let source = SourceStamp::of(&self.from)?;
+                let stopped = ctx.controller.is_cancelled() || ctx.controller.is_failed();
+                if !may_remove_source(stopped, self.skipped.commit.get(), source) {
+                    return Err("kept the source: it changed during the move, \
+                                or the move was stopped"
+                        .into());
+                }
                 compio::fs::remove_file(&self.from).await?;
             }
             OpKind::Rmdir => {
@@ -741,9 +759,12 @@ impl Op {
                 } else {
                     self.to.clone()
                 };
+                let source = SourceStamp::of(&self.from)?;
+                // `target` was read when the source was listed
+                let listed = fs::read_link(&self.from)? == target;
                 #[cfg(unix)]
                 {
-                    std::os::unix::fs::symlink(target, &link)?;
+                    std::os::unix::fs::symlink(&target, &link)?;
                 }
                 #[cfg(windows)]
                 {
@@ -755,6 +776,9 @@ impl Op {
                 }
                 if overwrite {
                     self.rename_into_place(&link).await?;
+                }
+                if listed {
+                    self.skipped.commit.set(Commit::Copied(source));
                 }
             }
         }
@@ -810,6 +834,9 @@ impl Op {
             self.to = temp_path_beside(&final_to);
         }
 
+        // Taken before reading, so that any change made while copying shows
+        let source = SourceStamp::of(&self.from)?;
+
         crate::operation::actively_writing_add(self.to.clone());
         let mut result = self.copy(ctx, progress).await;
         if result.is_err() {
@@ -824,6 +851,9 @@ impl Op {
             {
                 result = Err(err);
             }
+        }
+        if result.is_ok() {
+            self.skipped.commit.set(Commit::Copied(source));
         }
         result
     }
@@ -1220,6 +1250,7 @@ mod tests {
                 normal: Cell::new(false),
                 cleanup: Cell::new(false),
                 keep_source: Rc::new(Cell::new(false)),
+                commit: Cell::default(),
             }),
             is_cleanup: false,
             bytes: BIG as u64,
@@ -1675,6 +1706,136 @@ mod tests {
             seen.iter()
                 .all(|(s, _)| s.total_bytes == Some(0) && s.total_files == Some(0))
         );
+    }
+
+    /// Move `from` to `to`, running `before_removal` once the destination is written and the
+    /// removal of the source is next.
+    async fn move_interrupted(
+        from: &Path,
+        to: &Path,
+        controller: Controller,
+        before_removal: impl Fn() + 'static,
+    ) -> Result<OpFlow, OperationError> {
+        replacing_context(controller)
+            .on_progress(move |op, _| {
+                if op.is_cleanup {
+                    before_removal();
+                }
+            })
+            .recursive_copy_or_move(
+                [(from.to_path_buf(), to.to_path_buf())],
+                Method::Move {
+                    cross_device_copy: false,
+                },
+            )
+            .await
+    }
+
+    #[test(compio::test)]
+    async fn move_cancelled_before_removal_keeps_source_and_can_be_retried() {
+        let tmp = tempdir().unwrap();
+        let from = make_tree(tmp.path());
+        let to = tmp.path().join("moved");
+        let controller = Controller::default();
+        let cancel = controller.clone();
+
+        let probe = controller.clone();
+        let result = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
+
+        assert!(result.is_err());
+        assert!(probe.is_cancelled(), "reported as cancelled, not as failed");
+        assert_tree_complete(&from);
+        assert_tree_complete(&to);
+
+        // KNOWN DEFECT: the interrupted move left hard links, which a retry to the same place
+        // refuses to replace. Nothing is lost.
+        let retry = move_interrupted(&from, &to, Controller::default(), || {}).await;
+        assert!(retry.is_err());
+        assert_tree_complete(&from);
+        assert_tree_complete(&to);
+
+        let elsewhere = tmp.path().join("elsewhere");
+        move_interrupted(&from, &elsewhere, Controller::default(), || {})
+            .await
+            .ok()
+            .unwrap();
+        assert!(!from.exists());
+        assert_tree_complete(&elsewhere);
+        assert_tree_complete(&to);
+    }
+
+    #[test(compio::test)]
+    async fn move_keeps_a_file_that_replaced_the_source() {
+        let (tmp, from, to) = fixture();
+        let (source, other) = (from.clone(), tmp.path().join("other"));
+
+        let result = move_interrupted(&from, &to, Controller::default(), move || {
+            fs::write(&other, "newer").unwrap();
+            fs::rename(&other, &source).unwrap();
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "newer");
+        assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+    }
+
+    #[test(compio::test)]
+    async fn move_keeps_a_symlink_pointed_elsewhere_since_it_was_listed() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("link"), tmp.path().join("moved"));
+        symlink("first", &from).unwrap();
+        let source = from.clone();
+
+        let mut ctx = Context::new(Controller::default()).on_progress(move |op, _| {
+            if !op.is_cleanup && fs::read_link(&source).unwrap() == Path::new("first") {
+                fs::remove_file(&source).unwrap();
+                symlink("second", &source).unwrap();
+            }
+        });
+        let result = ctx
+            .recursive_copy_or_move(
+                [(from.clone(), to.clone())],
+                Method::Move {
+                    cross_device_copy: false,
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_link(&from).unwrap(), Path::new("second"));
+    }
+
+    #[test(compio::test)]
+    async fn move_by_copying_keeps_a_source_written_to_after_the_copy() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let (src_root, dst_root) = match (tempdir(), tempdir_in("/dev/shm")) {
+            (Ok(src), Ok(dst)) => (src, dst),
+            _ => {
+                eprintln!("skipped: no temporary directories on two filesystems");
+                return;
+            }
+        };
+        let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
+        if dev(src_root.path()) == dev(dst_root.path()) {
+            eprintln!("skipped: the temporary directory and /dev/shm share one device");
+            return;
+        }
+        let from = src_root.path().join("a.txt");
+        let to = dst_root.path().join("a.txt");
+        fs::write(&from, "copied").unwrap();
+        let source = from.clone();
+
+        let result = move_interrupted(&from, &to, Controller::default(), move || {
+            let mut file = fs::File::options().append(true).open(&source).unwrap();
+            file.write_all(b", then more").unwrap();
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "copied, then more");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "copied");
     }
 
     #[test(compio::test)]

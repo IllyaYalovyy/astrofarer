@@ -45,6 +45,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Moving no longer deletes a source file that changed or was replaced after it
+  reached the destination, or one whose move was cancelled while the destination
+  was being saved. Such a move is reported as failed or cancelled.
 - Extracting archives selected from different folders, as in search results or
   Recents, puts each one next to its archive instead of all in one folder.
 - When compression or extraction cannot write its result, for example because a

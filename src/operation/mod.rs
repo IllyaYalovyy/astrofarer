@@ -43,6 +43,7 @@ mod progress_evidence;
 
 use self::recursive::{Context, Method, Op, Progress};
 pub mod recursive;
+mod source_removal;
 
 async fn handle_replace(
     msg_tx: Arc<TokioMutex<Sender<Message>>>,

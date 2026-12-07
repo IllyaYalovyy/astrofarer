@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Whether a move may remove a source file once it is at the destination.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::SystemTime;
+
+/// What tells whether a source is still the one that was moved. A symlink is not followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceStamp {
+    /// Device and inode, where the platform has them.
+    identity: (u64, u64),
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl SourceStamp {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = (0, 0);
+        Ok(Self {
+            identity,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// How far the destination of a source has come. The stamp is of the source from before.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Commit {
+    /// The destination is not in place under its final name.
+    #[default]
+    Incomplete,
+    /// The destination is a hard link to the source, so writes to the source reach it too.
+    Linked(SourceStamp),
+    /// The destination holds its own copy of the source.
+    Copied(SourceStamp),
+}
+
+/// Whether the source, which now looks like `source`, may be removed. `stopped` is whether the
+/// move was cancelled or failed. The caller must have saved the destination to storage.
+pub(crate) fn may_remove_source(stopped: bool, commit: Commit, source: SourceStamp) -> bool {
+    !stopped
+        && match commit {
+            Commit::Incomplete => false,
+            Commit::Linked(linked) => source.identity == linked.identity,
+            Commit::Copied(copied) => source == copied,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const STAMP: SourceStamp = SourceStamp {
+        identity: (1, 2),
+        len: 3,
+        modified: Some(SystemTime::UNIX_EPOCH),
+    };
+
+    fn changed() -> [SourceStamp; 4] {
+        [
+            SourceStamp {
+                identity: (9, 2),
+                ..STAMP
+            },
+            SourceStamp {
+                identity: (1, 9),
+                ..STAMP
+            },
+            SourceStamp { len: 4, ..STAMP },
+            SourceStamp {
+                modified: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(1)),
+                ..STAMP
+            },
+        ]
+    }
+
+    #[test]
+    fn an_unchanged_committed_source_may_be_removed() {
+        for commit in [Commit::Linked(STAMP), Commit::Copied(STAMP)] {
+            assert!(may_remove_source(false, commit, STAMP), "{commit:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_move_keeps_the_source() {
+        for commit in [Commit::Linked(STAMP), Commit::Copied(STAMP)] {
+            assert!(!may_remove_source(true, commit, STAMP), "{commit:?}");
+        }
+    }
+
+    #[test]
+    fn an_incomplete_destination_keeps_the_source() {
+        assert!(!may_remove_source(false, Commit::default(), STAMP));
+    }
+
+    #[test]
+    fn a_changed_copied_source_is_kept() {
+        for source in changed() {
+            assert!(
+                !may_remove_source(false, Commit::Copied(STAMP), source),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_source_is_kept_only_when_another_file_took_its_place() {
+        for source in changed() {
+            // Writing to a linked file writes to the destination as well
+            assert_eq!(
+                may_remove_source(false, Commit::Linked(STAMP), source),
+                source.identity == STAMP.identity,
+                "{source:?}"
+            );
+        }
+    }
+}
