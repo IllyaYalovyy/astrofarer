@@ -176,6 +176,7 @@ async fn copy_or_move(
             enum Attempt {
                 Renamed(PathBuf),
                 Pending(PathBuf, PathBuf),
+                Unconfirmed(PathBuf, io::Error),
             }
 
             let mut attempts = all_pairs
@@ -186,11 +187,14 @@ async fn copy_or_move(
                         return Attempt::Pending(from, to);
                     }
 
-                    match compio::fs::rename(&from, &to).await {
+                    let renamed = compio::fs::rename(&from, &to).await;
+                    match destination::acknowledge(Stage::Publish, &to, renamed) {
                         Ok(()) => {
                             log::info!("renamed {} to {}", from.display(), to.display());
                             Attempt::Renamed(from)
                         }
+                        // The item may have moved already, so nothing else is tried with it
+                        Err(err) if destination::unanswered(&err) => Attempt::Unconfirmed(to, err),
                         Err(err) => {
                             log::info!(
                                 "failed to rename {} to {}, fallback to recursive move: {}",
@@ -205,6 +209,7 @@ async fn copy_or_move(
                 .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>();
 
             let mut pending = Vec::new();
+            let mut unconfirmed = None;
             while let Some(attempt) = attempts.next().await {
                 match attempt {
                     Attempt::Renamed(from) => {
@@ -214,7 +219,12 @@ async fn copy_or_move(
                         controller.set_files(renamed, total_items, Some(from));
                     }
                     Attempt::Pending(from, to) => pending.push((from, to)),
+                    Attempt::Unconfirmed(to, err) => unconfirmed = Some((to, err)),
                 }
+            }
+            // Only once every rename has answered, so that none is left running
+            if let Some((to, err)) = unconfirmed {
+                return Err(destination::unconfirmed(&to, &err.to_string(), &controller));
             }
             pending
         } else {
@@ -333,7 +343,8 @@ pub async fn sync_to_disk(fds: Vec<(compio::fs::File, PathBuf)>) -> Result<(), S
     // rather than using try_collect(). try_collect() short circuits.
     let errors: Vec<_> = stream::iter(fds.into_iter().map(|(fd, path)| async move {
         // See write(2) which recommends fsync before closing to ensure write errors propagate.
-        if let Err(e) = fd.sync_all().await {
+        let synced = fd.sync_all().await;
+        if let Err(e) = destination::acknowledge(Stage::Save, &path, synced) {
             // Slightly ugly because borrowck wants path to be cloned.
             return Some((e, path));
         }
@@ -942,6 +953,9 @@ pub enum OperationErrorType {
     /// An archive test read the archive and found it damaged. Any other error leaves the test
     /// incomplete.
     Damaged(String),
+    /// A move that does not know whether the destination is complete. It removed no source, and
+    /// the message asks to check the destination, so it is shown even after a cancellation.
+    Unconfirmed(String),
 }
 #[derive(Clone, Debug)]
 pub struct OperationError {
@@ -990,7 +1004,8 @@ impl std::fmt::Display for OperationError {
         match &self.kind {
             OperationErrorType::Generic(s)
             | OperationErrorType::LeftBehind(s)
-            | OperationErrorType::Damaged(s) => s.fmt(f),
+            | OperationErrorType::Damaged(s)
+            | OperationErrorType::Unconfirmed(s) => s.fmt(f),
             OperationErrorType::PasswordRequired => f.write_str("Password required"),
         }
     }

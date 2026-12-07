@@ -1,6 +1,7 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+use super::destination::{self, Stage};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
@@ -18,6 +19,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -41,6 +43,40 @@ pub enum GioCopyError {
 #[cfg(feature = "gvfs")]
 fn is_gvfs_fuse_path(path: &std::path::Path) -> bool {
     dirs::runtime_dir().is_some_and(|dir| path.starts_with(dir.join("gvfs")))
+}
+
+/// A step of a move that gives the destination its content or name was not answered, so it may
+/// or may not have happened. Holds the cause.
+#[derive(thiserror::Error, Debug)]
+#[error("{0}")]
+struct Unconfirmed(String);
+
+/// A failed GIO copy as [`Unconfirmed`], unless GIO says why it did not happen.
+#[cfg(feature = "gvfs")]
+fn unconfirmed_gio(error: Box<dyn Error>) -> Box<dyn Error> {
+    use gio::IOErrorEnum;
+
+    let Some(GioCopyError::GLib(cause)) = error.downcast_ref::<GioCopyError>() else {
+        return error;
+    };
+    // Errors of other domains come from reaching the GVFS daemon
+    let unanswered = cause.kind::<IOErrorEnum>().is_none_or(|kind| {
+        matches!(
+            kind,
+            IOErrorEnum::Failed
+                | IOErrorEnum::TimedOut
+                | IOErrorEnum::BrokenPipe
+                | IOErrorEnum::NotConnected
+                | IOErrorEnum::HostUnreachable
+                | IOErrorEnum::NetworkUnreachable
+                | IOErrorEnum::DbusError
+        )
+    });
+    if unanswered {
+        Box::new(Unconfirmed(cause.to_string()))
+    } else {
+        error
+    }
 }
 
 /// Minimum time between progress callbacks and cancellation checks while copying.
@@ -169,6 +205,8 @@ pub struct Context {
     totals: Totals,
     /// Items already moved by renaming, which count as done files without a known size.
     renamed: u64,
+    /// Whether this is a move, which has to tell when it cannot know about the destination.
+    moving: bool,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -205,6 +243,7 @@ impl Context {
             remaining_conflicts: 0,
             totals: Totals::default(),
             renamed: 0,
+            moving: false,
             #[cfg(test)]
             fail_copy_after: None,
             #[cfg(test)]
@@ -224,6 +263,7 @@ impl Context {
         let mut dirty_fds = Vec::new();
         let mut dirty_dirs = HashSet::new();
         let mut total_bytes = Some(0u64);
+        self.moving = matches!(method, Method::Move { .. });
         for (from_parent, to_parent) in from_to_pairs {
             self.controller
                 .check()
@@ -407,6 +447,10 @@ impl Context {
                     .map_err(|s| OperationError::from_state(s, &self.controller))?;
             }
             let result = op.run(self, progress).await.map_err(|err| {
+                // Ends the move here: removals come after all of the destination
+                if let Some(Unconfirmed(cause)) = err.downcast_ref() {
+                    return destination::unconfirmed(&op.to, cause, &self.controller);
+                }
                 OperationError::from_err(
                     format!(
                         "failed to {:?} {} to {}: {}",
@@ -479,6 +523,13 @@ impl Context {
                     .open(path)
                     .await
                     .map_err(|err| {
+                        if self.moving && destination::unanswered(&err) {
+                            return destination::unconfirmed(
+                                path,
+                                &err.to_string(),
+                                &self.controller,
+                            );
+                        }
                         OperationError::from_err(
                             format!(
                                 "failed to open parent directory to sync {}: {}",
@@ -503,9 +554,24 @@ impl Context {
                 &self.controller,
             ));
         }
-        sync_to_disk(fds)
-            .await
-            .map_err(|e| OperationError::from_err(e, &self.controller))
+        sync_to_disk(fds).await.map_err(|e| {
+            let unanswered = e.0.iter().find(|(err, _)| destination::unanswered(err));
+            match unanswered {
+                Some((err, path)) if self.moving => {
+                    destination::unconfirmed(path, &err.to_string(), &self.controller)
+                }
+                _ => OperationError::from_err(e, &self.controller),
+            }
+        })
+    }
+
+    /// The error of a step that gives the destination its content or name.
+    fn commit_error(&self, err: io::Error) -> Box<dyn Error> {
+        if self.moving && destination::unanswered(&err) {
+            Box::new(Unconfirmed(err.to_string()))
+        } else {
+            err.into()
+        }
     }
 
     /// Count `renamed` items, moved before the walk, in the files of the whole operation.
@@ -721,10 +787,11 @@ impl Op {
                 };
                 let source = SourceStamp::of(&self.from)?;
                 // This is atomic and ensures `to` is not created by any other process
-                match compio::fs::hard_link(&self.from, &link).await {
+                let linked = compio::fs::hard_link(&self.from, &link).await;
+                match destination::acknowledge(Stage::Publish, &link, linked) {
                     Ok(()) => {
                         if overwrite {
-                            self.rename_into_place(&link).await?;
+                            self.rename_into_place(ctx, &link).await?;
                         }
                         #[cfg(test)]
                         if let Some(after_link) = &ctx.after_link {
@@ -749,12 +816,18 @@ impl Op {
                             // Try standard copy if hard link fails with cross device error
                             return self.run_inner_copy(ctx, progress, Some(overwrite)).await;
                         }
-                        return Err(err.into());
+                        // A temporary link that may have been made is only another name
+                        if overwrite && destination::unanswered(&err) {
+                            _ = compio::fs::remove_file(&link).await;
+                        }
+                        return Err(ctx.commit_error(err));
                     }
                 }
             }
             OpKind::Mkdir => {
-                compio::fs::create_dir_all(&self.to).await?;
+                compio::fs::create_dir_all(&self.to)
+                    .await
+                    .map_err(|err| ctx.commit_error(err))?;
             }
             OpKind::Remove => {
                 let source = SourceStamp::of(&self.from)?;
@@ -784,19 +857,17 @@ impl Op {
                 // `target` was read when the source was listed
                 let listed = fs::read_link(&self.from)? == target;
                 #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&target, &link)?;
-                }
+                let linked = std::os::unix::fs::symlink(&target, &link);
                 #[cfg(windows)]
-                {
-                    if target.is_dir() {
-                        std::os::windows::fs::symlink_dir(target, &link)?;
-                    } else {
-                        std::os::windows::fs::symlink_file(target, &link)?;
-                    }
-                }
+                let linked = if target.is_dir() {
+                    std::os::windows::fs::symlink_dir(target, &link)
+                } else {
+                    std::os::windows::fs::symlink_file(target, &link)
+                };
+                destination::acknowledge(Stage::Publish, &link, linked)
+                    .map_err(|err| ctx.commit_error(err))?;
                 if overwrite {
-                    self.rename_into_place(&link).await?;
+                    self.rename_into_place(ctx, &link).await?;
                 }
                 #[cfg(test)]
                 if let Some(after_link) = &ctx.after_link {
@@ -829,10 +900,11 @@ impl Op {
     }
 
     /// Atomically move the completed `temp` file over `self.to`, removing `temp` on failure.
-    async fn rename_into_place(&self, temp: &Path) -> Result<(), Box<dyn Error>> {
-        if let Err(err) = compio::fs::rename(temp, &self.to).await {
+    async fn rename_into_place(&self, ctx: &Context, temp: &Path) -> Result<(), Box<dyn Error>> {
+        let renamed = compio::fs::rename(temp, &self.to).await;
+        if let Err(err) = destination::acknowledge(Stage::Publish, &self.to, renamed) {
             _ = compio::fs::remove_file(temp).await;
-            return Err(err.into());
+            return Err(ctx.commit_error(err));
         }
         Ok(())
     }
@@ -864,7 +936,13 @@ impl Op {
 
         crate::operation::actively_writing_add(self.to.clone());
         let mut result = self.copy(ctx, progress).await;
-        if result.is_err() {
+        #[cfg(feature = "gvfs")]
+        if ctx.moving {
+            result = result.map_err(unconfirmed_gio);
+        }
+        // What may be a complete file stays under its name for the user to check
+        let keep = !overwrite && matches!(&result, Err(err) if err.is::<Unconfirmed>());
+        if result.is_err() && !keep {
             _ = compio::fs::remove_file(&self.to).await;
         }
         crate::operation::actively_writing_remove(&self.to);
@@ -872,7 +950,7 @@ impl Op {
         if overwrite {
             let temp = std::mem::replace(&mut self.to, final_to);
             if result.is_ok()
-                && let Err(err) = self.rename_into_place(&temp).await
+                && let Err(err) = self.rename_into_place(ctx, &temp).await
             {
                 result = Err(err);
             }
@@ -1186,6 +1264,8 @@ impl Op {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::operation::OperationErrorType;
+    use crate::operation::destination::fault::LostAck;
     use std::cell::RefCell;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::SystemTime;
@@ -1253,6 +1333,175 @@ mod tests {
             total_files: 1,
         };
         (op, progress)
+    }
+
+    const MOVE: Method = Method::Move {
+        cross_device_copy: false,
+    };
+
+    /// The message of a move that ended without knowing about the destination.
+    fn unconfirmed(result: Result<OpFlow, OperationError>) -> String {
+        match result.map(|_| ()).unwrap_err().kind {
+            OperationErrorType::Unconfirmed(message) => {
+                message.replace(['\u{2068}', '\u{2069}'], "")
+            }
+            other => panic!("not reported as unconfirmed: {other:?}"),
+        }
+    }
+
+    #[test(compio::test)]
+    async fn lost_ack_of_a_new_link_keeps_the_source_tree() {
+        let tmp = tempdir().unwrap();
+        let (from, dst) = (make_tree(tmp.path()), tmp.path().join("dst"));
+        let _lost = LostAck::at(Stage::Publish, &dst);
+
+        let result = Context::new(Controller::default())
+            .recursive_copy_or_move([(from.clone(), dst.join("tree"))], MOVE)
+            .await;
+
+        let message = unconfirmed(result);
+        assert!(message.contains(&dst.join("tree").display().to_string()));
+        assert!(message.contains("No source was deleted. Check the destination"));
+        assert_tree_complete(&from);
+    }
+
+    /// The link under a temporary name, and the rename of it over the existing file.
+    #[test(compio::test)]
+    async fn lost_ack_while_replacing_keeps_the_source() {
+        for rename in [false, true] {
+            let (_tmp, from, to) = fixture();
+            let lost_at = if rename {
+                to.clone()
+            } else {
+                to.parent().unwrap().to_path_buf()
+            };
+            let _lost = LostAck::at(Stage::Publish, &lost_at);
+
+            let result = replacing_context(Controller::default())
+                .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+                .await;
+
+            unconfirmed(result);
+            assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+            // No temporary name is left, and the destination is the old file or the new one
+            assert_eq!(names(to.parent().unwrap()), ["a.txt"]);
+            let there = fs::read(&to).unwrap();
+            if rename {
+                assert_eq!(there, vec![b'n'; BIG]);
+            } else {
+                assert_eq!(there, b"old");
+            }
+        }
+    }
+
+    #[test(compio::test)]
+    async fn lost_ack_of_a_symlink_keeps_the_source() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("link"), tmp.path().join("moved"));
+        symlink("target", &from).unwrap();
+        let _lost = LostAck::at(Stage::Publish, &to);
+
+        let result = Context::new(Controller::default())
+            .recursive_copy_or_move([(from.clone(), to)], MOVE)
+            .await;
+
+        unconfirmed(result);
+        assert_eq!(fs::read_link(&from).unwrap(), Path::new("target"));
+    }
+
+    /// Saving the folder entries is the last answer before the sources are removed.
+    #[test(compio::test)]
+    async fn lost_ack_of_saving_keeps_the_source_tree() {
+        let tmp = tempdir().unwrap();
+        let (from, dst) = (make_tree(tmp.path()), tmp.path().join("dst"));
+        let _lost = LostAck::at(Stage::Save, &dst);
+
+        let result = Context::new(Controller::default())
+            .recursive_copy_or_move([(from.clone(), dst.join("tree"))], MOVE)
+            .await;
+
+        unconfirmed(result);
+        assert_tree_complete(&from);
+        assert_tree_complete(&dst.join("tree"));
+    }
+
+    /// As to a mounted drive: the move copies, and the answer to saving the copy is lost.
+    #[test(compio::test)]
+    async fn lost_ack_of_a_copy_keeps_the_source_and_the_move_can_be_retried() {
+        use std::os::unix::fs::MetadataExt;
+        let (_tmp, from, _) = fixture();
+        let Ok(dst) = tempdir_in("/dev/shm") else {
+            eprintln!("skipped: no /dev/shm");
+            return;
+        };
+        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+        if dev(&from) == dev(dst.path()) {
+            eprintln!("skipped: the temporary directory and /dev/shm share one device");
+            return;
+        }
+        let to = dst.path().join("a.txt");
+
+        let lost = LostAck::at(Stage::Save, dst.path());
+        let result = Context::new(Controller::default())
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+        drop(lost);
+
+        assert!(unconfirmed(result).contains(&to.display().to_string()));
+        assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+        assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+
+        replacing_context(Controller::default())
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .ok()
+            .unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+        assert_eq!(names(dst.path()), ["a.txt"]);
+    }
+
+    /// A copy removes nothing, so it fails as it did before.
+    #[test(compio::test)]
+    async fn lost_ack_of_a_copy_that_is_not_a_move_is_an_ordinary_failure() {
+        let tmp = tempdir().unwrap();
+        let (from, dst) = (make_tree(tmp.path()), tmp.path().join("dst"));
+        let _lost = LostAck::at(Stage::Save, &dst);
+
+        let result = Context::new(Controller::default())
+            .recursive_copy_or_move([(from.clone(), dst.join("tree"))], Method::Copy)
+            .await;
+
+        let error = result.map(|_| ()).unwrap_err();
+        assert!(matches!(error.kind, OperationErrorType::Generic(_)));
+        assert_tree_complete(&from);
+    }
+
+    #[cfg(feature = "gvfs")]
+    #[test]
+    fn a_gio_copy_is_unconfirmed_unless_gio_says_why_it_did_not_happen() {
+        use gio::IOErrorEnum;
+
+        let after = |kind| {
+            let error = glib::Error::new(kind, "cause");
+            unconfirmed_gio(Box::new(GioCopyError::GLib(error))).is::<Unconfirmed>()
+        };
+        for lost in [
+            IOErrorEnum::TimedOut,
+            IOErrorEnum::BrokenPipe,
+            IOErrorEnum::NotConnected,
+            IOErrorEnum::Failed,
+        ] {
+            assert!(after(lost), "{lost:?}");
+        }
+        for refused in [
+            IOErrorEnum::NoSpace,
+            IOErrorEnum::PermissionDenied,
+            IOErrorEnum::ReadOnly,
+            IOErrorEnum::Cancelled,
+        ] {
+            assert!(!after(refused), "{refused:?}");
+        }
     }
 
     #[test(compio::test)]

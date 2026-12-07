@@ -1,8 +1,11 @@
-//! The destination side of compression and extraction.
+//! The destination side of compression, extraction and moves.
 //!
 //! It can be on mounted storage that goes away part way. A failure there names the stage and the
 //! place, and temporary data that cannot be removed is named too. Sources are only ever read, and
 //! nothing appears under the final name before it is complete, so the operation can be run again.
+//!
+//! A move removes sources, so it also has to tell a refusal from an answer that never came: see
+//! [`unanswered`].
 
 use std::cell::OnceCell;
 use std::fs;
@@ -14,7 +17,7 @@ use super::{Controller, OperationError, OperationErrorType};
 use crate::fl;
 
 #[cfg(test)]
-pub(crate) use self::fault::{connected, reach};
+pub(crate) use self::fault::{acknowledge, connected, reach};
 
 /// What was being done at the destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +72,51 @@ pub(crate) fn discarded(
             left_behind(error, path)
         }
     }
+}
+
+/// Whether `error` leaves open if mounted storage did what it was asked: the answer was lost, or
+/// the storage could not tell. A refusal, such as a full or read-only drive, is not one.
+pub(crate) fn unanswered(error: &io::Error) -> bool {
+    use io::ErrorKind;
+
+    #[cfg(target_os = "linux")]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EIO
+                | libc::EREMOTEIO
+                | libc::ECOMM
+                | libc::ENOLINK
+                | libc::EHOSTDOWN
+                | libc::ENETRESET
+                | libc::ESHUTDOWN
+        )
+    ) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::NotConnected
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::StaleNetworkFileHandle
+    )
+}
+
+/// The failure of a move that cannot know whether `destination` is complete.
+pub(crate) fn unconfirmed(
+    destination: &Path,
+    cause: &str,
+    controller: &Controller,
+) -> OperationError {
+    let path = destination.display().to_string();
+    let message = fl!("move-unconfirmed", path = path, error = cause);
+    OperationError::from_kind(OperationErrorType::Unconfirmed(message), controller)
 }
 
 /// The first error of a [`Recorded`] file.
@@ -185,6 +233,12 @@ pub(crate) fn connected(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Called with the answer of `stage` about `path`. Only tests lose it.
+#[cfg(not(test))]
+pub(crate) fn acknowledge<T>(_stage: Stage, _path: &Path, answer: io::Result<T>) -> io::Result<T> {
+    answer
+}
+
 /// Simulates storage that is disconnected while an operation uses it.
 #[cfg(test)]
 pub(crate) mod fault {
@@ -241,6 +295,43 @@ pub(crate) mod fault {
         Ok(())
     }
 
+    static LOST_ACKS: Mutex<Vec<(PathBuf, Stage)>> = Mutex::new(Vec::new());
+
+    fn lost_acks() -> MutexGuard<'static, Vec<(PathBuf, Stage)>> {
+        LOST_ACKS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Loses the answer of a stage inside a folder: the work is done there, but the operation is
+    /// told that it timed out. Lasts until this is dropped.
+    pub(crate) struct LostAck(PathBuf);
+
+    impl LostAck {
+        pub(crate) fn at(stage: Stage, dir: &Path) -> Self {
+            lost_acks().push((dir.to_path_buf(), stage));
+            Self(dir.to_path_buf())
+        }
+    }
+
+    impl Drop for LostAck {
+        fn drop(&mut self) {
+            lost_acks().retain(|(dir, _)| *dir != self.0);
+        }
+    }
+
+    pub(crate) fn acknowledge<T>(
+        stage: Stage,
+        path: &Path,
+        answer: io::Result<T>,
+    ) -> io::Result<T> {
+        let lost = lost_acks()
+            .iter()
+            .any(|(dir, at)| *at == stage && path.starts_with(dir));
+        if lost && answer.is_ok() {
+            return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        }
+        answer
+    }
+
     pub(crate) fn connected(path: &Path) -> io::Result<()> {
         if faults()
             .iter()
@@ -249,5 +340,42 @@ pub(crate) mod fault {
             return Err(lost());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lost_or_unknown_answer_is_unanswered() {
+        let code = io::Error::from_raw_os_error;
+        for lost in [
+            libc::ETIMEDOUT,
+            libc::ENOTCONN,
+            libc::ECONNRESET,
+            libc::ECONNABORTED,
+            libc::EHOSTUNREACH,
+            libc::ESTALE,
+            libc::EPIPE,
+            libc::EIO,
+            libc::EREMOTEIO,
+            libc::EHOSTDOWN,
+        ] {
+            assert!(unanswered(&code(lost)), "{}", code(lost));
+        }
+        for refused in [
+            libc::ENOSPC,
+            libc::EDQUOT,
+            libc::EACCES,
+            libc::EPERM,
+            libc::EROFS,
+            libc::EEXIST,
+            libc::ENOENT,
+            libc::EXDEV,
+            libc::ENOTSUP,
+        ] {
+            assert!(!unanswered(&code(refused)), "{}", code(refused));
+        }
     }
 }

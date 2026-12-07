@@ -45,6 +45,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- When a network share or other mounted destination does not confirm that a move
+  reached it, for example because the connection timed out, the move stops
+  without deleting any source and asks you to check the destination.
 - Moving no longer deletes a source file that changed or was replaced after it
   reached the destination, or one whose move was cancelled while the destination
   was being saved. Such a move is reported as failed or cancelled.

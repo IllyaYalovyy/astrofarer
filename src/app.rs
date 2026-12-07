@@ -1564,7 +1564,9 @@ impl App {
                         self.finish_test(id, path, verdict, Some(reason));
                     }
                     // The user has to learn what stayed behind, even after cancelling
-                    OperationErrorType::LeftBehind(_) => failed.push(id),
+                    OperationErrorType::LeftBehind(_) | OperationErrorType::Unconfirmed(_) => {
+                        failed.push(id);
+                    }
                     // Only show dialog if not cancelled
                     _ if controller.is_cancelled() => {}
                     OperationErrorType::Generic(_) | OperationErrorType::Damaged(_) => {
@@ -9502,6 +9504,107 @@ mod extract_tests {
             assert_eq!(fs::read_dir(dir.join("photos")).unwrap().count(), 1);
             assert_eq!(fs::read(dir.join("photos/hello.txt")).unwrap(), b"mine");
             assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+        }
+    }
+
+    /// Cut and paste onto a destination whose answer is lost: the operation the paste queued is
+    /// run, its error handed back, and the dialog the user is left with drawn. Saved to
+    /// `KTASK_ARTIFACT_DIR` when set; use `ICED_TEST_BACKEND=tiny-skia`.
+    #[test]
+    fn lost_ack_of_a_pasted_move_keeps_the_source_and_asks_to_check() {
+        use crate::operation::destination::{Stage, fault::LostAck};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+
+        // A folder that exists at the destination is merged file by file. Without one the
+        // whole folder is renamed, and that rename is the move.
+        for (merge, cancel) in [(true, false), (true, true), (false, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (source, share) = (dir.join("photos"), dir.join("share"));
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("one.jpg"), "1").unwrap();
+            fs::create_dir(&share).unwrap();
+            if merge {
+                fs::create_dir(share.join("photos")).unwrap();
+            }
+            let mut app = app_in(dir);
+
+            let id = app.pending_operation_id;
+            let _queued = app.update(Message::PasteContents(
+                share.clone(),
+                ClipboardPaste {
+                    kind: ClipboardKind::Cut { is_dnd: false },
+                    paths: vec![source.clone()],
+                },
+            ));
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let lost = LostAck::at(Stage::Publish, &share);
+            let (tx, _rx) = mpsc::channel(1);
+            let error = compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+                .expect_err("the move is not confirmed");
+            drop(lost);
+            if cancel {
+                // Asked for too late to matter: the user still has to learn of the doubt
+                let _ = app.update(Message::PendingCancel(id));
+            }
+            let _ = app.update(Message::PendingError(id, error));
+
+            let kept = if merge {
+                &source
+            } else {
+                &share.join("photos")
+            };
+            assert_eq!(fs::read_to_string(kept.join("one.jpg")).unwrap(), "1");
+            let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+                panic!("the user is not asked to check");
+            };
+            assert_eq!(ids, &[id]);
+            let (operation, _, cause) = &app.failed_operations[&id];
+            let body = operation
+                .failed_message(cause)
+                .replace(['\u{2068}', '\u{2069}'], "");
+            let unsure = if merge {
+                share.join("photos/one.jpg")
+            } else {
+                share.join("photos")
+            };
+            assert!(
+                body.starts_with(&format!(
+                    "Couldn't move \"photos\"\nThe destination didn't confirm that \"{}\" is \
+                     complete: ",
+                    unsure.display()
+                )),
+                "{body}"
+            );
+            assert!(
+                body.ends_with(
+                    "\nNo source was deleted. Check the destination before trying again or \
+                     deleting anything."
+                ),
+                "{body}"
+            );
+
+            if merge
+                && !cancel
+                && let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR")
+            {
+                iced_test::Simulator::with_size(
+                    iced_test::core::Settings::default(),
+                    Size::new(640.0, 420.0),
+                    Application::dialog(&app).expect("the failure dialog is shown"),
+                )
+                .snapshot(&cosmic::Theme::dark())
+                .expect("render the dialog")
+                .matches_image(PathBuf::from(artifacts).join("move-unconfirmed.png"))
+                .expect("write the dialog render");
+            }
         }
     }
 

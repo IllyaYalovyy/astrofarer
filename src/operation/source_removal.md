@@ -98,6 +98,13 @@ saved, so a crash can bring a source back beside its destination. Retrying a
 same-device move to the same place can fail on the links left behind; no data is
 lost (`move_cancelled_before_removal_keeps_source_and_can_be_retried`).
 
+**Lost answers.** Mounted storage can do a step and fail to say so. A copy, link,
+rename into place or save that gets no answer (`unanswered` in `destination.rs`)
+leaves the commit `Incomplete` or stops before the first removal, so the move ends
+with every source of the recursive move kept and asks to check the destination.
+The rename tried first is different: it is the move itself, so the item may
+already be at the destination. Nothing else is then done with it.
+
 ## Conditions and regression tests
 
 Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
@@ -121,6 +128,7 @@ Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
 | `d` is not `p` itself | R `replace_with_same_file_through_symlinked_directory_is_refused` |
 | A skipped file is not removed | C `move_onto_existing_file_skip_keeps_both` |
 | Nothing is removed unless saving succeeded | R `move_keeps_the_source_when_the_destination_is_not_saved` |
+| A lost answer keeps the source | R `lost_ack_*`; `app.rs` `lost_ack_of_a_pasted_move_keeps_the_source_and_asks_to_check` |
 
 The last test injects a failing save. It shows the order, not that data reaches
 a disk, which no test here can show.

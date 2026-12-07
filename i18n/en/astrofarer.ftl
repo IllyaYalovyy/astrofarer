@@ -282,6 +282,8 @@ destination-write-failed = Writing to "{$path}" failed: {$error}
 destination-save-failed = Saving "{$path}" to storage failed: {$error}
 destination-publish-failed = Moving the finished result to "{$path}" failed: {$error}
 temporary-left-behind = Temporary data couldn't be removed and may remain at "{$path}".
+move-unconfirmed = The destination didn't confirm that "{$path}" is complete: {$error}
+    No source was deleted. Check the destination before trying again or deleting anything.
 failed-copy = Couldn't copy {$name}
 failed-trash = Couldn't move {$name} to the trash
 failed-delete = Couldn't delete {$name}
