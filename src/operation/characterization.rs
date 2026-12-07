@@ -9,6 +9,8 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::futures::{StreamExt, future};
@@ -17,6 +19,7 @@ use test_log::test;
 use tokio::sync::Mutex as TokioMutex;
 use walkdir::WalkDir;
 
+use super::reader::throttle::Throttle;
 use super::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
 };
@@ -1747,6 +1750,154 @@ async fn compress_cancelled_leaves_no_archive_or_staging_file() {
 
         assert!(out.result.is_err(), "{archive_type:?}");
         assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
+    }
+}
+
+/// Time every checkpoint of a slowed operation takes.
+const SLOWED_STEP: Duration = Duration::from_millis(20);
+
+/// Size of the one large file of the cancellation tests: 64 steps or more.
+const LARGE_ENTRY: usize = 8 * 1024 * 1024;
+
+/// Runs `op`, slowed down inside `dir`, and cancels it once it has made a few more steps after
+/// `reached` first holds. Checks that it stopped there.
+async fn cancel_when(
+    dir: &Path,
+    op: Operation,
+    reached: impl Fn() -> bool + Send + 'static,
+    case: &str,
+) {
+    let slow = Throttle::new(dir, SLOWED_STEP);
+    let steps = slow.checkpoints();
+    let controller = Controller::default();
+    // Tells the throttle that this operation works in `dir` before it reports a path itself
+    controller.set_files(0, 0, Some(dir.to_path_buf()));
+    let canceller = std::thread::spawn({
+        let (controller, steps) = (controller.clone(), steps.clone());
+        move || {
+            let started = Instant::now();
+            let waiting = || started.elapsed().as_secs() < 30 && !controller.is_cancelled();
+            while !reached() && waiting() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let seen = reached();
+            let from = steps.load(Ordering::SeqCst);
+            while steps.load(Ordering::SeqCst) < from + 5 && waiting() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Still at the same stage, not past it
+            let seen = seen && reached();
+            let at = steps.load(Ordering::SeqCst);
+            controller.cancel();
+            (seen, at)
+        }
+    });
+
+    let out = perform_controlled(op, ReplaceResult::Cancel, controller.clone()).await;
+
+    let (seen, at) = canceller.join().unwrap();
+    assert!(seen, "{case}: the stage to cancel in was not observed");
+    assert!(out.result.is_err(), "{case}: not stopped");
+    assert!(controller.is_cancelled(), "{case}");
+    // At most the step in progress and the one that refuses to go on
+    let after = steps.load(Ordering::SeqCst) - at;
+    assert!(after <= 3, "{case}: {after} steps after cancellation");
+}
+
+/// The staging file or folder of an operation writing into `dir`.
+fn staging_in(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(".astrofarer-")
+        })
+}
+
+#[test(compio::test)]
+async fn cancelling_compression_of_a_large_file_stops_and_removes_the_partial_archive() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let source = tmp.path().join("large");
+        fs::write(&source, vec![0; LARGE_ENTRY]).unwrap();
+        let archive = tmp
+            .path()
+            .join(format!("large{}", archive_type.extension()));
+        let before = snapshot(tmp.path());
+
+        // The staging file exists, and the only entry is being added
+        let dir = tmp.path().to_path_buf();
+        cancel_when(
+            tmp.path(),
+            compress_op(&[&source], &archive, *archive_type),
+            move || staging_in(&dir).is_some(),
+            &format!("{archive_type:?}"),
+        )
+        .await;
+
+        assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn cancelling_compression_while_gathering_paths_writes_nothing() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let folder = tmp.path().join("many");
+        fs::create_dir(&folder).unwrap();
+        for i in 0..200 {
+            fs::write(folder.join(i.to_string()), "x").unwrap();
+        }
+        let archive = tmp.path().join(format!("many{}", archive_type.extension()));
+        let before = snapshot(tmp.path());
+
+        // No staging file yet: the folder is still being listed
+        let dir = tmp.path().to_path_buf();
+        cancel_when(
+            tmp.path(),
+            compress_op(&[&folder], &archive, *archive_type),
+            move || staging_in(&dir).is_none(),
+            &format!("{archive_type:?}"),
+        )
+        .await;
+
+        assert_eq!(snapshot(tmp.path()), before, "{archive_type:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn cancelling_extraction_of_a_large_file_stops_and_removes_the_partial_folder() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let source = tmp.path().join("large");
+        // Compresses so well that the whole archive is only a few reads long
+        fs::write(&source, vec![0; LARGE_ENTRY]).unwrap();
+        let archive = tmp
+            .path()
+            .join(format!("large{}", archive_type.extension()));
+        perform(compress_op(&[&source], &archive, *archive_type))
+            .await
+            .ok();
+        let out = occupied_destination(tmp.path(), "large");
+        let before = snapshot(&out);
+
+        // Part of the file has been written to the staging folder
+        let dir = out.clone();
+        let part_written = move || {
+            staging_in(&dir)
+                .and_then(|staging| fs::metadata(staging.join("folder/large")).ok())
+                .is_some_and(|file| file.len() > 0 && file.len() < LARGE_ENTRY as u64)
+        };
+        cancel_when(
+            tmp.path(),
+            extract_op(&archive, &out, None),
+            part_written,
+            &format!("{archive_type:?}"),
+        )
+        .await;
+
+        assert_eq!(snapshot(&out), before, "{archive_type:?}");
     }
 }
 

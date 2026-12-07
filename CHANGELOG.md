@@ -24,6 +24,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cancelling or pausing compression and extraction takes effect while a large
+  file or a folder with many items is being processed, not only afterwards.
 - A cancelled or failed extraction, such as of a damaged archive or with a wrong
   password, no longer leaves a partial folder: the folder appears only once it is
   complete. Compressed TAR files with a bad checksum are now reported as damaged.

@@ -8,9 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cosmic::iced::futures;
-
-use super::{Controller, OperationError, unique_path};
+use super::{Controller, OperationError, checkpoint, unique_path};
 
 /// Start of the name of the hidden folder that holds an unfinished extraction.
 const STAGING_PREFIX: &str = ".astrofarer-extract-";
@@ -31,8 +29,7 @@ pub fn into_new_folder(
     fs::create_dir(&folder).map_err(error)?;
     fill(&folder)?;
     // A cancellation that arrived after the last read still counts
-    futures::executor::block_on(controller.check())
-        .map_err(|s| OperationError::from_state(s, controller))?;
+    checkpoint(controller)?;
     publish(&folder, to, name).map_err(error)
 }
 

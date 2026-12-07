@@ -27,6 +27,7 @@ pub use notifiers::*;
 mod notifiers;
 
 pub use self::reader::OpReader;
+pub(crate) use self::reader::{Controlled, checkpoint};
 pub mod reader;
 
 pub(crate) mod extraction;
@@ -267,14 +268,24 @@ fn report_progress(controller: Controller) -> impl recursive::OnProgress {
     }
 }
 
+/// Bytes of an archive entry read at a time, between checks for pause and cancellation.
+pub(crate) const ARCHIVE_CHUNK: usize = 128 * 1024;
+
 /// Size of every path in `paths` that is a file, and zero for the others. Empty when the size of
 /// any file cannot be read, as then no total is known.
-fn file_sizes(paths: &[PathBuf]) -> Option<Vec<u64>> {
-    paths
-        .iter()
-        .map(|path| fs::metadata(path).map(|meta| if meta.is_file() { meta.len() } else { 0 }))
-        .collect::<Result<_, _>>()
-        .ok()
+fn file_sizes(
+    paths: &[PathBuf],
+    controller: &Controller,
+) -> Result<Option<Vec<u64>>, OperationError> {
+    let mut sizes = Vec::with_capacity(paths.len());
+    for path in paths {
+        checkpoint(controller)?;
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(None);
+        };
+        sizes.push(if meta.is_file() { meta.len() } else { 0 });
+    }
+    Ok(Some(sizes))
 }
 
 /// Report an archive being written: `files_done` of `total_files` entries are in, and `bytes_done`
@@ -426,13 +437,23 @@ fn create_staging_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
     builder.tempfile_in(dir)
 }
 
+/// Writes a tar.gz archive. The checks are on the uncompressed side: `tar` copies a whole file in
+/// one call, and well compressed data seldom reaches the output.
+type TgzBuilder<W> = tar::Builder<Controlled<flate2::write::GzEncoder<io::BufWriter<W>>>>;
+
+fn tgz_builder<W: io::Write>(writer: W, controller: Controller) -> TgzBuilder<W> {
+    tar::Builder::new(Controlled::new(
+        flate2::write::GzEncoder::new(io::BufWriter::new(writer), flate2::Compression::default()),
+        controller,
+    ))
+}
+
 /// Finish a tar.gz archive, reporting errors from the tar trailer, the gzip trailer and the
 /// final flush, and return the underlying writer.
-fn finish_tgz<W: io::Write>(
-    archive: tar::Builder<flate2::write::GzEncoder<io::BufWriter<W>>>,
-) -> io::Result<W> {
+fn finish_tgz<W: io::Write>(archive: TgzBuilder<W>) -> io::Result<W> {
     archive
         .into_inner()?
+        .into_inner()
         .finish()?
         .into_inner()
         .map_err(io::IntoInnerError::into_error)
@@ -1025,6 +1046,7 @@ impl Operation {
                             if path.is_dir() {
                                 let new_paths_it = WalkDir::new(path).into_iter();
                                 for entry in new_paths_it.skip(1) {
+                                    checkpoint(&controller)?;
                                     let entry = entry
                                         .map_err(|e| OperationError::from_err(e, &controller))?;
                                     paths.push(entry.into_path());
@@ -1052,21 +1074,14 @@ impl Operation {
 
                         match archive_type {
                             ArchiveType::Tgz => {
-                                let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
-                                    io::BufWriter::new(staging_file),
-                                    flate2::Compression::default(),
-                                ));
+                                let mut archive = tgz_builder(staging_file, controller.clone());
 
                                 let total_paths = paths.len();
-                                let (sizes, mut bytes_done) = (file_sizes(&paths), 0u64);
+                                let sizes = file_sizes(&paths, &controller)?;
+                                let mut bytes_done = 0u64;
                                 let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
                                 for (i, path) in paths.iter().enumerate() {
-                                    futures::executor::block_on(async {
-                                        controller
-                                            .check()
-                                            .await
-                                            .map_err(|e| OperationError::from_state(e, &controller))
-                                    })?;
+                                    checkpoint(&controller)?;
 
                                     controller.set_progress((i as f32) / total_paths as f32);
                                     report_archive_progress(
@@ -1101,16 +1116,12 @@ impl Operation {
                                     zip::ZipWriter::new(io::BufWriter::new(staging_file));
 
                                 let total_paths = paths.len();
-                                let (sizes, mut bytes_done) = (file_sizes(&paths), 0u64);
+                                let sizes = file_sizes(&paths, &controller)?;
+                                let mut bytes_done = 0u64;
                                 let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
-                                let mut buffer = vec![0; 4 * 1024 * 1024];
+                                let mut buffer = vec![0; ARCHIVE_CHUNK];
                                 for (i, path) in paths.iter().enumerate() {
-                                    futures::executor::block_on(async {
-                                        controller
-                                            .check()
-                                            .await
-                                            .map_err(|s| OperationError::from_state(s, &controller))
-                                    })?;
+                                    checkpoint(&controller)?;
 
                                     controller.set_progress((i as f32) / total_paths as f32);
                                     report_archive_progress(
@@ -1169,11 +1180,7 @@ impl Operation {
                                                 })?;
                                             let mut current = 0;
                                             loop {
-                                                futures::executor::block_on(async {
-                                                    controller.check().await.map_err(|s| {
-                                                        OperationError::from_state(s, &controller)
-                                                    })
-                                                })?;
+                                                checkpoint(&controller)?;
 
                                                 let count =
                                                     file.read(&mut buffer).map_err(|e| {
@@ -1220,6 +1227,8 @@ impl Operation {
                             }
                         }
 
+                        // A cancellation that arrived while finishing still counts
+                        checkpoint(&controller)?;
                         publish_staging_file(staging, &to)
                             .map_err(|e| OperationError::from_err(e, &controller))?;
                         Ok(OperationSelection {
@@ -1697,10 +1706,7 @@ mod tests {
     fn finishing_tgz_reports_write_errors() {
         let build = || {
             let (sink, fail) = failing_sink();
-            let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
-                io::BufWriter::new(sink),
-                flate2::Compression::default(),
-            ));
+            let mut archive = super::tgz_builder(sink, Controller::default());
             let mut header = tar::Header::new_gnu();
             header.set_size(5);
             header.set_cksum();

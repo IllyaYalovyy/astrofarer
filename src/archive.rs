@@ -1,8 +1,10 @@
 use crate::fl;
 use crate::mime_icon::{is_mime_subclass_of, mime_for_path};
-use crate::operation::{Controller, OpReader, OperationError, OperationErrorType, SYNC_BATCH};
+use crate::operation::{
+    ARCHIVE_CHUNK, Controlled, Controller, OpReader, OperationError, OperationErrorType,
+    SYNC_BATCH, checkpoint,
+};
 use astrofarer_core::progress::ProgressSnapshot;
-use cosmic::iced::futures;
 use jiff::Zoned;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -152,19 +154,24 @@ pub fn extract(
             OpReader::new(path, controller.clone())
                 .map(io::BufReader::new)
                 .map(flate2::read::GzDecoder::new)
-                .and_then(|reader| unpack_tar(reader, new_dir))
+                .and_then(|reader| unpack_tar(reader, new_dir, controller))
                 .map_err(|e| read_error(e, invalid, controller))
         }
         "application/x-tar" => OpReader::new(path, controller.clone())
             .map(io::BufReader::new)
-            .and_then(|reader| unpack_tar(reader, new_dir))
+            .and_then(|reader| unpack_tar(reader, new_dir, controller))
             .map_err(|e| OperationError::from_err(e, controller)),
         "application/zip" => {
             let invalid = || fl!("extract-invalid-zip", name = name());
             let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
+            // Listing a large archive reads a lot, so that can be cancelled too
+            let file = Controlled::new(file, controller.clone());
             let mut archive =
                 zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| match e {
-                    ZipError::InvalidArchive(_) => OperationError::from_err(invalid(), controller),
+                    // A read refused by a cancellation can look like a missing record
+                    ZipError::InvalidArchive(_) if !controller.is_cancelled() => {
+                        OperationError::from_err(invalid(), controller)
+                    }
                     ZipError::Io(e) => read_error(e, invalid, controller),
                     _ => OperationError::from_err(e, controller),
                 })?;
@@ -185,14 +192,14 @@ pub fn extract(
         | "application/x-bzip2-compressed-tar" => OpReader::new(path, controller.clone())
             .map(io::BufReader::new)
             .map(bzip2::read::BzDecoder::new)
-            .and_then(|reader| unpack_tar(reader, new_dir))
+            .and_then(|reader| unpack_tar(reader, new_dir, controller))
             .map_err(|e| OperationError::from_err(e, controller)),
         #[cfg(feature = "lzma-rust2")]
         "application/x-xz" | "application/x-xz-compressed-tar" => {
             OpReader::new(path, controller.clone())
                 .map(io::BufReader::new)
                 .map(|reader| lzma_rust2::XzReader::new(reader, true))
-                .and_then(|reader| unpack_tar(reader, new_dir))
+                .and_then(|reader| unpack_tar(reader, new_dir, controller))
                 .map_err(|e| OperationError::from_err(e, controller))
         }
         _ => Err(OperationError::from_err(
@@ -204,8 +211,11 @@ pub fn extract(
 
 /// Unpacks the TAR from `reader` into `directory` and then reads to the end. A compressed stream
 /// keeps its checksum there, after the last entry, and only that tells whether the data is intact.
-fn unpack_tar(reader: impl Read, directory: &Path) -> io::Result<()> {
-    let mut archive = tar::Archive::new(reader);
+///
+/// The checks for cancellation are on the unpacked side, as a little compressed input can hold a
+/// very large file.
+fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> io::Result<()> {
+    let mut archive = tar::Archive::new(Controlled::new(reader, controller.clone()));
     archive.unpack(directory)?;
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(())
@@ -338,16 +348,20 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         Ok(())
     }
 
-    let mut buffer = vec![0; 4 * 1024 * 1024];
+    let check = || checkpoint(&controller).map_err(io::Error::other);
+    let mut buffer = vec![0; ARCHIVE_CHUNK];
     let total_files = archive.len();
     // Declared sizes of the entries, as the archive lists them. Unknown if any cannot be read.
-    let total_bytes = (0..total_files)
-        .try_fold(0u64, |sum, i| {
-            archive
-                .by_index_raw(i)
-                .map(|entry| sum.saturating_add(entry.size()))
-        })
-        .ok();
+    let mut total_bytes = Some(0u64);
+    for i in 0..total_files {
+        check()?;
+        total_bytes = total_bytes
+            .zip(archive.by_index_raw(i).ok())
+            .map(|(sum, entry)| sum.saturating_add(entry.size()));
+        if total_bytes.is_none() {
+            break;
+        }
+    }
     // Bytes of the entries before the current one
     let mut bytes_before = 0u64;
     let mut dirty_fds = Vec::with_capacity(SYNC_BATCH);
@@ -357,12 +371,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     let mut files_by_last_modified = Vec::with_capacity(total_files);
 
     for i in 0..total_files {
-        futures::executor::block_on(async {
-            controller
-                .check()
-                .await
-                .map_err(|s| io::Error::other(OperationError::from_state(s, &controller)))
-        })?;
+        check()?;
 
         controller.set_progress(i as f32 / total_files as f32);
 
@@ -471,12 +480,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         let mut outfile = fs::File::create(&outpath)?;
         let mut current = 0;
         loop {
-            futures::executor::block_on(async {
-                controller
-                    .check()
-                    .await
-                    .map_err(|s| io::Error::other(OperationError::from_state(s, &controller)))
-            })?;
+            check()?;
 
             let count = file.read(&mut buffer)?;
             if count == 0 {
@@ -519,11 +523,13 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             files_by_unix_mode.sort_by_key(|(path, _)| Reverse(path.components().count()));
         }
         for (path, mode) in files_by_unix_mode {
+            check()?;
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         }
     }
 
     for (path, last_modified, is_symlink) in files_by_last_modified {
+        check()?;
         if let Some(modified) = zip_date_time_to_system_time(last_modified) {
             let file_time = filetime::FileTime::from_system_time(modified);
             if is_symlink {
@@ -536,9 +542,11 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     }
 
     for fd in dirty_fds {
+        check()?;
         fd.sync_all()?;
     }
     for dir in target_dirs {
+        check()?;
         fs::File::open(dir)?.sync_all()?;
     }
 
