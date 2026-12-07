@@ -24,6 +24,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A cancelled or failed extraction, such as of a damaged archive or with a wrong
+  password, no longer leaves a partial folder: the folder appears only once it is
+  complete. Compressed TAR files with a bad checksum are now reported as damaged.
 - ZIP and gzip-compressed TAR files can be extracted when their name suggests
   another type, and a damaged or unsupported file now gets a plain explanation.
 - ZIP and TGZ archives can be created from items outside the folder the archive

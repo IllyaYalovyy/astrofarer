@@ -8163,6 +8163,42 @@ mod extract_tests {
     }
 
     #[test]
+    fn cancelling_leaves_the_folder_as_it_was() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+
+        for (name, bytes) in [("photos.zip", ZIP), ("photos.tar.gz", TGZ)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            fs::write(dir.join(name), bytes).unwrap();
+            fs::create_dir(dir.join("photos")).unwrap();
+            fs::write(dir.join("photos/hello.txt"), "mine").unwrap();
+            let mut app = app_in(dir);
+            select(&mut app, dir, name);
+
+            let id = app.pending_operation_id;
+            let _queued = app.update(Message::ExtractHere(None));
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let _ = app.update(Message::PendingCancel(id));
+            let (tx, _rx) = mpsc::channel(1);
+            let error = compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+                .expect_err(name);
+            let _ = app.update(Message::PendingError(id, error));
+
+            assert!(app.dialog_pages.front().is_none(), "{name}");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 2, "{name}");
+            assert_eq!(fs::read_dir(dir.join("photos")).unwrap().count(), 1);
+            assert_eq!(fs::read(dir.join("photos/hello.txt")).unwrap(), b"mine");
+            assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn invalid_input_gets_a_readable_error() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -8196,20 +8232,15 @@ mod extract_tests {
 
         let zip = "is damaged or is not a valid ZIP archive.";
         let tgz = "is damaged or is not a gzip-compressed TAR archive.";
-        // Name, content, explanation, and whether it is known before anything is written
-        for (name, bytes, explanation, early) in [
-            ("broken.zip", &b"not an archive"[..], zip, true),
-            ("cut.zip", &ZIP[..ZIP.len() / 2], zip, true),
-            ("altered.zip", &altered[..], zip, false),
-            ("broken.tar.gz", &b"not an archive"[..], tgz, true),
-            (
-                "notes.gz",
-                &gzip(b"a single compressed file")[..],
-                tgz,
-                true,
-            ),
-            ("cut.bin", &TGZ[..20], tgz, true),
-            ("cut.tgz", &cut_inside[..], tgz, false),
+        // Name, content and explanation
+        for (name, bytes, explanation) in [
+            ("broken.zip", &b"not an archive"[..], zip),
+            ("cut.zip", &ZIP[..ZIP.len() / 2], zip),
+            ("altered.zip", &altered[..], zip),
+            ("broken.tar.gz", &b"not an archive"[..], tgz),
+            ("notes.gz", &gzip(b"a single compressed file")[..], tgz),
+            ("cut.bin", &TGZ[..20], tgz),
+            ("cut.tgz", &cut_inside[..], tgz),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
@@ -8229,9 +8260,7 @@ mod extract_tests {
                     .replace(['\u{2068}', '\u{2069}'], ""),
                 format!("Couldn't extract \"{name}\"\n\"{name}\" {explanation}")
             );
-            if early {
-                assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "{name}");
-            }
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "{name}");
             assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
 
             if matches!(name, "cut.zip" | "notes.gz")

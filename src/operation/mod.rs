@@ -29,6 +29,8 @@ mod notifiers;
 pub use self::reader::OpReader;
 pub mod reader;
 
+pub(crate) mod extraction;
+
 pub mod progress_text;
 pub mod progress_view;
 
@@ -81,6 +83,16 @@ async fn handle_replace(
 }
 
 fn get_directory_name(file_name: &str) -> &str {
+    let name = strip_archive_extension(file_name);
+    // "..zip" would leave a name that stands for the folder it is in, or its parent
+    if matches!(name, "" | "." | "..") {
+        file_name
+    } else {
+        name
+    }
+}
+
+fn strip_archive_extension(file_name: &str) -> &str {
     // TODO: Chain with COMPOUND_EXTENSIONS once more formats are supported
     for ext in crate::archive::SUPPORTED_EXTENSIONS {
         if let Some(stripped) = file_name.strip_suffix(ext) {
@@ -329,6 +341,11 @@ impl Display for SyncError {
 impl std::error::Error for SyncError {}
 
 pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
+    unique_path(from, to, |path| matches!(path.try_exists(), Ok(true)))
+}
+
+/// The name of `from` inside `to`, numbered until `taken` says it is free.
+fn unique_path(from: &Path, to: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
     // List of compound extensions to check
     const COMPOUND_EXTENSIONS: &[&str] = &[
         ".tar.gz",
@@ -386,7 +403,7 @@ pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
 
             to.push(&new_name);
 
-            if !matches!(to.try_exists(), Ok(true)) {
+            if !taken(&to) {
                 break;
             }
             // Continue if a copy with index exists
@@ -1349,19 +1366,16 @@ impl Operation {
                             });
 
                             if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
-                                let dir_name = get_directory_name(file_name);
-                                let mut new_dir = to.join(dir_name);
-
-                                if new_dir.exists()
-                                    && let Some(new_dir_parent) = new_dir.parent()
-                                {
-                                    new_dir = copy_unique_path(&new_dir, new_dir_parent);
-                                }
+                                // Each archive appears as soon as it is complete
+                                let new_dir = extraction::into_new_folder(
+                                    &to,
+                                    get_directory_name(file_name),
+                                    &controller,
+                                    |dir| archive::extract(path, dir, &password, &controller),
+                                )?;
 
                                 op_sel.ignored.push(path.clone());
-                                op_sel.selected.push(new_dir.clone());
-
-                                crate::archive::extract(path, &new_dir, &password, &controller)?;
+                                op_sel.selected.push(new_dir);
                             }
                         }
 

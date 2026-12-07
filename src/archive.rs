@@ -152,17 +152,13 @@ pub fn extract(
             OpReader::new(path, controller.clone())
                 .map(io::BufReader::new)
                 .map(flate2::read::GzDecoder::new)
-                .map(tar::Archive::new)
-                .and_then(|mut archive| archive.unpack(new_dir))
+                .and_then(|reader| unpack_tar(reader, new_dir))
                 .map_err(|e| read_error(e, invalid, controller))
-                .map(|_| Default::default())
         }
         "application/x-tar" => OpReader::new(path, controller.clone())
             .map(io::BufReader::new)
-            .map(tar::Archive::new)
-            .and_then(|mut archive| archive.unpack(new_dir))
-            .map_err(|e| OperationError::from_err(e, controller))
-            .map(|_| Default::default()),
+            .and_then(|reader| unpack_tar(reader, new_dir))
+            .map_err(|e| OperationError::from_err(e, controller)),
         "application/zip" => {
             let invalid = || fl!("extract-invalid-zip", name = name());
             let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
@@ -189,25 +185,30 @@ pub fn extract(
         | "application/x-bzip2-compressed-tar" => OpReader::new(path, controller.clone())
             .map(io::BufReader::new)
             .map(bzip2::read::BzDecoder::new)
-            .map(tar::Archive::new)
-            .and_then(|mut archive| archive.unpack(new_dir))
-            .map_err(|e| OperationError::from_err(e, controller))
-            .map(|_| Default::default()),
+            .and_then(|reader| unpack_tar(reader, new_dir))
+            .map_err(|e| OperationError::from_err(e, controller)),
         #[cfg(feature = "lzma-rust2")]
         "application/x-xz" | "application/x-xz-compressed-tar" => {
             OpReader::new(path, controller.clone())
                 .map(io::BufReader::new)
                 .map(|reader| lzma_rust2::XzReader::new(reader, true))
-                .map(tar::Archive::new)
-                .and_then(|mut archive| archive.unpack(new_dir))
+                .and_then(|reader| unpack_tar(reader, new_dir))
                 .map_err(|e| OperationError::from_err(e, controller))
-                .map(|_| Default::default())
         }
         _ => Err(OperationError::from_err(
             fl!("extract-unsupported", name = name()),
             controller,
         )),
     }
+}
+
+/// Unpacks the TAR from `reader` into `directory` and then reads to the end. A compressed stream
+/// keeps its checksum there, after the last entry, and only that tells whether the data is intact.
+fn unpack_tar(reader: impl Read, directory: &Path) -> io::Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    archive.unpack(directory)?;
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    Ok(())
 }
 
 /// Fails unless `path` starts like a gzip-compressed TAR.
@@ -580,6 +581,8 @@ pub fn system_time_to_zip_date_time(system_time: SystemTime) -> Option<zip::Date
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use zip::write::SimpleFileOptions;
 
     fn build_zip(
@@ -771,6 +774,71 @@ mod tests {
             assert!(!error.contains("damaged"), "{name}: {error}");
             assert!(controller.is_cancelled());
         }
+    }
+
+    /// Cancels the operation when the bytes `marker` are read while `armed`.
+    struct CancelAt {
+        zip: io::Cursor<Vec<u8>>,
+        marker: &'static [u8],
+        // Opening an archive reads around in it
+        armed: Arc<AtomicBool>,
+        controller: Controller,
+    }
+
+    impl Read for CancelAt {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.zip.read(buf)?;
+            if self.armed.load(Ordering::Relaxed)
+                && buf[..count]
+                    .windows(self.marker.len())
+                    .any(|w| w == self.marker)
+            {
+                self.controller.cancel();
+            }
+            Ok(count)
+        }
+    }
+
+    impl io::Seek for CancelAt {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.zip.seek(pos)
+        }
+    }
+
+    #[test]
+    fn zip_cancelled_part_way_publishes_nothing() {
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        // A read-only folder must not keep the unfinished extraction from being removed
+        writer
+            .add_directory("locked/", stored.unix_permissions(0o555))
+            .unwrap();
+        for (name, data) in [("locked/one", "first file"), ("two", "second file")] {
+            writer.start_file(name, stored).unwrap();
+            writer.write_all(data.as_bytes()).unwrap();
+        }
+        let controller = Controller::default();
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut archive = zip::ZipArchive::new(CancelAt {
+            zip: writer.finish().unwrap(),
+            marker: b"second file",
+            armed: armed.clone(),
+            controller: controller.clone(),
+        })
+        .unwrap();
+        armed.store(true, Ordering::Relaxed);
+        let root = tempfile::tempdir().unwrap();
+
+        crate::operation::extraction::into_new_folder(root.path(), "out", &controller, |dir| {
+            let result = zip_extract(&mut archive, dir, None, controller.clone());
+            assert_eq!(fs::read(dir.join("locked/one")).unwrap(), b"first file");
+            result.map_err(|e| OperationError::from_err(e, &controller))
+        })
+        .unwrap_err();
+
+        assert!(controller.is_cancelled());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[test]

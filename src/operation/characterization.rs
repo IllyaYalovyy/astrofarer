@@ -1406,19 +1406,9 @@ async fn zip_with_password_requires_that_password_to_extract() {
         })
     ));
 
-    // KNOWN DEFECT: a failed extraction leaves a new directory tree. Which nested
-    // directories are created depends on archive order before the first encrypted file.
-    let leftovers = snapshot(&out);
-    assert!(leftovers.values().all(|entry| matches!(entry, Entry::Dir)));
-    assert_eq!(leftovers.get(Path::new("proj/proj")), Some(&Entry::Dir));
-    let copy_1 = format!("proj ({} 1)", fl!("copy_noun"));
-    assert_eq!(
-        leftovers.get(&PathBuf::from(&copy_1).join("proj")),
-        Some(&Entry::Dir)
-    );
+    assert!(snapshot(&out).is_empty());
 
-    let out = tmp.path().join("out-with-password");
-    fs::create_dir(&out).unwrap();
+    // Retrying with the right password gets the name the failed attempts did not take
     perform(extract_op(&archive, &out, Some("s3cret")))
         .await
         .ok();
@@ -1930,14 +1920,199 @@ async fn extract_into_read_only_directory_fails() {
 
     for (archive_type, archive) in &archives {
         let msg = perform(extract_op(archive, &out, None)).await.err();
-        // The tar reader reports its own context rather than the underlying OS error.
-        let expected = match archive_type {
-            ArchiveType::Tgz => "failed to create",
-            ArchiveType::Zip => "Permission denied",
-        };
-        assert!(msg.contains(expected), "{archive_type:?}: {msg}");
+        assert!(msg.contains("Permission denied"), "{archive_type:?}: {msg}");
     }
     assert!(snapshot(&out).is_empty());
+}
+
+/// A TAR of two files, the second larger than the first.
+fn two_file_tar() -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (name, data) in [("one", vec![b'1'; 600]), ("two", vec![b'2'; 4000])] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, name, &data[..]).unwrap();
+    }
+    tar.into_inner().unwrap()
+}
+
+/// Archives that fail only after at least one of their files has been written, and some only
+/// after all of them have.
+fn damaged_archives() -> Vec<(&'static str, Vec<u8>)> {
+    use std::io::Write;
+
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, data) in [("one", "first file"), ("two", "second file")] {
+        zip.start_file(name, stored).unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    let mut zip = zip.finish().unwrap().into_inner();
+    let at = zip.windows(11).position(|w| w == b"second file").unwrap();
+    zip[at] = b'S';
+
+    let tar = two_file_tar();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    gzip.write_all(&tar).unwrap();
+    let gzip = gzip.finish().unwrap();
+    // The last eight bytes are the checksum and the length of the data
+    let mut checksum = gzip.clone();
+    checksum[gzip.len() - 8] ^= 1;
+
+    let mut archives = vec![
+        ("checksum.zip", zip),
+        ("checksum.tar.gz", checksum),
+        ("no-trailer.tar.gz", gzip[..gzip.len() - 8].to_vec()),
+        ("cut.tar", tar[..3000].to_vec()),
+    ];
+    #[cfg(feature = "bzip2")]
+    {
+        let mut bzip = bzip2::write::BzEncoder::new(Vec::new(), Default::default());
+        bzip.write_all(&tar).unwrap();
+        let mut bzip = bzip.finish().unwrap();
+        // The stream ends with its checksum
+        let at = bzip.len() - 3;
+        bzip[at] ^= 0x10;
+        archives.push(("checksum.tar.bz2", bzip));
+    }
+    archives
+}
+
+/// `<tmp>/out` holding a file and a folder with the name that `archive` would extract to.
+fn occupied_destination(tmp: &Path, archive: &str) -> PathBuf {
+    let out = tmp.join("out");
+    let folder = out.join(super::get_directory_name(archive));
+    fs::create_dir_all(&folder).unwrap();
+    write(&folder.join("one"), "mine", 0o600);
+    write(&out.join("two"), "also mine", 0o640);
+    out
+}
+
+#[test(compio::test)]
+async fn damaged_archive_leaves_the_destination_as_it_was() {
+    for (name, bytes) in damaged_archives() {
+        let tmp = tempdir().unwrap();
+        let archive = tmp.path().join(name);
+        fs::write(&archive, bytes).unwrap();
+        let out = occupied_destination(tmp.path(), name);
+        let before = snapshot(&out);
+
+        // A second attempt finds nothing left over from the first
+        for _ in 0..2 {
+            perform(extract_op(&archive, &out, None)).await.err();
+            assert_eq!(snapshot(&out), before, "{name}");
+        }
+    }
+}
+
+#[test(compio::test)]
+async fn damaged_archive_keeps_the_complete_ones_before_it() {
+    let tmp = tempdir().unwrap();
+    let good = tmp.path().join("good.tar");
+    fs::write(&good, two_file_tar()).unwrap();
+    let bad = tmp.path().join("cut.tar");
+    fs::write(&bad, &two_file_tar()[..3000]).unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    perform(Operation::Extract {
+        paths: Box::new([good, bad]),
+        to: out.clone(),
+        password: None,
+    })
+    .await
+    .err();
+
+    let names: Vec<_> = snapshot(&out).into_keys().collect();
+    assert_eq!(names, ["good", "good/one", "good/two"].map(PathBuf::from));
+}
+
+#[test(compio::test)]
+async fn extraction_cancelled_part_way_leaves_the_destination_as_it_was() {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempdir().unwrap();
+    // A pipe hands out the archive as slowly as the test likes
+    let archive = tmp.path().join("slow.tar");
+    let c_path = std::ffi::CString::new(archive.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the path is a NUL-terminated string that outlives the call
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    // Opening for reading too does not wait for the other end
+    let mut pipe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&archive)
+        .unwrap();
+    let out = occupied_destination(tmp.path(), "slow.tar");
+    let before = snapshot(&out);
+
+    let controller = Controller::default();
+    let feed = {
+        let (out, controller) = (out.clone(), controller.clone());
+        std::thread::spawn(move || {
+            let tar = two_file_tar();
+            // All of the first file and part of the second
+            pipe.write_all(&tar[..3000]).unwrap();
+            let both_written = || {
+                WalkDir::new(&out)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name() == "two" && e.depth() > 1)
+                    .count()
+                    == 1
+            };
+            let started = std::time::Instant::now();
+            while !both_written() && started.elapsed().as_secs() < 30 {
+                std::thread::yield_now();
+            }
+            let seen = both_written();
+            controller.cancel();
+            pipe.write_all(&tar[3000..3512]).unwrap();
+            seen
+        })
+    };
+
+    let run = perform_controlled(
+        extract_op(&archive, &out, None),
+        ReplaceResult::Cancel,
+        controller.clone(),
+    )
+    .await;
+
+    assert!(feed.join().unwrap(), "nothing was extracted before cancel");
+    run.err();
+    assert!(controller.is_cancelled());
+    assert_eq!(snapshot(&out), before);
+}
+
+#[test(compio::test)]
+async fn extract_of_a_name_made_of_dots_stays_inside_a_new_folder() {
+    for name in [".zip", "..zip", "...zip"] {
+        let tmp = tempdir().unwrap();
+        let archive = tmp.path().join(name);
+        fs::write(
+            &archive,
+            include_bytes!("../../samples/archive/fixture.zip"),
+        )
+        .unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        write(&out.join("hello.txt"), "mine", 0o644);
+
+        let sel = perform(extract_op(&archive, &out, None)).await.ok();
+
+        assert_eq!(sel.selected, vec![out.join(name)], "{name}");
+        assert!(out.join(name).join("hello.txt").is_file());
+        assert_eq!(
+            fs::read_to_string(out.join("hello.txt")).unwrap(),
+            "mine",
+            "{name}"
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2, "{name}");
+    }
 }
 
 /// Drops the bidi isolation marks Fluent puts around arguments.
