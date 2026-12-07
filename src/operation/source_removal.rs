@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Whether a move may remove a source file once it is at the destination.
+//!
+//! `source_removal.md` beside this file proves the rule and lists what it assumes of storage.
+//! Keep it up to date.
 
 use std::fs;
 use std::io;

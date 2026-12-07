@@ -1,0 +1,135 @@
+# Why a move may remove a source file
+
+This covers `may_remove_source` in `source_removal.rs` and its one caller, the
+`Remove` step in `recursive.rs`.
+
+## Rule
+
+A stamp is `(id, len, mtime)` of a directory entry, symlinks not followed, with
+`id = (device, inode)`. Let `e` be the stamp of the source now, and `s` the one
+recorded with the commit.
+
+```text
+may_remove_source(stopped, c, e)  ⇔  ¬stopped ∧ ( (c = Linked(s) ∧ e.id = s.id)
+                                                ∨ (c = Copied(s) ∧ e = s) )
+```
+
+## Claim
+
+Call the bytes of a file, or the target of a symlink, its *content*. Under the
+assumptions below, when a move removes a source `p`, the destination `d` holds
+the content of `p`, and what the move added is on storage: the folder entry `d`,
+and the data of a copy. The move does not save the data of a hard-linked file,
+which stays as durable as it was under `p`.
+
+## Storage assumptions
+
+- **A1, identity.** The platform is Unix, and `(device, inode)` stays the same
+  for one file and differs between files that exist at the same time. Elsewhere
+  `id` is `(0, 0)`, so the `Linked` comparison is always true and nothing here
+  applies. FUSE and network filesystems may not keep this promise.
+- **A2, links.** A hard link and its source are one file: a write through one
+  name shows through the other, and removing one name keeps the file. Linking a
+  symlink links the symlink itself.
+- **A3, visible changes** (`Copied` only). A change of content changes `id`,
+  `len` or `mtime`. This is the weakest assumption. A same-length write can go
+  unseen with a coarse `mtime` (FAT keeps 2 s), within one kernel clock tick,
+  after `mtime` is set back, through a memory map before `mtime` is updated, or
+  with cached network attributes. Without any `mtime`, only `id` and `len` count.
+- **A4, copying.** A copy that reaches the end of an unchanged file without an
+  error holds all its bytes.
+- **A5, saving.** A successful `fsync` of a file saves its data. One of a folder
+  saves its entries, and with a new symlink's entry also its target. The hardware
+  keeps these promises. `rename` is atomic. Adding or removing a name of a file
+  does not make its data less durable. The destination folder existed before the
+  move (only the direct parents of destinations are saved).
+- **A6, GVFS fallback.** When `gio_file_copy` made `d`, GIO had saved the data
+  when it reported success. The move does **not** `fsync` such a file, and
+  nothing in this repository establishes or tests this assumption.
+- **A7, no interference.** Nobody else removes, replaces or writes `d` before
+  `p` is removed. Nobody changes `p` between the last stamp and `remove_file`:
+  the two are separate system calls. A listed regular file is not turned into a
+  symlink before it is stamped. A replaced `p` never gets its old `id` back, by
+  being renamed back or by reuse of the inode number. "Nobody" includes the move
+  itself: if two sources have one destination name and the second replaces the
+  first there, the rule does not notice.
+
+## Proof
+
+Only the `Remove` step unlinks a source file, and only after the rule returns
+true. Directories are removed with `remove_dir`, which refuses non-empty ones.
+The rule is false for a stopped move and for `Incomplete`, the initial commit.
+An op and its removal share one commit, so it belongs to this source. It is set
+in three places, which give all the cases in which removal is allowed.
+
+**Case 1, `Linked(s)`.** `s` was taken, then `hard_link` of `p` succeeded, under
+`d` or under a temporary name then renamed to `d`. The rule gives `e.id = s.id`.
+Had `p` been replaced since `s`, the ids would differ (A1, A7). So `d` was linked
+to the file now at `p`, and by A2 and A7 they are still one file. `d` has its
+content, including later writes, which is why `len` and `mtime` are not compared.
+`d` is another name than `p`: linking never overwrites a name, and replacing a
+file with itself is refused. Removing `p` keeps `d`.
+
+**Case 2, `Copied(s)` of a file.** This is the copy used across devices. `s` was
+taken before the first read, and the commit was set only after the copy, and the
+rename if replacing, succeeded. The rule gives `e = s`, so the content did not
+change since before the copy (A3, A7). By A4, `d` holds it.
+
+**Case 3, `Copied(s)` of a symlink.** `s` was taken, then the target of `p` was
+read, and the commit was set only if it equalled the target given to `d`. The
+rule gives `e = s`, so `p` is still the entry that was read (A1, A7). A symlink's
+target cannot be edited in place, so `d` has the same target.
+
+**Saved before removal.** All removals are ordered after all copies and links.
+Before the first one, the move saves the remaining copied files and every
+destination parent folder; an error there, or in an earlier batch, ends the move.
+So when `p` is removed, the entry `d` is on storage in every case (A5), and:
+
+- In case 1 the move never saves the file itself. By A5 its data is as durable
+  under `d` as it was under `p`: data not yet on storage before the move can
+  still be lost in a crash.
+- In case 2 the data of the copy is on storage too, by A5 for a file the move
+  copied itself and by A6 for one GIO copied.
+- In case 3 the target of `d` is on storage with its entry (A5). ∎
+
+**Interruption and retry.** A crash, cancel or error before a removal keeps that
+source. Files already removed satisfied the claim. The removal itself is not
+saved, so a crash can bring a source back beside its destination. Retrying a
+same-device move to the same place can fail on the links left behind; no data is
+lost (`move_cancelled_before_removal_keeps_source_and_can_be_retried`).
+
+## Conditions and regression tests
+
+Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
+`characterization.rs` (C).
+
+| Required condition | Regression test |
+| --- | --- |
+| Allowed: `Linked` or `Copied`, unchanged and not stopped | U `an_unchanged_committed_source_may_be_removed` |
+| Case 1 end to end | R `same_device_move_removes_source_tree`, `replace_move_success_replaces_destination_and_removes_source` |
+| Case 2 end to end (needs `/dev/shm` on another device) | R `move_by_copying_removes_only_a_source_not_written_to_since` |
+| Case 3 end to end | R `same_device_move_removes_source_tree` |
+| Not stopped | U `a_stopped_move_keeps_the_source` |
+| The caller passes a cancel on to the rule | R `move_cancelled_between_removals_keeps_the_rest` |
+| Commit is not `Incomplete` | U `an_incomplete_destination_keeps_the_source` |
+| `Linked`: same device and same inode | U `a_linked_source_is_kept_only_when_another_file_took_its_place`; R `move_keeps_a_file_that_replaced_the_source` |
+| `Copied`: same device, inode, `len` and `mtime` | U `a_changed_copied_source_is_kept`; R `move_by_copying_removes_only_a_source_not_written_to_since` |
+| A failed copy stays `Incomplete` | R `replace_cross_device_move_fallback_failing_keeps_both_files` |
+| A link's stamp is from before it is committed (cases 1 and 3) | R `move_keeps_a_source_replaced_while_its_link_was_made` |
+| A copy's stamp is from before reading | R `a_source_written_to_while_copied_does_not_match_its_commit` |
+| A symlink commits only the target it was given | R `move_keeps_a_symlink_pointed_elsewhere_since_it_was_listed` |
+| `d` is not `p` itself | R `replace_with_same_file_through_symlinked_directory_is_refused` |
+| A skipped file is not removed | C `move_onto_existing_file_skip_keeps_both` |
+| Nothing is removed unless saving succeeded | R `move_keeps_the_source_when_the_destination_is_not_saved` |
+
+The last test injects a failing save. It shows the order, not that data reaches
+a disk, which no test here can show.
+
+## Outside this proof
+
+- Permissions, owner, ACLs, extended attributes and times. Copies keep some of
+  them on a best-effort basis, and the rule compares none beyond `mtime`.
+- Items moved by one `rename` before the recursive move starts. They never reach
+  the rule.
+- Drag and drop across devices keeps every source, as a choice of behaviour. The
+  claim does not depend on it.

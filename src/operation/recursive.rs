@@ -172,6 +172,12 @@ pub struct Context {
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
+    /// Fail every save of the destination to storage.
+    #[cfg(test)]
+    fail_sync: bool,
+    /// Runs once a move has made a link, before the link counts as committed.
+    #[cfg(test)]
+    after_link: Option<Box<dyn Fn()>>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -201,6 +207,10 @@ impl Context {
             renamed: 0,
             #[cfg(test)]
             fail_copy_after: None,
+            #[cfg(test)]
+            fail_sync: false,
+            #[cfg(test)]
+            after_link: None,
         }
     }
 
@@ -486,6 +496,13 @@ impl Context {
     }
 
     async fn flush(&self, fds: Vec<(compio::fs::File, PathBuf)>) -> Result<(), OperationError> {
+        #[cfg(test)]
+        if self.fail_sync {
+            return Err(OperationError::from_err(
+                "injected failure",
+                &self.controller,
+            ));
+        }
         sync_to_disk(fds)
             .await
             .map_err(|e| OperationError::from_err(e, &self.controller))
@@ -709,6 +726,10 @@ impl Op {
                         if overwrite {
                             self.rename_into_place(&link).await?;
                         }
+                        #[cfg(test)]
+                        if let Some(after_link) = &ctx.after_link {
+                            after_link();
+                        }
                         self.skipped.commit.set(Commit::Linked(source));
                     }
                     Err(err) => {
@@ -776,6 +797,10 @@ impl Op {
                 }
                 if overwrite {
                     self.rename_into_place(&link).await?;
+                }
+                #[cfg(test)]
+                if let Some(after_link) = &ctx.after_link {
+                    after_link();
                 }
                 if listed {
                     self.skipped.commit.set(Commit::Copied(source));
@@ -1199,6 +1224,37 @@ mod tests {
         assert_eq!(names(dst.parent().unwrap()), ["a.txt"]);
     }
 
+    /// The op moving the `BIG` bytes of `from` to `to`, to run a step of it directly.
+    fn lone_move(from: &Path, to: &Path) -> (Op, Progress) {
+        let op = Op {
+            kind: OpKind::Move {
+                cross_device_copy: true,
+            },
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            skipped: Rc::new(Skip {
+                normal: Cell::new(false),
+                cleanup: Cell::new(false),
+                keep_source: Rc::new(Cell::new(false)),
+                commit: Cell::default(),
+            }),
+            is_cleanup: false,
+            bytes: BIG as u64,
+        };
+        let progress = Progress {
+            current_ops: 0,
+            total_ops: 1,
+            current_bytes: 0,
+            total_bytes: None,
+            bytes_before: 0,
+            item_bytes: BIG as u64,
+            all_bytes: Some(BIG as u64),
+            files_done: 0,
+            total_files: 1,
+        };
+        (op, progress)
+    }
+
     #[test(compio::test)]
     async fn replace_copy_failing_part_way_keeps_destination() {
         let (_tmp, from, to) = fixture();
@@ -1240,32 +1296,7 @@ mod tests {
         ctx.fail_copy_after = Some(256 * 1024);
 
         // The copy fallback used by moves across devices, after the conflict was resolved
-        let mut op = Op {
-            kind: OpKind::Move {
-                cross_device_copy: true,
-            },
-            from: from.clone(),
-            to: to.clone(),
-            skipped: Rc::new(Skip {
-                normal: Cell::new(false),
-                cleanup: Cell::new(false),
-                keep_source: Rc::new(Cell::new(false)),
-                commit: Cell::default(),
-            }),
-            is_cleanup: false,
-            bytes: BIG as u64,
-        };
-        let progress = Progress {
-            current_ops: 0,
-            total_ops: 1,
-            current_bytes: 0,
-            total_bytes: None,
-            bytes_before: 0,
-            item_bytes: BIG as u64,
-            all_bytes: Some(BIG as u64),
-            files_done: 0,
-            total_files: 1,
-        };
+        let (mut op, progress) = lone_move(&from, &to);
         assert!(
             op.run_inner_copy(&mut ctx, progress, Some(true))
                 .await
@@ -1275,6 +1306,7 @@ mod tests {
         assert_untouched(&to);
         assert!(from.exists());
         assert_eq!(op.to, to);
+        assert!(matches!(op.skipped.commit.get(), Commit::Incomplete));
     }
 
     #[test(compio::test)]
@@ -1807,7 +1839,7 @@ mod tests {
     }
 
     #[test(compio::test)]
-    async fn move_by_copying_keeps_a_source_written_to_after_the_copy() {
+    async fn move_by_copying_removes_only_a_source_not_written_to_since() {
         use std::io::Write;
         use std::os::unix::fs::MetadataExt;
         let (src_root, dst_root) = match (tempdir(), tempdir_in("/dev/shm")) {
@@ -1822,20 +1854,137 @@ mod tests {
             eprintln!("skipped: the temporary directory and /dev/shm share one device");
             return;
         }
-        let from = src_root.path().join("a.txt");
-        let to = dst_root.path().join("a.txt");
-        fs::write(&from, "copied").unwrap();
-        let source = from.clone();
+        for written in [false, true] {
+            let from = src_root.path().join("a.txt");
+            let to = dst_root.path().join(format!("{written}.txt"));
+            fs::write(&from, "copied").unwrap();
+            let source = from.clone();
 
-        let result = move_interrupted(&from, &to, Controller::default(), move || {
-            let mut file = fs::File::options().append(true).open(&source).unwrap();
-            file.write_all(b", then more").unwrap();
+            let result = move_interrupted(&from, &to, Controller::default(), move || {
+                if written {
+                    let mut file = fs::File::options().append(true).open(&source).unwrap();
+                    file.write_all(b", then more").unwrap();
+                }
+            })
+            .await;
+
+            assert_eq!(result.is_err(), written);
+            assert_eq!(fs::read_to_string(&to).unwrap(), "copied");
+            if written {
+                assert_eq!(fs::read_to_string(&from).unwrap(), "copied, then more");
+            } else {
+                assert!(!from.exists());
+            }
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_cancelled_between_removals_keeps_the_rest() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("dir"), tmp.path().join("moved"));
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("a"), "a").unwrap();
+        fs::write(from.join("b"), "b").unwrap();
+        let controller = Controller::default();
+        let (cancel, removals) = (controller.clone(), Cell::new(0));
+
+        // Nothing but the removal rule looks at a cancel this late in a later removal
+        let result = move_interrupted(&from, &to, controller, move || {
+            removals.set(removals.get() + 1);
+            if removals.get() == 2 {
+                cancel.cancel();
+            }
         })
         .await;
 
         assert!(result.is_err());
-        assert_eq!(fs::read_to_string(&from).unwrap(), "copied, then more");
-        assert_eq!(fs::read_to_string(&to).unwrap(), "copied");
+        assert_eq!(names(&from).len(), 1);
+        assert_eq!(names(&to), ["a", "b"]);
+    }
+
+    #[test(compio::test)]
+    async fn move_keeps_the_source_when_the_destination_is_not_saved() {
+        let tmp = tempdir().unwrap();
+        let from = make_tree(tmp.path());
+        let to = tmp.path().join("moved");
+        let mut ctx = Context::new(Controller::default());
+        ctx.fail_sync = true;
+
+        let result = ctx
+            .recursive_copy_or_move(
+                [(from.clone(), to.clone())],
+                Method::Move {
+                    cross_device_copy: false,
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert_tree_complete(&from);
+        assert_tree_complete(&to);
+    }
+
+    #[test(compio::test)]
+    async fn move_keeps_a_source_replaced_while_its_link_was_made() {
+        for symlinked in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+            let other = tmp.path().join("other");
+            for (path, data) in [(&from, "first"), (&other, "second")] {
+                if symlinked {
+                    symlink(data, path).unwrap();
+                } else {
+                    fs::write(path, data).unwrap();
+                }
+            }
+            let read = |path: &Path| {
+                if symlinked {
+                    fs::read_link(path).unwrap().into_os_string()
+                } else {
+                    fs::read_to_string(path).unwrap().into()
+                }
+            };
+            let mut ctx = Context::new(Controller::default());
+            let source = from.clone();
+            ctx.after_link = Some(Box::new(move || fs::rename(&other, &source).unwrap()));
+
+            let result = ctx
+                .recursive_copy_or_move(
+                    [(from.clone(), to.clone())],
+                    Method::Move {
+                        cross_device_copy: false,
+                    },
+                )
+                .await;
+
+            assert!(result.is_err(), "symlinked: {symlinked}");
+            assert_eq!(read(&from), "second");
+            assert_eq!(read(&to), "first");
+        }
+    }
+
+    #[test(compio::test)]
+    async fn a_source_written_to_while_copied_does_not_match_its_commit() {
+        use std::io::Write;
+        let (_tmp, from, to) = fixture();
+        let (mut op, progress) = lone_move(&from, &to);
+        let source = from.clone();
+        let mut ctx = Context::new(Controller::default()).on_progress(move |_, progress| {
+            // Reported once with nothing copied yet, after the files are opened
+            if progress.current_bytes == 0 {
+                let mut file = fs::File::options().append(true).open(&source).unwrap();
+                file.write_all(b"more").unwrap();
+            }
+        });
+
+        op.run_inner_copy(&mut ctx, progress, Some(true))
+            .await
+            .unwrap();
+
+        let commit = op.skipped.commit.get();
+        assert!(matches!(commit, Commit::Copied(_)));
+        let now = SourceStamp::of(&from).unwrap();
+        assert!(!may_remove_source(false, commit, now));
     }
 
     #[test(compio::test)]
