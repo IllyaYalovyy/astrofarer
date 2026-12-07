@@ -581,6 +581,16 @@ impl ArchiveTest {
     }
 }
 
+/// A password being typed into a dialog, which debug output does not reveal.
+#[derive(Clone, Default)]
+pub struct Password(String);
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("*")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum DialogPage {
     Compress {
@@ -597,7 +607,7 @@ pub enum DialogPage {
     TestResults(Vec<u64>),
     ExtractPassword {
         id: u64,
-        password: String,
+        password: Password,
     },
     MountError {
         mounter_key: MounterKey,
@@ -1504,7 +1514,7 @@ impl App {
                     {
                         tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
-                            password: String::new(),
+                            password: Password::default(),
                         }));
                     }
                     _ if let Some(path) = test => {
@@ -1529,7 +1539,7 @@ impl App {
                     OperationErrorType::PasswordRequired => {
                         tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
-                            password: String::new(),
+                            password: Password::default(),
                         }));
                     }
                 }
@@ -3686,7 +3696,10 @@ impl Application for App {
                             log::warn!("TODO: retry operations");
                         }
                         DialogPage::TestResults(_ids) => {}
-                        DialogPage::ExtractPassword { id, password } => {
+                        DialogPage::ExtractPassword {
+                            id,
+                            password: Password(password),
+                        } => {
                             let (operation, _, _err) = self.failed_operations.get(&id).unwrap();
                             let new_op = match &operation {
                                 Operation::Extract { to, paths, .. } => Operation::Extract {
@@ -6287,10 +6300,13 @@ impl Application for App {
                 .title(fl!("extract-password-required"))
                 .icon(icon::from_name("dialog-error").size(64))
                 .control(
-                    widget::text_input("", password)
+                    widget::text_input("", &password.0)
                         .password()
                         .on_input(move |password| {
-                            Message::DialogUpdate(DialogPage::ExtractPassword { id: *id, password })
+                            Message::DialogUpdate(DialogPage::ExtractPassword {
+                                id: *id,
+                                password: Password(password),
+                            })
                         })
                         .on_submit(|_| Message::DialogComplete)
                         .id(self.dialog_text_input.clone()),
@@ -8489,8 +8505,42 @@ mod extract_tests {
         );
     }
 
+    /// Types `typed` into the password prompt in front and presses Enter, then runs the test
+    /// this queued. The prompt is drawn and saved to `KTASK_ARTIFACT_DIR` as `render` when set,
+    /// as it looks before Enter.
+    fn answer_password(app: &mut App, typed: &str, render: Option<&str>) {
+        let field = app.dialog_text_input.clone();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(640.0, 520.0),
+            Application::dialog(app).expect("the password prompt is shown"),
+        );
+        ui.click(field).expect("the password field");
+        let _ = ui.typewrite(typed);
+        if let Some((name, artifacts)) = render.zip(std::env::var_os("KTASK_ARTIFACT_DIR")) {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the prompt")
+                .matches_image(PathBuf::from(artifacts).join(name))
+                .expect("write the prompt render");
+        }
+        let _ = ui.tap_key(iced_test::core::keyboard::key::Named::Enter);
+        let messages: Vec<_> = ui.into_messages().collect();
+        // Neither the messages carrying the password nor the queued test show it
+        let shown = format!("{messages:?}");
+        assert!(typed.is_empty() || !shown.contains(typed), "{shown}");
+        let first = app.pending_operation_id;
+        // The unrun tasks own the primary controllers: dropping them would cancel the test
+        let _queued: Vec<_> = messages.into_iter().map(|m| app.update(m)).collect();
+        assert_eq!(app.pending_operations.len(), 1, "{shown}");
+        let queued = format!("{:?}", app.pending_operations);
+        assert!(typed.is_empty() || !queued.contains(typed), "{queued}");
+        run_queued(app, first);
+    }
+
     #[test]
     fn verifying_an_encrypted_zip_asks_for_the_password_and_runs_again() {
+        const RIGHT: &str = "right-pw-7c1e";
+        const WRONG: &str = "wrong-pw-93bd";
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -8500,7 +8550,7 @@ mod extract_tests {
         let dir = tmp.path();
         let mut writer = zip::ZipWriter::new(fs::File::create(dir.join("a.zip")).unwrap());
         let options = zip::write::SimpleFileOptions::default()
-            .with_aes_encryption(zip::AesMode::Aes256, "right");
+            .with_aes_encryption(zip::AesMode::Aes256, RIGHT);
         writer.start_file("secret", options).unwrap();
         writer.write_all(b"secret").unwrap();
         writer.finish().unwrap();
@@ -8510,16 +8560,25 @@ mod extract_tests {
         let first = app.pending_operation_id;
         let _queued = app.update(Message::VerifyArchive(None));
         run_queued(&mut app, first);
-        let Some(&DialogPage::ExtractPassword { id, .. }) = app.dialog_pages.front() else {
-            panic!("no password dialog");
-        };
-        let retry = app.pending_operation_id;
-        let _queued = app.update(Message::DialogUpdateComplete(DialogPage::ExtractPassword {
-            id,
-            password: "right".to_owned(),
-        }));
-        run_queued(&mut app, retry);
 
+        // No password and a wrong one bring back an empty prompt, without a verdict
+        for (typed, render) in [("", None), (WRONG, Some("test-password-typed.png"))] {
+            answer_password(&mut app, typed, render);
+            let Some(DialogPage::ExtractPassword { password, .. }) = app.dialog_pages.front()
+            else {
+                panic!("no password dialog: {:?}", app.dialog_pages.front());
+            };
+            assert!(password.0.is_empty());
+            assert_eq!(app.dialog_pages.pages.len(), 1);
+            assert!(app.archive_tests.is_empty());
+            for (_, _, error) in app.failed_operations.values() {
+                assert_eq!(error, "Password required");
+            }
+            let failed = format!("{:?}", app.failed_operations);
+            assert!(!failed.contains(WRONG), "{failed}");
+        }
+
+        answer_password(&mut app, RIGHT, None);
         assert_eq!(close_results(&mut app, None), ["Passed: \"a.zip\""]);
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
 
