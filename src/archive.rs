@@ -13,7 +13,7 @@ use mime_guess::Mime;
 use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
@@ -132,6 +132,31 @@ pub fn can_extract(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
     !container && file.is_some_and(|(path, metadata)| holds_archive(path, metadata))
 }
 
+/// Whether to offer [`verify`] for a file reported as `mime`; see [`can_extract`].
+pub fn can_verify(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
+    match mime.essence_str() {
+        "application/zip" | "application/gzip" | "application/x-compressed-tar" => true,
+        // The other supported formats cannot be checked
+        other => !SUPPORTED_ARCHIVE_TYPES.contains(&other) && can_extract(mime, file),
+    }
+}
+
+/// The format of the archive at `path`. The content decides over the reported type, which follows
+/// the name and can be wrong.
+fn archive_type(path: &Path) -> String {
+    Content::of(path).map_or_else(
+        || mime_for_path(path, None, false).essence_str().to_owned(),
+        |content| content.mime_type().to_owned(),
+    )
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Unpacks the archive at `path` into the empty folder `new_dir`. A failure to write there is
 /// reported as one of `destination`, the folder the user chose.
 pub fn extract(
@@ -141,14 +166,8 @@ pub fn extract(
     password: &Option<String>,
     controller: &Controller,
 ) -> Result<(), OperationError> {
-    let mime = mime_for_path(path, None, false);
     let password = password.as_deref();
-    let name = || {
-        path.file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-    };
+    let name = || display_name(path);
     // Tells errors of reading the archive from errors of writing what it holds
     let source = FirstError::default();
     let open = || {
@@ -162,8 +181,7 @@ pub fn extract(
         })
     };
     let plain = |e: io::Error| OperationError::from_err(e, controller);
-    // The content decides over the reported type, which follows the name and can be wrong
-    match Content::of(path).map_or_else(|| mime.essence_str(), |content| content.mime_type()) {
+    match archive_type(path).as_str() {
         "application/gzip" | "application/x-compressed-tar" => {
             let invalid = || fl!("extract-invalid-gzip-tar", name = name());
             // Look at the first header before anything is created in the destination
@@ -177,15 +195,8 @@ pub fn extract(
             let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
             // Listing a large archive reads a lot, so that can be cancelled too
             let file = Recorded::new(Controlled::new(file, controller.clone()), source.clone());
-            let mut archive =
-                zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| match e {
-                    // A read refused by a cancellation can look like a missing record
-                    ZipError::InvalidArchive(_) if !controller.is_cancelled() => {
-                        OperationError::from_err(invalid(), controller)
-                    }
-                    ZipError::Io(e) => read_error(e, invalid, controller),
-                    _ => OperationError::from_err(e, controller),
-                })?;
+            let mut archive = zip::ZipArchive::new(io::BufReader::new(file))
+                .map_err(|e| zip_error(e, invalid, controller))?;
             zip_extract(&mut archive, new_dir, password, controller.clone()).map_err(|e| match e {
                 ZipError::Io(ref cause)
                     if let Some(error) = write_failure(cause, &source, destination, controller) =>
@@ -216,6 +227,205 @@ pub fn extract(
             fl!("extract-unsupported", name = name()),
             controller,
         )),
+    }
+}
+
+/// Reads the ZIP or gzip-compressed TAR at `path` to its end, checking every entry and the
+/// checksums the format carries. Nothing is written anywhere, so it can simply be run again after
+/// it was stopped.
+pub fn verify(
+    path: &Path,
+    password: &Option<String>,
+    controller: &Controller,
+) -> Result<(), OperationError> {
+    let name = || display_name(path);
+    let unsupported =
+        || OperationError::from_err(fl!("extract-unsupported", name = name()), controller);
+    // Opening a pipe or a device could block
+    if !fs::metadata(path)
+        .map_err(|e| OperationError::from_err(e, controller))?
+        .is_file()
+    {
+        return Err(unsupported());
+    }
+    match archive_type(path).as_str() {
+        "application/gzip" | "application/x-compressed-tar" => {
+            let invalid = || fl!("extract-invalid-gzip-tar", name = name());
+            verify_gzip_tar(path, controller).map_err(|e| read_error(e, invalid, controller))?;
+        }
+        "application/zip" => {
+            let invalid = || fl!("extract-invalid-zip", name = name());
+            verify_zip(path, password.as_deref(), invalid, controller)?;
+        }
+        _ => return Err(unsupported()),
+    }
+    // A check that was cancelled must not report that the archive passed
+    checkpoint(controller)
+}
+
+fn verify_zip(
+    path: &Path,
+    password: Option<&str>,
+    invalid: impl Fn() -> String,
+    controller: &Controller,
+) -> Result<(), OperationError> {
+    let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
+    let file = io::BufReader::new(Controlled::new(file, controller.clone()));
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| zip_error(e, &invalid, controller))?;
+    check_zip(&mut archive, password, controller).map_err(|e| match e {
+        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) | ZipError::InvalidPassword => {
+            OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
+        }
+        // A wrong password can also look like damage, so then the cause is kept
+        ZipError::Io(_) if password.is_some() => OperationError::from_err(e, controller),
+        e => zip_error(e, &invalid, controller),
+    })
+}
+
+/// Explains an error met while reading a ZIP archive.
+fn zip_error(
+    error: ZipError,
+    invalid: impl FnOnce() -> String,
+    controller: &Controller,
+) -> OperationError {
+    match error {
+        // A read refused by a cancellation can look like a missing record
+        ZipError::InvalidArchive(_) if !controller.is_cancelled() => {
+            log::warn!("invalid archive: {error:?}");
+            OperationError::from_err(invalid(), controller)
+        }
+        ZipError::Io(e) => read_error(e, invalid, controller),
+        _ => OperationError::from_err(error, controller),
+    }
+}
+
+fn check_zip<R: io::Read + io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    password: Option<&str>,
+    controller: &Controller,
+) -> zip::result::ZipResult<()> {
+    // The header in front of each entry has to agree with the list at the end. This also finds
+    // entries that a damaged list leaves out, or hides behind another one of the same name.
+    archive.validate_header_consistency()?;
+
+    let total_files = archive.len();
+    let mut total_bytes = 0u64;
+    for i in 0..total_files {
+        total_bytes = total_bytes.saturating_add(archive.by_index_data(i)?.size());
+    }
+    let mut buffer = vec![0; ARCHIVE_CHUNK];
+    let mut bytes_before = 0u64;
+    for i in 0..total_files {
+        checkpoint(controller).map_err(io::Error::other)?;
+        let mut entry = match password {
+            None => archive.by_index(i),
+            Some(password) => archive.by_index_decrypt(i, password.as_bytes()),
+        }?;
+        let size = entry.size();
+        // The entry fails at its end if its CRC or authentication code does not match
+        let read = consume(&mut entry, &mut buffer, controller, |read| {
+            let bytes_done = bytes_before.saturating_add(read.min(size));
+            controller.set_progress(bytes_done as f32 / total_bytes.max(1) as f32);
+            controller.update_snapshot(|snapshot| {
+                snapshot.bytes_done = bytes_done;
+                snapshot.total_bytes = Some(total_bytes);
+                snapshot.files_done = i as u64;
+                snapshot.total_files = Some(total_files as u64);
+            });
+        })?;
+        // AES entries can lack a CRC, so the listed size is compared too
+        if read != size {
+            return Err(ZipError::InvalidArchive(
+                "Entry is shorter than listed".into(),
+            ));
+        }
+        bytes_before = bytes_before.saturating_add(size);
+    }
+    Ok(())
+}
+
+/// Reads every entry of the gzip-compressed TAR at `path`, and then the rest of the file. TAR
+/// checks only its headers; the data is covered by the checksum that ends each gzip member.
+fn verify_gzip_tar(path: &Path, controller: &Controller) -> io::Result<()> {
+    let file = io::BufReader::new(OpReader::new(path, controller.clone())?);
+    // The checks for cancellation are on the unpacked side, as in `unpack_tar`
+    let reader = Controlled::new(GzipMembers::new(file), controller.clone());
+    let mut archive = tar::Archive::new(reader);
+    let mut buffer = vec![0; ARCHIVE_CHUNK];
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let size = entry.size();
+        if consume(&mut entry, &mut buffer, controller, |_| {})? != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    consume(&mut archive.into_inner(), &mut buffer, controller, |_| {})?;
+    Ok(())
+}
+
+/// Reads `reader` to its end in bounded pieces, telling `report` how much was read so far.
+fn consume(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    controller: &Controller,
+    report: impl Fn(u64),
+) -> io::Result<u64> {
+    let mut done = 0u64;
+    loop {
+        // Holes of a sparse TAR entry are made up without reading anything
+        checkpoint(controller).map_err(io::Error::other)?;
+        match reader.read(buffer) {
+            Ok(0) => return Ok(done),
+            Ok(count) => {
+                done += count as u64;
+                report(done);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Decompresses every member of a gzip file, which checks the checksum and length of each. Zeros
+/// after the last member are padding; anything else there is damage.
+struct GzipMembers<R>(Option<flate2::bufread::GzDecoder<R>>);
+
+impl<R: BufRead> GzipMembers<R> {
+    fn new(reader: R) -> Self {
+        Self(Some(flate2::bufread::GzDecoder::new(reader)))
+    }
+}
+
+impl<R: BufRead> Read for GzipMembers<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(member) = &mut self.0 {
+            let count = member.read(buf)?;
+            if count > 0 || buf.is_empty() {
+                return Ok(count);
+            }
+            let Some(mut rest) = self.0.take().map(flate2::bufread::GzDecoder::into_inner) else {
+                break;
+            };
+            if rest.fill_buf()?.first() == Some(&0x1f) {
+                *self = Self::new(rest);
+                continue;
+            }
+            loop {
+                let padding = rest.fill_buf()?;
+                if padding.is_empty() {
+                    break;
+                }
+                if padding.iter().any(|&byte| byte != 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "data after the end of the gzip stream",
+                    ));
+                }
+                let len = padding.len();
+                rest.consume(len);
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -923,5 +1133,275 @@ mod tests {
         let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
         assert!(zip_extract(&mut archive, &dest, None, Controller::default()).is_err());
         assert!(dest.join("link").symlink_metadata().is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod verify_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use zip::write::SimpleFileOptions;
+    use zip::{AesMode, CompressionMethod, unstable::write::FileOptionsExt};
+
+    // Made by Info-ZIP and by GNU tar with gzip, not by the crates that read them
+    const ZIP: &[u8] = include_bytes!("../samples/archive/fixture.zip");
+    const TGZ: &[u8] = include_bytes!("../samples/archive/fixture.tar.gz");
+
+    /// Verifies `bytes` stored as `name`, and checks that this left the folder as it was.
+    fn check(name: &str, bytes: &[u8], password: Option<&str>) -> Result<(), OperationError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let listing = || -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            walkdir::WalkDir::new(tmp.path())
+                .into_iter()
+                .map(|e| e.unwrap().into_path())
+                .map(|path| (path.clone(), fs::read(path).ok()))
+                .collect()
+        };
+        let before = listing();
+        let result = verify(&path, &password.map(str::to_owned), &Controller::default());
+        assert_eq!(listing(), before, "{name}: verifying changed the folder");
+        result
+    }
+
+    #[track_caller]
+    fn passes(name: &str, bytes: &[u8]) {
+        if let Err(error) = check(name, bytes, None) {
+            panic!("{name}: {error}");
+        }
+    }
+
+    #[track_caller]
+    fn fails(name: &str, bytes: &[u8]) {
+        let error = check(name, bytes, None).expect_err(name).to_string();
+        assert!(error.contains("is damaged or is not"), "{name}: {error}");
+    }
+
+    fn zip_of(entries: &[(&str, &[u8])], options: SimpleFileOptions) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn stored() -> SimpleFileOptions {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+    }
+
+    fn gzip(bytes: &[u8], level: u32) -> Vec<u8> {
+        let level = flate2::Compression::new(level);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Two files, the first long enough to need several reads.
+    fn tar_of_two() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, data) in [("first", vec![b'a'; 300_000]), ("second", b"two".to_vec())] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, &data[..]).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    fn position(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap()
+    }
+
+    fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        bytes[at] ^= 0x01;
+        bytes
+    }
+
+    #[test]
+    fn valid_archives_pass() {
+        passes("fixture.zip", ZIP);
+        passes("fixture.tar.gz", TGZ);
+        passes("misnamed.txt", ZIP);
+
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        writer.add_directory("folder/", stored()).unwrap();
+        writer.add_symlink("link", "folder", stored()).unwrap();
+        for (name, method) in [
+            ("stored", CompressionMethod::Stored),
+            ("deflated", CompressionMethod::Deflated),
+            ("bzip2", CompressionMethod::Bzip2),
+            ("zstd", CompressionMethod::Zstd),
+            ("xz", CompressionMethod::Xz),
+        ] {
+            let options = SimpleFileOptions::default().compression_method(method);
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&b"contents ".repeat(40_000)).unwrap();
+        }
+        writer.start_file("empty", stored()).unwrap();
+        passes("methods.zip", &writer.finish().unwrap().into_inner());
+        passes("empty.zip", &zip_of(&[], stored()));
+        // An entry may itself hold something that looks like an archive
+        passes("nested.zip", &zip_of(&[("inner.zip", ZIP)], stored()));
+
+        // Written without seeking back, so sizes and CRC follow each entry
+        let mut writer = zip::ZipWriter::new_stream(Vec::new());
+        writer.start_file("streamed", stored()).unwrap();
+        writer.write_all(b"streamed").unwrap();
+        passes("streamed.zip", &writer.finish().unwrap().into_inner());
+
+        let tar = tar_of_two();
+        passes("two.tgz", &gzip(&tar, 6));
+        let (head, tail) = tar.split_at(1000);
+        let members = [gzip(head, 6), gzip(tail, 6)].concat();
+        passes("members.tgz", &members);
+        passes("padded.tgz", &[&members[..], &[0; 20_000]].concat());
+    }
+
+    #[test]
+    fn every_truncation_fails() {
+        let two = zip_of(
+            &[("first", b"first file"), ("inner.zip", ZIP), ("last", b"!")],
+            stored(),
+        );
+        for (name, bytes) in [
+            ("fixture.zip", ZIP),
+            ("fixture.tar.gz", TGZ),
+            ("nested.zip", &two[..]),
+        ] {
+            for len in 0..bytes.len() {
+                fails(name, &bytes[..len]);
+            }
+        }
+        // Inside the compressed data, past many whole TAR records
+        let large = gzip(&tar_of_two(), 0);
+        for len in [100_000, large.len() - 600, large.len() - 1] {
+            fails("cut.tgz", &large[..len]);
+        }
+    }
+
+    #[test]
+    fn damaged_zip_fails() {
+        let text = b"some plain contents";
+        let plain = zip_of(&[("one", text), ("two", b"second")], stored());
+        let local = 0;
+        let central = position(&plain, b"PK\x01\x02");
+        let end = position(&plain, b"PK\x05\x06");
+        for (what, at) in [
+            ("data", position(&plain, text)),
+            ("data of the last entry", position(&plain, b"second")),
+            ("listed CRC", central + 16),
+            ("listed size", central + 24),
+            ("CRC in front of the entry", local + 14),
+            ("name in front of the entry", local + 30),
+            ("signature of the entry", local),
+        ] {
+            fails(&format!("{what}.zip"), &flipped(&plain, at));
+        }
+        // A list that leaves out the second entry
+        let mut short = plain.clone();
+        short[end + 8] = 1;
+        short[end + 10] = 1;
+        fails("unlisted.zip", &short);
+        // Two entries of one name: only one of them could be read
+        let mut twice = plain.clone();
+        for at in 0..twice.len() - 3 {
+            if &twice[at..at + 3] == b"two" {
+                twice[at..at + 3].copy_from_slice(b"one");
+            }
+        }
+        fails("twice.zip", &twice);
+
+        let deflated = zip_of(&[("big", &b"abc".repeat(1000))], Default::default());
+        fails("deflated.zip", &flipped(&deflated, 30 + "big".len() + 3));
+        fails(
+            "fixture.zip",
+            &flipped(ZIP, position(ZIP, b"nested data\n")),
+        );
+    }
+
+    #[test]
+    fn damaged_gzip_tar_fails() {
+        // Stored blocks keep the TAR readable, so the changed byte is only seen by a checksum
+        let tar = tar_of_two();
+        let stored = gzip(&tar, 0);
+        fails("data.tgz", &flipped(&stored, 5000));
+        for (name, bytes) in [("fixture.tar.gz", TGZ), ("two.tgz", &stored[..])] {
+            // CRC and length that end the file
+            for at in bytes.len() - 8..bytes.len() {
+                fails(name, &flipped(bytes, at));
+            }
+        }
+        let (head, tail) = tar.split_at(1000);
+        let first = gzip(head, 6);
+        let members = [&first[..], &gzip(tail, 6)].concat();
+        fails("second-member.tgz", &flipped(&members, members.len() - 5));
+        fails("second-magic.tgz", &flipped(&members, first.len()));
+        fails("garbage.tgz", &[TGZ, b"garbage"].concat());
+
+        // Intact gzip around a broken TAR
+        fails("header.tgz", &gzip(&flipped(&tar, 0), 6));
+        fails("short-entry.tgz", &gzip(&tar[..100_000], 6));
+        let second = position(&tar, b"second");
+        fails("second-header.tgz", &gzip(&flipped(&tar, second), 6));
+        fails("not-a-tar.gz", &gzip(b"a single compressed file", 6));
+    }
+
+    #[test]
+    fn encrypted_zip_needs_the_password_and_checks_the_data() {
+        let text = b"secret contents".repeat(100);
+        let aes = stored().with_aes_encryption(AesMode::Aes256, "right");
+        let legacy = stored().with_deprecated_encryption(b"right").unwrap();
+        for options in [aes, legacy] {
+            let bytes = zip_of(&[("secret", &text)], options);
+            for password in [None, Some("wrong")] {
+                let error = check("secret.zip", &bytes, password).unwrap_err();
+                // The old encryption lets a few wrong passwords through to the checksum
+                assert!(
+                    matches!(error.kind, OperationErrorType::PasswordRequired)
+                        || password.is_some(),
+                    "{error}"
+                );
+            }
+            check("secret.zip", &bytes, Some("right")).unwrap();
+            let damaged = flipped(&bytes, position(&bytes, b"PK\x01\x02") - 40);
+            check("secret.zip", &damaged, Some("right")).unwrap_err();
+        }
+        // A password does not get in the way of entries without one
+        check("plain.zip", ZIP, Some("unused")).unwrap();
+    }
+
+    #[test]
+    fn other_failures_are_not_blamed_on_the_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, bytes) in [("a.zip", ZIP), ("a.tar.gz", TGZ)] {
+            let path = tmp.path().join(name);
+            let missing = verify(&path, &None, &Controller::default()).unwrap_err();
+            assert!(!missing.to_string().contains("damaged"), "{missing}");
+
+            fs::write(&path, bytes).unwrap();
+            let controller = Controller::default();
+            controller.cancel();
+            let cancelled = verify(&path, &None, &controller).unwrap_err();
+            assert!(!cancelled.to_string().contains("damaged"), "{cancelled}");
+            assert!(controller.is_cancelled());
+        }
+        let folder = tmp.path().join("folder.zip");
+        fs::create_dir(&folder).unwrap();
+        for path in [folder, tmp.path().join("a.tar")] {
+            if !path.exists() {
+                fs::write(&path, [0; 1024]).unwrap();
+            }
+            let error = verify(&path, &None, &Controller::default()).unwrap_err();
+            assert!(
+                error.to_string().contains("not a supported archive"),
+                "{error}"
+            );
+        }
     }
 }

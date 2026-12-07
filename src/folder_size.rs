@@ -361,7 +361,7 @@ pub(crate) fn changed_by(operation: &Operation) -> Vec<PathBuf> {
         | Operation::SetPermissions { path, .. } => vec![path.clone()],
         Operation::PermanentlyDelete { paths } => paths.to_vec(),
         Operation::Rename { from, to } => vec![from.clone(), to.clone()],
-        Operation::RemoveFromRecents { .. } => Vec::new(),
+        Operation::RemoveFromRecents { .. } | Operation::Verify { .. } => Vec::new(),
     }
 }
 

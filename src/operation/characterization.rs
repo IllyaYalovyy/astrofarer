@@ -2418,6 +2418,78 @@ async fn extraction_cancelled_part_way_leaves_the_destination_as_it_was() {
 }
 
 #[test(compio::test)]
+async fn verify_can_be_paused_cancelled_and_run_again() {
+    use std::io::Write;
+
+    let tmp = tempdir().unwrap();
+    // Several chunks to read in each format
+    let data = vec![b'v'; 1024 * 1024];
+    let zip = tmp.path().join("big.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+    writer
+        .start_file("big", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(&data).unwrap();
+    writer.finish().unwrap();
+    let tgz = tmp.path().join("big.tgz");
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        fs::File::create(&tgz).unwrap(),
+        Default::default(),
+    ));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    tar.append_data(&mut header, "big", &data[..]).unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+    let before = snapshot(tmp.path());
+
+    for path in [zip, tgz] {
+        let op = Operation::Verify {
+            path: path.clone(),
+            password: None,
+        };
+        let throttle = Throttle::new(&path, Duration::from_millis(20));
+        let checkpoints = throttle.checkpoints();
+        let controller = Controller::default();
+        let watch = {
+            let controller = controller.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let wait = |count| {
+                    while checkpoints.load(Ordering::SeqCst) < count
+                        && started.elapsed() < Duration::from_secs(30)
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                wait(4);
+                controller.pause();
+                std::thread::sleep(Duration::from_millis(200));
+                let paused_at = checkpoints.load(Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                let still_at = checkpoints.load(Ordering::SeqCst);
+                controller.cancel();
+                (paused_at, still_at)
+            })
+        };
+        perform_controlled(op.clone(), ReplaceResult::Cancel, controller.clone())
+            .await
+            .err();
+        let (paused_at, still_at) = watch.join().unwrap();
+        assert!(paused_at >= 4, "{paused_at}");
+        assert_eq!(paused_at, still_at, "work went on while paused");
+        assert!(controller.is_cancelled());
+        assert_eq!(snapshot(tmp.path()), before);
+        drop(throttle);
+
+        // Nothing of the stopped run gets in the way of the next one
+        let sel = perform(op).await.ok();
+        assert!(sel.selected.is_empty() && sel.ignored.is_empty());
+        assert_eq!(snapshot(tmp.path()), before);
+    }
+}
+
+#[test(compio::test)]
 async fn extract_of_a_name_made_of_dots_stays_inside_a_new_folder() {
     for name in [".zip", "..zip", "...zip"] {
         let tmp = tempdir().unwrap();

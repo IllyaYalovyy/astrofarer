@@ -820,6 +820,11 @@ pub enum Operation {
         path: PathBuf,
         mode: u32,
     },
+    /// Check an archive for damage without extracting it
+    Verify {
+        path: PathBuf,
+        password: Option<String>,
+    },
 }
 
 /// Shows whether a password is set without revealing it.
@@ -901,6 +906,11 @@ impl fmt::Debug for Operation {
                 .debug_struct("SetPermissions")
                 .field("path", path)
                 .field("mode", mode)
+                .finish(),
+            Self::Verify { path, password } => f
+                .debug_struct("Verify")
+                .field("path", path)
+                .field("password", &RedactedPassword(password))
                 .finish(),
         }
     }
@@ -1044,6 +1054,9 @@ impl Operation {
                     mode = format!("{:#03o}", mode)
                 )
             }
+            Self::Verify { path, .. } => {
+                fl!("verifying", name = file_name(path), progress = progress())
+            }
         }
     }
 
@@ -1064,7 +1077,8 @@ impl Operation {
             Self::NewFile { path }
             | Self::NewFolder { path }
             | Self::SetExecutableAndLaunch { path }
-            | Self::SetPermissions { path, .. } => label_with_others(&file_name(path), 1),
+            | Self::SetPermissions { path, .. }
+            | Self::Verify { path, .. } => label_with_others(&file_name(path), 1),
             Self::Rename { from, .. } => label_with_others(&file_name(from), 1),
         };
         match self {
@@ -1083,6 +1097,7 @@ impl Operation {
             Self::Restore { .. } => fl!("failed-restore", name = name),
             Self::SetExecutableAndLaunch { .. } => fl!("failed-launch", name = name),
             Self::SetPermissions { .. } => fl!("failed-set-permissions", name = name),
+            Self::Verify { .. } => fl!("failed-verify", name = name),
         }
     }
 
@@ -1153,6 +1168,7 @@ impl Operation {
                     mode = format!("{:#03o}", mode)
                 )
             }
+            Self::Verify { path, .. } => fl!("verified", name = file_name(path)),
         }
     }
 
@@ -1167,7 +1183,8 @@ impl Operation {
             | Self::Extract { .. }
             | Self::Move { .. }
             | Self::PermanentlyDelete { .. }
-            | Self::Restore { .. } => true,
+            | Self::Restore { .. }
+            | Self::Verify { .. } => true,
             Self::NewFile { .. }
             | Self::NewFolder { .. }
             | Self::RemoveFromRecents { .. }
@@ -1182,6 +1199,7 @@ impl Operation {
             Self::Compress { .. } => Some(self.completed_text()),
             Self::Delete { .. } => Some(self.completed_text()),
             Self::Extract { .. } => Some(self.completed_text()),
+            Self::Verify { .. } => Some(self.completed_text()),
             //TODO: more toasts
             _ => None,
         }
@@ -1639,6 +1657,21 @@ impl Operation {
                     ignored: Vec::new(),
                     selected: vec![path],
                 })
+            }
+            Self::Verify { path, password } => {
+                let controller = controller.clone();
+                compio::runtime::spawn_blocking(move || {
+                    checkpoint(&controller)?;
+                    controller.set_snapshot(ProgressSnapshot {
+                        current_path: Some(path.clone()),
+                        ..ProgressSnapshot::default()
+                    });
+                    archive::verify(&path, &password, &controller)?;
+                    // Nothing was changed, so the view and its selection stay as they are
+                    Ok(OperationSelection::default())
+                })
+                .await
+                .map_err(wrap_compio_spawn_error)?
             }
         };
 

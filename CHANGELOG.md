@@ -8,6 +8,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Added Latvian translations and expanded Georgian and Vietnamese coverage.
+- **Verify archive** in the context menu checks ZIP and gzip-compressed TAR
+  files for damage by reading every entry, without extracting anything.
 
 ### Changed
 

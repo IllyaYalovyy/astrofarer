@@ -8,7 +8,10 @@ use cosmic::widget::menu::{self, ItemHeight, ItemWidth, MenuBar};
 use cosmic::widget::{self, responsive_menu_bar};
 use cosmic::{Element, theme};
 use i18n_embed::LanguageLoader;
+use mime_guess::Mime;
 use std::collections::HashMap;
+use std::fs::Metadata;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::app::{Action, Message};
@@ -320,26 +323,31 @@ pub fn context_menu(
                 children.push(menu_item(fl!("copy-to"), Action::CopyTo));
 
                 children.push(menu::Item::Divider);
-                let all_archives = tab
-                    .items_opt()
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| item.state.selected)
-                    .all(|item| {
-                        // Reading a remote file here could stall the window
-                        let file = match &item.metadata {
-                            ItemMetadata::Path { metadata, .. }
-                                if FsKind::new(metadata) == FsKind::Local =>
-                            {
-                                item.path_opt().map(|path| (path.as_path(), metadata))
-                            }
-                            _ => None,
-                        };
-                        crate::archive::can_extract(&item.mime, file)
-                    });
-                if all_archives {
+                // Whether `offer` holds for every selected item
+                let all_selected = |offer: fn(&Mime, Option<(&Path, &Metadata)>) -> bool| {
+                    tab.items_opt()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| item.state.selected)
+                        .all(|item| {
+                            // Reading a remote file here could stall the window
+                            let file = match &item.metadata {
+                                ItemMetadata::Path { metadata, .. }
+                                    if FsKind::new(metadata) == FsKind::Local =>
+                                {
+                                    item.path_opt().map(|path| (path.as_path(), metadata))
+                                }
+                                _ => None,
+                            };
+                            offer(&item.mime, file)
+                        })
+                };
+                if all_selected(crate::archive::can_extract) {
                     children.push(menu_item(fl!("extract-here"), Action::ExtractHere));
                     children.push(menu_item(fl!("extract-to"), Action::ExtractTo));
+                }
+                if all_selected(crate::archive::can_verify) {
+                    children.push(menu_item(fl!("verify-archive"), Action::VerifyArchive));
                 }
                 children.push(menu_item(fl!("compress"), Action::Compress));
                 children.push(menu::Item::Divider);

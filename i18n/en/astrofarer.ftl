@@ -260,6 +260,7 @@ failed-rename = Couldn't rename {$name}
 failed-restore = Couldn't restore {$name}
 failed-launch = Couldn't launch {$name}
 failed-set-permissions = Couldn't set permissions for {$name}
+failed-verify = Couldn't verify {$name}
 complete = Complete
 compressing = Compressing {$items} {$items ->
         [one] item
@@ -301,6 +302,8 @@ extracted = Extracted {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+verifying = Verifying "{$name}" ({$progress})...
+verified = No errors found in "{$name}"
 setting-executable-and-launching = Setting "{$name}" as executable and launching
 set-executable-and-launched = Set "{$name}" as executable and launched
 setting-permissions = Setting permissions for "{$name}" to {$mode}
@@ -390,6 +393,7 @@ copy-to = Copy to...
 delete-permanently = Delete permanently
 eject = Eject
 extract-here = Extract
+verify-archive = Verify archive
 new-file = New file...
 new-folder = New folder...
 open-in-terminal = Open in terminal

@@ -201,6 +201,7 @@ pub enum Action {
     ToggleFoldersFirst,
     ToggleShowHidden,
     ToggleSort(HeadingOptions),
+    VerifyArchive,
     WindowClose,
     WindowNew,
     ZoomDefault,
@@ -230,6 +231,7 @@ impl Action {
             Self::EmptyTrash => Message::TabMessage(None, tab::Message::EmptyTrash),
             Self::ExtractHere => Message::ExtractHere(entity_opt),
             Self::ExtractTo => Message::ExtractTo(entity_opt),
+            Self::VerifyArchive => Message::VerifyArchive(entity_opt),
             #[cfg(feature = "desktop")]
             Self::ExecEntryAction(action) => {
                 Message::TabMessage(entity_opt, tab::Message::ExecEntryAction(None, *action))
@@ -376,6 +378,7 @@ pub enum Message {
     ExtractHere(Option<Entity>),
     ExtractTo(Option<Entity>),
     ExtractToResult(DialogResult),
+    VerifyArchive(Option<Entity>),
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     Focused(window::Id),
     Key(window::Id, Modifiers, Key, Physical, Option<SmolStr>),
@@ -3541,6 +3544,10 @@ impl Application for App {
                                     paths: paths.clone(),
                                     password: Some(password),
                                 },
+                                Operation::Verify { path, .. } => Operation::Verify {
+                                    path: path.clone(),
+                                    password: Some(password),
+                                },
                                 _ => unreachable!(),
                             };
                             tasks.push(self.operation(new_op));
@@ -3718,6 +3725,16 @@ impl Application for App {
                     }
                 }
                 self.file_dialog_opt = None;
+            }
+            Message::VerifyArchive(entity_opt) => {
+                // One check per archive, so that each gets its own result and password
+                let paths: Vec<_> = self.selected_paths(entity_opt).collect();
+                return Task::batch(paths.into_iter().map(|path| {
+                    self.operation(Operation::Verify {
+                        path,
+                        password: None,
+                    })
+                }));
             }
             Message::FileDialogMessage(dialog_message) => {
                 if let Some(dialog) = &mut self.file_dialog_opt {
@@ -6115,8 +6132,11 @@ impl Application for App {
                         .id(self.dialog_text_input.clone()),
                 )
                 .primary_action(
-                    widget::button::suggested(fl!("extract-here"))
-                        .on_press(Message::DialogComplete),
+                    widget::button::suggested(match self.failed_operations.get(id) {
+                        Some((Operation::Verify { .. }, ..)) => fl!("verify-archive"),
+                        _ => fl!("extract-here"),
+                    })
+                    .on_press(Message::DialogComplete),
                 )
                 .secondary_action(
                     widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
@@ -8097,10 +8117,14 @@ mod extract_tests {
         assert!(app.failed_operations[&id].2.contains(".left.part"));
     }
 
-    /// Whether the context menu of the selection has an entry that extracts it. The tab is
+    fn menu_offers_extract(app: &App, render: Option<&str>) -> bool {
+        menu_offers(app, Action::ExtractHere, render)
+    }
+
+    /// Whether the context menu of the selection has an entry for `action`. The tab is
     /// right-clicked below its items. Menu labels cannot be searched for, so each height is
     /// then clicked in turn.
-    fn menu_offers_extract(app: &App, render: Option<&str>) -> bool {
+    fn menu_offers(app: &App, action: Action, render: Option<&str>) -> bool {
         let tab = app.tab_model.active_data::<Tab>().unwrap();
         let key_binds = HashMap::new();
         let modifiers = Modifiers::empty();
@@ -8129,9 +8153,139 @@ mod extract_tests {
             ui.point_at(entry);
             let _ = ui.simulate([moved(entry)]);
             let _ = ui.simulate(iced_test::simulator::click());
-            ui.into_messages()
-                .any(|message| matches!(message, tab::Message::ContextAction(Action::ExtractHere)))
+            ui.into_messages().any(|message| {
+                matches!(message, tab::Message::ContextAction(clicked) if clicked == action)
+            })
         })
+    }
+
+    /// Runs the queued operations from `first` on and hands their results to the app.
+    fn run_queued(app: &mut App, first: u64) {
+        let compio = compio::runtime::Runtime::new().unwrap();
+        let (mut completed, mut errors) = (Vec::new(), Vec::new());
+        for (id, (operation, controller)) in app.pending_operations.clone() {
+            if id < first {
+                continue;
+            }
+            let (tx, _rx) = mpsc::channel(1);
+            let tx = Arc::new(tokio::sync::Mutex::new(tx));
+            match compio.block_on(operation.perform(&tx, controller)) {
+                Ok(selection) => completed.push((id, selection)),
+                Err(err) => errors.push((id, err)),
+            }
+        }
+        let _ = app.update(Message::PendingResults(completed, errors));
+    }
+
+    #[test]
+    fn verifying_from_the_menu_reports_each_archive_and_creates_nothing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("good.zip"), ZIP).unwrap();
+        fs::write(dir.join("download.bin"), TGZ).unwrap();
+        fs::write(dir.join("cut.tgz"), &TGZ[..TGZ.len() - 4]).unwrap();
+        fs::write(dir.join("old.tar"), [0; 1024]).unwrap();
+        fs::write(dir.join("notes.txt"), "just text").unwrap();
+        let mut app = app_in(dir);
+        for (name, offered) in [
+            ("good.zip", true),
+            ("download.bin", true),
+            ("cut.tgz", true),
+            ("old.tar", false),
+            ("notes.txt", false),
+        ] {
+            select(&mut app, dir, name);
+            let render = (name == "good.zip").then_some("verify-menu.png");
+            assert_eq!(
+                menu_offers(&app, Action::VerifyArchive, render),
+                offered,
+                "{name}"
+            );
+        }
+
+        select(&mut app, dir, "good.zip");
+        let tab = app.tab_model.active_data_mut::<Tab>().unwrap();
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = ["good.zip", "download.bin", "cut.tgz"].contains(&&*item.name);
+        }
+        let first = app.pending_operation_id;
+        let _queued = app.update(Action::VerifyArchive.message(None));
+        assert_eq!(app.pending_operations.len(), 3);
+        run_queued(&mut app, first);
+
+        assert!(app.pending_operations.is_empty());
+        let mut passed: Vec<_> = app
+            .complete_operations
+            .values()
+            .map(|op| op.completed_text().replace(['\u{2068}', '\u{2069}'], ""))
+            .collect();
+        passed.sort();
+        assert_eq!(
+            passed,
+            [
+                "No errors found in \"download.bin\"",
+                "No errors found in \"good.zip\"",
+            ]
+        );
+        let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+            panic!("no failure dialog");
+        };
+        let [id] = ids[..] else {
+            panic!("one archive is damaged: {ids:?}");
+        };
+        let (operation, _, error) = &app.failed_operations[&id];
+        assert_eq!(
+            operation
+                .failed_message(error)
+                .replace(['\u{2068}', '\u{2069}'], ""),
+            "Couldn't verify \"cut.tgz\"\n\
+             \"cut.tgz\" is damaged or is not a gzip-compressed TAR archive."
+        );
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn verifying_an_encrypted_zip_asks_for_the_password_and_runs_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut writer = zip::ZipWriter::new(fs::File::create(dir.join("a.zip")).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .with_aes_encryption(zip::AesMode::Aes256, "right");
+        writer.start_file("secret", options).unwrap();
+        writer.write_all(b"secret").unwrap();
+        writer.finish().unwrap();
+        let mut app = app_in(dir);
+        select(&mut app, dir, "a.zip");
+
+        let first = app.pending_operation_id;
+        let _queued = app.update(Message::VerifyArchive(None));
+        run_queued(&mut app, first);
+        let Some(&DialogPage::ExtractPassword { id, .. }) = app.dialog_pages.front() else {
+            panic!("no password dialog");
+        };
+        let retry = app.pending_operation_id;
+        let _queued = app.update(Message::DialogUpdateComplete(DialogPage::ExtractPassword {
+            id,
+            password: "right".to_owned(),
+        }));
+        run_queued(&mut app, retry);
+
+        assert!(app.dialog_pages.front().is_none());
+        assert!(matches!(
+            app.complete_operations.get(&retry),
+            Some(Operation::Verify { .. })
+        ));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }
 
     /// Extracts the selection here and runs the queued operation, handing an error to the app.

@@ -31,6 +31,8 @@ This document provides a regression testing checklist for Astrofarer.
       Open with another app with it on: the file opens, `mimeapps.list` gains the association (other
       entries and comments stay), double-clicking another PNG uses that app, and the details pane
       dropdown shows it. With it off, or after Cancel, `mimeapps.list` does not change.
+- [ ] Right-click a disposable ZIP and TGZ -> Verify archive: each reports `No errors found` and no file or
+      folder appears. A copy cut short reports that it is damaged; an encrypted ZIP asks for its password.
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 
