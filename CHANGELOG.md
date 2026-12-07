@@ -22,6 +22,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - RPM and DEB packages no longer include `astrofarer-applet`. COSMIC's
   desktop applet handles desktop icons and the file manager D-Bus service.
 
+### Fixed
+
+- ZIP and TGZ archives can be created from items outside the folder the archive
+  is saved in, such as results from several folders.
+
 ## [1.11.0] - 2026-11-27
 
 ### Added

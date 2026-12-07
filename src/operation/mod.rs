@@ -444,6 +444,18 @@ fn publish_staging_file(mut staging: tempfile::NamedTempFile, to: &Path) -> io::
     ))
 }
 
+/// The deepest folder holding every selected root. Archive entry names are relative to it, so
+/// they do not depend on where the archive is written, and roots from different folders cannot
+/// end up with the same name.
+fn archive_base(roots: &[PathBuf]) -> PathBuf {
+    let mut parents = roots.iter().map(|root| root.parent().unwrap_or(root));
+    let mut base = parents.next().map(Path::to_path_buf).unwrap_or_default();
+    for parent in parents {
+        while !parent.starts_with(&base) && base.pop() {}
+    }
+    base
+}
+
 fn file_name(path: &Path) -> Cow<'_, str> {
     path.file_name()
         .map_or_else(|| fl!("unknown-folder").into(), |x| x.to_string_lossy())
@@ -958,7 +970,7 @@ impl Operation {
                 compio::runtime::spawn_blocking(
                     move || -> Result<OperationSelection, OperationError> {
                         let controller = controller_c;
-                        let Some(relative_root) = to.parent() else {
+                        let Some(output_dir) = to.parent() else {
                             return Err(OperationError::from_err(
                                 format!("path {} has no parent directory", to.display()),
                                 &controller,
@@ -966,6 +978,7 @@ impl Operation {
                         };
 
                         let ignored = paths.clone();
+                        let base = archive_base(&paths);
 
                         let mut paths = paths;
                         for path in &paths.clone() {
@@ -982,7 +995,7 @@ impl Operation {
                         // Write to a staging file next to the destination and only publish it
                         // once complete. Dropping `staging` on any early return (error or
                         // cancellation) removes the partial archive.
-                        let staging = create_staging_file(relative_root)
+                        let staging = create_staging_file(output_dir)
                             .map_err(|e| OperationError::from_err(e, &controller))?;
                         let staging_file = staging
                             .as_file()
@@ -1018,7 +1031,7 @@ impl Operation {
                                     );
 
                                     if let Some(relative_path) = path
-                                        .strip_prefix(relative_root)
+                                        .strip_prefix(&base)
                                         .map_err(|e| OperationError::from_err(e, &controller))?
                                         .to_str()
                                     {
@@ -1069,7 +1082,7 @@ impl Operation {
                                         );
                                     }
                                     if let Some(relative_path) = path
-                                        .strip_prefix(relative_root)
+                                        .strip_prefix(&base)
                                         .map_err(|e| OperationError::from_err(e, &controller))?
                                         .to_str()
                                     {

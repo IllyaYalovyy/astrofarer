@@ -1585,26 +1585,78 @@ async fn compress_cancelled_leaves_no_archive_or_staging_file() {
 }
 
 #[test(compio::test)]
-async fn compress_source_outside_archive_directory_fails() {
+async fn compress_into_sibling_folder_round_trips_through_extract() {
     for archive_type in ArchiveType::all() {
         let tmp = tempdir().unwrap();
         let other = tmp.path().join("other");
         let target = tmp.path().join("target");
         fs::create_dir(&other).unwrap();
         fs::create_dir(&target).unwrap();
+        let proj = project_tree(&other);
         write(&other.join("a.txt"), "a", 0o644);
+        let before = snapshot(&other);
+        let archive = target.join(format!("proj{}", archive_type.extension()));
+        let op = compress_op(&[&proj, &other.join("a.txt")], &archive, *archive_type);
+
+        // An interrupted attempt leaves nothing behind, so a retry gets the requested name.
+        let controller = Controller::default();
+        controller.cancel();
+        let out = perform_controlled(op.clone(), ReplaceResult::Cancel, controller).await;
+        assert!(out.result.is_err(), "{archive_type:?}");
+        assert!(snapshot(&target).is_empty(), "{archive_type:?}");
+
+        let sel = perform(op).await.ok();
+        assert_eq!(sel.selected, vec![archive.clone()], "{archive_type:?}");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        assert_eq!(snapshot(&other), before, "{archive_type:?}");
+
+        // Entry names start at the selected roots, with no part of either folder's path.
+        let got = extracted(tmp.path(), &archive).await;
+        let mut want: BTreeMap<_, _> = before
+            .into_iter()
+            .map(|(path, entry)| (Path::new("proj").join(path), entry))
+            .collect();
+        // Extraction itself adds the folder named after the archive.
+        want.insert("proj".into(), Entry::Dir);
+        assert_eq!(got, want, "{archive_type:?}");
+    }
+}
+
+#[test(compio::test)]
+async fn compress_roots_from_different_folders_keeps_them_apart() {
+    for archive_type in ArchiveType::all() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let target = tmp.path().join("target");
+        fs::create_dir_all(src.join("one")).unwrap();
+        fs::create_dir_all(src.join("two")).unwrap();
+        fs::create_dir(&target).unwrap();
+        write(&src.join("one/a.txt"), "1", 0o644);
+        write(&src.join("two/a.txt"), "2", 0o644);
         let archive = target.join(format!("a{}", archive_type.extension()));
 
-        let msg = perform(compress_op(
-            &[&other.join("a.txt")],
+        perform(compress_op(
+            &[&src.join("one/a.txt"), &src.join("two/a.txt")],
             &archive,
             *archive_type,
         ))
         .await
-        .err();
+        .ok();
 
-        assert!(msg.contains("prefix"), "{archive_type:?}: {msg}");
-        assert_eq!(fs::read_to_string(other.join("a.txt")).unwrap(), "a");
+        // Same-named roots are told apart by their path below the folder they share.
+        let got = extracted(tmp.path(), &archive).await;
+        let files: Vec<_> = got
+            .iter()
+            .filter(|(path, _)| path.ends_with("a.txt"))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (&PathBuf::from("a/one/a.txt"), &file("1", 0o644)),
+                (&PathBuf::from("a/two/a.txt"), &file("2", 0o644)),
+            ],
+            "{archive_type:?}"
+        );
     }
 }
 
