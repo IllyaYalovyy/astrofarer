@@ -309,7 +309,6 @@ impl Config {
             single_click: false,
             view: self.dialog.view,
             columns: ColumnConfig::DEFAULT,
-            folder_sizes: false,
             group_by: GroupBy::None,
         }
     }
@@ -435,8 +434,6 @@ pub struct TabConfig {
     pub view: View,
     /// List view columns
     pub columns: ColumnConfig,
-    /// Show the total size of folders in the list view Size column
-    pub folder_sizes: bool,
     /// List view grouping of folders without a choice of their own, see [`State::group_by`]
     pub group_by: GroupBy,
 }
@@ -451,7 +448,6 @@ impl Default for TabConfig {
             single_click: false,
             view: View::List,
             columns: ColumnConfig::DEFAULT,
-            folder_sizes: false,
             group_by: GroupBy::None,
         }
     }
@@ -500,31 +496,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn calculating_folder_sizes_is_off_until_chosen_and_then_persisted() -> std::io::Result<()> {
+    fn a_stored_choice_to_calculate_folder_sizes_is_ignored() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let open = || {
-            cosmic_config::Config::with_custom_path(
-                "folder-sizes-test",
-                CONFIG_VERSION,
-                dir.path().to_path_buf(),
-            )
-            .expect("config directory")
+        let config = cosmic_config::Config::with_custom_path(
+            "folder-sizes-test",
+            CONFIG_VERSION,
+            dir.path().to_path_buf(),
+        )
+        .expect("config directory");
+        let stored = StoredTabConfig {
+            show_hidden: true,
+            folder_sizes: true,
         };
-        let load = || Config::get_entry(&open()).unwrap_or_else(|(_, config)| config);
+        cosmic_config::ConfigSet::set(&config, "tab", stored).expect("write");
 
-        // Nothing stored, and settings stored before there was the option
-        assert!(!load().tab.folder_sizes);
-        cosmic_config::ConfigSet::set(&open(), "tab", OldTabConfig { show_hidden: true })
-            .expect("write");
-        assert!(load().tab.show_hidden);
-        assert!(!load().tab.folder_sizes);
-
-        let mut config = load();
-        let mut tab = config.tab;
-        tab.folder_sizes = true;
-        config.set_tab(&open(), tab).expect("write");
-        assert!(load().tab.folder_sizes);
+        let loaded = Config::get_entry(&config).unwrap_or_else(|(_, config)| config);
+        let expected = TabConfig {
+            show_hidden: true,
+            ..TabConfig::default()
+        };
+        assert_eq!(loaded.tab, expected);
         Ok(())
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename = "TabConfig")]
+    struct StoredTabConfig {
+        show_hidden: bool,
+        folder_sizes: bool,
     }
 
     #[derive(Serialize)]

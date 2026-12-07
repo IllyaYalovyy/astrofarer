@@ -77,11 +77,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Headers show a count and collapse by click or keyboard. The choice is
   remembered for each folder; the default for other folders is in Settings.
   Grid view, search results and file dialogs are not grouped.
-- View > Calculate folder sizes (also in Settings, off by default) shows the total
-  size of folders in list view and sorts by it. Folders on local storage are
-  counted a few at a time with a running total; unreadable ones are marked as
-  partial or unknown. Sizes are remembered until a change is noticed; F5 counts
-  again.
+- **Calculate selected folder sizes** and **Calculate all folder sizes**, in the
+  View and right-click menus of list view, show the total size of folders and
+  sort by it. Folders on local storage are counted a few at a time with a running
+  total; unreadable ones are marked as partial or unknown. Nothing is counted
+  until asked, and sizes are forgotten on leaving or reloading the folder.
 - List view has optional Type and Created columns that can be sorted by.
 - Right-click the list header, or use View > Columns, to show or hide Modified,
   Created, Type and Size. Drag a column divider to resize; double-click it to

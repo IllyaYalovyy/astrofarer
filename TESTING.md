@@ -89,10 +89,12 @@ take a screenshot or recording of the panel and the footer for each case.
       over their values, columns stop at a minimum width, and widths survive a restart. Double-click a
       divider to restore that column. Narrow the window until the condensed layout appears and widen it again.
 - [ ] Trash and search results show Trashed/Modified and Size only, without the column menu or dividers.
-- [ ] Calculate folder sizes (View menu and Settings, off by default, survives a restart): folders show
-      running totals with a spinner and then their size, unreadable ones `≥ size` or `Unknown`; sorting by
-      Size reorders them as they finish. Leaving the folder or turning it off stops the disk activity.
-      Network shares, Trash, Recents and search results keep item counts.
+- [ ] Folder sizes: opening a folder counts nothing. **Calculate selected folder sizes** and
+      **Calculate all folder sizes** (View and right-click menus) count the chosen or all folders, including
+      those scrolled out of view: running totals with a spinner and then the size, unreadable ones `≥ size`
+      or `Unknown`. Sorting by Size orders them by bytes without counting again. Leaving the folder, grid
+      view or hiding the Size column stops the disk activity, and returning starts none. Network shares,
+      Trash, Recents and search results offer neither action.
 - [ ] List view: View -> Group by and the right-click menu offer None, Date modified, Kind and Size. The choice
       is remembered per folder across restarts; other folders follow Settings -> Group list view by. Grid view,
       search results and file dialogs are not grouped; Trash offers Date deleted.
@@ -105,7 +107,7 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] F5 reloads current directory.
 - [ ] Left sidebar can be collapsed and expanded.
 - [ ] Status bar: item and selected counts and sizes follow mouse, keyboard and rubber-band selection, hidden
-      files, and tabs. Folders show no size of their own (`≥` totals) until folder sizes or **Calculate** in
+      files, and tabs. Folders show no size of their own (`≥` totals) until a folder size action or **Calculate** in
       the details pane counted them, and selecting causes no disk activity. Available space matches `df`, follows navigation and a
       copy or delete, and is absent in Trash, Recents and Networks. File dialogs and the desktop have no bar.
 

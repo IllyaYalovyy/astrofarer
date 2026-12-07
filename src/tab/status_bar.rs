@@ -127,7 +127,7 @@ impl Tab {
     /// `None` while the location is loading.
     pub(super) fn status_summary(&self) -> Option<Summary> {
         let items = self.items_opt.as_ref()?;
-        let folder_sizes = self.folder_sizes_active();
+        let folder_sizes = self.folder_sizes_offered();
         let mut listed = Total::default();
         let mut selected = Total::default();
         for item in items {

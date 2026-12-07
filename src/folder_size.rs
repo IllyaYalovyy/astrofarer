@@ -1,20 +1,19 @@
-//! Total folder sizes for the list view Size column, off unless the user asks.
+//! Total folder sizes for the list view Size column, counted when the user asks.
 //!
-//! Each tab counts at most [`MAX_JOBS`] of the folders it shows, visible ones first.
-//! Its walks are cancelled by dropping them, so none outlives the tab or the
-//! location. Finished sizes are cached for the session until something reports a
-//! change below the folder.
+//! Each tab counts at most [`MAX_JOBS`] of the folders asked for, visible ones
+//! first. Its walks are cancelled by dropping them, so none outlives the tab or the
+//! location. Sizes belong to the tab's current listing: leaving it forgets them,
+//! and so does a reported change below their folder.
 
 use cosmic::iced::futures::{self, SinkExt};
 use cosmic::iced::{Subscription, stream};
 use notify_debouncer_full::DebouncedEvent;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Semaphore;
 
@@ -36,14 +35,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 /// Separate from the slots of the details pane, which must not wait for the list.
 static WALK_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_JOBS)));
 
-static SESSION_CACHE: LazyLock<Arc<SizeCache>> = LazyLock::new(Arc::default);
-
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
-
-/// Sizes counted since the application started.
-pub(crate) fn session_cache() -> &'static Arc<SizeCache> {
-    &SESSION_CACHE
-}
 
 /// Outcome of counting one folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +46,7 @@ pub enum FolderSize {
     Partial(u64),
     /// Nothing is known about the size.
     Unknown,
-    /// A symlink, which is not followed. The list shows it as with the setting off.
+    /// A symlink, which is not followed. The list shows it as if not asked for.
     NotCounted,
 }
 
@@ -227,111 +219,6 @@ impl Scope {
     }
 }
 
-#[derive(Debug, Default)]
-struct CacheState {
-    /// Size and the folder's own modification time when it was counted.
-    entries: BTreeMap<PathBuf, (FolderSize, Option<SystemTime>)>,
-    /// Walks in progress, and whether a change below them was reported since they began.
-    counting: FxHashMap<u64, (PathBuf, bool)>,
-}
-
-/// Counted folder sizes by path, shared by all tabs.
-#[derive(Debug, Default)]
-pub(crate) struct SizeCache {
-    state: Mutex<CacheState>,
-    walks_started: AtomicU64,
-}
-
-impl SizeCache {
-    fn state(&self) -> MutexGuard<'_, CacheState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The cached size, unless the folder itself was modified since.
-    fn get(&self, path: &Path, modified: Option<SystemTime>) -> Option<FolderSize> {
-        let mut state = self.state();
-        let &(size, counted_at) = state.entries.get(path)?;
-        if counted_at == modified {
-            Some(size)
-        } else {
-            state.entries.remove(path);
-            None
-        }
-    }
-
-    fn begin(&self, id: u64, path: &Path) {
-        self.state()
-            .counting
-            .insert(id, (path.to_path_buf(), false));
-    }
-
-    /// Caches the result of a walk, unless it is already out of date.
-    fn finish(&self, id: u64, size: FolderSize, modified: Option<SystemTime>) {
-        let mut state = self.state();
-        if let Some((path, false)) = state.counting.remove(&id) {
-            state.entries.insert(path, (size, modified));
-        }
-    }
-
-    fn end(&self, id: u64) {
-        self.state().counting.remove(&id);
-    }
-
-    fn is_outdated(&self, id: u64) -> bool {
-        self.state()
-            .counting
-            .get(&id)
-            .is_some_and(|&(_, outdated)| outdated)
-    }
-
-    /// Forgets every size that a change of `changed` affects: that of the path, of the
-    /// folders containing it and of everything below it.
-    pub fn invalidate(&self, changed: &Path) {
-        let mut state = self.state();
-        for path in changed.ancestors() {
-            state.entries.remove(path);
-        }
-        let below: Vec<PathBuf> = state
-            .entries
-            .range(changed.to_path_buf()..)
-            .map(|(path, _)| path)
-            .take_while(|path| path.starts_with(changed))
-            .cloned()
-            .collect();
-        for path in below {
-            state.entries.remove(&path);
-        }
-        for (path, outdated) in state.counting.values_mut() {
-            *outdated |= path.starts_with(changed) || changed.starts_with(&path);
-        }
-    }
-
-    /// Applies what the file watcher reported.
-    pub fn invalidate_events(&self, events: &[DebouncedEvent]) {
-        for event in events {
-            if event.need_rescan() {
-                // The watcher lost track of what changed.
-                let mut state = self.state();
-                state.entries.clear();
-                state
-                    .counting
-                    .values_mut()
-                    .for_each(|(_, outdated)| *outdated = true);
-            } else if !event.kind.is_access() {
-                for path in &event.paths {
-                    self.invalidate(path);
-                }
-            }
-        }
-    }
-
-    /// Walks started so far.
-    #[cfg(test)]
-    pub fn walks_started(&self) -> u64 {
-        self.walks_started.load(AtomicOrdering::SeqCst)
-    }
-}
-
 /// Paths whose contents a file operation changes, apart from those it selects.
 pub(crate) fn changed_by(operation: &Operation) -> Vec<PathBuf> {
     let trash = || dirs::data_dir().map(|dir| dir.join("Trash"));
@@ -373,36 +260,40 @@ struct Job {
     modified: Option<SystemTime>,
     controller: Controller,
     progress: DirProgress,
-    cache: Arc<SizeCache>,
+    /// A change below the folder was reported since the walk began.
+    outdated: bool,
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         self.controller.cancel();
-        self.cache.end(self.id);
     }
 }
 
-/// The folder sizes of one tab.
+/// The folder sizes of one tab's listing: those asked for and those counted.
 #[derive(Debug)]
 pub(crate) struct FolderSizes {
-    pub(crate) cache: Arc<SizeCache>,
     pub(crate) slots: Arc<Semaphore>,
     /// Slows walks down so that tests can watch them; zero otherwise.
     pub(crate) throttle: Duration,
+    /// Walks started so far.
+    pub(crate) walks_started: Arc<AtomicU64>,
     scope: Option<Scope>,
+    /// Folders waiting for a walk, with their modification time as listed.
+    queued: FxHashMap<PathBuf, Option<SystemTime>>,
     jobs: Vec<Job>,
-    /// Sizes shown at the current location.
-    results: FxHashMap<PathBuf, FolderSize>,
+    /// Size and the folder's own modification time when it was counted.
+    results: FxHashMap<PathBuf, (FolderSize, Option<SystemTime>)>,
 }
 
 impl Default for FolderSizes {
     fn default() -> Self {
         Self {
-            cache: session_cache().clone(),
             slots: WALK_SLOTS.clone(),
             throttle: Duration::ZERO,
+            walks_started: Arc::default(),
             scope: None,
+            queued: FxHashMap::default(),
             jobs: Vec::new(),
             results: FxHashMap::default(),
         }
@@ -434,66 +325,137 @@ impl FolderSizes {
             .is_some_and(|scope| scope.skips.contains_key(path))
     }
 
-    /// Cancels all walks and forgets the shown sizes.
+    /// Cancels all walks and forgets every size.
     pub fn stop(&mut self) {
-        self.jobs.clear();
+        self.cancel();
         self.results.clear();
         self.scope = None;
     }
 
-    /// Looks up everything again, after the location was rescanned or files changed.
-    /// Walks go on unless a change below their folder was reported.
-    pub fn refresh(&mut self) {
-        self.jobs.retain(|job| !job.cache.is_outdated(job.id));
-        self.results.clear();
-        self.scope = None;
+    /// Cancels the walks, running and waiting; counted sizes stay.
+    pub fn cancel(&mut self) {
+        self.queued.clear();
+        self.jobs.clear();
     }
 
     /// Cancels the walks of folders that are no longer shown.
-    pub fn retain_jobs(&mut self, mut shown: impl FnMut(&Path) -> bool) {
+    pub fn retain_walks(&mut self, mut shown: impl FnMut(&Path) -> bool) {
+        self.queued.retain(|path, _| shown(path));
         self.jobs.retain(|job| shown(&job.path));
     }
 
-    /// Whether `path` needs no new walk: it is being counted or its size is known.
-    pub fn has(&mut self, path: &Path, modified: Option<SystemTime>) -> bool {
-        if self.results.contains_key(path) || self.jobs.iter().any(|job| job.path == path) {
-            return true;
+    /// Whether no size has been asked for or counted.
+    pub fn is_empty(&self) -> bool {
+        !self.is_busy() && self.results.is_empty()
+    }
+
+    /// Whether a walk is running or waiting.
+    pub fn is_busy(&self) -> bool {
+        !self.queued.is_empty() || !self.jobs.is_empty()
+    }
+
+    /// Asks for the size of `path` as it is now. A walk already running goes on.
+    pub fn request(&mut self, path: &Path, modified: Option<SystemTime>) {
+        if !self.jobs.iter().any(|job| job.path == path) {
+            self.results.remove(path);
+            self.queued.insert(path.to_path_buf(), modified);
         }
-        let Some(size) = self.cache.get(path, modified) else {
-            return false;
-        };
-        self.results.insert(path.to_path_buf(), size);
-        true
+    }
+
+    pub fn is_queued(&self, path: &Path) -> bool {
+        self.queued.contains_key(path)
     }
 
     pub fn free_jobs(&self) -> usize {
         MAX_JOBS.saturating_sub(self.jobs.len())
     }
 
-    pub fn start(&mut self, path: PathBuf, modified: Option<SystemTime>) {
-        let id = NEXT_JOB.fetch_add(1, AtomicOrdering::Relaxed);
-        self.cache.begin(id, &path);
+    /// Starts the walk of a folder that is waiting for one.
+    pub fn start(&mut self, path: &Path) {
+        let Some((path, modified)) = self.queued.remove_entry(path) else {
+            return;
+        };
         self.jobs.push(Job {
-            id,
+            id: NEXT_JOB.fetch_add(1, AtomicOrdering::Relaxed),
             path,
             modified,
             controller: Controller::default(),
             progress: DirProgress::default(),
-            cache: self.cache.clone(),
+            outdated: false,
         });
     }
 
-    /// The cell of a countable folder; `None` to show it as with the setting off.
+    /// Applies a new listing of the same location, given the modification times of
+    /// its folders. Sizes of folders that are gone or were modified are forgotten.
+    pub fn relist(&mut self, listed: &FxHashMap<&Path, Option<SystemTime>>) {
+        self.results
+            .retain(|path, &mut (_, counted_at)| listed.get(path.as_path()) == Some(&counted_at));
+        self.retain_walks(|path| listed.contains_key(path));
+        for (path, modified) in &mut self.queued {
+            if let Some(&now) = listed.get(path.as_path()) {
+                *modified = now;
+            }
+        }
+        for job in &mut self.jobs {
+            if let Some(&now) = listed.get(job.path.as_path()) {
+                job.outdated |= job.modified != now;
+                job.modified = now;
+            }
+        }
+        self.restart_outdated();
+        // Mounts may have changed too
+        self.scope = None;
+    }
+
+    /// Makes the walks that missed a change wait for a new one.
+    pub fn restart_outdated(&mut self) {
+        let queued = &mut self.queued;
+        self.jobs.retain(|job| {
+            if job.outdated {
+                queued.insert(job.path.clone(), job.modified);
+            }
+            !job.outdated
+        });
+    }
+
+    /// Forgets every size that a change of `changed` affects: that of the path, of the
+    /// folders containing it and of everything below it.
+    pub fn invalidate(&mut self, changed: &Path) {
+        let affected = |path: &Path| path.starts_with(changed) || changed.starts_with(path);
+        self.results.retain(|path, _| !affected(path));
+        for job in &mut self.jobs {
+            job.outdated |= affected(&job.path);
+        }
+    }
+
+    /// Applies what the file watcher reported.
+    pub fn invalidate_events(&mut self, events: &[DebouncedEvent]) {
+        for event in events {
+            if event.need_rescan() {
+                // The watcher lost track of what changed.
+                self.results.clear();
+                self.jobs.iter_mut().for_each(|job| job.outdated = true);
+            } else if !event.kind.is_access() {
+                for path in &event.paths {
+                    self.invalidate(path);
+                }
+            }
+        }
+    }
+
+    /// The cell of a folder whose size was asked for; `None` for any other.
     pub fn cell(&self, path: &Path) -> Option<SizeCell> {
         if let Some(job) = self.jobs.iter().find(|job| job.path == path) {
             return Some(SizeCell::Counting(job.progress.bytes));
         }
-        match self.results.get(path) {
-            Some(&FolderSize::Complete(bytes)) => Some(SizeCell::Counted(bytes)),
-            Some(&FolderSize::Partial(bytes)) => Some(SizeCell::Partial(bytes)),
-            Some(FolderSize::Unknown) => Some(SizeCell::Unknown),
-            Some(FolderSize::NotCounted) => None,
-            None => Some(SizeCell::Waiting),
+        if self.is_queued(path) {
+            return Some(SizeCell::Waiting);
+        }
+        match self.results.get(path)?.0 {
+            FolderSize::Complete(bytes) => Some(SizeCell::Counted(bytes)),
+            FolderSize::Partial(bytes) => Some(SizeCell::Partial(bytes)),
+            FolderSize::Unknown => Some(SizeCell::Unknown),
+            FolderSize::NotCounted => None,
         }
     }
 
@@ -509,9 +471,8 @@ impl FolderSizes {
         let Some(i) = self.jobs.iter().position(|job| job.id == id) else {
             return;
         };
-        self.cache.finish(id, size, self.jobs[i].modified);
         let job = self.jobs.remove(i);
-        self.results.insert(job.path.clone(), size);
+        self.results.insert(job.path.clone(), (size, job.modified));
     }
 
     /// The folders being counted, with the identifiers their messages carry.
@@ -537,7 +498,7 @@ impl FolderSizes {
                     .unwrap_or_default(),
                 slots: self.slots.clone(),
                 throttle: self.throttle,
-                cache: self.cache.clone(),
+                started: self.walks_started.clone(),
             };
             Subscription::run_with(walk, run_walk)
         })
@@ -552,7 +513,7 @@ struct Walk {
     skips: Arc<Skips>,
     slots: Arc<Semaphore>,
     throttle: Duration,
-    cache: Arc<SizeCache>,
+    started: Arc<AtomicU64>,
 }
 
 impl Hash for Walk {
@@ -567,9 +528,7 @@ fn run_walk(walk: &Walk) -> impl futures::Stream<Item = Message> + use<> {
     stream::channel(
         1,
         move |mut output: futures::channel::mpsc::Sender<Message>| async move {
-            walk.cache
-                .walks_started
-                .fetch_add(1, AtomicOrdering::SeqCst);
+            walk.started.fetch_add(1, AtomicOrdering::SeqCst);
             let mut progress_output = output.clone();
             let id = walk.id;
             let size = count(walk, |progress| {
@@ -794,7 +753,7 @@ mod tests {
             skips: Arc::new(skips),
             slots: Arc::new(Semaphore::new(1)),
             throttle: Duration::ZERO,
-            cache: Arc::default(),
+            started: Arc::default(),
         }
     }
 
@@ -860,60 +819,70 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn invalidation_drops_the_folder_its_parents_and_its_contents() {
-        let cache = SizeCache::default();
-        let paths = ["/a", "/a/b", "/a/b/c", "/a/b-sibling", "/a/z", "/other"];
-        for (id, path) in paths.iter().enumerate() {
-            cache.begin(id as u64, Path::new(path));
-            cache.finish(id as u64, FolderSize::Complete(1), None);
+    /// Sizes of one listing with each of `paths` counted as `modified`.
+    fn counted_sizes<P: AsRef<Path>>(paths: &[P], modified: Option<SystemTime>) -> FolderSizes {
+        let mut sizes = FolderSizes::default();
+        for path in paths {
+            sizes.request(path.as_ref(), modified);
+            sizes.start(path.as_ref());
+            let id = sizes.jobs.last().expect("started").id;
+            sizes.counted(id, FolderSize::Complete(1));
         }
-        // Walks under way: one above the change and one unrelated.
-        cache.begin(100, Path::new("/a"));
-        cache.begin(101, Path::new("/other"));
-
-        cache.invalidate(Path::new("/a/b"));
-
-        let cached: Vec<_> = paths
-            .iter()
-            .filter(|path| cache.get(Path::new(path), None).is_some())
-            .collect();
-        assert_eq!(cached, [&"/a/b-sibling", &"/a/z", &"/other"]);
-        assert!(cache.is_outdated(100));
-        assert!(!cache.is_outdated(101));
-        // A walk that missed the change is shown but not kept.
-        cache.finish(100, FolderSize::Complete(2), None);
-        assert_eq!(cache.get(Path::new("/a"), None), None);
+        sizes
     }
 
     #[test]
-    fn a_modified_folder_is_not_served_from_the_cache() {
-        let cache = SizeCache::default();
+    fn invalidation_drops_the_folder_its_parents_and_its_contents() {
+        let paths = ["/a", "/a/b", "/a/b/c", "/a/b-sibling", "/a/z", "/other"];
+        let mut sizes = counted_sizes(&paths, None);
+        // Walks under way: one above the change and one unrelated.
+        for path in ["/", "/elsewhere"] {
+            sizes.request(Path::new(path), None);
+            sizes.start(Path::new(path));
+        }
+        let outdated = sizes.counting()[0].0;
+
+        sizes.invalidate(Path::new("/a/b"));
+
+        let kept: Vec<_> = paths
+            .iter()
+            .filter(|path| sizes.cell(Path::new(path)).is_some())
+            .collect();
+        assert_eq!(kept, [&"/a/b-sibling", &"/a/z", &"/other"]);
+
+        // Only the walk that missed the change waits for another one
+        sizes.restart_outdated();
+        assert_eq!(sizes.cell(Path::new("/")), Some(SizeCell::Waiting));
+        assert_eq!(sizes.counting().len(), 1);
+        sizes.counted(outdated, FolderSize::Complete(2));
+        assert_eq!(sizes.cell(Path::new("/")), Some(SizeCell::Waiting));
+    }
+
+    #[test]
+    fn a_new_listing_keeps_only_the_sizes_of_unchanged_folders() {
         let then = Some(SystemTime::UNIX_EPOCH);
         let now = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
-        cache.begin(1, Path::new("/a"));
-        cache.finish(1, FolderSize::Complete(1), then);
-        assert_eq!(
-            cache.get(Path::new("/a"), then),
-            Some(FolderSize::Complete(1))
-        );
-        assert_eq!(cache.get(Path::new("/a"), now), None);
-        assert_eq!(cache.get(Path::new("/a"), then), None);
+        let [same, modified, gone] = ["/same", "/modified", "/gone"].map(Path::new);
+        let mut sizes = counted_sizes(&[same, modified, gone], then);
+
+        sizes.relist(&FxHashMap::from_iter([(same, then), (modified, now)]));
+
+        assert_eq!(sizes.cell(same), Some(SizeCell::Counted(1)));
+        assert_eq!(sizes.cell(modified), None);
+        assert_eq!(sizes.cell(gone), None);
+        assert!(!sizes.is_busy(), "nothing is counted without being asked");
     }
 
     #[test]
     fn file_watcher_events_invalidate_the_folders_above_the_change() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
-        let deep = root.join("changed/deeper");
+        let changed = root.join("changed");
+        let deep = changed.join("deeper");
         let untouched = root.join("untouched");
         fs::create_dir_all(&deep)?;
         fs::create_dir(&untouched)?;
-        let cache = SizeCache::default();
-        for (id, path) in [&root.join("changed"), &untouched].into_iter().enumerate() {
-            cache.begin(id as u64, path);
-            cache.finish(id as u64, FolderSize::Complete(1), None);
-        }
+        let mut sizes = counted_sizes(&[&changed, &untouched], None);
 
         // The watcher of a tab showing the deeper folder, set up as the application's.
         let (sender, receiver) = std::sync::mpsc::channel::<DebounceEventResult>();
@@ -935,10 +904,10 @@ mod tests {
                 break events;
             }
         };
-        cache.invalidate_events(&events);
+        sizes.invalidate_events(&events);
 
-        assert_eq!(cache.get(&root.join("changed"), None), None);
-        assert_eq!(cache.get(&untouched, None), Some(FolderSize::Complete(1)));
+        assert_eq!(sizes.cell(&changed), None);
+        assert_eq!(sizes.cell(&untouched), Some(SizeCell::Counted(1)));
         Ok(())
     }
 

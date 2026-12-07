@@ -356,6 +356,12 @@ pub fn context_menu(
 
                 //TODO: Print?
                 children.push(menu_item(fl!("show-details"), Action::Preview));
+                if tab.can_calculate_folder_sizes(true) {
+                    children.push(menu_item(
+                        fl!("calculate-selected-folder-sizes"),
+                        Action::CalculateSelectedFolderSizes,
+                    ));
+                }
                 if any_trash_item {
                     children.push(menu::Item::Divider);
                     children.push(menu_item(
@@ -430,6 +436,13 @@ pub fn context_menu(
                 // TODO: Nested menu
                 children.extend(sort_items(false));
                 children.extend(group_by_folder());
+                if tab.can_calculate_folder_sizes(false) {
+                    children.push(menu::Item::Divider);
+                    children.push(menu_item(
+                        fl!("calculate-all-folder-sizes"),
+                        Action::CalculateAllFolderSizes,
+                    ));
+                }
                 if matches!(tab.location, Location::Desktop(..)) {
                     children.push(menu::Item::Divider);
                     children.push(menu_item(
@@ -718,6 +731,23 @@ pub fn menu_bar<'a>(
             group_by_items(tab, |action| action),
         ));
     }
+    if let Some(tab) = tab_opt
+        && tab.folder_sizes_offered()
+    {
+        view_items.extend([
+            menu::Item::Divider,
+            menu_button_optional(
+                fl!("calculate-selected-folder-sizes"),
+                Action::CalculateSelectedFolderSizes,
+                tab.can_calculate_folder_sizes(true),
+            ),
+            menu_button_optional(
+                fl!("calculate-all-folder-sizes"),
+                Action::CalculateAllFolderSizes,
+                tab.can_calculate_folder_sizes(false),
+            ),
+        ]);
+    }
     view_items.extend([
         menu::Item::Divider,
         menu::Item::CheckBox(
@@ -731,12 +761,6 @@ pub fn menu_bar<'a>(
             None,
             tab_opt.is_some_and(|tab| tab.config.folders_first),
             Action::ToggleFoldersFirst,
-        ),
-        menu::Item::CheckBox(
-            fl!("calculate-folder-sizes"),
-            None,
-            tab_opt.is_some_and(|tab| tab.config.folder_sizes),
-            Action::ToggleFolderSizes,
         ),
         menu::Item::CheckBox(
             fl!("show-details"),
@@ -1094,5 +1118,72 @@ mod tests {
                 .collect();
             assert_eq!(chosen, [group_by], "submenu row {row}");
         }
+    }
+
+    const FIRST_CALCULATE_Y: f32 = 299.0;
+
+    // As above, the entries are reached by position; the saved render shows them.
+    #[test]
+    fn view_menu_offers_to_calculate_folder_sizes() -> std::io::Result<()> {
+        use cosmic::iced::Point;
+        use cosmic::iced::mouse::Event as MouseEvent;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("folder"))?;
+        let mut tab = Tab::new(
+            Location::Path(dir.path().to_owned()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        let items = tab.location.scan(crate::config::IconSizes::default()).1;
+        tab.set_items(items);
+        tab.select_name("folder");
+        let core = Core::default();
+        let config = Config::default();
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
+        let expected = [
+            tab::Message::CalculateSelectedFolderSizes,
+            tab::Message::CalculateAllFolderSizes,
+        ];
+        for (row, expected) in (0u8..).zip(expected) {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(900.0, 700.0),
+                menu_bar(&core, Some(&tab), &config, &modifiers, &key_binds, false),
+            );
+            let view = Point::new(130.0, 14.0);
+            ui.point_at(view);
+            let _ = ui.simulate([moved(view)]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            let _ = ui.simulate([moved(view)]);
+
+            let entry = Point::new(160.0, FIRST_CALCULATE_Y + 36.0 * f32::from(row));
+            ui.point_at(entry);
+            let _ = ui.simulate([moved(entry)]);
+            if row == 0
+                && let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR")
+            {
+                ui.snapshot(&cosmic::Theme::dark())
+                    .expect("render the View menu")
+                    .matches_image(std::path::PathBuf::from(dir).join("view-menu-folder-sizes.png"))
+                    .expect("write the View menu render");
+            }
+            let _ = ui.simulate(iced_test::simulator::click());
+
+            let chosen: Vec<_> = ui
+                .into_messages()
+                .filter_map(|message| match message {
+                    Message::TabMessage(None, message) => Some(format!("{message:?}")),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(chosen, [format!("{expected:?}")], "row {row}");
+        }
+        Ok(())
     }
 }
