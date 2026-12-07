@@ -61,6 +61,9 @@ take a screenshot or recording of the panel and the footer for each case.
       paused, only the running one counts; with both paused it shows `Paused`.
 - [ ] A very long file name is cut in the middle with its extension still visible, and the
       panel does not resize while the numbers change width.
+- [ ] Test a large archive while a large copy runs: the panel shows `Test archive "…"` and
+      `Copy "…" to "…"`, each with its phase. Cancel either one: it shows `Cancelling…` without
+      buttons and goes away, and the other one finishes. Repeat for the other one.
 
 ### Advanced navigation & view settings
 

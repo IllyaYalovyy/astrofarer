@@ -3,7 +3,7 @@ use crate::mime_icon::{is_mime_subclass_of, mime_for_path};
 use crate::operation::destination::{self, FirstError, Recorded, Stage};
 use crate::operation::{
     ARCHIVE_CHUNK, Controlled, Controller, OpReader, OperationError, OperationErrorType,
-    SYNC_BATCH, checkpoint,
+    SYNC_BATCH, checkpoint, report_all_done,
 };
 use astrofarer_core::progress::ProgressSnapshot;
 use jiff::Zoned;
@@ -831,6 +831,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             }
         }
     }
+    report_all_done(&controller);
     #[cfg(unix)]
     {
         use std::cmp::Reverse;

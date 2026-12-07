@@ -104,47 +104,70 @@ impl io::Read for OpReader {
     }
 }
 
-/// Slows down chosen operations at every [`checkpoint`], so that a test can cancel one while it
-/// is at work on little data.
+/// Slows down or holds chosen operations at every [`checkpoint`], so that a test can cancel one
+/// while it is at work on little data.
 #[cfg(test)]
 pub(crate) mod throttle {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     use super::Controller;
 
-    type Slowed = (PathBuf, Duration, Arc<AtomicUsize>);
+    #[derive(Clone)]
+    struct Slowed {
+        dir: PathBuf,
+        delay: Duration,
+        passed: Arc<AtomicUsize>,
+        /// Bytes at which an operation is held.
+        held_at: Arc<AtomicU64>,
+    }
 
     static SLOWED: Mutex<Vec<Slowed>> = Mutex::new(Vec::new());
 
-    /// Slows operations whose current path is inside a folder, until dropped.
-    pub(crate) struct Throttle {
-        dir: PathBuf,
-        passed: Arc<AtomicUsize>,
-    }
+    /// Slows or holds operations whose current path is inside a folder, until dropped.
+    pub(crate) struct Throttle(Slowed);
 
     impl Throttle {
         /// Makes every checkpoint of an operation working inside `dir` take `delay`.
         pub(crate) fn new(dir: &Path, delay: Duration) -> Self {
-            let passed = Arc::new(AtomicUsize::new(0));
-            slowed().push((dir.to_path_buf(), delay, passed.clone()));
-            Self {
+            Self::register(dir, delay, u64::MAX)
+        }
+
+        /// Holds an operation working inside `dir` at the first checkpoint where it has done
+        /// `bytes` of its work, until it is cancelled. However slow the machine is, it is still
+        /// at work when the test looks.
+        pub(crate) fn holding(dir: &Path, bytes: u64) -> Self {
+            Self::register(dir, Duration::ZERO, bytes)
+        }
+
+        fn register(dir: &Path, delay: Duration, held_at: u64) -> Self {
+            let entry = Slowed {
                 dir: dir.to_path_buf(),
-                passed,
-            }
+                delay,
+                passed: Arc::default(),
+                held_at: Arc::new(AtomicU64::new(held_at)),
+            };
+            slowed().push(entry.clone());
+            Self(entry)
+        }
+
+        /// Lets a held operation go on until it has done `bytes` of its work.
+        pub(crate) fn hold_at(&self, bytes: u64) {
+            self.0.held_at.store(bytes, Ordering::SeqCst);
         }
 
         /// How many checkpoints were reached so far.
         pub(crate) fn checkpoints(&self) -> Arc<AtomicUsize> {
-            self.passed.clone()
+            self.0.passed.clone()
         }
     }
 
     impl Drop for Throttle {
         fn drop(&mut self) {
-            slowed().retain(|(dir, ..)| *dir != self.dir);
+            self.hold_at(u64::MAX);
+            slowed().retain(|entry| entry.dir != self.0.dir);
         }
     }
 
@@ -152,17 +175,32 @@ pub(crate) mod throttle {
         SLOWED.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn find(controller: &Controller) -> Option<Slowed> {
+        let path = controller.snapshot().current_path?;
+        slowed()
+            .iter()
+            .find(|entry| path.starts_with(&entry.dir))
+            .cloned()
+    }
+
     pub(super) fn wait(controller: &Controller) {
-        let Some(path) = controller.snapshot().current_path else {
+        let Some(entry) = find(controller) else {
             return;
         };
-        let found = slowed()
-            .iter()
-            .find(|(dir, ..)| path.starts_with(dir))
-            .map(|(_, delay, passed)| (*delay, passed.clone()));
-        if let Some((delay, passed)) = found {
-            std::thread::sleep(delay);
-            passed.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(entry.delay);
+        entry.passed.fetch_add(1, Ordering::SeqCst);
+        while controller.snapshot().bytes_done >= entry.held_at.load(Ordering::SeqCst)
+            && !controller.is_cancelled()
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// [`wait`] for asynchronous work, which leaves its thread to the other operations.
+    pub(crate) async fn wait_async(controller: &Controller) {
+        if find(controller).is_some() {
+            let controller = controller.clone();
+            _ = compio::runtime::spawn_blocking(move || wait(&controller)).await;
         }
     }
 }

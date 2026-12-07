@@ -241,6 +241,55 @@ pub fn progress_text(
     }
 }
 
+/// What a job is doing now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Finding out what there is to do: nothing is counted yet.
+    Preparing,
+    Working,
+    /// Everything counted is done, and the result is being saved.
+    Finishing,
+    Paused,
+    /// Told to stop, and not yet stopped.
+    Cancelling,
+    Failed,
+}
+
+impl Phase {
+    pub fn of(snapshot: &ProgressSnapshot, state: ControllerState) -> Self {
+        match state {
+            ControllerState::Paused => Self::Paused,
+            ControllerState::Cancelled => Self::Cancelling,
+            ControllerState::Failed => Self::Failed,
+            ControllerState::Running
+                if snapshot.total_bytes.is_none() && snapshot.total_files.is_none() =>
+            {
+                Self::Preparing
+            }
+            ControllerState::Running if is_finished(snapshot) => Self::Finishing,
+            ControllerState::Running => Self::Working,
+        }
+    }
+
+    /// The phase line of a job, where `activity` is the word for its work and `ratio` how much
+    /// of it is done.
+    pub fn text(self, activity: &str, ratio: f32) -> String {
+        let percent = (ratio * 100.0) as i32;
+        match self {
+            Self::Preparing => fl!("job-preparing"),
+            Self::Working => fl!("job-percent", phase = activity, percent = percent),
+            Self::Finishing => fl!("job-finishing"),
+            Self::Paused => fl!(
+                "job-percent",
+                phase = fl!("progress-state-paused"),
+                percent = percent
+            ),
+            Self::Cancelling => fl!("job-cancelling"),
+            Self::Failed => fl!("failed"),
+        }
+    }
+}
+
 fn item_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -397,6 +446,42 @@ mod tests {
             plain(format_remaining(Duration::MAX)),
             format!("more than {} days left", u64::MAX / DAY)
         );
+    }
+
+    #[test]
+    fn a_job_says_which_phase_it_is_in() {
+        let counted = |bytes_done, files_done| ProgressSnapshot {
+            bytes_done,
+            total_bytes: Some(100),
+            files_done,
+            total_files: Some(2),
+            current_path: Some(PathBuf::from("a")),
+        };
+        // Only the item is known while the work is being looked over
+        let opened = ProgressSnapshot {
+            current_path: Some(PathBuf::from("a")),
+            ..ProgressSnapshot::default()
+        };
+        let line = |snapshot: &ProgressSnapshot, state, ratio| {
+            plain(Phase::of(snapshot, state).text("Copying", ratio))
+        };
+        let running = ControllerState::Running;
+        assert_eq!(line(&opened, running, 0.0), "Preparing…");
+        assert_eq!(line(&counted(30, 1), running, 0.3), "Copying (30%)");
+        // All bytes of the last file are not all the files
+        assert_eq!(line(&counted(100, 1), running, 1.0), "Copying (100%)");
+        assert_eq!(line(&counted(100, 2), running, 1.0), "Finishing…");
+        assert_eq!(
+            line(&counted(30, 1), ControllerState::Paused, 0.3),
+            "Paused (30%)"
+        );
+        for snapshot in [opened, counted(30, 1), counted(100, 2)] {
+            assert_eq!(
+                line(&snapshot, ControllerState::Cancelled, 0.3),
+                "Cancelling…"
+            );
+            assert_eq!(line(&snapshot, ControllerState::Failed, 0.3), "Failed");
+        }
     }
 
     #[test]

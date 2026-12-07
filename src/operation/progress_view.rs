@@ -7,8 +7,8 @@ use cosmic::iced::{Alignment, Length};
 use cosmic::widget::{self, icon};
 use cosmic::{Element, cosmic_theme, theme};
 
-use super::progress_text::{ProgressText, RateText, Rates, progress_text};
-use super::{Controller, Operation};
+use super::progress_text::{Phase, ProgressText, RateText, Rates, progress_text};
+use super::{Controller, ControllerState, Operation};
 use crate::app::{ContextPage, Message};
 use crate::fl;
 
@@ -62,7 +62,13 @@ fn progress_detail<'a>(text: ProgressText) -> Element<'a, Message> {
     lines.into()
 }
 
-/// Operation `id` as a row of the operations panel: bar, controls, title and details.
+/// A line of text that wraps, inside a long name too.
+fn wrapped<'a>(text: widget::Text<'a, cosmic::Theme, cosmic::Renderer>) -> Element<'a, Message> {
+    text.wrapping(Wrapping::WordOrGlyph).into()
+}
+
+/// Operation `id` as a row of the operations panel: what it is, its phase, bar and controls, and
+/// details. The controls act on this operation only.
 pub fn pending_row<'a>(
     id: u64,
     op: &Operation,
@@ -72,47 +78,65 @@ pub fn pending_row<'a>(
     //TODO: get height from theme?
     let progress_bar_height = Length::Fixed(4.0);
     let progress = controller.progress();
-    let detail = progress_text(&controller.snapshot(), rates, controller.state());
-    widget::column::with_children([
-        widget::row::with_children([
+    let state = controller.state();
+    let snapshot = controller.snapshot();
+    let mut detail = progress_text(&snapshot, rates, state);
+
+    let mut column = widget::column::with_capacity(4);
+    if let Some((title, activity)) = op.job() {
+        let phase = Phase::of(&snapshot, state).text(&activity, progress);
+        // The phase line says so already
+        detail.rates.paused = None;
+        column = column
+            .push(wrapped(widget::text::body(title)))
+            .push(wrapped(widget::text::caption(phase)));
+    } else {
+        column = column.push(wrapped(widget::text::body(
+            op.pending_text(progress, state),
+        )));
+    }
+
+    // An operation that was told to stop can no longer be paused, resumed or cancelled. A
+    // disabled icon button looks like an enabled one, so the buttons go, and their room stays.
+    let mut controls = widget::row::with_capacity(3)
+        .push(
             widget::determinate_linear(progress)
                 .width(Length::Fill)
-                .girth(progress_bar_height)
-                .into(),
-            if controller.is_paused() {
-                widget::tooltip(
-                    widget::button::icon(icon::from_name("media-playback-start-symbolic"))
-                        .on_press(Message::PendingPause(id, false))
-                        .padding(8),
-                    widget::text::body(fl!("resume")),
-                    widget::tooltip::Position::Top,
-                )
-                .into()
-            } else {
-                widget::tooltip(
-                    widget::button::icon(icon::from_name("media-playback-pause-symbolic"))
-                        .on_press(Message::PendingPause(id, true))
-                        .padding(8),
-                    widget::text::body(fl!("pause")),
-                    widget::tooltip::Position::Top,
-                )
-                .into()
-            },
-            widget::tooltip(
+                .girth(progress_bar_height),
+        )
+        .align_y(Alignment::Center);
+    if matches!(state, ControllerState::Running | ControllerState::Paused) {
+        let paused = state == ControllerState::Paused;
+        let (pause_icon, pause_label) = if paused {
+            ("media-playback-start-symbolic", fl!("resume"))
+        } else {
+            ("media-playback-pause-symbolic", fl!("pause"))
+        };
+        controls = controls
+            .push(widget::tooltip(
+                widget::button::icon(icon::from_name(pause_icon))
+                    .on_press(Message::PendingPause(id, !paused))
+                    .padding(8),
+                widget::text::body(pause_label),
+                widget::tooltip::Position::Top,
+            ))
+            .push(widget::tooltip(
                 widget::button::icon(icon::from_name("window-close-symbolic"))
                     .on_press(Message::PendingCancel(id))
                     .padding(8),
                 widget::text::body(fl!("cancel")),
                 widget::tooltip::Position::Top,
-            )
-            .into(),
-        ])
-        .align_y(Alignment::Center)
-        .into(),
-        widget::text::body(op.pending_text(progress, controller.state())).into(),
-        progress_detail(detail),
-    ])
-    .into()
+            ));
+    } else {
+        // Two buttons of a 16 px icon with 8 px of padding
+        controls = controls.push(
+            widget::space::horizontal()
+                .width(Length::Fixed(64.0))
+                .height(Length::Fixed(32.0)),
+        );
+    }
+
+    column.push(controls).push(progress_detail(detail)).into()
 }
 
 /// The footer while operations run: bar, controls, `title`, and speed and time left of all

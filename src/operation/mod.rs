@@ -310,6 +310,19 @@ fn report_archive_progress(
     });
 }
 
+/// Report that everything counted has been processed. What is left, such as saving to storage,
+/// is shown as finishing.
+pub(crate) fn report_all_done(controller: &Controller) {
+    controller.update_snapshot(|snapshot| {
+        if let Some(total) = snapshot.total_files {
+            snapshot.files_done = total;
+        }
+        if let Some(total) = snapshot.total_bytes {
+            snapshot.bytes_done = total;
+        }
+    });
+}
+
 pub const SYNC_BATCH: usize = 64;
 
 /// Sync file descriptor wrappers to disk.
@@ -562,6 +575,7 @@ fn write_archive(
                 }
                 bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
             }
+            report_all_done(controller);
 
             let file = finish_tgz(archive).map_err(|e| failed(&e))?;
             file.get_ref()
@@ -658,6 +672,7 @@ fn write_archive(
                 }
                 bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
             }
+            report_all_done(controller);
 
             let file = finish_zip(archive).map_err(|e| failed(&e))?;
             file.get_ref()
@@ -1063,6 +1078,34 @@ impl Operation {
                 fl!("verifying", name = file_name(path), progress = progress())
             }
         }
+    }
+
+    /// For an archive or transfer job: what it does and on which items, and the word for the
+    /// work while it runs. Other operations have none.
+    pub fn job(&self) -> Option<(String, String)> {
+        Some(match self {
+            Self::Compress { paths, to, .. } => (
+                fl!("job-compress", name = item_label(paths), to = file_name(to)),
+                fl!("job-compressing"),
+            ),
+            Self::Copy { paths, to } => (
+                fl!("job-copy", name = item_label(paths), to = file_name(to)),
+                fl!("job-copying"),
+            ),
+            Self::Extract { paths, to, .. } => (
+                fl!("job-extract", name = item_label(paths), to = file_name(to)),
+                fl!("job-extracting"),
+            ),
+            Self::Move { paths, to, .. } => (
+                fl!("job-move", name = item_label(paths), to = file_name(to)),
+                fl!("job-moving"),
+            ),
+            Self::Verify { path, .. } => (
+                fl!("job-test", name = label_with_others(&file_name(path), 1)),
+                fl!("job-testing"),
+            ),
+            _ => return None,
+        })
     }
 
     /// Short, translated description of a failed operation: what was attempted
@@ -1681,15 +1724,7 @@ impl Operation {
 
         controller_clone.set_progress(1.0);
         if paths.is_ok() {
-            // Everything that was counted has been done
-            controller_clone.update_snapshot(|snapshot| {
-                if let Some(total) = snapshot.total_files {
-                    snapshot.files_done = total;
-                }
-                if let Some(total) = snapshot.total_bytes {
-                    snapshot.bytes_done = total;
-                }
-            });
+            report_all_done(&controller_clone);
         }
 
         paths

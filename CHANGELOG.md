@@ -11,6 +11,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Test archive** in the context menu checks ZIP and gzip-compressed TAR
   files for damage by reading every entry, without extracting anything. Each
   selected archive is reported as Passed, Failed or Incomplete.
+- The operations panel names each compression, extraction, archive test, copy
+  and move with its items, and says whether it is preparing, working, finishing,
+  paused or cancelling. A cancelled job no longer shows controls while it stops.
 
 ### Changed
 

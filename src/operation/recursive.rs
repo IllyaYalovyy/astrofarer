@@ -953,6 +953,10 @@ impl Op {
             #[cfg(test)]
             throttle_copy(count as u64).await;
 
+            // A test can also slow or hold only the copies of one folder
+            #[cfg(test)]
+            crate::operation::reader::throttle::wait_async(&ctx.controller).await;
+
             #[cfg(test)]
             if ctx.fail_copy_after.is_some_and(|limit| pos >= limit) {
                 ctx.buf = buf_out;

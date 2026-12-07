@@ -8614,10 +8614,13 @@ mod extract_tests {
     use super::compress_dialog_tests::app_in;
     use super::*;
     use crate::config::IconSizes;
+    use crate::operation::Controller;
+    use crate::operation::progress_text::Phase;
     use cosmic::iced::futures::channel::mpsc;
     use cosmic::iced::mouse::{Button, Event as MouseEvent};
     use cosmic::iced::{Event, Point, Size};
     use std::io::Write;
+    use std::time::Duration;
 
     // Made by Info-ZIP and by GNU tar with gzip, not by the crates that read them
     const ZIP: &[u8] = include_bytes!("../samples/archive/fixture.zip");
@@ -8869,6 +8872,261 @@ mod extract_tests {
             close_results(&mut app, None),
             ["Passed: \"a.zip\"", "Passed: \"b.zip\""]
         );
+    }
+
+    const PANEL: Size = Size::new(480.0, 640.0);
+
+    /// Where the operations panel shows `text`.
+    fn panel_text(app: &App, text: &str) -> cosmic::iced::Rectangle {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            PANEL,
+            app.edit_history(),
+        );
+        let found = ui.find(text.to_owned());
+        found
+            .unwrap_or_else(|err| panic!("{text:?} is not in the panel: {err}"))
+            .bounds()
+    }
+
+    /// What clicking `from_right` of the panel's right edge sends, at the first height below the
+    /// title of the job `id` where that sends anything. `None` if nothing does before `end`.
+    fn click_below_title(app: &App, id: u64, from_right: f32, end: f32) -> Option<Message> {
+        let (title, _) = app.pending_operations[&id].0.job().unwrap();
+        let mut y = panel_text(app, &title).y;
+        while y < end {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                PANEL,
+                app.edit_history(),
+            );
+            let point = Point::new(PANEL.width - from_right, y);
+            ui.point_at(point);
+            let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: point })]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            if let Some(message) = ui.into_messages().next() {
+                return Some(message);
+            }
+            y += 4.0;
+        }
+        None
+    }
+
+    fn render_panel(app: &App, name: &str) {
+        let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") else {
+            return;
+        };
+        let path = PathBuf::from(artifacts).join(name);
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            PANEL,
+            app.edit_history(),
+        )
+        .snapshot(&cosmic::Theme::dark())
+        .expect("render the panel")
+        .matches_image(path)
+        .expect("write the panel render");
+    }
+
+    /// Waits until the job has done `bytes` of its work.
+    fn wait_for_bytes(controller: &Controller, bytes: u64) {
+        let start = std::time::Instant::now();
+        while controller.snapshot().bytes_done < bytes {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "did not reach {bytes}: {:?} {:?}",
+                controller.state(),
+                controller.snapshot()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_running_archive_test_and_a_copy_are_told_apart_and_cancelled_alone() {
+        use crate::clipboard::{ClipboardKind, ClipboardPaste};
+        use crate::operation::reader::throttle::Throttle;
+
+        const LEN: usize = 4 * 1024 * 1024;
+        let plain = |text: &str| text.replace(['\u{2068}', '\u{2069}'], "");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+
+        for cancel_the_test in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (source, target) = (dir.join("source"), dir.join("target"));
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(source.join("video.bin"), &data).unwrap();
+            let mut writer = zip::ZipWriter::new(fs::File::create(dir.join("a.zip")).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("data", stored).unwrap();
+            writer.write_all(&data).unwrap();
+            writer.finish().unwrap();
+
+            // Both stay at work, a quarter done, until the test lets them go on
+            let quarter = LEN as u64 / 4;
+            let held_test = Throttle::holding(&dir.join("a.zip"), quarter);
+            let held_copy = Throttle::holding(&source, quarter);
+
+            let mut app = app_in(dir);
+            select(&mut app, dir, "a.zip");
+            let test = app.pending_operation_id;
+            // The unrun tasks own the primary controllers: dropping them would cancel the jobs
+            let _test = app.update(Message::VerifyArchive(None));
+            let copy = app.pending_operation_id;
+            let _copy = app.update(Message::PasteContents(
+                target.clone(),
+                ClipboardPaste {
+                    kind: ClipboardKind::Copy,
+                    paths: vec![source.join("video.bin")],
+                },
+            ));
+
+            // Both run on one operation thread, as in the application
+            let jobs = app.pending_operations.clone();
+            let (done_tx, done) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                compio::runtime::Runtime::new().unwrap().block_on(async {
+                    cosmic::iced::futures::future::join_all(jobs.into_iter().map(
+                        |(id, (operation, controller))| {
+                            let done_tx = done_tx.clone();
+                            async move {
+                                let (tx, _rx) = mpsc::channel(1);
+                                let tx = Arc::new(tokio::sync::Mutex::new(tx));
+                                let result = operation.perform(&tx, controller).await;
+                                done_tx.send((id, result)).unwrap();
+                            }
+                        },
+                    ))
+                    .await;
+                });
+            });
+            let controller = |app: &App, id| app.pending_operations[&id].1.clone();
+            wait_for_bytes(&controller(&app, test), quarter);
+            wait_for_bytes(&controller(&app, copy), quarter);
+            let _ = app.update(Message::ProgressTick);
+
+            // Each row names its job and item, and says what it is doing
+            let title = |app: &App, id| app.pending_operations[&id].0.job().unwrap().0;
+            assert_eq!(plain(&title(&app, test)), "Test archive \"a.zip\"");
+            assert_eq!(
+                plain(&title(&app, copy)),
+                "Copy \"video.bin\" to \"target\""
+            );
+            let phase = |app: &App, id| {
+                let (operation, controller) = &app.pending_operations[&id];
+                let (_, activity) = operation.job().unwrap();
+                Phase::of(&controller.snapshot(), controller.state())
+                    .text(&activity, controller.progress())
+            };
+            assert!(plain(&phase(&app, test)).starts_with("Testing ("));
+            assert!(plain(&phase(&app, copy)).starts_with("Copying ("));
+            // The newer job is listed first
+            let test_top = panel_text(&app, &title(&app, test)).y;
+            assert!(panel_text(&app, &title(&app, copy)).y < test_top);
+            render_panel(
+                &app,
+                &format!("jobs-running-{}.png", u8::from(cancel_the_test)),
+            );
+
+            // Each row has its own pause and cancel buttons
+            let (cancelled, kept) = if cancel_the_test {
+                (test, copy)
+            } else {
+                (copy, test)
+            };
+            for id in [test, copy] {
+                let end = PANEL.height;
+                assert!(matches!(
+                    click_below_title(&app, id, 36.0, end),
+                    Some(Message::PendingCancel(sent)) if sent == id
+                ));
+                assert!(matches!(
+                    click_below_title(&app, id, 72.0, end),
+                    Some(Message::PendingPause(sent, true)) if sent == id
+                ));
+            }
+
+            let click = click_below_title(&app, cancelled, 36.0, PANEL.height).unwrap();
+            let _ = app.update(click);
+            assert!(controller(&app, cancelled).is_cancelled());
+            assert_eq!(
+                controller(&app, kept).state(),
+                crate::operation::ControllerState::Running
+            );
+            // Until it has stopped, the cancelled row says so and offers nothing
+            assert_eq!(phase(&app, cancelled), fl!("job-cancelling"));
+            panel_text(&app, &fl!("job-cancelling"));
+            // The copy is listed above the test
+            let end = if cancelled == copy {
+                panel_text(&app, &title(&app, test)).y
+            } else {
+                PANEL.height
+            };
+            for from_right in [36.0, 72.0] {
+                assert!(click_below_title(&app, cancelled, from_right, end).is_none());
+            }
+            render_panel(
+                &app,
+                &format!("jobs-cancelling-{}.png", u8::from(cancel_the_test)),
+            );
+
+            let (id, result) = done.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(id, cancelled);
+            let _ = app.update(Message::PendingError(id, result.unwrap_err()));
+            assert_eq!(
+                app.pending_operations.keys().copied().collect::<Vec<_>>(),
+                [kept]
+            );
+            // A cancelled test is reported at once; a cancelled copy needs no dialog
+            if cancel_the_test {
+                assert_eq!(
+                    close_results(&mut app, None),
+                    ["Incomplete: \"a.zip\"\nThe test was cancelled."]
+                );
+            } else {
+                assert!(app.dialog_pages.front().is_none());
+            }
+
+            // The other one goes on, and can still be paused and resumed
+            held_test.hold_at(2 * quarter);
+            held_copy.hold_at(2 * quarter);
+            wait_for_bytes(&controller(&app, kept), 2 * quarter);
+            let pause = click_below_title(&app, kept, 72.0, PANEL.height).unwrap();
+            let _ = app.update(pause);
+            assert_eq!(plain(&phase(&app, kept)).split(' ').next(), Some("Paused"));
+            render_panel(
+                &app,
+                &format!("jobs-paused-{}.png", u8::from(cancel_the_test)),
+            );
+            let resume = click_below_title(&app, kept, 72.0, PANEL.height).unwrap();
+            assert!(matches!(resume, Message::PendingPause(_, false)));
+            let _ = app.update(resume);
+
+            drop((held_test, held_copy));
+            let (id, result) = done.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(id, kept);
+            let _ = app.update(Message::PendingComplete(id, result.unwrap()));
+            worker.join().unwrap();
+            assert!(app.pending_operations.is_empty());
+
+            assert_eq!(fs::read(source.join("video.bin")).unwrap(), data);
+            let copied = fs::read(target.join("video.bin"));
+            if cancel_the_test {
+                assert_eq!(copied.unwrap(), data);
+                assert!(app.dialog_pages.front().is_none());
+            } else {
+                assert!(copied.is_err(), "the partial copy is removed");
+                assert_eq!(close_results(&mut app, None), ["Passed: \"a.zip\""]);
+            }
+        }
     }
 
     /// Types `typed` into the password prompt in front and presses Enter, then runs the test

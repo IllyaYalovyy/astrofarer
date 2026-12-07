@@ -46,6 +46,20 @@ operations-running-finished = {$running} {$running ->
   } running ({$percent}%), {$finished} finished...
 pause = Pause
 resume = Resume
+job-compress = Compress {$name} into "{$to}"
+job-copy = Copy {$name} to "{$to}"
+job-extract = Extract {$name} to "{$to}"
+job-move = Move {$name} to "{$to}"
+job-test = Test archive {$name}
+job-preparing = Preparing…
+job-compressing = Compressing
+job-copying = Copying
+job-extracting = Extracting
+job-moving = Moving
+job-testing = Testing
+job-finishing = Finishing…
+job-cancelling = Cancelling…
+job-percent = {$phase} ({$percent}%)
 
 # Dialogs
 
