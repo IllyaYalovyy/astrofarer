@@ -18,6 +18,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   other files, instead of asking where to extract it. Without one, **Open With**
   appears. **Extract here**, **Extract to** and **Test archive** stay in the
   context menu.
+- Opening an RPM or DEB package hands it to an installer registered for it.
+  Without one, **Open With** appears, so an archive tool no longer opens a
+  package unless you chose it as the default. Astrofarer does not install
+  packages itself.
 - Astrofarer has a new blue folder launcher icon with a small star.
 - Updated translations in nine other languages from [COSMIC Files #2129](https://github.com/pop-os/cosmic-files/pull/2129).
 - Astrofarer has its own launcher, settings, and packages. Use `astrofarer`

@@ -218,6 +218,28 @@ fn xml_comment(xml: &str) -> Option<String> {
     )
 }
 
+/// Whether `mime` is an installable RPM or Debian package. Astrofarer never installs one: it
+/// hands the file to an installer, or asks which application to use.
+pub fn is_package(mime: &Mime) -> bool {
+    matches!(
+        mime.essence_str(),
+        "application/x-rpm"
+            | "application/x-redhat-package-manager"
+            | "application/x-source-rpm"
+            | "application/vnd.debian.binary-package"
+            | "application/x-deb"
+            | "application/x-debian-package"
+    )
+}
+
+/// Whether a desktop entry with these categories installs the packages it is registered for.
+/// Archive tools register for them too, to show what is inside.
+#[cfg(feature = "desktop")]
+fn is_installer(categories: &[&str]) -> bool {
+    !categories.contains(&"Archiving")
+        && (categories.contains(&"PackageManager") || categories.contains(&"System"))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MimeAppMatch {
     Exact,
@@ -231,6 +253,7 @@ pub struct MimeApp {
     pub path: Option<PathBuf>,
     pub name: String,
     pub exec: Option<String>,
+    installer: bool,
     icon_name: Box<str>,
     icon: std::sync::OnceLock<widget::icon::Handle>,
     is_default: Arc<RwLock<FxHashSet<Box<str>>>>,
@@ -255,6 +278,7 @@ impl MimeApp {
             path: None,
             name: name.to_string(),
             exec: Some(format!("/usr/bin/{id} %f")),
+            installer: false,
             icon_name: "".into(),
             icon: Default::default(),
             is_default: Arc::new(RwLock::new(
@@ -265,10 +289,17 @@ impl MimeApp {
     }
 
     /// Whether this application is offered to open a file of type `mime`. Astrofarer is not
-    /// for archives: launched with one, it only shows it in its folder.
+    /// for archives or packages: launched with one, it only shows it in its folder.
     pub fn can_open(&self, mime: &Mime) -> bool {
-        !crate::archive::SUPPORTED_ARCHIVE_TYPES.contains(&mime.essence_str())
+        !(crate::archive::SUPPORTED_ARCHIVE_TYPES.contains(&mime.essence_str()) || is_package(mime))
             || !self.is_astrofarer()
+    }
+
+    /// Whether opening a file of type `mime` may start this application, registered for
+    /// `registered`, without asking. A package only goes to an installer or to the
+    /// application chosen as the default.
+    pub fn opens_directly(&self, registered: &Mime, mime: &Mime) -> bool {
+        self.can_open(mime) && (!is_package(mime) || self.installer || self.is_default(registered))
     }
 
     /// Whether this is Astrofarer, by its own desktop entry or another one that runs it.
@@ -420,6 +451,15 @@ impl MimeAppCache {
         let mut list = cosmic_mime_apps::List::default();
         let paths = cosmic_mime_apps::list_paths();
         list.load_from_paths(&paths);
+        // The lists in the user's own configuration, as opposed to those of the system
+        let mut user_list = cosmic_mime_apps::List::default();
+        if let Some(config_home) = xdg::BaseDirectories::new().get_config_home() {
+            let user_paths: Vec<_> = paths
+                .iter()
+                .filter(|path| path.starts_with(&config_home))
+                .collect();
+            user_list.load_from_paths(&user_paths);
+        }
         let locales = fde::get_languages_from_env();
         let desktop_entries = fde::Iter::new(fde::default_paths()).entries(Some(&locales));
         let mime_icon_cache = mime_icon::MIME_ICON_CACHE.lock().unwrap();
@@ -436,6 +476,7 @@ impl MimeAppCache {
                 path: Some(desktop_entry.path.clone()),
                 name: name.into(),
                 exec: desktop_entry.exec().map(String::from),
+                installer: is_installer(&desktop_entry.categories().unwrap_or_default()),
                 icon_name: desktop_entry.icon().unwrap_or_default().into(),
                 icon: std::sync::OnceLock::new(),
                 is_default: Arc::new(RwLock::default()),
@@ -550,13 +591,41 @@ impl MimeAppCache {
                 .entry(mime.clone())
                 .or_insert_with(|| Vec::with_capacity(apps.len()));
 
-            // Sort cached apps for this mime by default precedence.
-            for default in defaults
+            let desktop_id =
+                |id: &'_ str| -> String { id.strip_suffix(".desktop").unwrap_or(id).to_string() };
+            let mut precedence: Vec<String> = defaults
                 .into_iter()
                 .flatten()
                 .chain(aliased_defaults.into_iter().flatten())
-            {
-                let default = default.strip_suffix(".desktop").unwrap_or(default.as_ref());
+                .map(|id| desktop_id(id.as_ref()))
+                .collect();
+            // For a package the system's default counts only if it is an installer:
+            // distributions also name archive tools. The user's own choice always counts.
+            let package = is_package(&mime);
+            if package {
+                precedence.retain(|id| {
+                    self.apps
+                        .iter()
+                        .any(|app| app.installer && app.id == id.as_str())
+                });
+                let chosen = user_list
+                    .default_apps
+                    .iter()
+                    .filter(|(chosen_mime, _)| {
+                        shared_mime_info
+                            .unalias_mime_type(chosen_mime)
+                            .as_ref()
+                            .unwrap_or(chosen_mime)
+                            == &mime
+                    })
+                    .flat_map(|(_, ids)| ids)
+                    .map(|id| desktop_id(id.as_ref()));
+                precedence.splice(0..0, chosen);
+            }
+
+            // Sort cached apps for this mime by default precedence.
+            for default in precedence {
+                let default = default.as_str();
                 let mut found_any = false;
                 apps.retain(|app| {
                     let found = app.id.as_str() == default;
@@ -572,7 +641,10 @@ impl MimeAppCache {
                     !found
                 });
 
-                if !found_any && let Some(app) = self.apps.iter().find(|app| app.id == default) {
+                if !found_any
+                    && cache.iter().all(|app| app.id != default)
+                    && let Some(app) = self.apps.iter().find(|app| app.id == default)
+                {
                     app.is_default
                         .write()
                         .unwrap()
@@ -581,8 +653,12 @@ impl MimeAppCache {
                 }
             }
 
-            // Sort remaining apps by name
-            apps.sort_by(|a, b| LANGUAGE_SORTER.compare(&a.name, &b.name));
+            // Sort remaining apps by name, installers of a package first
+            apps.sort_by(|a, b| {
+                (package && !a.installer)
+                    .cmp(&(package && !b.installer))
+                    .then_with(|| LANGUAGE_SORTER.compare(&a.name, &b.name))
+            });
             cache.extend_from_slice(&apps);
 
             tracing::debug!(target: "mime-apps", mime = mime.essence_str(), apps = ?(cache.iter().map(|app| &*app.id).collect::<Vec<&str>>()), "mime defaults found")
@@ -793,9 +869,16 @@ pub(crate) mod test_support {
     /// passed.
     pub(crate) fn run_child_scenarios(expected: usize) {
         let root = tempfile::tempdir().unwrap();
+        // Where a scenario can stand in for programs found on the PATH
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(root.path().join("bin")).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--test-threads=1", "--nocapture", CHILD_FILTER])
             .env(ROOT_VAR, root.path())
+            .env("PATH", path)
             .env("XDG_CONFIG_HOME", root.path().join("config-home"))
             .env("XDG_CONFIG_DIRS", root.path().join("config-dirs"))
             .env("XDG_DATA_HOME", root.path().join("data-home"))
@@ -835,20 +918,33 @@ pub(crate) mod test_support {
 
             fs::create_dir_all(sandbox.root.join("config-home")).unwrap();
             fs::write(sandbox.list_path(), SEED).unwrap();
-            if let Err(err) = fs::remove_dir_all(sandbox.applications()) {
-                assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+            for dir in [sandbox.applications(), sandbox.root.join("config-dirs")] {
+                if let Err(err) = fs::remove_dir_all(dir) {
+                    assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+                }
             }
-            // The MIME database of the child: a log is a kind of plain text, a TGZ of gzip
+            // The MIME database of the child: a log is a kind of plain text, a TGZ of gzip,
+            // and packages are built on archive formats
             let mime = sandbox.root.join("data-dirs").join("mime");
             fs::create_dir_all(&mime).unwrap();
             fs::write(
                 mime.join("subclasses"),
-                "text/x-log text/plain\napplication/x-compressed-tar application/gzip\n",
+                "text/x-log text/plain\napplication/x-compressed-tar application/gzip\n\
+                 application/x-rpm application/x-cpio\n\
+                 application/x-source-rpm application/x-rpm\n\
+                 application/vnd.debian.binary-package application/x-archive\n",
+            )
+            .unwrap();
+            fs::write(
+                mime.join("aliases"),
+                "application/x-deb application/vnd.debian.binary-package\n",
             )
             .unwrap();
             fs::write(
                 mime.join("globs2"),
-                "50:application/zip:*.zip\n50:application/x-compressed-tar:*.tar.gz\n",
+                "50:application/zip:*.zip\n50:application/x-compressed-tar:*.tar.gz\n\
+                 50:application/x-rpm:*.rpm\n50:application/x-source-rpm:*.src.rpm\n\
+                 50:application/vnd.debian.binary-package:*.deb\n",
             )
             .unwrap();
 
@@ -862,13 +958,31 @@ pub(crate) mod test_support {
 
         /// Like [`Self::install_app`], running `exec`.
         pub(crate) fn install_command(&self, id: &str, exec: &str, mime_types: &str) {
+            self.install_entry(id, exec, mime_types, "");
+        }
+
+        /// Like [`Self::install_command`], in the `;` separated `categories`.
+        pub(crate) fn install_entry(
+            &self,
+            id: &str,
+            exec: &str,
+            mime_types: &str,
+            categories: &str,
+        ) {
             let applications = self.applications();
             fs::create_dir_all(&applications).unwrap();
             let entry = format!(
                 "[Desktop Entry]\nType=Application\nName={id}\nExec={exec}\n\
-                 MimeType={mime_types}\n"
+                 MimeType={mime_types}\nCategories={categories}\n"
             );
             fs::write(applications.join(format!("{id}.desktop")), entry).unwrap();
+        }
+
+        /// Writes the system's `mimeapps.list`, as a distribution would.
+        pub(crate) fn system_list(&self, text: &str) {
+            let dir = self.root.join("config-dirs");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("mimeapps.list"), text).unwrap();
         }
 
         /// The directory removed when the child ends.
@@ -1229,7 +1343,7 @@ mod tests {
         /// Runs every `sandboxed_child_` scenario, here and in `app`.
         #[test]
         fn open_with_scenarios_pass_with_private_xdg_directories() {
-            run_child_scenarios(10);
+            run_child_scenarios(12);
         }
 
         #[test]
