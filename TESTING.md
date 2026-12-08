@@ -37,6 +37,9 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Select a disposable ZIP, TGZ, TGZ cut short and `.tar` -> Test archive: one dialog reports Passed,
       Passed, Failed and Incomplete, and no file or folder appears. An encrypted ZIP asks for its password;
       closing that prompt, or cancelling a running test, reports Incomplete.
+- [ ] Settings -> turn on Verify copied files. Copy a disposable folder: the job says `Copying and
+      verifying` and ends as `Copied and verified`. Move it to another device: the sources go only after
+      their copies were compared. Cancel one while a large file is copied: its source stays.
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 

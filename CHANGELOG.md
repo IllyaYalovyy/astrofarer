@@ -12,6 +12,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to the size only once something else has counted them; `≥` marks a total
   that is not complete.
 - Added Latvian translations and expanded Georgian and Vietnamese coverage.
+- **Verify copied files**, a switch in Settings that is off by default, reads
+  every copied file back and compares it with the original. A copy that differs
+  fails the operation, is not kept, and replaces nothing; a move then deletes no
+  original. Moves within one drive copy nothing and so compare nothing.
 - **Test archive** in the context menu checks ZIP and gzip-compressed TAR
   files for damage by reading every entry, without extracting anything. Each
   selected archive is reported as Passed, Failed or Incomplete.

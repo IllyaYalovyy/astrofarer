@@ -7,11 +7,13 @@ This covers `may_remove_source` in `source_removal.rs` and its one caller, the
 
 A stamp is `(id, len, mtime)` of a directory entry, symlinks not followed, with
 `id = (device, inode)`. Let `e` be the stamp of the source now, and `s` the one
-recorded with the commit.
+recorded with the commit. For a verified copy, `t` is the stamp of the copy that
+was compared and `f` the stamp found there now.
 
 ```text
-may_remove_source(stopped, c, e)  ⇔  ¬stopped ∧ ( (c = Linked(s) ∧ e.id = s.id)
-                                                ∨ (c = Copied(s) ∧ e = s) )
+may_remove_source(stopped, c, e, f)  ⇔  ¬stopped ∧ ( (c = Linked(s) ∧ e.id = s.id)
+                                      ∨ (c = Copied(s) ∧ e = s)
+                                      ∨ (c = Verified(s, t) ∧ e = s ∧ f = t) )
 ```
 
 ## Claim
@@ -60,7 +62,8 @@ Only the `Remove` step unlinks a source file, and only after the rule returns
 true. Directories are removed with `remove_dir`, which refuses non-empty ones.
 The rule is false for a stopped move and for `Incomplete`, the initial commit.
 An op and its removal share one commit, so it belongs to this source. It is set
-in three places, which give all the cases in which removal is allowed.
+in three places, which give all the cases in which removal is allowed. The one for
+a copied file sets `Verified` instead of `Copied` when verification was asked for.
 
 **Case 1, `Linked(s)`.** `s` was taken, then `hard_link` of `p` succeeded, under
 `d` or under a temporary name then renamed to `d`. The rule gives `e.id = s.id`.
@@ -80,6 +83,18 @@ read, and the commit was set only if it equalled the target given to `d`. The
 rule gives `e = s`, so `p` is still the entry that was read (A1, A7). A symlink's
 target cannot be edited in place, so `d` has the same target.
 
+**Case 4, `Verified(s, t)`.** Asked for by the user, for the files of case 2. `s`
+was taken before the first read. After the copy, its data was saved (A5, or A6
+for GIO), the cache of it was advised away, and the copy and the source were read
+to their ends. The commit is set only if every byte was equal, the copy kept its
+stamp meanwhile, and the rename if replacing succeeded. A copy that fails this is
+removed like any failed copy, before it replaces anything. The rule gives `e = s`
+and `f = t`, so case 2 holds and, in addition, `d` was seen to hold the content,
+without relying on A4, and shows no change since (as A3 reads for `d`). When
+replacing, `t` is taken after the rename, so A7 covers the rename. Reading back
+shows what the system returns, which on a filesystem that ignores the advice can
+still be its cache.
+
 **Saved before removal.** All removals are ordered after all copies and links.
 Before the first one, the move saves the remaining copied files and every
 destination parent folder; an error there, or in an earlier batch, ends the move.
@@ -88,8 +103,8 @@ So when `p` is removed, the entry `d` is on storage in every case (A5), and:
 - In case 1 the move never saves the file itself. By A5 its data is as durable
   under `d` as it was under `p`: data not yet on storage before the move can
   still be lost in a crash.
-- In case 2 the data of the copy is on storage too, by A5 for a file the move
-  copied itself and by A6 for one GIO copied.
+- In cases 2 and 4 the data of the copy is on storage too, by A5 for a file the
+  move copied itself and by A6 for one GIO copied.
 - In case 3 the target of `d` is on storage with its entry (A5). ∎
 
 **Interruption and retry.** A crash, cancel or error before a removal keeps that
@@ -129,8 +144,11 @@ Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
 | A skipped file is not removed | C `move_onto_existing_file_skip_keeps_both` |
 | Nothing is removed unless saving succeeded | R `move_keeps_the_source_when_the_destination_is_not_saved` |
 | A lost answer keeps the source | R `lost_ack_*`; `app.rs` `lost_ack_of_a_pasted_move_keeps_the_source_and_asks_to_check` |
+| Case 4: a copy with other content is not committed | R `a_changed_destination_fails_verification_and_keeps_the_move_source`, `one_changed_destination_keeps_every_source_of_the_move`; `verify.rs` `only_identical_content_is_the_same` |
+| Case 4: a copy changed since is not trusted | U `a_verified_source_needs_both_files_unchanged`; R `a_destination_changed_after_verification_keeps_the_move_source` |
+| Case 4: a stopped comparison commits nothing | R `cancelling_while_verifying_keeps_the_source_and_discards_the_copy` |
 
-The last test injects a failing save. It shows the order, not that data reaches
+The "saving succeeded" test injects a failing save. It shows the order, not that data reaches
 a disk, which no test here can show.
 
 ## Outside this proof

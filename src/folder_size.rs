@@ -236,7 +236,7 @@ pub(crate) fn changed_by(operation: &Operation) -> Vec<PathBuf> {
     };
     match operation {
         Operation::Compress { to, .. } => vec![to.clone()],
-        Operation::Copy { paths, to } => inside(paths, to),
+        Operation::Copy { paths, to, .. } => inside(paths, to),
         // Naming what would be created, rather than `to`, keeps the sizes of its neighbors
         Operation::Extract { paths, to, .. } => inside(paths, to),
         Operation::Move { paths, to, .. } => {
@@ -1007,11 +1007,13 @@ mod tests {
             paths: vec![path("/a/file")],
             to: path("/b"),
             cross_device_copy: false,
+            verify: false,
         });
         assert_eq!(moved, [path("/b/file"), path("/a/file")]);
         let copied = changed_by(&Operation::Copy {
             paths: vec![path("/a/file")],
             to: path("/b"),
+            verify: false,
         });
         assert_eq!(copied, [path("/b/file")]);
     }

@@ -3,7 +3,9 @@
 
 use super::destination::{self, Stage};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
+use super::verify::{self, Interrupted};
 use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
+use crate::fl;
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
 use astrofarer_core::progress::ProgressSnapshot;
@@ -14,7 +16,7 @@ use compio::driver::op::AsyncifyFd;
 use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
@@ -207,6 +209,8 @@ pub struct Context {
     renamed: u64,
     /// Whether this is a move, which has to tell when it cannot know about the destination.
     moving: bool,
+    /// Whether each copy is read back against its source before it counts.
+    verify: bool,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -244,6 +248,7 @@ impl Context {
             totals: Totals::default(),
             renamed: 0,
             moving: false,
+            verify: false,
             #[cfg(test)]
             fail_copy_after: None,
             #[cfg(test)]
@@ -378,6 +383,7 @@ impl Context {
                         cleanup: Cell::new(false),
                         keep_source: keep_source.clone(),
                         commit: Cell::default(),
+                        verified_at: OnceCell::new(),
                     }),
                     is_cleanup: false,
                     bytes,
@@ -581,6 +587,14 @@ impl Context {
         self
     }
 
+    /// Compare each copied file with its source. A difference fails the operation before the
+    /// copy replaces anything, and so before any source of a move is removed. Files that a move
+    /// renames or links are not copied, so there is nothing to compare.
+    pub fn with_verify(mut self, verify: bool) -> Self {
+        self.verify = verify;
+        self
+    }
+
     pub fn on_progress<F: OnProgress>(mut self, f: F) -> Self {
         self.on_progress = Box::new(f);
         self
@@ -707,6 +721,8 @@ pub struct Skip {
     pub keep_source: Rc<Cell<bool>>,
     /// How far the destination has come, which the removal of the source depends on.
     commit: Cell<Commit>,
+    /// Where the verified copy is, which can differ from the name first planned for it.
+    verified_at: OnceCell<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -832,9 +848,14 @@ impl Op {
             OpKind::Remove => {
                 let source = SourceStamp::of(&self.from)?;
                 let stopped = ctx.controller.is_cancelled() || ctx.controller.is_failed();
-                if !may_remove_source(stopped, self.skipped.commit.get(), source) {
-                    return Err("kept the source: it changed during the move, \
-                                or the move was stopped"
+                let copy = self
+                    .skipped
+                    .verified_at
+                    .get()
+                    .and_then(|path| SourceStamp::of(path).ok());
+                if !may_remove_source(stopped, self.skipped.commit.get(), source, copy) {
+                    return Err("kept the source: it or its verified copy changed during \
+                                the move, or the move was stopped"
                         .into());
                 }
                 compio::fs::remove_file(&self.from).await?;
@@ -936,6 +957,17 @@ impl Op {
 
         crate::operation::actively_writing_add(self.to.clone());
         let mut result = self.copy(ctx, progress).await;
+        let mut verified = None;
+        if ctx.verify
+            && let Ok(copied) = &mut result
+        {
+            // Compared while still under a temporary name, so a bad copy replaces nothing
+            let written = copied.sync_file.take();
+            match self.verify_copy(ctx, written, &final_to).await {
+                Ok(stamp) => verified = Some(stamp),
+                Err(err) => result = Err(err),
+            }
+        }
         #[cfg(feature = "gvfs")]
         if ctx.moving {
             result = result.map_err(unconfirmed_gio);
@@ -956,9 +988,61 @@ impl Op {
             }
         }
         if result.is_ok() {
-            self.skipped.commit.set(Commit::Copied(source));
+            let commit = match verified {
+                Some(mut destination) => {
+                    // The rename into place may have given the copy a new identity
+                    if overwrite {
+                        destination =
+                            SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(err))?;
+                    }
+                    _ = self.skipped.verified_at.set(self.to.clone());
+                    ctx.op_sel.verified += 1;
+                    Commit::Verified {
+                        source,
+                        destination,
+                    }
+                }
+                None => Commit::Copied(source),
+            };
+            self.skipped.commit.set(commit);
         }
         result
+    }
+
+    /// Save the copy at `self.to` and read it back against the source. Anything but the same
+    /// content is an error. Returns the stamp of the copy that was compared.
+    ///
+    /// `written` is the file the copy was written through. There is none when GIO made the copy,
+    /// which saves it itself.
+    async fn verify_copy(
+        &self,
+        ctx: &Context,
+        written: Option<compio::fs::File>,
+        final_to: &Path,
+    ) -> Result<SourceStamp, Box<dyn Error>> {
+        if let Some(file) = written {
+            let synced = file.sync_all().await;
+            destination::acknowledge(Stage::Save, &self.to, synced)
+                .map_err(|err| ctx.commit_error(err))?;
+            file.close().await.map_err(|err| ctx.commit_error(err))?;
+        }
+
+        let stamp = SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(err))?;
+        let same = verify::same_content(&self.from, &self.to, &ctx.controller)
+            .await
+            .map_err(|interrupted| match interrupted {
+                Interrupted::Source(err) => err.into(),
+                Interrupted::Copy(err) => ctx.commit_error(err),
+                Interrupted::Stopped(state) => {
+                    OperationError::from_state(state, &ctx.controller).into()
+                }
+            })?;
+        // A copy written to while it was read was not compared as it is now
+        if !same || SourceStamp::of(&self.to).ok() != Some(stamp) {
+            let path = final_to.display().to_string();
+            return Err(fl!("verification-failed", path = path).into());
+        }
+        Ok(stamp)
     }
 
     async fn copy(
@@ -1266,6 +1350,7 @@ mod tests {
     use super::*;
     use crate::operation::OperationErrorType;
     use crate::operation::destination::fault::LostAck;
+    use crate::operation::verify::tamper::{Tamper, flip_a_byte};
     use std::cell::RefCell;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::SystemTime;
@@ -1317,6 +1402,7 @@ mod tests {
                 cleanup: Cell::new(false),
                 keep_source: Rc::new(Cell::new(false)),
                 commit: Cell::default(),
+                verified_at: OnceCell::new(),
             }),
             is_cleanup: false,
             bytes: BIG as u64,
@@ -2233,7 +2319,201 @@ mod tests {
         let commit = op.skipped.commit.get();
         assert!(matches!(commit, Commit::Copied(_)));
         let now = SourceStamp::of(&from).unwrap();
-        assert!(!may_remove_source(false, commit, now));
+        assert!(!may_remove_source(false, commit, now, None));
+    }
+
+    /// `fixture` with the destination on another device, so that a move has to copy. The second
+    /// element is the existing file there.
+    fn across_devices() -> Option<(tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf)> {
+        use std::os::unix::fs::MetadataExt;
+        let (tmp, from, _) = fixture();
+        let Ok(dst) = tempdir_in("/dev/shm") else {
+            eprintln!("skipped: no /dev/shm");
+            return None;
+        };
+        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+        if dev(&from) == dev(dst.path()) {
+            eprintln!("skipped: the temporary directory and /dev/shm share one device");
+            return None;
+        }
+        let to = dst.path().join("a.txt");
+        fs::write(&to, "old").unwrap();
+        Some((tmp, dst, from, to))
+    }
+
+    fn verifying_context(controller: Controller) -> Context {
+        replacing_context(controller).with_verify(true)
+    }
+
+    /// One byte differs, with the size and time unchanged: only the content tells. Moving to a
+    /// new name, and over an existing file.
+    #[test(compio::test)]
+    async fn a_changed_destination_fails_verification_and_keeps_the_move_source() {
+        for replacing in [false, true] {
+            let Some((_tmp, dst, from, to)) = across_devices() else {
+                return;
+            };
+            if !replacing {
+                fs::remove_file(&to).unwrap();
+            }
+
+            let tamper = Tamper::in_dir(dst.path(), flip_a_byte);
+            let mut ctx = verifying_context(Controller::default());
+            let result = ctx
+                .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+                .await;
+            drop(tamper);
+
+            let message = result.map(|_| ()).unwrap_err().to_string();
+            assert!(message.contains("Verification failed"), "{message}");
+            assert!(message.contains(&to.display().to_string()), "{message}");
+            assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+            assert_eq!(ctx.op_sel.verified, 0);
+            // The bad copy is gone, and what was there before stays
+            if replacing {
+                assert_untouched(&to);
+            } else {
+                assert!(names(dst.path()).is_empty());
+            }
+
+            // Running it again finishes the move
+            let mut ctx = verifying_context(Controller::default());
+            ctx.recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+                .await
+                .ok()
+                .unwrap();
+            assert!(!from.exists());
+            assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+            assert_eq!(names(dst.path()), ["a.txt"]);
+            assert_eq!(ctx.op_sel.verified, 1);
+        }
+    }
+
+    /// No source of the move is removed, including those whose copies passed.
+    #[test(compio::test)]
+    async fn one_changed_destination_keeps_every_source_of_the_move() {
+        let Some((tmp, dst, ..)) = across_devices() else {
+            return;
+        };
+        let (from, to) = (make_tree(tmp.path()), dst.path().join("tree"));
+        let _tamper = Tamper::in_dir(&to, |copy| {
+            if copy.ends_with("nested/deeper/leaf.txt") {
+                fs::write(copy, "changed").unwrap();
+            }
+        });
+
+        let result = verifying_context(Controller::default())
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+
+        assert!(result.is_err());
+        assert_tree_complete(&from);
+        assert!(!to.join("nested/deeper/leaf.txt").exists());
+    }
+
+    /// Changed after it passed, while it waits for the removal of the source.
+    #[test(compio::test)]
+    async fn a_destination_changed_after_verification_keeps_the_move_source() {
+        let Some((_tmp, _dst, from, to)) = across_devices() else {
+            return;
+        };
+        let copy = to.clone();
+
+        let result = verifying_context(Controller::default())
+            .on_progress(move |op, _| {
+                if op.is_cleanup {
+                    fs::write(&copy, "newer").unwrap();
+                }
+            })
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "newer");
+    }
+
+    /// The removal checks the name the copy ended up under, not the one first planned.
+    #[test(compio::test)]
+    async fn verified_move_keeping_both_removes_the_source() {
+        let Some((_tmp, dst, from, to)) = across_devices() else {
+            return;
+        };
+
+        Context::new(Controller::default())
+            .with_verify(true)
+            .on_replace(|_, _| Box::pin(async { ReplaceResult::KeepBoth }))
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .ok()
+            .unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+        assert_eq!(names(dst.path()).len(), 2);
+    }
+
+    #[test(compio::test)]
+    async fn cancelling_while_verifying_keeps_the_source_and_discards_the_copy() {
+        let Some((_tmp, dst, from, to)) = across_devices() else {
+            return;
+        };
+        let controller = Controller::default();
+        let cancel = controller.clone();
+        let tamper = Tamper::in_dir(dst.path(), move |_| cancel.cancel());
+
+        let result = verifying_context(controller.clone())
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+        drop(tamper);
+
+        assert!(result.is_err());
+        assert!(controller.is_cancelled(), "reported as cancelled");
+        assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+        assert_untouched(&to);
+    }
+
+    /// Saving comes before reading back, and its answer is as unknown as without verification.
+    #[test(compio::test)]
+    async fn lost_ack_of_saving_a_copy_to_verify_keeps_the_source() {
+        let Some((_tmp, dst, from, to)) = across_devices() else {
+            return;
+        };
+        fs::remove_file(&to).unwrap();
+        let _lost = LostAck::at(Stage::Save, dst.path());
+
+        let result = verifying_context(Controller::default())
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+
+        unconfirmed(result);
+        assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+        assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+    }
+
+    /// Copies are compared and counted; a move that only links has nothing to compare.
+    #[test(compio::test)]
+    async fn only_copied_files_count_as_verified() {
+        let tmp = tempdir().unwrap();
+        let from = make_tree(tmp.path());
+        let (copy, moved) = (tmp.path().join("copy"), tmp.path().join("moved"));
+
+        let mut ctx = verifying_context(Controller::default());
+        ctx.recursive_copy_or_move([(from.clone(), copy.clone())], Method::Copy)
+            .await
+            .ok()
+            .unwrap();
+        assert_tree_complete(&copy);
+        // The two files; folders and the symlink have no content to compare
+        assert_eq!(ctx.op_sel.verified, 2);
+
+        let mut ctx = verifying_context(Controller::default());
+        ctx.recursive_copy_or_move([(from.clone(), moved.clone())], MOVE)
+            .await
+            .ok()
+            .unwrap();
+        assert!(!from.exists());
+        assert_eq!(ctx.op_sel.verified, 0);
     }
 
     #[test(compio::test)]

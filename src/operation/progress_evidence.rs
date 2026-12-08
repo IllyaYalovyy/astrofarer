@@ -370,6 +370,7 @@ mod cases {
             Operation::Copy {
                 paths: vec![file],
                 to: to.clone(),
+                verify: false,
             },
             |_, _, _| false,
         );
@@ -412,6 +413,7 @@ mod cases {
             Operation::Copy {
                 paths: vec![folder],
                 to: to.clone(),
+                verify: false,
             },
             |_, _, _| false,
         );
@@ -451,6 +453,7 @@ mod cases {
             Operation::Copy {
                 paths: vec![file],
                 to: to.clone(),
+                verify: false,
             },
             |elapsed, controller, rates| match (paused_at, resumed_at) {
                 (None, _) if elapsed >= Duration::from_secs(3) => {
@@ -524,6 +527,7 @@ mod cases {
                 paths: vec![folder.clone()],
                 to: to.clone(),
                 cross_device_copy: false,
+                verify: false,
             },
             |_, _, _| false,
         );

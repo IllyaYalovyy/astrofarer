@@ -64,6 +64,8 @@ job-compressing = Compressing
 job-copying = Copying
 job-extracting = Extracting
 job-moving = Moving
+job-copying-verifying = Copying and verifying
+job-moving-verifying = Moving and verifying
 job-testing = Testing
 job-finishing = Finishing…
 job-cancelling = Cancelling…
@@ -320,6 +322,10 @@ copied = Copied {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+copied-verified = Copied and verified {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
 deleting = Deleting {$items} {$items ->
         [one] item
         *[other] items
@@ -351,6 +357,11 @@ moved = Moved {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+moved-verified = Moved and verified {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+verification-failed = Verification failed: the copy for "{$path}" does not match the original. The original was kept.
 permanently-deleting = Permanently deleting {$items} {$items ->
         [one] item
         *[other] items
@@ -415,6 +426,8 @@ error = Error
 settings = Settings
 single-click = Single click to open
 show-recents = Recents folder in the sidebar
+verify-copies = Verify copied files
+verify-copies-description = Read each copy back and compare it with the original before a move deletes it. Takes longer.
 
 ### Appearance
 appearance = Appearance

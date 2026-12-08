@@ -44,6 +44,7 @@ mod progress_evidence;
 use self::recursive::{Context, Method, Op, Progress};
 pub mod recursive;
 mod source_removal;
+pub(crate) mod verify;
 
 async fn handle_replace(
     msg_tx: Arc<TokioMutex<Sender<Message>>>,
@@ -127,6 +128,7 @@ async fn copy_or_move(
     paths: Vec<PathBuf>,
     to: PathBuf,
     method: Method,
+    verify: bool,
     msg_tx: &Arc<TokioMutex<Sender<Message>>>,
     controller: Controller,
 ) -> Result<OperationSelection, OperationError> {
@@ -231,7 +233,9 @@ async fn copy_or_move(
             all_pairs
         };
 
-        let mut context = Context::new(controller.clone()).with_renamed(renamed);
+        let mut context = Context::new(controller.clone())
+            .with_renamed(renamed)
+            .with_verify(verify);
 
         context = context.on_progress(report_progress(controller.clone()));
 
@@ -779,6 +783,8 @@ pub struct OperationSelection {
     pub ignored: Vec<PathBuf>,
     // Paths to select
     pub selected: Vec<PathBuf>,
+    /// Copied files that were read back with the same content as their source
+    pub verified: u64,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -794,6 +800,8 @@ pub enum Operation {
     Copy {
         paths: Vec<PathBuf>,
         to: PathBuf,
+        /// Compare each copy with its source
+        verify: bool,
     },
     /// Move items to the trash
     Delete {
@@ -816,6 +824,8 @@ pub enum Operation {
         paths: Vec<PathBuf>,
         to: PathBuf,
         cross_device_copy: bool,
+        /// Compare each file that has to be copied with its source, before removing it
+        verify: bool,
     },
     NewFile {
         path: PathBuf,
@@ -879,10 +889,11 @@ impl fmt::Debug for Operation {
                 .field("archive_type", archive_type)
                 .field("password", &RedactedPassword(password))
                 .finish(),
-            Self::Copy { paths, to } => f
+            Self::Copy { paths, to, verify } => f
                 .debug_struct("Copy")
                 .field("paths", paths)
                 .field("to", to)
+                .field("verify", verify)
                 .finish(),
             Self::Delete { paths } => f.debug_struct("Delete").field("paths", paths).finish(),
             Self::DeleteTrash { items } => {
@@ -903,11 +914,13 @@ impl fmt::Debug for Operation {
                 paths,
                 to,
                 cross_device_copy,
+                verify,
             } => f
                 .debug_struct("Move")
                 .field("paths", paths)
                 .field("to", to)
                 .field("cross_device_copy", cross_device_copy)
+                .field("verify", verify)
                 .finish(),
             Self::NewFile { path } => f.debug_struct("NewFile").field("path", path).finish(),
             Self::NewFolder { path } => f.debug_struct("NewFolder").field("path", path).finish(),
@@ -1028,7 +1041,7 @@ impl Operation {
                 to = file_name(to),
                 progress = progress()
             ),
-            Self::Copy { paths, to } => fl!(
+            Self::Copy { paths, to, .. } => fl!(
                 "copying",
                 items = paths.len(),
                 from = paths_parent_name(paths),
@@ -1104,17 +1117,27 @@ impl Operation {
                 fl!("job-compress", name = item_label(paths), to = file_name(to)),
                 fl!("job-compressing"),
             ),
-            Self::Copy { paths, to } => (
+            Self::Copy { paths, to, verify } => (
                 fl!("job-copy", name = item_label(paths), to = file_name(to)),
-                fl!("job-copying"),
+                if *verify {
+                    fl!("job-copying-verifying")
+                } else {
+                    fl!("job-copying")
+                },
             ),
             Self::Extract { paths, to, .. } => (
                 fl!("job-extract", name = item_label(paths), to = file_name(to)),
                 fl!("job-extracting"),
             ),
-            Self::Move { paths, to, .. } => (
+            Self::Move {
+                paths, to, verify, ..
+            } => (
                 fl!("job-move", name = item_label(paths), to = file_name(to)),
-                fl!("job-moving"),
+                if *verify {
+                    fl!("job-moving-verifying")
+                } else {
+                    fl!("job-moving")
+                },
             ),
             Self::Verify { path, .. } => (
                 fl!("job-test", name = label_with_others(&file_name(path), 1)),
@@ -1178,7 +1201,17 @@ impl Operation {
                 from = paths_parent_name(paths),
                 to = file_name(to)
             ),
-            Self::Copy { paths, to } => fl!(
+            Self::Copy {
+                paths,
+                to,
+                verify: true,
+            } => fl!(
+                "copied-verified",
+                items = paths.len(),
+                from = paths_parent_name(paths),
+                to = file_name(to)
+            ),
+            Self::Copy { paths, to, .. } => fl!(
                 "copied",
                 items = paths.len(),
                 from = paths_parent_name(paths),
@@ -1198,6 +1231,17 @@ impl Operation {
                 password: _,
             } => fl!(
                 "extracted",
+                items = paths.len(),
+                from = paths_parent_name(paths),
+                to = file_name(to)
+            ),
+            Self::Move {
+                paths,
+                to,
+                verify: true,
+                ..
+            } => fl!(
+                "moved-verified",
                 items = paths.len(),
                 from = paths_parent_name(paths),
                 to = file_name(to)
@@ -1263,8 +1307,20 @@ impl Operation {
             Self::Compress { .. } => Some(self.completed_text()),
             Self::Delete { .. } => Some(self.completed_text()),
             Self::Extract { .. } => Some(self.completed_text()),
+            // Whoever asked for verification is told how it went
+            Self::Copy { verify: true, .. } | Self::Move { verify: true, .. } => {
+                Some(self.completed_text())
+            }
             //TODO: more toasts
             _ => None,
+        }
+    }
+
+    /// Keep the claim of verification only if some file was compared: a move that renamed or
+    /// linked everything has copied nothing.
+    pub fn report_verified(&mut self, files: u64) {
+        if let Self::Copy { verify, .. } | Self::Move { verify, .. } = self {
+            *verify &= files > 0;
         }
     }
 
@@ -1355,14 +1411,15 @@ impl Operation {
                         Ok(OperationSelection {
                             ignored,
                             selected: vec![to],
+                            ..OperationSelection::default()
                         })
                     },
                 )
                 .await
                 .map_err(wrap_compio_spawn_error)?
             }
-            Self::Copy { paths, to } => {
-                copy_or_move(paths, to, Method::Copy, msg_tx, controller).await
+            Self::Copy { paths, to, verify } => {
+                copy_or_move(paths, to, Method::Copy, verify, msg_tx, controller).await
             }
             Self::Delete { paths } => {
                 let total = paths.len();
@@ -1523,11 +1580,13 @@ impl Operation {
                 paths,
                 to,
                 cross_device_copy,
+                verify,
             } => {
                 copy_or_move(
                     paths,
                     to,
                     Method::Move { cross_device_copy },
+                    verify,
                     msg_tx,
                     controller,
                 )
@@ -1547,6 +1606,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: Vec::new(),
                         selected: vec![path],
+                        ..OperationSelection::default()
                     })
                 })
             }
@@ -1566,6 +1626,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: Vec::new(),
                         selected: vec![path],
+                        ..OperationSelection::default()
                     })
                 })
             }
@@ -1627,6 +1688,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: vec![from],
                         selected: vec![to],
+                        ..OperationSelection::default()
                     })
                 })
             }
@@ -1654,6 +1716,7 @@ impl Operation {
                 Ok(OperationSelection {
                     ignored: Vec::new(),
                     selected: paths,
+                    ..OperationSelection::default()
                 })
             }
             Self::SetExecutableAndLaunch { path } => {
@@ -1719,6 +1782,7 @@ impl Operation {
                 Ok(OperationSelection {
                     ignored: Vec::new(),
                     selected: vec![path],
+                    ..OperationSelection::default()
                 })
             }
             Self::Verify { path, password } => {
@@ -1890,6 +1954,7 @@ mod tests {
             Operation::Copy {
                 paths: paths_clone,
                 to: to_clone,
+                verify: false,
             }
             .perform(&sync::Mutex::new(tx).into(), Controller::default())
             .await

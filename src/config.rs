@@ -250,6 +250,8 @@ pub struct Config {
     pub show_recents: bool,
     pub tab: TabConfig,
     pub type_to_search: TypeToSearch,
+    /// Compare copied files with their sources, before a move removes them
+    pub verify_copies: bool,
 }
 
 impl Config {
@@ -335,6 +337,7 @@ impl Default for Config {
             show_recents: true,
             tab: TabConfig::default(),
             type_to_search: TypeToSearch::Recursive,
+            verify_copies: false,
         }
     }
 }

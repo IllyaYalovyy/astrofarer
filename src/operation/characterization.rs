@@ -183,6 +183,7 @@ fn move_op(paths: &[&Path], to: &Path) -> Operation {
         paths: paths.iter().map(|p| p.to_path_buf()).collect(),
         to: to.to_path_buf(),
         cross_device_copy: false,
+        verify: false,
     }
 }
 
@@ -1204,6 +1205,7 @@ fn copy_op(paths: &[&Path], to: &Path) -> Operation {
     Operation::Copy {
         paths: paths.iter().map(|p| p.to_path_buf()).collect(),
         to: to.to_path_buf(),
+        verify: false,
     }
 }
 
@@ -2573,6 +2575,7 @@ fn failure_text_names_the_first_item_and_counts_the_rest() {
             "/a/three.txt".into(),
         ],
         to: "/b".into(),
+        verify: false,
     };
     assert_eq!(
         plain(&op.failed_message("No space left on device")),

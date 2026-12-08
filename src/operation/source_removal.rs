@@ -47,16 +47,32 @@ pub(crate) enum Commit {
     Linked(SourceStamp),
     /// The destination holds its own copy of the source.
     Copied(SourceStamp),
+    /// As `Copied`, and the copy was read back with the same content as the source.
+    Verified {
+        source: SourceStamp,
+        /// Of the copy that was compared
+        destination: SourceStamp,
+    },
 }
 
 /// Whether the source, which now looks like `source`, may be removed. `stopped` is whether the
-/// move was cancelled or failed. The caller must have saved the destination to storage.
-pub(crate) fn may_remove_source(stopped: bool, commit: Commit, source: SourceStamp) -> bool {
+/// move was cancelled or failed. `copy` is what the verified copy looks like now, if there is
+/// one. The caller must have saved the destination to storage.
+pub(crate) fn may_remove_source(
+    stopped: bool,
+    commit: Commit,
+    source: SourceStamp,
+    copy: Option<SourceStamp>,
+) -> bool {
     !stopped
         && match commit {
             Commit::Incomplete => false,
             Commit::Linked(linked) => source.identity == linked.identity,
             Commit::Copied(copied) => source == copied,
+            Commit::Verified {
+                source: copied,
+                destination,
+            } => source == copied && copy == Some(destination),
         }
 }
 
@@ -92,29 +108,48 @@ mod tests {
     #[test]
     fn an_unchanged_committed_source_may_be_removed() {
         for commit in [Commit::Linked(STAMP), Commit::Copied(STAMP)] {
-            assert!(may_remove_source(false, commit, STAMP), "{commit:?}");
+            assert!(may_remove_source(false, commit, STAMP, None), "{commit:?}");
         }
     }
 
     #[test]
     fn a_stopped_move_keeps_the_source() {
         for commit in [Commit::Linked(STAMP), Commit::Copied(STAMP)] {
-            assert!(!may_remove_source(true, commit, STAMP), "{commit:?}");
+            assert!(!may_remove_source(true, commit, STAMP, None), "{commit:?}");
         }
     }
 
     #[test]
     fn an_incomplete_destination_keeps_the_source() {
-        assert!(!may_remove_source(false, Commit::default(), STAMP));
+        assert!(!may_remove_source(false, Commit::default(), STAMP, None));
     }
 
     #[test]
     fn a_changed_copied_source_is_kept() {
         for source in changed() {
             assert!(
-                !may_remove_source(false, Commit::Copied(STAMP), source),
+                !may_remove_source(false, Commit::Copied(STAMP), source, None),
                 "{source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_verified_source_needs_both_files_unchanged() {
+        let destination = SourceStamp {
+            identity: (5, 6),
+            ..STAMP
+        };
+        let commit = Commit::Verified {
+            source: STAMP,
+            destination,
+        };
+        assert!(may_remove_source(false, commit, STAMP, Some(destination)));
+        assert!(!may_remove_source(true, commit, STAMP, Some(destination)));
+        assert!(!may_remove_source(false, commit, STAMP, None));
+        for other in changed() {
+            assert!(!may_remove_source(false, commit, other, Some(destination)));
+            assert!(!may_remove_source(false, commit, STAMP, Some(other)));
         }
     }
 
@@ -123,7 +158,7 @@ mod tests {
         for source in changed() {
             // Writing to a linked file writes to the destination as well
             assert_eq!(
-                may_remove_source(false, Commit::Linked(STAMP), source),
+                may_remove_source(false, Commit::Linked(STAMP), source, None),
                 source.identity == STAMP.identity,
                 "{source:?}"
             );

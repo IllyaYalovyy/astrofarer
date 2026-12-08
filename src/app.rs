@@ -475,6 +475,7 @@ pub enum Message {
     SetShowDetails(bool),
     SetShowRecents(bool),
     SetTypeToSearch(TypeToSearch),
+    SetVerifyCopies(bool),
     SystemThemeModeChange,
     Size(window::Id, Size),
     TabActivate(Entity),
@@ -1456,7 +1457,8 @@ impl App {
         for (id, op_sel_pending) in completed {
             op_sel.ignored.extend(op_sel_pending.ignored);
             op_sel.selected.extend(op_sel_pending.selected);
-            if let Some((op, _)) = self.pending_operations.remove(&id) {
+            if let Some((mut op, _)) = self.pending_operations.remove(&id) {
+                op.report_verified(op_sel_pending.verified);
                 self.invalidate_folder_sizes(&folder_size::changed_by(&op));
                 // Show toast for some operations
                 if let Some(description) = op.toast() {
@@ -2561,6 +2563,11 @@ impl App {
                     settings::item::builder(fl!("show-recents"))
                         .toggler(self.config.show_recents, Message::SetShowRecents)
                 })
+                .add({
+                    settings::item::builder(fl!("verify-copies"))
+                        .description(fl!("verify-copies-description"))
+                        .toggler(self.config.verify_copies, Message::SetVerifyCopies)
+                })
                 .into(),
         ])
         .into()
@@ -3616,6 +3623,7 @@ impl Application for App {
                             return self.operation(Operation::Copy {
                                 paths: file_paths.to_vec(),
                                 to: selected_paths[0].clone(),
+                                verify: self.config.verify_copies,
                             });
                         }
                     }
@@ -4221,6 +4229,7 @@ impl Application for App {
                                 paths: file_paths.to_vec(),
                                 to: selected_paths[0].clone(),
                                 cross_device_copy: false,
+                                verify: self.config.verify_copies,
                             });
                         }
                     }
@@ -4607,11 +4616,13 @@ impl Application for App {
                         ClipboardKind::Copy => self.operation(Operation::Copy {
                             paths: contents.paths,
                             to,
+                            verify: self.config.verify_copies,
                         }),
                         ClipboardKind::Cut { is_dnd } => self.operation(Operation::Move {
                             paths: contents.paths,
                             to,
                             cross_device_copy: is_dnd,
+                            verify: self.config.verify_copies,
                         }),
                     };
                 }
@@ -5014,6 +5025,10 @@ impl Application for App {
             }
             Message::SetTypeToSearch(type_to_search) => {
                 config_set!(type_to_search, type_to_search);
+                return self.update_config();
+            }
+            Message::SetVerifyCopies(verify_copies) => {
+                config_set!(verify_copies, verify_copies);
                 return self.update_config();
             }
             Message::SystemThemeModeChange => {
@@ -9608,6 +9623,158 @@ mod extract_tests {
         }
     }
 
+    /// The setting is switched in Settings and reaches a pasted move, which then keeps its
+    /// source when the destination differs. Renders go to `KTASK_ARTIFACT_DIR` when set; use
+    /// `ICED_TEST_BACKEND=tiny-skia`.
+    #[test]
+    fn verification_chosen_in_settings_keeps_the_source_of_a_changed_move() {
+        use crate::operation::verify::tamper::{Tamper, flip_a_byte};
+        use std::os::unix::fs::MetadataExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("skipped: no /dev/shm");
+            return;
+        };
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        if device(tmp.path()) == device(other.path()) {
+            eprintln!("skipped: the temporary directory and /dev/shm share one device");
+            return;
+        }
+        let source = tmp.path().join("report.txt");
+        fs::write(&source, "the only original").unwrap();
+        let mut app = app_in(tmp.path());
+
+        let paste = |app: &mut App, kind, from: &Path, to: &Path| {
+            let id = app.pending_operation_id;
+            // The unrun task owns the primary controller: dropping it would cancel the job
+            let task = app.update(Message::PasteContents(
+                to.to_path_buf(),
+                ClipboardPaste {
+                    kind,
+                    paths: vec![from.to_path_buf()],
+                },
+            ));
+            (id, task)
+        };
+        let perform = |app: &App, id| {
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let (tx, _rx) = mpsc::channel(1);
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+        };
+        let render = |element: Element<'_, Message>, size, name: &str| {
+            if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+                iced_test::Simulator::with_size(
+                    iced_test::core::Settings::default(),
+                    size,
+                    element,
+                )
+                .snapshot(&cosmic::Theme::dark())
+                .expect("render")
+                .matches_image(PathBuf::from(artifacts).join(name))
+                .expect("write the render");
+            }
+        };
+        let cut = ClipboardKind::Cut { is_dnd: false };
+
+        // Off unless asked for
+        assert!(!app.config.verify_copies);
+        let (id, _task) = paste(&mut app, cut, &source, other.path());
+        assert!(matches!(
+            app.pending_operations[&id].0,
+            Operation::Move { verify: false, .. }
+        ));
+        app.pending_operations.remove(&id);
+
+        // Click the switch beside its label
+        render(app.settings(), PANEL, "verify-setting-off.png");
+        let toggled = {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                PANEL,
+                app.settings(),
+            );
+            let label = ui
+                .find("Verify copied files")
+                .expect("the setting is listed")
+                .bounds();
+            let mut message = None;
+            let mut y = label.y;
+            while message.is_none() && y < label.y + 60.0 {
+                let mut ui = iced_test::Simulator::with_size(
+                    iced_test::core::Settings::default(),
+                    PANEL,
+                    app.settings(),
+                );
+                let point = Point::new(PANEL.width - 40.0, y);
+                ui.point_at(point);
+                let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: point })]);
+                let _ = ui.simulate(iced_test::simulator::click());
+                message = ui.into_messages().next();
+                y += 4.0;
+            }
+            message.expect("the switch can be clicked")
+        };
+        assert!(matches!(toggled, Message::SetVerifyCopies(true)));
+        let _ = app.update(toggled);
+        render(app.settings(), PANEL, "verify-setting-on.png");
+
+        let (id, _task) = paste(&mut app, cut, &source, other.path());
+        let tamper = Tamper::in_dir(other.path(), flip_a_byte);
+        let error = perform(&app, id).expect_err("the destination differs");
+        drop(tamper);
+        let _ = app.update(Message::PendingError(id, error));
+
+        assert_eq!(fs::read_to_string(&source).unwrap(), "the only original");
+        assert!(!other.path().join("report.txt").exists());
+        let (operation, _, cause) = &app.failed_operations[&id];
+        let body = operation
+            .failed_message(cause)
+            .replace(['\u{2068}', '\u{2069}'], "");
+        assert!(body.starts_with("Couldn't move \"report.txt\"\n"), "{body}");
+        assert!(
+            body.contains("does not match the original. The original was kept."),
+            "{body}"
+        );
+        render(
+            Application::dialog(&app).expect("the failure dialog is shown"),
+            Size::new(640.0, 420.0),
+            "verify-failed.png",
+        );
+        app.dialog_pages = DialogPages::default();
+
+        // Copy, then move: each is reported as verified only after comparing
+        for (kind, word) in [(ClipboardKind::Copy, "Copied"), (cut, "Moved")] {
+            let to = other.path().join(word);
+            fs::create_dir(&to).unwrap();
+            let (id, _task) = paste(&mut app, kind, &source, &to);
+            let done = perform(&app, id).unwrap();
+            let _ = app.update(Message::PendingComplete(id, done));
+            let text = app.complete_operations[&id].completed_text();
+            assert!(text.starts_with(&format!("{word} and verified ")), "{text}");
+        }
+        assert!(!source.exists());
+
+        // A move that only renames has compared nothing, and does not claim to
+        let (near, folder) = (tmp.path().join("near.txt"), tmp.path().join("folder"));
+        fs::write(&near, "near").unwrap();
+        fs::create_dir(&folder).unwrap();
+        let (id, _task) = paste(&mut app, cut, &near, &folder);
+        let done = perform(&app, id).unwrap();
+        let _ = app.update(Message::PendingComplete(id, done));
+        let text = app.complete_operations[&id].completed_text();
+        assert!(!text.contains("verified"), "{text}");
+        render(app.edit_history(), PANEL, "verify-history.png");
+    }
+
     #[test]
     fn invalid_input_gets_a_readable_error() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -10433,7 +10600,7 @@ mod sidebar_tests {
         deliver(app, messages);
         let (_, (operation, _)) = app.pending_operations.pop_last().expect("an operation");
         match operation {
-            Operation::Copy { paths, to } if action == DndAction::Copy => {
+            Operation::Copy { paths, to, .. } if action == DndAction::Copy => {
                 assert_eq!((paths, to), (vec![path.to_path_buf()], into.1));
             }
             Operation::Move { paths, to, .. } if action == DndAction::Move => {
