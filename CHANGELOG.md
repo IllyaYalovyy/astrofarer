@@ -11,8 +11,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Astrofarer or the computer stopped is listed in the operations panel after a
   restart. **Resume** continues it and **Discard** removes only its partial
   data. While such a file is copied its name holds an empty file, and the
-  content appears there once it is complete. Moves, replaced files, and the
-  other items of an interrupted job are not continued.
+  content appears there once it is complete. Moves and replaced files are not
+  continued this way.
+- An interrupted copy of a folder or of several files is listed there too, as
+  one job. **Resume** compares the files already there with their sources, skips
+  the matching ones, and copies those that are missing or whose source changed.
+  It asks before replacing a file that differs and may not be its own.
 - A status bar below the files shows the number of items and selected items,
   their size, and the available space of the drive when it is known. Folders add
   to the size only once something else has counted them; `≥` marks a total

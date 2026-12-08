@@ -16,6 +16,9 @@
 //!
 //! Whoever writes a partial file holds a lock on it, so that no one else continues or discards a
 //! copy that is running, in this process or another.
+//!
+//! A copy of several files has a [record of its own](super::tree_checkpoint), which includes the
+//! records of the large files among them.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
@@ -24,7 +27,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use super::{Controller, checkpoint as wait_or_stop};
+use super::{
+    Controller, OperationError, checkpoint as wait_or_stop, tree_checkpoint, verify as comparison,
+};
+use crate::fl;
 
 /// First field of a record. The number changes with the fields.
 const HEADER: &str = "astrofarer-copy-checkpoint 3";
@@ -111,11 +117,81 @@ pub struct InterruptedCopy {
     pub size: u64,
     /// Whether the copy was to be compared with its source
     pub verify: bool,
+    /// Set for a copy of several files. `source` and `destination` are then those of its first
+    /// item, and `copied` and `size` are zero.
+    pub tree: Option<InterruptedTree>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct InterruptedTree {
+    /// Where each item of the job was being copied to
+    pub destinations: Vec<PathBuf>,
+    /// Files recorded as copied
+    pub files: usize,
+}
+
+impl InterruptedCopy {
+    /// Items that the job was copying.
+    pub fn items(&self) -> usize {
+        self.tree.as_ref().map_or(1, |tree| tree.destinations.len())
+    }
 }
 
 /// The copies recorded in `store` that nothing is writing. Records that cannot be read are left
-/// where they are.
+/// where they are. A file copied as part of a job is listed with that job only.
 pub(crate) fn interrupted(store: &Path) -> Vec<InterruptedCopy> {
+    let trees = tree_checkpoint::all(store);
+    let mut copies: Vec<_> = saved(store)
+        .into_iter()
+        .filter(|checkpoint| {
+            !trees.iter().any(|tree| {
+                tree.journal
+                    .claims(checkpoint.source(), checkpoint.destination())
+            })
+        })
+        // Anything else wrong is for resuming to tell
+        .filter(|checkpoint| {
+            !checkpoint
+                .lock(File::try_lock_shared)
+                .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
+        })
+        .map(|checkpoint| InterruptedCopy {
+            record: checkpoint.record,
+            source: checkpoint.source,
+            destination: checkpoint.destination,
+            copied: checkpoint.confirmed,
+            size: checkpoint.source_identity.len,
+            verify: checkpoint.verify,
+            tree: None,
+        })
+        .collect();
+    copies.extend(
+        trees
+            .into_iter()
+            .filter(|tree| !tree.running)
+            .filter_map(|found| {
+                let (source, destination) = found.journal.items.first()?.clone();
+                let destinations = found.journal.items.iter().map(|(_, to)| to.clone());
+                Some(InterruptedCopy {
+                    record: found.path,
+                    source,
+                    destination,
+                    copied: 0,
+                    size: 0,
+                    verify: found.journal.verify,
+                    tree: Some(InterruptedTree {
+                        destinations: destinations.collect(),
+                        files: found.journal.copied(),
+                    }),
+                })
+            }),
+    );
+    copies.sort_by(|a, b| (&a.destination, &a.record).cmp(&(&b.destination, &b.record)));
+    copies
+}
+
+/// The records of single files in `store`, running or not.
+pub(super) fn saved(store: &Path) -> Vec<Checkpoint> {
     let entries = match fs::read_dir(store) {
         Ok(entries) => entries,
         Err(err) => {
@@ -125,38 +201,56 @@ pub(crate) fn interrupted(store: &Path) -> Vec<InterruptedCopy> {
             return Vec::new();
         }
     };
-    let mut copies: Vec<_> = entries
+    entries
         .filter_map(|entry| {
             let path = entry.ok()?.path();
             if path.extension() != Some(OsStr::new("checkpoint")) {
                 return None;
             }
-            let checkpoint = match Checkpoint::load(&path) {
-                Ok(checkpoint) => checkpoint,
-                Err(err) => {
-                    log::warn!("failed to load {}: {err}", path.display());
-                    return None;
-                }
-            };
-            // Anything else wrong is for resuming to tell
-            if checkpoint
-                .lock(File::try_lock_shared)
-                .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
-            {
-                return None;
-            }
-            Some(InterruptedCopy {
-                record: path,
-                source: checkpoint.source,
-                destination: checkpoint.destination,
-                copied: checkpoint.confirmed,
-                size: checkpoint.source_identity.len,
-                verify: checkpoint.verify,
-            })
+            Checkpoint::load(&path)
+                .inspect_err(|err| log::warn!("failed to load {}: {err}", path.display()))
+                .ok()
         })
-        .collect();
-    copies.sort_by(|a, b| (&a.destination, &a.record).cmp(&(&b.destination, &b.record)));
-    copies
+        .collect()
+}
+
+/// Continues an interrupted copy of one file to its end, comparing it with its source if that
+/// was asked for. `on_progress` is told how many bytes are in place. Whatever fails keeps the
+/// checkpoint.
+pub(super) async fn continue_copy(
+    mut checkpoint: Checkpoint,
+    controller: &Controller,
+    mut on_progress: impl FnMut(u64) + Send + 'static,
+) -> io::Result<()> {
+    let stopped = || io::Error::other("continuing the copy stopped");
+    let filling = controller.clone();
+    let (checkpoint, filled) = compio::runtime::spawn_blocking(move || {
+        on_progress(checkpoint.confirmed());
+        let filled = checkpoint.fill(&filling, on_progress)?;
+        io::Result::Ok((checkpoint, filled))
+    })
+    .await
+    .map_err(|_| stopped())??;
+
+    // A copy found in place was compared as a whole already
+    if checkpoint.verify() && !filled.published {
+        let same = comparison::same_content(checkpoint.source(), checkpoint.partial(), controller)
+            .await
+            .map_err(|interrupted| match interrupted {
+                comparison::Interrupted::Source(err) | comparison::Interrupted::Copy(err) => err,
+                comparison::Interrupted::Stopped(state) => {
+                    io::Error::other(OperationError::from_state(state, controller))
+                }
+            })?;
+        if !same {
+            let path = checkpoint.destination().display().to_string();
+            return Err(io::Error::other(fl!("verification-failed", path = path)));
+        }
+    }
+
+    compio::runtime::spawn_blocking(move || checkpoint.finish(filled))
+        .await
+        .map_err(|_| stopped())?
 }
 
 /// A copy that has all its bytes, to be [finished](Checkpoint::finish).
@@ -173,12 +267,12 @@ pub(crate) struct Filled {
 /// or the empty file holding the destination's name. A device number that changed, as after some
 /// remounts, also counts as a different file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-    len: u64,
-    modified: i64,
-    modified_nanos: i64,
+pub(super) struct FileIdentity {
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) len: u64,
+    pub(super) modified: i64,
+    pub(super) modified_nanos: i64,
 }
 
 impl FileIdentity {
@@ -712,7 +806,7 @@ fn folder_of(path: &Path) -> io::Result<&Path> {
 }
 
 /// Fails unless the first `len` bytes of `copy` are those of `source`.
-fn check_same_start(
+pub(super) fn check_same_start(
     source: &File,
     copy: &File,
     len: u64,
@@ -1212,6 +1306,7 @@ mod tests {
             copied: 0,
             size: fixture.data.len() as u64,
             verify: false,
+            tree: None,
         };
         assert_eq!(interrupted(&fixture.store), [listed]);
         assert_eq!(entries(&fixture.store), 3);

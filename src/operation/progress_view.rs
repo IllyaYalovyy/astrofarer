@@ -152,11 +152,14 @@ pub fn interrupted_row<'a>(copy: &InterruptedCopy) -> Element<'a, Message> {
         .push(wrapped(widget::text::caption(
             copy.destination.display().to_string(),
         )))
-        .push(detail_line(fl!(
-            "interrupted-copy-progress",
-            done = format_size(copy.copied),
-            total = format_size(copy.size)
-        )))
+        .push(detail_line(match &copy.tree {
+            Some(tree) => fl!("interrupted-tree-progress", files = tree.files),
+            None => fl!(
+                "interrupted-copy-progress",
+                done = format_size(copy.copied),
+                total = format_size(copy.size)
+            ),
+        }))
         .push(
             widget::row::with_capacity(3)
                 .push(widget::space::horizontal())

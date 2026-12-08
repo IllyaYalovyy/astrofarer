@@ -1,9 +1,10 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::copy_checkpoint::{CONFIRM_EVERY, Checkpoint};
+use super::copy_checkpoint::{self, CONFIRM_EVERY, Checkpoint, FileIdentity};
 use super::destination::{self, Stage};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
+use super::tree_checkpoint::{self, Content, TreeRecord};
 use super::verify::{self, Interrupted};
 use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
 use crate::fl;
@@ -193,6 +194,28 @@ impl SavedCopy {
     }
 }
 
+/// What continuing an interrupted copy found for one of its files.
+enum Rechecked {
+    /// Its copy is in place
+    Done,
+    /// It is to be written, `true` over a copy of an earlier run
+    Write(bool),
+    /// Nothing is known of what is there, as in any new copy
+    Ask,
+}
+
+/// Whether a copy of `items` can be recorded for continuing it.
+fn recordable(items: &[(PathBuf, PathBuf)]) -> bool {
+    items.iter().all(|(from, to)| {
+        #[cfg(feature = "gvfs")]
+        if is_gvfs_fuse_path(from) || is_gvfs_fuse_path(to) {
+            return false;
+        }
+        // Walking a source again would find what was copied into it
+        from.is_absolute() && to.is_absolute() && !to.starts_with(from)
+    })
+}
+
 /// Identifier of the device holding `meta`, where the platform exposes one.
 fn device_of(meta: &fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
@@ -275,6 +298,13 @@ pub struct Context {
     verify: bool,
     /// Where the checkpoints of copies are kept, if they are to be recoverable.
     recovery: Option<PathBuf>,
+    /// The record of a copy of several files, kept so that it can be continued.
+    tree: Option<TreeRecord>,
+    /// Set while continuing an interrupted copy: the large files it was in the middle of.
+    resuming: Option<Vec<Checkpoint>>,
+    /// The name planned for the current file, which a conflict may change. `None` once what is
+    /// under the name is not to be recorded.
+    planned: Option<PathBuf>,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -314,6 +344,9 @@ impl Context {
             moving: false,
             verify: false,
             recovery: None,
+            tree: None,
+            resuming: None,
+            planned: None,
             #[cfg(test)]
             fail_copy_after: None,
             #[cfg(test)]
@@ -328,6 +361,23 @@ impl Context {
         from_to_pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>,
         method: Method,
     ) -> Result<OpFlow, OperationError> {
+        let result = self.walk_and_run(from_to_pairs, method).await;
+        // A copy that ends was not interrupted, but a continued one stays so until it is done
+        if let Some(tree) = self.tree.take()
+            && (self.resuming.is_none() || matches!(result, Ok(OpFlow::Continue)))
+            && let Err(err) = tree.remove()
+        {
+            log::warn!("failed to remove the record of a copy: {err}");
+        }
+        result
+    }
+
+    async fn walk_and_run(
+        &mut self,
+        from_to_pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+        method: Method,
+    ) -> Result<OpFlow, OperationError> {
+        let mut items = Vec::new();
         let mut ops = Vec::new();
         let mut cleanup_ops = Vec::new();
         let mut dirty_fds = Vec::new();
@@ -465,12 +515,31 @@ impl Context {
                 ops.push(op);
             }
 
-            self.op_sel.ignored.push(from_parent);
+            self.op_sel.ignored.push(from_parent.clone());
+            items.push((from_parent, to_parent));
         }
 
         // Add cleanup ops after standard ops, in reverse
         cleanup_ops.reverse();
         ops.append(&mut cleanup_ops);
+
+        // A single file has its own checkpoint, if it is large enough to need one
+        if let Some(store) = self.recovery.clone()
+            && self.tree.is_none()
+            && !self.moving
+            && ops.len() > 1
+            && recordable(&items)
+        {
+            let verify = self.verify;
+            self.tree = compio::runtime::spawn_blocking(move || {
+                TreeRecord::create(&store, &items, verify)
+                    .inspect_err(|err| log::warn!("copying without a record: {err}"))
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+        }
 
         // Count potential conflicts (files that would need replacement)
         self.remaining_conflicts = ops
@@ -480,6 +549,11 @@ impl Context {
                     op.kind,
                     OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
                 ) && op.to.is_file()
+                    // What an interrupted run recorded is rechecked rather than asked about
+                    && !self
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.journal.entry(&op.from, &op.to).is_some())
             })
             .count();
 
@@ -667,6 +741,144 @@ impl Context {
         self
     }
 
+    /// Continue the interrupted copy recorded in `tree`, whose items are then to be given to
+    /// [`Self::recursive_copy_or_move`]. Files that are in place are not copied again.
+    pub(crate) fn with_resumed(mut self, tree: TreeRecord) -> Self {
+        let mut files = self
+            .recovery
+            .as_deref()
+            .map(copy_checkpoint::saved)
+            .unwrap_or_default();
+        files.retain(|file| tree.journal.claims(file.source(), file.destination()));
+        self.resuming = Some(files);
+        self.tree = Some(tree);
+        self
+    }
+
+    /// Look at what an interrupted run left for `op`, which may point it to the name that run
+    /// chose.
+    async fn recheck(
+        &mut self,
+        op: &mut Op,
+        progress: &Progress,
+    ) -> Result<Rechecked, Box<dyn Error>> {
+        let (Some(tree), Some(planned), Some(_)) = (&self.tree, &self.planned, &self.resuming)
+        else {
+            return Ok(Rechecked::Ask);
+        };
+        let mut entry = tree.journal.entry(&op.from, planned).cloned();
+        if let Some(entry) = &entry {
+            op.to.clone_from(&entry.copy);
+        }
+        let verified = u64::from(self.verify && matches!(op.kind, OpKind::Copy));
+
+        if let Some(files) = &mut self.resuming
+            && let Some(at) = files
+                .iter()
+                .position(|file| file.source() == op.from && file.destination() == op.to)
+        {
+            let file = files.swap_remove(at);
+            match self.continue_file(file, progress).await? {
+                None => {
+                    self.op_sel.verified += verified;
+                    return Ok(Rechecked::Done);
+                }
+                // The checkpoint leaves the name empty while it copies, so what has content
+                // there is another's
+                Some(io::ErrorKind::AlreadyExists)
+                    if fs::symlink_metadata(&op.to).is_ok_and(|there| there.len() > 0) =>
+                {
+                    entry = None;
+                }
+                Some(_) => {}
+            }
+        }
+
+        let there = match fs::symlink_metadata(&op.to) {
+            Ok(there) => there,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(Rechecked::Write(false));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let content = match &op.kind {
+            OpKind::Symlink { target } => {
+                if there.is_symlink() && fs::read_link(&op.to)? == *target {
+                    Content::Same
+                } else {
+                    Content::Other
+                }
+            }
+            _ => {
+                let (from, to) = (op.from.clone(), op.to.clone());
+                let (verify, controller) = (self.verify, self.controller.clone());
+                compio::runtime::spawn_blocking(move || {
+                    tree_checkpoint::compare(&from, &to, verify, &controller)
+                })
+                .await
+                .map_err(|_| io::Error::other("comparing the copy stopped"))??
+            }
+        };
+        // Written by an earlier run and not touched since
+        let untouched =
+            entry.as_ref().and_then(|entry| entry.done) == Some(FileIdentity::from(&there));
+        let was_writing = entry.is_some_and(|entry| entry.done.is_none());
+        Ok(match content {
+            Content::Same => {
+                // A match alone does not make it the job's copy, to be replaced unasked later
+                if !was_writing {
+                    self.planned = None;
+                }
+                self.op_sel.verified += verified;
+                Rechecked::Done
+            }
+            _ if untouched => Rechecked::Write(true),
+            // Cut off while it was written, so nothing is lost with it
+            Content::Start if was_writing => {
+                fs::remove_file(&op.to)?;
+                Rechecked::Write(false)
+            }
+            Content::Start | Content::Other => Rechecked::Ask,
+        })
+    }
+
+    /// Continue the copy of a large file from its own checkpoint. If that no longer fits the
+    /// files, it is discarded and the reason returned.
+    async fn continue_file(
+        &self,
+        file: Checkpoint,
+        progress: &Progress,
+    ) -> Result<Option<io::ErrorKind>, Box<dyn Error>> {
+        let (controller, source) = (self.controller.clone(), file.source().to_path_buf());
+        let mut progress = progress.clone();
+        let report = move |bytes| {
+            progress.current_bytes = bytes;
+            let snapshot = progress.snapshot(&source);
+            if let Some(total) = snapshot.total_bytes {
+                controller.set_progress(snapshot.bytes_done as f32 / total.max(1) as f32);
+            }
+            controller.set_snapshot(snapshot);
+        };
+        match copy_checkpoint::continue_copy(file.clone(), &self.controller, report).await {
+            Ok(()) => Ok(None),
+            // The source or the partial file is gone or changed, or the name was taken
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::AlreadyExists
+                ) =>
+            {
+                if let Some(left) = file.discard_interrupted()? {
+                    log::warn!("a partial copy may be left at {}", left.display());
+                }
+                Ok(Some(err.kind()))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// The checkpoint for copying `from` to the new file `to`. `None` copies straight to `to`:
     /// for a small file, and wherever a checkpoint cannot be kept.
     async fn save_copy(&self, from: &Path, to: &Path) -> Option<SavedCopy> {
@@ -757,7 +969,7 @@ impl Context {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Progress {
     pub current_ops: usize,
     pub total_ops: usize,
@@ -878,9 +1090,16 @@ impl Op {
             return Ok(OpResult::skip());
         }
 
+        ctx.planned = ctx.tree.is_some().then(|| self.to.clone());
         let result = self.run_inner(ctx, progress).await;
         if result.is_err() {
             self.skipped.cleanup.set(true);
+        }
+        if self.counts_as_file()
+            && matches!(&result, Ok(done) if done.flow == OpFlow::Continue)
+            && let (Some(tree), Some(planned)) = (&mut ctx.tree, &ctx.planned)
+        {
+            tree.copied(&self.from, planned, &self.to);
         }
 
         result
@@ -892,7 +1111,14 @@ impl Op {
         progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
         match self.kind {
-            OpKind::Copy => return self.run_inner_copy(ctx, progress, None).await,
+            OpKind::Copy => {
+                let overwrite = match ctx.recheck(self, &progress).await? {
+                    Rechecked::Done => return Ok(OpResult::continue_with(None)),
+                    Rechecked::Write(overwrite) => Some(overwrite),
+                    Rechecked::Ask => None,
+                };
+                return self.run_inner_copy(ctx, progress, overwrite).await;
+            }
             OpKind::Move { cross_device_copy } => {
                 let overwrite = match self.resolve_conflict(ctx).await? {
                     ControlFlow::Continue(overwrite) => overwrite,
@@ -969,9 +1195,13 @@ impl Op {
             }
             OpKind::Symlink { ref target } => {
                 let target = target.clone();
-                let overwrite = match self.resolve_conflict(ctx).await? {
-                    ControlFlow::Continue(overwrite) => overwrite,
-                    ControlFlow::Break(flow) => return Ok(flow),
+                let overwrite = match ctx.recheck(self, &progress).await? {
+                    Rechecked::Done => return Ok(OpResult::continue_with(None)),
+                    Rechecked::Write(overwrite) => overwrite,
+                    Rechecked::Ask => match self.resolve_conflict(ctx).await? {
+                        ControlFlow::Continue(overwrite) => overwrite,
+                        ControlFlow::Break(flow) => return Ok(flow),
+                    },
                 };
                 let link = if overwrite {
                     temp_path_beside(&self.to)
@@ -1055,6 +1285,10 @@ impl Op {
         let source = SourceStamp::of(&self.from)?;
 
         let final_to = self.to.clone();
+        // Before the new name exists, so that what is cut off under it is known to be ours
+        if !overwrite && let (Some(tree), Some(planned)) = (&mut ctx.tree, &ctx.planned) {
+            tree.writing(&self.from, planned, &self.to);
+        }
         // A move removes sources and a replacement takes a name that is in use, which
         // continuing a copy does not do
         let mut saved = if overwrite || ctx.moving {
@@ -1100,6 +1334,8 @@ impl Op {
                 if err.kind() != io::ErrorKind::AlreadyExists || ctx.verify {
                     result = Err(ctx.commit_error(err));
                 }
+                // The file there is not this job's to write again
+                ctx.planned = None;
             }
             crate::operation::actively_writing_remove(&self.to);
             crate::operation::actively_writing_remove(&final_to);
@@ -1518,7 +1754,7 @@ mod tests {
     use crate::operation::destination::fault::LostAck;
     use crate::operation::verify::tamper::{Tamper, flip_a_byte};
     use std::cell::RefCell;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::time::SystemTime;
     use tempfile::{tempdir, tempdir_in};
     use test_log::test;
@@ -1537,6 +1773,192 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// What a process leaves that stops while writing the second of two small files.
+    fn cut_off_tree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let [from, to, store] = ["from", "to", "store"].map(|name| root.join(name));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("cut"), "whole content").unwrap();
+        fs::write(from.join("same"), "copied, not recorded").unwrap();
+        fs::write(to.join("cut"), "whole").unwrap();
+        fs::write(to.join("same"), "copied, not recorded").unwrap();
+        let mut record = TreeRecord::create(&store, &[(from.clone(), to.clone())], false).unwrap();
+        for name in ["cut", "same"] {
+            record.writing(&from.join(name), &to.join(name), &to.join(name));
+        }
+        (from, to, store)
+    }
+
+    fn tree_record(store: &Path) -> TreeRecord {
+        let found = tree_checkpoint::all(store);
+        assert_eq!(found.len(), 1);
+        TreeRecord::open(&found[0].path).unwrap()
+    }
+
+    #[test(compio::test)]
+    async fn resuming_rewrites_a_cut_off_file_without_asking_and_stays_if_it_fails() {
+        let tmp = tempdir().unwrap();
+        let (from, to, store) = cut_off_tree(tmp.path());
+        let items = vec![(from.clone(), to.clone())];
+        let same = fs::metadata(to.join("same")).unwrap().ino();
+
+        // The first try fails part way; nothing may be asked, as asking cancels here
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store));
+        context.fail_copy_after = Some(1);
+        assert!(
+            context
+                .recursive_copy_or_move(items.clone(), Method::Copy)
+                .await
+                .is_err()
+        );
+        assert!(!to.join("cut").exists());
+
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store));
+        let flow = context
+            .recursive_copy_or_move(items, Method::Copy)
+            .await
+            .unwrap();
+
+        assert!(flow == OpFlow::Continue);
+        assert_eq!(fs::read_to_string(to.join("cut")).unwrap(), "whole content");
+        assert_eq!(fs::metadata(to.join("same")).unwrap().ino(), same);
+        assert_eq!(names(&store), [] as [&str; 0]);
+    }
+
+    #[test(compio::test)]
+    async fn resuming_asks_before_replacing_a_file_that_it_only_found_to_match() {
+        let tmp = tempdir().unwrap();
+        let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        // Copied in this order, so that the last one can fail after the others were looked at
+        let names_in_order = ["found", "taken", "edited", "written", "last"];
+        let items = names_in_order.map(|name| (from.join(name), to.join(name)));
+        let large = "n".repeat(BIG);
+        for name in names_in_order {
+            let content = if name == "taken" { &large } else { name };
+            fs::write(from.join(name), content).unwrap();
+        }
+        let mut record = TreeRecord::create(&store, &items, false).unwrap();
+        let writing = |record: &mut TreeRecord, name: &str| {
+            record.writing(&from.join(name), &to.join(name), &to.join(name));
+        };
+        // There before the job, which never wrote it
+        fs::write(to.join("found"), "found").unwrap();
+        // A large file whose held name another file took
+        writing(&mut record, "taken");
+        drop(Checkpoint::create(&store, &from.join("taken"), &to.join("taken"), false).unwrap());
+        fs::remove_file(to.join("taken")).unwrap();
+        fs::write(to.join("taken"), &large).unwrap();
+        // Copied by the job, then edited, and the source given the same edit
+        writing(&mut record, "edited");
+        fs::write(to.join("edited"), "as copied").unwrap();
+        record.copied(&from.join("edited"), &to.join("edited"), &to.join("edited"));
+        fs::write(to.join("edited"), "edited").unwrap();
+        // Written by the job, which stopped before recording it as copied
+        writing(&mut record, "written");
+        fs::write(to.join("written"), "written").unwrap();
+        drop(record);
+
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store));
+        context.fail_copy_after = Some(1);
+        assert!(
+            context
+                .recursive_copy_or_move(items.clone(), Method::Copy)
+                .await
+                .is_err()
+        );
+        for name in ["found", "taken", "edited", "written"] {
+            fs::write(from.join(name), "changed since").unwrap();
+        }
+
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store))
+            .on_replace({
+                let asked = asked.clone();
+                move |op, _| {
+                    asked.borrow_mut().push(op.to.clone());
+                    Box::pin(async { ReplaceResult::Skip(false) })
+                }
+            });
+        context
+            .recursive_copy_or_move(items, Method::Copy)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            asked.take(),
+            ["found", "taken", "edited"].map(|name| to.join(name))
+        );
+        for (name, content) in [
+            ("found", "found"),
+            ("taken", large.as_str()),
+            ("edited", "edited"),
+            // The job's own copy is replaced as before
+            ("written", "changed since"),
+            ("last", "last"),
+        ] {
+            assert_eq!(
+                fs::read_to_string(to.join(name)).unwrap(),
+                content,
+                "{name}"
+            );
+        }
+        assert_eq!(names(&store), [] as [&str; 0]);
+    }
+
+    #[test(compio::test)]
+    async fn a_copy_of_several_files_records_each_while_it_runs_and_keeps_no_record() {
+        for cancel in [false, true] {
+            let tmp = tempdir().unwrap();
+            let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
+            fs::create_dir(&from).unwrap();
+            for name in ["a", "b", "c"] {
+                fs::write(from.join(name), name).unwrap();
+            }
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let controller = Controller::default();
+            let mut context = Context::new(controller.clone())
+                .with_recovery(Some(store.clone()))
+                .on_progress({
+                    let (seen, store) = (seen.clone(), store.clone());
+                    move |_, progress| {
+                        for found in tree_checkpoint::all(&store) {
+                            seen.borrow_mut().push(found.journal.copied());
+                        }
+                        if cancel && progress.files_done == 2 {
+                            controller.cancel();
+                        }
+                    }
+                });
+
+            let result = context
+                .recursive_copy_or_move([(from, to)], Method::Copy)
+                .await;
+
+            assert_eq!(result.is_err(), cancel);
+            let mut seen = seen.take();
+            seen.dedup();
+            assert_eq!(
+                seen,
+                if cancel {
+                    vec![0, 1, 2]
+                } else {
+                    vec![0, 1, 2, 3]
+                }
+            );
+            assert_eq!(names(&store), [] as [&str; 0]);
+        }
     }
 
     #[test(compio::test)]

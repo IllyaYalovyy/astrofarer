@@ -46,6 +46,11 @@ This document provides a regression testing checklist for Astrofarer.
       it byte for byte. Repeat and **Discard**: only the hidden partial file and the empty one go. A second window
       opened while a copy runs does not list it. Pasting the file twice into its own folder while the first
       copy runs makes two copies with their own names.
+- [ ] Copy a disposable folder of a few hundred MB in many files and kill Astrofarer part way. After a
+      restart the copy is listed once with the number of files copied. Delete one copied file, change the
+      source of another and edit a third copy, then **Resume**: only the edited copy is asked about, the
+      other two are copied again, and untouched copies keep their change time (`stat`). Repeat and
+      **Discard**: whole files stay, partial data goes.
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 

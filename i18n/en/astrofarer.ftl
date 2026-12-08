@@ -58,6 +58,11 @@ job-compress = Compress {$name} into "{$to}"
 job-copy = Copy {$name} to "{$to}"
 interrupted-copies = Interrupted copies
 interrupted-copy-progress = {$done} of {$total} copied
+interrupted-tree-progress = {$files ->
+        [one] {$files} file copied
+        *[other] {$files} files copied
+    }
+destination-folder-missing = The destination folder "{$path}" is not available.
 discard = Discard
 discarding-copy = Discarding the partial copy of "{$name}"
 discarded-copy = Discarded the partial copy of "{$name}"

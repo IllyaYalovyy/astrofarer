@@ -32,7 +32,9 @@ pub mod reader;
 
 pub(crate) mod copy_checkpoint;
 use self::copy_checkpoint::Checkpoint;
-pub use self::copy_checkpoint::InterruptedCopy;
+pub use self::copy_checkpoint::{InterruptedCopy, InterruptedTree};
+pub(crate) mod tree_checkpoint;
+use self::tree_checkpoint::TreeRecord;
 
 pub(crate) mod destination;
 use self::destination::{FirstError, Recorded, Stage, StagedFile};
@@ -244,21 +246,7 @@ async fn copy_or_move(
             context = context.with_recovery(copy_checkpoint::store_for(&to));
         }
 
-        context = context.on_progress(report_progress(controller.clone()));
-
-        {
-            let msg_tx = msg_tx.clone();
-            context = context.on_replace(move |op, conflict_count| {
-                let msg_tx = msg_tx.clone();
-                Box::pin(handle_replace(
-                    msg_tx,
-                    op.from.clone(),
-                    op.to.clone(),
-                    true,
-                    conflict_count,
-                ))
-            });
-        }
+        context = report_to(context, &controller, msg_tx);
 
         context
             .recursive_copy_or_move(from_to_pairs, method)
@@ -270,67 +258,58 @@ async fn copy_or_move(
     .map_err(wrap_compio_spawn_error)?
 }
 
+/// Let a copy or move report its progress and ask about conflicts.
+fn report_to(
+    context: Context,
+    controller: &Controller,
+    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+) -> Context {
+    context
+        .on_progress(report_progress(controller.clone()))
+        .on_replace(move |op, conflict_count| {
+            let msg_tx = msg_tx.clone();
+            Box::pin(handle_replace(
+                msg_tx,
+                op.from.clone(),
+                op.to.clone(),
+                true,
+                conflict_count,
+            ))
+        })
+}
+
 /// Continue the interrupted copy of one file. Whatever stops it keeps its checkpoint, so that
 /// it can be resumed again or discarded.
 async fn resume_copy(
     record: PathBuf,
     controller: Controller,
 ) -> Result<OperationSelection, OperationError> {
-    let filling = controller.clone();
-    let (checkpoint, filled) = compio::runtime::spawn_blocking(move || {
-        let mut checkpoint = Checkpoint::load(&record)?;
+    let running = controller.clone();
+    // The comparison is not `Send`, as the future of an operation has to be
+    let (source, destination) = compio::runtime::spawn(async move {
+        let checkpoint = Checkpoint::load(&record)?;
         let size = checkpoint.size();
         let source = checkpoint.source().to_path_buf();
-        let report = |bytes: u64| {
-            filling.set_snapshot(ProgressSnapshot {
-                bytes_done: bytes,
-                total_bytes: Some(size),
-                files_done: 0,
-                total_files: Some(1),
-                current_path: Some(source.clone()),
-            });
-            filling.set_progress(bytes as f32 / size.max(1) as f32);
+        let destination = checkpoint.destination().to_path_buf();
+        let report = {
+            let (controller, source) = (running.clone(), source.clone());
+            move |bytes: u64| {
+                controller.set_snapshot(ProgressSnapshot {
+                    bytes_done: bytes,
+                    total_bytes: Some(size),
+                    files_done: 0,
+                    total_files: Some(1),
+                    current_path: Some(source.clone()),
+                });
+                controller.set_progress(bytes as f32 / size.max(1) as f32);
+            }
         };
-        report(checkpoint.confirmed());
-        let filled = checkpoint.fill(&filling, report)?;
-        io::Result::Ok((checkpoint, filled))
+        copy_checkpoint::continue_copy(checkpoint, &running, report).await?;
+        io::Result::Ok((source, destination))
     })
     .await
     .map_err(wrap_compio_spawn_error)?
     .map_err(|err| OperationError::from_err(err, &controller))?;
-
-    let source = checkpoint.source().to_path_buf();
-    let destination = checkpoint.destination().to_path_buf();
-    // A copy found in place was compared as a whole already
-    if checkpoint.verify() && !filled.published {
-        let (from, copy) = (source.clone(), checkpoint.partial().to_path_buf());
-        let comparing = controller.clone();
-        // The comparison is not `Send`, as the future of an operation has to be
-        let compared = compio::runtime::spawn(async move {
-            verify::same_content(&from, &copy, &comparing)
-                .await
-                .map_err(|interrupted| match interrupted {
-                    verify::Interrupted::Source(err) | verify::Interrupted::Copy(err) => {
-                        OperationError::from_err(err, &comparing)
-                    }
-                    verify::Interrupted::Stopped(state) => {
-                        OperationError::from_state(state, &comparing)
-                    }
-                })
-        })
-        .await
-        .map_err(wrap_compio_spawn_error)??;
-        if !compared {
-            let path = destination.display().to_string();
-            let message = fl!("verification-failed", path = path);
-            return Err(OperationError::from_err(message, &controller));
-        }
-    }
-
-    compio::runtime::spawn_blocking(move || checkpoint.finish(filled))
-        .await
-        .map_err(wrap_compio_spawn_error)?
-        .map_err(|err| OperationError::from_err(err, &controller))?;
     report_all_done(&controller);
     Ok(OperationSelection {
         ignored: vec![source],
@@ -339,16 +318,57 @@ async fn resume_copy(
     })
 }
 
-/// Remove the partial file and the record of an interrupted copy, and nothing else.
-async fn discard_copy(
+/// Continue the interrupted copy of several files. Its record stays until the copy is done.
+async fn resume_tree(
     record: PathBuf,
+    msg_tx: &Arc<TokioMutex<Sender<Message>>>,
     controller: Controller,
 ) -> Result<OperationSelection, OperationError> {
-    let left = compio::runtime::spawn_blocking(move || match Checkpoint::load(&record) {
-        Ok(checkpoint) => checkpoint.discard_interrupted(),
-        // Discarded or resumed elsewhere
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+    let msg_tx = msg_tx.clone();
+    compio::runtime::spawn(async move {
+        let tree =
+            TreeRecord::open(&record).map_err(|err| OperationError::from_err(err, &controller))?;
+        let items = tree.journal.items.clone();
+        // A destination folder that is gone, as on a drive that is not connected, is not
+        // made again somewhere else
+        if let Some(folder) = items
+            .iter()
+            .filter_map(|(_, to)| to.parent())
+            .find(|folder| !folder.is_dir())
+        {
+            let message = fl!(
+                "destination-folder-missing",
+                path = folder.display().to_string()
+            );
+            return Err(OperationError::from_err(message, &controller));
+        }
+        let context = Context::new(controller.clone())
+            .with_verify(tree.journal.verify)
+            .with_recovery(record.parent().map(Path::to_path_buf))
+            .with_resumed(tree);
+        let mut context = report_to(context, &controller, msg_tx);
+        context.recursive_copy_or_move(items, Method::Copy).await?;
+        Ok(context.op_sel)
+    })
+    .await
+    .map_err(wrap_compio_spawn_error)?
+}
+
+/// Remove the partial data and the record of an interrupted copy, and nothing else.
+async fn discard_copy(
+    copy: InterruptedCopy,
+    controller: Controller,
+) -> Result<OperationSelection, OperationError> {
+    let left = compio::runtime::spawn_blocking(move || {
+        if copy.tree.is_some() {
+            return tree_checkpoint::discard(&copy.record);
+        }
+        match Checkpoint::load(&copy.record) {
+            Ok(checkpoint) => checkpoint.discard_interrupted(),
+            // Discarded or resumed elsewhere
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
     })
     .await
     .map_err(wrap_compio_spawn_error)?
@@ -1173,7 +1193,7 @@ impl Operation {
             ),
             Self::ResumeCopy(copy) => fl!(
                 "copying",
-                items = 1,
+                items = copy.items(),
                 from = parent_name(&copy.source),
                 to = parent_name(&copy.destination),
                 progress = progress()
@@ -1247,7 +1267,7 @@ impl Operation {
             Self::ResumeCopy(copy) => (
                 fl!(
                     "job-copy",
-                    name = label_with_others(&file_name(&copy.destination), 1),
+                    name = label_with_others(&file_name(&copy.destination), copy.items()),
                     to = parent_name(&copy.destination)
                 ),
                 if copy.verify {
@@ -1299,7 +1319,7 @@ impl Operation {
             | Self::Verify { path, .. } => label_with_others(&file_name(path), 1),
             Self::Rename { from, .. } => label_with_others(&file_name(from), 1),
             Self::DiscardCopy(copy) | Self::ResumeCopy(copy) => {
-                label_with_others(&file_name(&copy.destination), 1)
+                label_with_others(&file_name(&copy.destination), copy.items())
             }
         };
         match self {
@@ -1366,13 +1386,13 @@ impl Operation {
             ),
             Self::ResumeCopy(copy) if copy.verify => fl!(
                 "copied-verified",
-                items = 1,
+                items = copy.items(),
                 from = parent_name(&copy.source),
                 to = parent_name(&copy.destination)
             ),
             Self::ResumeCopy(copy) => fl!(
                 "copied",
-                items = 1,
+                items = copy.items(),
                 from = parent_name(&copy.source),
                 to = parent_name(&copy.destination)
             ),
@@ -1575,7 +1595,10 @@ impl Operation {
             Self::Copy { paths, to, verify } => {
                 copy_or_move(paths, to, Method::Copy, verify, msg_tx, controller).await
             }
-            Self::DiscardCopy(copy) => discard_copy(copy.record, controller).await,
+            Self::DiscardCopy(copy) => discard_copy(copy, controller).await,
+            Self::ResumeCopy(copy) if copy.tree.is_some() => {
+                resume_tree(copy.record, msg_tx, controller).await
+            }
             Self::ResumeCopy(copy) => resume_copy(copy.record, controller).await,
             Self::Delete { paths } => {
                 let total = paths.len();

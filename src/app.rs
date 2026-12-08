@@ -8849,7 +8849,8 @@ mod extract_tests {
     const INTERRUPTED_LEN: usize = 2 * 1024 * 1024;
 
     /// Run as a process of its own by [`kill_a_copy`]: pastes `source/big.bin` into `target`
-    /// and stays half way until it is killed.
+    /// and stays half way until it is killed. With a folder `source/tree`, that and
+    /// `source/after.txt` are pasted before and after it.
     #[test]
     fn interrupted_copy_child() {
         use crate::operation::copy_checkpoint::test_store::Recording;
@@ -8865,8 +8866,13 @@ mod extract_tests {
         });
         let _recording = Recording::new(&root.join("target"), &root.join("state"));
         let _held = Throttle::holding(&root.join("source"), INTERRUPTED_LEN as u64 / 2);
+        let mut paths = vec![root.join("source/big.bin")];
+        if root.join("source/tree").is_dir() {
+            paths.insert(0, root.join("source/tree"));
+            paths.push(root.join("source/after.txt"));
+        }
         let copy = Operation::Copy {
-            paths: vec![root.join("source/big.bin")],
+            paths,
             to: root.join("target"),
             verify: root.join("verify").exists(),
         };
@@ -9110,6 +9116,213 @@ mod extract_tests {
             assert_eq!(contents(&target), expected, "{case:?}");
             if case == Case::Resume {
                 render_panel(&app, "recovery-resumed.png");
+            }
+        }
+    }
+
+    /// What changes if a file is written again, replaced or given other attributes.
+    fn untouched(path: &Path) -> (u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(path).unwrap();
+        (metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+    }
+
+    #[test]
+    fn a_tree_copy_killed_midway_resumes_without_copying_valid_files_again() {
+        use crate::operation::ReplaceResult;
+        use crate::operation::copy_checkpoint::interrupted;
+        use crate::operation::reader::throttle::Throttle;
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            Resume,
+            ResumeVerified,
+            /// Resuming is cancelled once, then done again
+            CancelThenResume,
+            Discard,
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let data: Vec<u8> = (0..INTERRUPTED_LEN).map(|i| (i % 251) as u8).collect();
+        let small = [
+            "tree/keep.txt",
+            "tree/sub/nested.txt",
+            "tree/deleted.txt",
+            "tree/source-changed.txt",
+            "tree/copy-edited.txt",
+        ];
+
+        for case in [
+            Case::Resume,
+            Case::ResumeVerified,
+            Case::CancelThenResume,
+            Case::Discard,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (source, target, state) =
+                (root.join("source"), root.join("target"), root.join("state"));
+            fs::create_dir_all(source.join("tree/sub")).unwrap();
+            for dir in [&target, &state] {
+                fs::create_dir(dir).unwrap();
+            }
+            if case == Case::ResumeVerified {
+                fs::write(root.join("verify"), "").unwrap();
+            }
+            for name in small {
+                fs::write(source.join(name), format!("content of {name}")).unwrap();
+            }
+            std::os::unix::fs::symlink("keep.txt", source.join("tree/link")).unwrap();
+            fs::write(source.join("big.bin"), &data).unwrap();
+            fs::write(source.join("after.txt"), "after").unwrap();
+
+            kill_a_copy(root);
+
+            // The application started afterwards offers the job once, not its large file too
+            let copies = interrupted(&state);
+            let [copy] = &copies[..] else {
+                panic!("{case:?}: {copies:?}");
+            };
+            let tree = copy.tree.as_ref().expect("a copy of several files");
+            assert_eq!(
+                tree.destinations,
+                ["tree", "big.bin", "after.txt"].map(|name| target.join(name))
+            );
+            assert_eq!(tree.files, small.len() + 1, "{case:?}");
+            assert_eq!(copy.verify, case == Case::ResumeVerified);
+            assert!(!target.join("after.txt").exists());
+            assert_eq!(fs::read(target.join("big.bin")).unwrap(), b"");
+            let partial = fs::read_dir(&target)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+                .expect("a partial file");
+            let partial_inode = fs::metadata(&partial).unwrap().ino();
+
+            let mut app = app_in(root);
+            let _toast = app.update(Message::InterruptedCopies(copies.clone(), true));
+            let title = Operation::ResumeCopy(copy.clone()).job().unwrap().0;
+            panel_text(&app, &title);
+            panel_text(&app, &fl!("interrupted-tree-progress", files = tree.files));
+            if case == Case::Resume {
+                render_panel(&app, "recovery-tree-offered.png");
+            }
+
+            let kept = ["tree/keep.txt", "tree/sub/nested.txt", "tree/link"]
+                .map(|name| (target.join(name), untouched(&target.join(name))));
+            fs::remove_file(target.join("tree/deleted.txt")).unwrap();
+            fs::write(source.join("tree/source-changed.txt"), "new in the source").unwrap();
+            fs::write(target.join("tree/copy-edited.txt"), "edited by the user").unwrap();
+            fs::write(source.join("tree/added.txt"), "added").unwrap();
+
+            if case == Case::Discard {
+                let id = app.pending_operation_id;
+                let click = click_panel(&app, &fl!("discard"));
+                let _queued = app.update(click);
+                let (operation, controller) = app.pending_operations[&id].clone();
+                let done = perform(operation, controller).unwrap();
+                let _ = app.update(Message::PendingComplete(id, done));
+
+                assert_eq!(interrupted(&state), []);
+                assert_eq!(contents(&state), []);
+                // Whole files stay; the empty file and the partial data of the large one go
+                assert!(!target.join("big.bin").exists() && !partial.exists());
+                assert!(!target.join("after.txt").exists());
+                assert_eq!(contents(&target).len(), small.len() - 1);
+                for (path, before) in &kept {
+                    assert_eq!(untouched(path), *before, "{path:?}");
+                }
+                continue;
+            }
+
+            // Resumes and answers the one question there is to ask, about the edited copy
+            let resume = |app: &mut App, hold: bool| {
+                let id = app.pending_operation_id;
+                let click = click_panel(app, &fl!("resume"));
+                let _queued = app.update(click);
+                let (operation, controller) = app.pending_operations[&id].clone();
+                let held = hold.then(|| Throttle::holding(&source, INTERRUPTED_LEN as u64 * 3 / 4));
+                let (performed, mut asked) = start(operation, controller.clone());
+                let started = std::time::Instant::now();
+                let mut questions = Vec::new();
+                while !performed.is_finished() {
+                    if let Ok(message) = asked.try_recv() {
+                        let Message::DialogPush(DialogPage::Replace { to, tx, .. }, _) = message
+                        else {
+                            panic!("{message:?}");
+                        };
+                        questions.push(to.name.clone());
+                        tx.try_send(ReplaceResult::Skip(false)).unwrap();
+                    }
+                    if held.is_some()
+                        && controller.snapshot().bytes_done >= INTERRUPTED_LEN as u64 * 3 / 4
+                    {
+                        controller.cancel();
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(30), "stuck");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                match performed.join().unwrap() {
+                    Ok(done) => {
+                        let verified = done.verified;
+                        let _ = app.update(Message::PendingComplete(id, done));
+                        (questions, Some(verified))
+                    }
+                    Err(error) => {
+                        let _ = app.update(Message::PendingError(id, error));
+                        (questions, None)
+                    }
+                }
+            };
+
+            if case == Case::CancelThenResume {
+                // The walk order within the folder decides whether the question came first
+                assert_eq!(resume(&mut app, true).1, None);
+                assert_eq!(interrupted(&state).len(), 1);
+                let _ = app.update(Message::InterruptedCopies(interrupted(&state), false));
+            }
+            let (questions, verified) = resume(&mut app, false);
+
+            assert_eq!(questions, ["copy-edited.txt"], "{case:?}");
+            let expected: Vec<_> = [
+                ("after.txt", "after".into()),
+                ("big.bin", data.clone()),
+                ("tree/added.txt", "added".into()),
+                ("tree/copy-edited.txt", "edited by the user".into()),
+                ("tree/deleted.txt", "content of tree/deleted.txt".into()),
+                ("tree/keep.txt", "content of tree/keep.txt".into()),
+                ("tree/source-changed.txt", "new in the source".into()),
+                (
+                    "tree/sub/nested.txt",
+                    "content of tree/sub/nested.txt".into(),
+                ),
+            ]
+            .into_iter()
+            .map(|(name, content): (&str, Vec<u8>)| (target.join(name), content))
+            .collect();
+            assert_eq!(contents(&target), expected, "{case:?}");
+            for (path, before) in &kept {
+                assert_eq!(untouched(path), *before, "{case:?}: {path:?}");
+            }
+            // The large file was continued from what was confirmed
+            assert_eq!(
+                fs::metadata(target.join("big.bin")).unwrap().ino(),
+                partial_inode
+            );
+            if case == Case::ResumeVerified {
+                // Every file but the skipped one
+                assert_eq!(verified, Some(7));
+            }
+            assert_eq!(contents(&state), [], "{case:?}");
+            assert!(app.interrupted_copies.is_empty());
+            assert!(!panel_shows(&app, &fl!("interrupted-copies")));
+            if case == Case::Resume {
+                render_panel(&app, "recovery-tree-resumed.png");
             }
         }
     }

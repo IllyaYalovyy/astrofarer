@@ -44,10 +44,9 @@ async fn open(path: &Path) -> io::Result<File> {
 
 /// Ask for the cached data of `file`, which must have been saved, to be forgotten, so that it
 /// is read from storage again. Only advice: not every filesystem follows it.
-fn forget_cached(file: &File) {
+pub(super) fn forget_cached(file: &impl std::os::fd::AsRawFd) {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
         // SAFETY: the descriptor stays open for the call, which touches no memory of ours.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     }
