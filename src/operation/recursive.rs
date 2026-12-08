@@ -19,7 +19,7 @@ use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
 use std::cell::{Cell, OnceCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::fs;
 use std::future::Future;
@@ -55,13 +55,13 @@ fn is_gvfs_fuse_path(path: &std::path::Path) -> bool {
 #[error("{0}")]
 struct Unconfirmed(String);
 
-/// A failed GIO copy as [`Unconfirmed`], unless GIO says why it did not happen.
+/// The cause of a failed GIO copy, unless GIO says why it did not happen.
 #[cfg(feature = "gvfs")]
-fn unconfirmed_gio(error: Box<dyn Error>) -> Box<dyn Error> {
+fn unanswered_gio<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a glib::Error> {
     use gio::IOErrorEnum;
 
     let Some(GioCopyError::GLib(cause)) = error.downcast_ref::<GioCopyError>() else {
-        return error;
+        return None;
     };
     // Errors of other domains come from reaching the GVFS daemon
     let unanswered = cause.kind::<IOErrorEnum>().is_none_or(|kind| {
@@ -76,11 +76,29 @@ fn unconfirmed_gio(error: Box<dyn Error>) -> Box<dyn Error> {
                 | IOErrorEnum::DbusError
         )
     });
-    if unanswered {
-        Box::new(Unconfirmed(cause.to_string()))
-    } else {
-        error
+    unanswered.then_some(cause)
+}
+
+/// A failed GIO copy as [`Unconfirmed`], unless GIO says why it did not happen.
+#[cfg(feature = "gvfs")]
+fn unconfirmed_gio(error: Box<dyn Error>) -> Box<dyn Error> {
+    match unanswered_gio(error.as_ref()).map(ToString::to_string) {
+        Some(cause) => Box::new(Unconfirmed(cause)),
+        None => error,
     }
+}
+
+/// Whether `error`, or what caused it, tells that storage was disconnected.
+fn lost_connection(error: &(dyn Error + 'static)) -> bool {
+    #[cfg(feature = "gvfs")]
+    if unanswered_gio(error).is_some() {
+        return true;
+    }
+    std::iter::successors(Some(error), |&error| error.source()).any(|error| {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(destination::disconnected)
+    })
 }
 
 /// Minimum time between progress callbacks and cancellation checks while copying.
@@ -134,7 +152,7 @@ fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
 }
 
 /// The checkpoint of a file being copied. The copy removes it however it ends, so it only lasts
-/// if the process ends first.
+/// if the process ends first or storage is disconnected.
 struct SavedCopy {
     checkpoint: Checkpoint,
     /// The partial file, whose lock tells that the copy is running
@@ -204,16 +222,70 @@ enum Rechecked {
     Ask,
 }
 
-/// Whether a copy of `items` can be recorded for continuing it.
+/// Whether a copy of `items` can be run again from a record of them.
+fn repeatable(items: &[(PathBuf, PathBuf)]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|(from, to)| {
+            // Walking a source again would find what was copied into it
+            from.is_absolute() && to.is_absolute() && !to.starts_with(from)
+        })
+}
+
+/// Whether a copy of `items` is recorded from its start, for continuing it if the process ends.
 fn recordable(items: &[(PathBuf, PathBuf)]) -> bool {
-    items.iter().all(|(from, to)| {
-        #[cfg(feature = "gvfs")]
-        if is_gvfs_fuse_path(from) || is_gvfs_fuse_path(to) {
-            return false;
+    #[cfg(feature = "gvfs")]
+    if items
+        .iter()
+        .any(|(from, to)| is_gvfs_fuse_path(from) || is_gvfs_fuse_path(to))
+    {
+        return false;
+    }
+    repeatable(items)
+}
+
+/// What a copy used when it started, to tell whether that went away.
+#[derive(Default)]
+struct Storage {
+    /// Sources and destination folders with their devices
+    places: Vec<(PathBuf, u64)>,
+    /// The mount points among or above them
+    mounts: Vec<PathBuf>,
+}
+
+impl Storage {
+    fn of(items: &[(PathBuf, PathBuf)]) -> Self {
+        let paths: BTreeSet<&Path> = items
+            .iter()
+            .flat_map(|(from, to)| [Some(from.as_path()), to.parent()])
+            .flatten()
+            .collect();
+        let places: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let device = device_of(&fs::metadata(path).ok()?)?;
+                Some((path.to_path_buf(), device))
+            })
+            .collect();
+        // One lookup for each device is enough
+        let mounts: BTreeSet<_> = places
+            .iter()
+            .map(|(path, device)| (*device, path))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .filter_map(|path| destination::mount_root(path))
+            .collect();
+        Self {
+            places,
+            mounts: mounts.into_iter().collect(),
         }
-        // Walking a source again would find what was copied into it
-        from.is_absolute() && to.is_absolute() && !to.starts_with(from)
-    })
+    }
+
+    /// Whether any of it is gone or is now on another device, as after unmounting.
+    fn gone(&self) -> bool {
+        self.places.iter().any(|(path, device)| {
+            fs::metadata(path).map_or(true, |there| device_of(&there) != Some(*device))
+        })
+    }
 }
 
 /// Identifier of the device holding `meta`, where the platform exposes one.
@@ -305,6 +377,20 @@ pub struct Context {
     /// The name planned for the current file, which a conflict may change. `None` once what is
     /// under the name is not to be recorded.
     planned: Option<PathBuf>,
+    /// What the copy used when it started.
+    storage: Storage,
+    /// Whether a step failed because storage was disconnected.
+    lost: Cell<bool>,
+    /// New names written and not known to be saved, as source, planned name and name.
+    unsaved: Vec<(PathBuf, PathBuf, PathBuf)>,
+    /// Whether the current file made the name or temporary file it writes to.
+    created: bool,
+    /// What retrying does with the file that a disconnection cut off.
+    cut_off: Option<String>,
+    /// Whether the checkpoint of a file was kept for continuing it.
+    kept_file: bool,
+    /// Files, folders and links to be done.
+    total_ops: usize,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -347,6 +433,13 @@ impl Context {
             tree: None,
             resuming: None,
             planned: None,
+            storage: Storage::default(),
+            lost: Cell::new(false),
+            unsaved: Vec::new(),
+            created: false,
+            cut_off: None,
+            kept_file: false,
+            total_ops: 0,
             #[cfg(test)]
             fail_copy_after: None,
             #[cfg(test)]
@@ -361,39 +454,111 @@ impl Context {
         from_to_pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>,
         method: Method,
     ) -> Result<OpFlow, OperationError> {
-        let result = self.walk_and_run(from_to_pairs, method).await;
-        // A copy that ends was not interrupted, but a continued one stays so until it is done
-        if let Some(tree) = self.tree.take()
-            && (self.resuming.is_none() || matches!(result, Ok(OpFlow::Continue)))
-            && let Err(err) = tree.remove()
-        {
-            log::warn!("failed to remove the record of a copy: {err}");
+        // Skip matching source and destination
+        let items: Vec<_> = from_to_pairs
+            .into_iter()
+            .filter(|(from, to)| from != to)
+            .collect();
+        self.moving = matches!(method, Method::Move { .. });
+        if self.retryable() {
+            self.storage = Storage::of(&items);
         }
-        result
+        let result = self.walk_and_run(&items, method).await;
+        // Storage that went away leaves the copy to be retried once it is back
+        let retry = result.is_err()
+            && self.retryable()
+            && !self.controller.is_cancelled()
+            && (self.lost.get() || self.storage.gone());
+        if retry {
+            self.record_for_retry(items).await;
+        }
+        let mut kept = retry && self.kept_file;
+        // A copy that ends was not interrupted, but a continued one stays so until it is done
+        if let Some(tree) = self.tree.take() {
+            if retry || (self.resuming.is_some() && !matches!(result, Ok(OpFlow::Continue))) {
+                kept = retry;
+            } else if let Err(err) = tree.remove() {
+                log::warn!("failed to remove the record of a copy: {err}");
+            }
+        }
+        match result {
+            Err(error) if kept => {
+                let mut message = fl!("copy-kept-for-retry", error = error.to_string());
+                if let Some(cut_off) = &self.cut_off {
+                    message = format!("{message}\n{cut_off}");
+                }
+                Err(OperationError::from_err(message, &self.controller))
+            }
+            result => result,
+        }
+    }
+
+    /// Whether this is a copy that keeps what is needed to continue it.
+    fn retryable(&self) -> bool {
+        self.recovery.is_some() && !self.moving
+    }
+
+    /// Note whether `error` is of storage that was disconnected, which keeps the copy.
+    fn interrupts(&self, error: &(dyn Error + 'static)) -> bool {
+        let interrupts = self.retryable()
+            && !self.controller.is_cancelled()
+            && (lost_connection(error) || self.storage.gone());
+        if interrupts {
+            self.lost.set(true);
+        }
+        interrupts
+    }
+
+    /// Make sure that a disconnected copy of `items` is recorded, and which of the files it
+    /// wrote may be incomplete.
+    async fn record_for_retry(&mut self, items: Vec<(PathBuf, PathBuf)>) {
+        // The checkpoint of a single file is all that is needed to continue it
+        if self.tree.is_none()
+            && !(self.kept_file && self.total_ops == 1)
+            && repeatable(&items)
+            && let Some(store) = self.recovery.clone()
+        {
+            self.tree = self.record(store, items).await;
+        }
+        if let Some(tree) = &mut self.tree {
+            for (from, planned, to) in &self.unsaved {
+                tree.writing(from, planned, to);
+            }
+        }
+    }
+
+    /// Start the record of a copy of `items`.
+    async fn record(&self, store: PathBuf, items: Vec<(PathBuf, PathBuf)>) -> Option<TreeRecord> {
+        let (verify, mounts) = (self.verify, self.storage.mounts.clone());
+        compio::runtime::spawn_blocking(move || {
+            let mut tree = TreeRecord::create(&store, &items, verify)
+                .inspect_err(|err| log::warn!("copying without a record: {err}"))
+                .ok()?;
+            for mount in &mounts {
+                tree.mounted(mount);
+            }
+            Some(tree)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn walk_and_run(
         &mut self,
-        from_to_pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+        items: &[(PathBuf, PathBuf)],
         method: Method,
     ) -> Result<OpFlow, OperationError> {
-        let mut items = Vec::new();
         let mut ops = Vec::new();
         let mut cleanup_ops = Vec::new();
         let mut dirty_fds = Vec::new();
         let mut dirty_dirs = HashSet::new();
         let mut total_bytes = Some(0u64);
-        self.moving = matches!(method, Method::Move { .. });
-        for (from_parent, to_parent) in from_to_pairs {
+        for (from_parent, to_parent) in items.iter().cloned() {
             self.controller
                 .check()
                 .await
                 .map_err(|s| OperationError::from_state(s, &self.controller))?;
-
-            if from_parent == to_parent {
-                // Skip matching source and destination
-                continue;
-            }
 
             // Devices are checked only when a move may fall back to copying.
             let check_devices = matches!(
@@ -414,6 +579,9 @@ impl Context {
                     .map_err(|s| OperationError::from_state(s, &self.controller))?;
 
                 let entry = entry.map_err(|err| {
+                    if let Some(cause) = err.io_error() {
+                        self.interrupts(cause);
+                    }
                     OperationError::from_err(
                         format!(
                             "failed to walk directory {}: {}",
@@ -515,8 +683,7 @@ impl Context {
                 ops.push(op);
             }
 
-            self.op_sel.ignored.push(from_parent.clone());
-            items.push((from_parent, to_parent));
+            self.op_sel.ignored.push(from_parent);
         }
 
         // Add cleanup ops after standard ops, in reverse
@@ -528,17 +695,9 @@ impl Context {
             && self.tree.is_none()
             && !self.moving
             && ops.len() > 1
-            && recordable(&items)
+            && recordable(items)
         {
-            let verify = self.verify;
-            self.tree = compio::runtime::spawn_blocking(move || {
-                TreeRecord::create(&store, &items, verify)
-                    .inspect_err(|err| log::warn!("copying without a record: {err}"))
-                    .ok()
-            })
-            .await
-            .ok()
-            .flatten();
+            self.tree = self.record(store, items.to_vec()).await;
         }
 
         // Count potential conflicts (files that would need replacement)
@@ -565,6 +724,7 @@ impl Context {
         };
 
         let total_ops = ops.len();
+        self.total_ops = total_ops;
         for (current_ops, mut op) in ops.into_iter().enumerate() {
             self.controller
                 .check()
@@ -592,6 +752,7 @@ impl Context {
                     .map_err(|s| OperationError::from_state(s, &self.controller))?;
             }
             let result = op.run(self, progress).await.map_err(|err| {
+                self.interrupts(err.as_ref());
                 // Ends the move here: removals come after all of the destination
                 if let Some(Unconfirmed(cause)) = err.downcast_ref() {
                     return destination::unconfirmed(&op.to, cause, &self.controller);
@@ -613,6 +774,7 @@ impl Context {
                 dirty_fds.push((file, op.to.clone()));
                 if dirty_fds.len() >= SYNC_BATCH {
                     self.flush(std::mem::take(&mut dirty_fds)).await?;
+                    self.unsaved.clear();
                 }
             }
 
@@ -668,6 +830,7 @@ impl Context {
                     .open(path)
                     .await
                     .map_err(|err| {
+                        self.interrupts(&err);
                         if self.moving && destination::unanswered(&err) {
                             return destination::unconfirmed(
                                 path,
@@ -699,7 +862,17 @@ impl Context {
                 &self.controller,
             ));
         }
+        #[cfg(test)]
+        for (_, path) in &fds {
+            if let Err(err) = destination::reach(Stage::Save, path) {
+                self.interrupts(&err);
+                return Err(OperationError::from_err(err, &self.controller));
+            }
+        }
         sync_to_disk(fds).await.map_err(|e| {
+            for (err, _) in &e.0 {
+                self.interrupts(err);
+            }
             let unanswered = e.0.iter().find(|(err, _)| destination::unanswered(err));
             match unanswered {
                 Some((err, path)) if self.moving => {
@@ -801,6 +974,7 @@ impl Context {
             }
             Err(err) => return Err(err.into()),
         };
+        let was_writing = entry.as_ref().is_some_and(|entry| entry.done.is_none());
         let content = match &op.kind {
             OpKind::Symlink { target } => {
                 if there.is_symlink() && fs::read_link(&op.to)? == *target {
@@ -811,7 +985,8 @@ impl Context {
             }
             _ => {
                 let (from, to) = (op.from.clone(), op.to.clone());
-                let (verify, controller) = (self.verify, self.controller.clone());
+                // What was not known to be saved is read back from storage
+                let (verify, controller) = (self.verify || was_writing, self.controller.clone());
                 compio::runtime::spawn_blocking(move || {
                     tree_checkpoint::compare(&from, &to, verify, &controller)
                 })
@@ -820,9 +995,10 @@ impl Context {
             }
         };
         // Written by an earlier run and not touched since
-        let untouched =
-            entry.as_ref().and_then(|entry| entry.done) == Some(FileIdentity::from(&there));
-        let was_writing = entry.is_some_and(|entry| entry.done.is_none());
+        let untouched = entry
+            .as_ref()
+            .and_then(|entry| entry.done)
+            .is_some_and(|done| done.same_file(&FileIdentity::from(&there)));
         Ok(match content {
             Content::Same => {
                 // A match alone does not make it the job's copy, to be replaced unasked later
@@ -845,7 +1021,7 @@ impl Context {
     /// Continue the copy of a large file from its own checkpoint. If that no longer fits the
     /// files, it is discarded and the reason returned.
     async fn continue_file(
-        &self,
+        &mut self,
         file: Checkpoint,
         progress: &Progress,
     ) -> Result<Option<io::ErrorKind>, Box<dyn Error>> {
@@ -868,14 +1044,22 @@ impl Context {
                     io::ErrorKind::InvalidData
                         | io::ErrorKind::NotFound
                         | io::ErrorKind::AlreadyExists
-                ) =>
+                )
+                    // Not when they only cannot be reached
+                    && file.reachable() =>
             {
                 if let Some(left) = file.discard_interrupted()? {
                     log::warn!("a partial copy may be left at {}", left.display());
                 }
                 Ok(Some(err.kind()))
             }
-            Err(err) => Err(err.into()),
+            Err(err) => {
+                if self.interrupts(&err) {
+                    let path = file.destination().display().to_string();
+                    self.cut_off = Some(fl!("copy-file-continues", path = path));
+                }
+                Err(err.into())
+            }
         }
     }
 
@@ -1090,7 +1274,7 @@ impl Op {
             return Ok(OpResult::skip());
         }
 
-        ctx.planned = ctx.tree.is_some().then(|| self.to.clone());
+        ctx.planned = Some(self.to.clone());
         let result = self.run_inner(ctx, progress).await;
         if result.is_err() {
             self.skipped.cleanup.set(true);
@@ -1307,6 +1491,7 @@ impl Op {
             // The empty file holding the name, which gets its content only at the end
             crate::operation::actively_writing_add(final_to.clone());
         }
+        ctx.created = false;
         let mut result = self.copy(ctx, progress, &mut saved).await;
         let mut verified = None;
         if ctx.verify
@@ -1323,11 +1508,22 @@ impl Op {
         if ctx.moving {
             result = result.map_err(unconfirmed_gio);
         }
+        let checkpointed = saved.is_some();
+        // Whether storage was disconnected under this file
+        let mut cut_off = result
+            .as_ref()
+            .err()
+            .is_some_and(|err| ctx.interrupts(err.as_ref()));
         if let Some(mut saved) = saved {
             if result.is_err() {
-                saved.discard();
+                if !cut_off {
+                    saved.discard();
+                }
             } else if let Err(err) = saved.publish().await {
-                saved.discard();
+                cut_off = ctx.interrupts(&err);
+                if !cut_off {
+                    saved.discard();
+                }
                 // Whoever took the held name meanwhile was told to replace the file there. This
                 // copy is then done, as when writing straight to the name, unless it is to be
                 // able to say that the destination holds what was verified.
@@ -1335,7 +1531,9 @@ impl Op {
                     result = Err(ctx.commit_error(err));
                 }
                 // The file there is not this job's to write again
-                ctx.planned = None;
+                if !cut_off {
+                    ctx.planned = None;
+                }
             }
             crate::operation::actively_writing_remove(&self.to);
             crate::operation::actively_writing_remove(&final_to);
@@ -1343,10 +1541,25 @@ impl Op {
         } else {
             // What may be a complete file stays under its name for the user to check
             let keep = !overwrite && matches!(&result, Err(err) if err.is::<Unconfirmed>());
+            #[cfg(test)]
+            let keep = keep || destination::connected(&self.to).is_err();
             if result.is_err() && !keep {
                 _ = compio::fs::remove_file(&self.to).await;
             }
             crate::operation::actively_writing_remove(&self.to);
+        }
+
+        if cut_off {
+            ctx.kept_file |= checkpointed;
+            ctx.cut_off = Some(self.retry_note(&final_to, checkpointed, overwrite));
+        }
+        // The checkpoint of a published file saved it; its record is only claimed if kept
+        if !overwrite
+            && (if checkpointed { cut_off } else { ctx.created })
+            && let Some(planned) = &ctx.planned
+        {
+            ctx.unsaved
+                .push((self.from.clone(), planned.clone(), final_to.clone()));
         }
 
         if overwrite {
@@ -1377,6 +1590,26 @@ impl Op {
             self.skipped.commit.set(commit);
         }
         result
+    }
+
+    /// What retrying a disconnected copy does with this file, and why.
+    fn retry_note(&self, to: &Path, checkpointed: bool, overwrite: bool) -> String {
+        let path = to.display().to_string();
+        if checkpointed {
+            return fl!("copy-file-continues", path = path);
+        }
+        #[cfg(feature = "gvfs")]
+        if is_gvfs_fuse_path(&self.from) || is_gvfs_fuse_path(to) {
+            return fl!("copy-restarts-connection", path = path);
+        }
+        if overwrite {
+            fl!("copy-restarts-replacement", path = path)
+        } else if self.bytes < CONFIRM_EVERY {
+            let size = crate::format_size(CONFIRM_EVERY);
+            fl!("copy-restarts-small", path = path, size = size)
+        } else {
+            fl!("copy-restarts-unsaved", path = path)
+        }
     }
 
     /// Save the copy at `self.to` and read it back against the source. Anything but the same
@@ -1464,7 +1697,9 @@ impl Op {
                     .map_err(Into::into);
             }
             #[cfg(feature = "gvfs")]
-            Err(_why) => {
+            Err(why) => {
+                // A backend that cannot create files this way has none under the name
+                ctx.created = why.kind() == io::ErrorKind::Unsupported;
                 _ = from_file.close().await;
                 return self
                     .gio_file_copy(ctx, progress)
@@ -1473,6 +1708,7 @@ impl Op {
                     .map_err(Into::into);
             }
         };
+        ctx.created = true;
         progress.total_bytes = metadata.as_ref().map(|m| m.len());
         (ctx.on_progress)(self, &progress);
 
@@ -1529,6 +1765,8 @@ impl Op {
             let BufResult(result, buf_out_slice) =
                 to_file.write_all_at(buf_out.slice(..count), pos).await;
             let buf_out = buf_out_slice.into_inner();
+            #[cfg(test)]
+            let result = result.and_then(|()| destination::reach(Stage::Write, &self.to));
 
             if let Err(why) = result {
                 #[cfg(feature = "gvfs")]
@@ -1751,7 +1989,7 @@ impl Op {
 mod tests {
     use super::*;
     use crate::operation::OperationErrorType;
-    use crate::operation::destination::fault::LostAck;
+    use crate::operation::destination::fault::{Disconnect, LostAck};
     use crate::operation::verify::tamper::{Tamper, flip_a_byte};
     use std::cell::RefCell;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -2040,6 +2278,104 @@ mod tests {
 
             assert!(result.is_err());
             assert_eq!(names(tmp.path()), ["big", "store"]);
+            assert_eq!(names(&store), [] as [&str; 0]);
+        }
+    }
+
+    /// Nothing reports a lost connection here: the folder is just not there any more.
+    #[test(compio::test)]
+    async fn a_destination_that_goes_away_keeps_the_copy_until_it_is_back() {
+        // A filesystem of its own, so that its mount point is recorded
+        let tmp = tempdir_in("/dev/shm").unwrap();
+        let [from, to, away, store] =
+            ["from", "to", "away", "store"].map(|name| tmp.path().join(name));
+        for dir in [&from, &to] {
+            fs::create_dir(dir).unwrap();
+        }
+        let items = ["a", "b"].map(|name| (from.join(name), to.join(name)));
+        for (source, _) in &items {
+            fs::write(source, "content").unwrap();
+        }
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .on_progress({
+                let (to, away) = (to.clone(), away.clone());
+                move |_, progress| {
+                    if progress.files_done == 1 && to.exists() {
+                        fs::rename(&to, &away).unwrap();
+                    }
+                }
+            });
+
+        let error = context
+            .recursive_copy_or_move(items.clone(), Method::Copy)
+            .await
+            .err()
+            .expect("the folder is gone")
+            .to_string();
+
+        let kept = fl!("copy-kept-for-retry", error = "");
+        let kept = kept.lines().last().unwrap();
+        assert!(error.contains(kept), "{error}");
+        let tree = tree_record(&store);
+        assert_eq!(tree.journal.items, items);
+        assert_eq!(tree.journal.mounts, [PathBuf::from("/dev/shm")]);
+        // The first file was not saved yet, so it is not counted as copied for sure
+        assert_eq!(tree.journal.copied(), 0);
+
+        fs::rename(&away, &to).unwrap();
+        let first = fs::metadata(&items[0].1).unwrap().ino();
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree);
+        context
+            .recursive_copy_or_move(items.clone(), Method::Copy)
+            .await
+            .unwrap();
+        for (_, copy) in &items {
+            assert_eq!(fs::read_to_string(copy).unwrap(), "content");
+        }
+        // What had arrived whole was not written again
+        assert_eq!(fs::metadata(&items[0].1).unwrap().ino(), first);
+        assert_eq!(names(&store), [] as [&str; 0]);
+    }
+
+    #[test(compio::test)]
+    async fn a_disconnect_while_saving_records_the_copy_but_not_a_move() {
+        for moving in [false, true] {
+            let tmp = tempdir().unwrap();
+            let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
+            fs::write(&from, "content").unwrap();
+            let method = if moving {
+                Method::Move {
+                    cross_device_copy: false,
+                }
+            } else {
+                Method::Copy
+            };
+            let gone = Disconnect::at(Stage::Save, tmp.path());
+            let result = Context::new(Controller::default())
+                .with_recovery(Some(store.clone()))
+                .recursive_copy_or_move([(from.clone(), to.clone())], method)
+                .await;
+            assert!(result.is_err() && gone.happened());
+            drop(gone);
+
+            if moving {
+                assert!(!store.exists());
+                assert!(from.exists());
+                continue;
+            }
+            // Saving failed, so what arrived may be only the start
+            fs::write(&to, "cont").unwrap();
+            let tree = tree_record(&store);
+            Context::new(Controller::default())
+                .with_recovery(Some(store.clone()))
+                .with_resumed(tree)
+                .recursive_copy_or_move([(from, to.clone())], Method::Copy)
+                .await
+                .unwrap();
+            assert_eq!(fs::read_to_string(&to).unwrap(), "content");
             assert_eq!(names(&store), [] as [&str; 0]);
         }
     }

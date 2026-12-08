@@ -4,7 +4,9 @@
 //!
 //! It is kept beside the records of single files and names what was to be copied where. Each
 //! file adds an entry before a new name is written and another once it is in place. A copy that
-//! ends removes the record, so one whose copy is not running was interrupted.
+//! ends removes the record, so one whose copy is not running was interrupted. A copy whose storage
+//! was disconnected keeps it too, and one that had none is recorded then, for retrying it. The
+//! mount points the copy used are recorded, so that it is not continued while one is missing.
 //!
 //! An entry is not proof that a file is copied: files change, and an entry can outlive data that
 //! never reached storage. Continuing the copy [compares](compare) every file that is there with
@@ -48,6 +50,8 @@ pub(crate) struct Journal {
     pub(crate) verify: bool,
     /// What was to be copied, as pairs of source and destination
     pub(crate) items: Vec<(PathBuf, PathBuf)>,
+    /// Mount points below which sources or destinations are
+    pub(crate) mounts: Vec<PathBuf>,
     /// By source and the destination planned for it
     entries: HashMap<(PathBuf, PathBuf), Entry>,
 }
@@ -90,18 +94,31 @@ impl Journal {
             items.push((fields.path()?, fields.path()?));
         }
         let mut entries = HashMap::new();
+        let mut mounts = Vec::new();
         let mut valid = fields.read;
-        while let Some((key, entry)) = fields.entry() {
-            entries.insert(key, entry);
+        while let Some(line) = fields.line() {
+            match line {
+                Line::File(key, entry) => {
+                    entries.insert(key, entry);
+                }
+                Line::Mount(path) => mounts.push(path),
+            }
             valid = fields.read;
         }
         let journal = Self {
             verify,
             items,
+            mounts,
             entries,
         };
         Some((journal, valid))
     }
+}
+
+/// What is added to a record after its start.
+enum Line {
+    File((PathBuf, PathBuf), Entry),
+    Mount(PathBuf),
 }
 
 /// The fields of a record. Every one ends with a NUL byte, which no path contains.
@@ -127,8 +144,9 @@ impl<'a> Fields<'a> {
         (!field.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(field)))
     }
 
-    fn entry(&mut self) -> Option<((PathBuf, PathBuf), Entry)> {
+    fn line(&mut self) -> Option<Line> {
         let done = match self.next()? {
+            b"mounted" => return self.path().map(Line::Mount),
             b"writing" => false,
             b"copied" => true,
             _ => return None,
@@ -146,7 +164,7 @@ impl<'a> Fields<'a> {
         } else {
             None
         };
-        Some((key, Entry { copy, done }))
+        Some(Line::File(key, Entry { copy, done }))
     }
 }
 
@@ -211,6 +229,7 @@ impl TreeRecord {
             journal: Journal {
                 verify,
                 items: items.to_vec(),
+                mounts: Vec::new(),
                 entries: HashMap::new(),
             },
         })
@@ -256,6 +275,25 @@ impl TreeRecord {
         }
     }
 
+    /// Records a mount point that continuing the copy needs.
+    pub(super) fn mounted(&mut self, path: &Path) {
+        let bytes = encode([b"mounted".as_slice(), path.as_os_str().as_bytes()]);
+        if self.write(&bytes, path) {
+            self.journal.mounts.push(path.to_path_buf());
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8], about: &Path) -> bool {
+        if let Err(err) = self.file.write_all_at(bytes, self.len) {
+            log::warn!("failed to record the copy {}: {err}", about.display());
+            // So that later entries can still be read
+            _ = self.file.set_len(self.len);
+            return false;
+        }
+        self.len += bytes.len() as u64;
+        true
+    }
+
     /// An entry that cannot be saved only means that less is known when continuing.
     fn append(&mut self, source: &Path, planned: &Path, copy: &Path, done: Option<FileIdentity>) {
         let numbers = done.map(|file| {
@@ -279,13 +317,9 @@ impl TreeRecord {
                 .chain(paths)
                 .chain(numbers.iter().flatten().map(String::as_bytes)),
         );
-        if let Err(err) = self.file.write_all_at(&bytes, self.len) {
-            log::warn!("failed to record the copy {}: {err}", copy.display());
-            // So that later entries can still be read
-            _ = self.file.set_len(self.len);
+        if !self.write(&bytes, copy) {
             return;
         }
-        self.len += bytes.len() as u64;
         let entry = Entry {
             copy: copy.to_path_buf(),
             done,
@@ -384,7 +418,11 @@ pub(super) fn compare(
     };
     let (source, copy) = (open(source)?, open(copy)?);
     if from_storage {
-        copy.sync_all()?;
+        match copy.sync_all() {
+            // Some mounted filesystems cannot be asked to save
+            Err(err) if err.kind() != io::ErrorKind::Unsupported => return Err(err),
+            _ => {}
+        }
         verify::forget_cached(&copy);
     }
     match check_same_start(&source, &copy, there.len(), controller) {

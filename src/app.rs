@@ -9327,6 +9327,232 @@ mod extract_tests {
         }
     }
 
+    /// Clicks `label` of the operations panel and runs what it starts to its end, reporting the
+    /// result as the application does. Gives the error shown, if any.
+    fn click_and_run(app: &mut App, label: &str) -> Option<String> {
+        let id = app.pending_operation_id;
+        let click = click_panel(app, label);
+        let _queued = app.update(click);
+        let (operation, controller) = app.pending_operations[&id].clone();
+        match perform(operation, controller) {
+            Ok(done) => {
+                let _ = app.update(Message::PendingComplete(id, done));
+                None
+            }
+            Err(error) => {
+                let _ = app.update(Message::PendingError(id, error));
+                Some(app.failed_operations[&id].2.clone())
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_cut_by_a_disconnect_is_kept_and_finishes_after_reconnecting() {
+        use crate::operation::copy_checkpoint::test_store::Recording;
+        use crate::operation::copy_checkpoint::{CONFIRM_EVERY, Checkpoint, interrupted};
+        use crate::operation::destination::{Stage, fault::Disconnect};
+        use crate::operation::reader::throttle::Throttle;
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            LargeFile,
+            /// The source is changed while disconnected
+            SourceChanged,
+            SmallFile,
+            Folder,
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let data: Vec<u8> = (0..INTERRUPTED_LEN).map(|i| (i % 251) as u8).collect();
+        // Too small to be continued part way
+        let small = data[..CONFIRM_EVERY as usize - 1].to_vec();
+
+        for case in [
+            Case::LargeFile,
+            Case::SourceChanged,
+            Case::SmallFile,
+            Case::Folder,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (source, target, state, away) = (
+                root.join("source"),
+                root.join("target"),
+                root.join("state"),
+                root.join("away"),
+            );
+            fs::create_dir_all(source.join("folder")).unwrap();
+            fs::create_dir(&target).unwrap();
+            let (name, content) = match case {
+                Case::SmallFile => ("small.bin", &small),
+                Case::Folder => ("folder/big.bin", &data),
+                Case::LargeFile | Case::SourceChanged => ("big.bin", &data),
+            };
+            fs::write(source.join(name), content).unwrap();
+            let mut paths = vec![source.join(name)];
+            if case == Case::Folder {
+                fs::write(source.join("before.txt"), "before").unwrap();
+                fs::write(source.join("after.txt"), "after").unwrap();
+                paths = ["before.txt", "folder", "after.txt"]
+                    .map(|name| source.join(name))
+                    .to_vec();
+            }
+            let destination = target.join(name);
+            let _recording = Recording::new(&target, &state);
+
+            // The share goes away while the file is half copied
+            let mut app = app_in(root);
+            let id = app.pending_operation_id;
+            let _queued = app.operation(Operation::Copy {
+                paths,
+                to: target.clone(),
+                verify: false,
+            });
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let half = content.len() as u64 / 2;
+            // A small file is written too quickly to stop in the middle: its share is gone
+            // after the first piece
+            let early = (case == Case::SmallFile).then(|| Disconnect::at(Stage::Write, &target));
+            let held = early.is_none().then(|| Throttle::holding(&source, half));
+            let (performed, _asked) = start(operation, controller.clone());
+            let gone = early.unwrap_or_else(|| {
+                wait_for_bytes(&controller, half);
+                Disconnect::at(Stage::Write, &target)
+            });
+            if let Some(held) = &held {
+                held.hold_at(u64::MAX);
+            }
+            let error = performed.join().unwrap().unwrap_err();
+            assert!(gone.happened(), "{case:?}: {error}");
+            let _ = app.update(Message::PendingError(id, error));
+            drop(held);
+
+            // The failure says that the copy is kept, and what happens to the cut off file
+            let shown = app.failed_operations[&id].2.clone();
+            let kept = fl!("copy-kept-for-retry", error = "");
+            let kept = kept.lines().last().unwrap();
+            assert!(shown.contains(kept), "{case:?}: {shown}");
+            let path = destination.display().to_string();
+            let note = if case == Case::SmallFile {
+                let size = crate::format_size(CONFIRM_EVERY);
+                fl!("copy-restarts-small", path = path, size = size)
+            } else {
+                fl!("copy-file-continues", path = path)
+            };
+            assert!(shown.contains(&note), "{case:?}: {shown}");
+            assert!(matches!(
+                app.dialog_pages.front(),
+                Some(DialogPage::FailedOperations(ids)) if ids[..] == [id]
+            ));
+
+            // And it is listed once for retrying
+            let copies = interrupted(&state);
+            let [copy] = &copies[..] else {
+                panic!("{case:?}: {copies:?}");
+            };
+            assert_eq!(
+                copy.destination,
+                target.join(match case {
+                    Case::Folder => "before.txt",
+                    _ => name,
+                })
+            );
+            assert_eq!(
+                copy.tree.is_some(),
+                matches!(case, Case::SmallFile | Case::Folder)
+            );
+            if copy.tree.is_none() {
+                assert!(copy.copied > 0 && copy.copied < copy.size, "{copy:?}");
+            }
+            let _ = app.update(Message::InterruptedCopies(copies.clone(), false));
+            panel_text(&app, &fl!("interrupted-copies"));
+            if case == Case::LargeFile {
+                render_panel(&app, "disconnect-kept.png");
+            }
+            let partial = || {
+                walkdir::WalkDir::new(&target)
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .find(|entry| entry.path().extension().is_some_and(|ext| ext == "part"))
+                    .map(|entry| fs::metadata(entry.path()).unwrap().ino())
+            };
+            let partial_before = partial();
+            assert_eq!(partial_before.is_some(), case != Case::SmallFile);
+            let left = contents(&target);
+
+            // Retried before the share is back: nothing changes, and it stays listed
+            fs::rename(&target, &away).unwrap();
+            let shown = click_and_run(&mut app, &fl!("resume")).expect("not connected");
+            assert!(shown.contains(&fl!("reconnect-and-resume")), "{shown}");
+            assert!(!target.exists());
+            let _ = app.update(Message::InterruptedCopies(interrupted(&state), false));
+            assert_eq!(app.interrupted_copies, copies, "{case:?}");
+            fs::rename(&away, &target).unwrap();
+            assert_eq!(contents(&target), left, "{case:?}");
+
+            // The share goes away again while the copy is retried
+            if case != Case::SourceChanged {
+                let shown = click_and_run(&mut app, &fl!("resume")).expect("disconnected");
+                assert!(
+                    shown.contains(&fl!("reconnect-and-resume")) || shown.contains(kept),
+                    "{case:?}: {shown}"
+                );
+                let _ = app.update(Message::InterruptedCopies(interrupted(&state), false));
+                assert_eq!(app.interrupted_copies.len(), 1, "{case:?}");
+            }
+
+            // Back, with new device numbers as after mounting again
+            drop(gone);
+            if case == Case::LargeFile {
+                Checkpoint::remounted(&copy.record).unwrap();
+            }
+
+            if case == Case::SourceChanged {
+                fs::write(destination.with_file_name("other"), "mine").unwrap();
+                fs::write(source.join(name), "changed meanwhile").unwrap();
+                let shown = click_and_run(&mut app, &fl!("resume")).expect("must restart");
+                let expected = fl!(
+                    "copy-must-restart",
+                    path = destination.display().to_string(),
+                    reason = fl!("copy-source-changed")
+                );
+                assert!(shown.contains(&expected), "{shown}");
+                let _ = app.update(Message::InterruptedCopies(interrupted(&state), false));
+                render_panel(&app, "disconnect-must-restart.png");
+                assert_eq!(click_and_run(&mut app, &fl!("discard")), None);
+                assert_eq!(
+                    contents(&target),
+                    [(destination.with_file_name("other"), b"mine".to_vec())]
+                );
+            } else {
+                // Nothing is asked: asking would need an answer that never comes
+                assert_eq!(click_and_run(&mut app, &fl!("resume")), None, "{case:?}");
+                let mut expected = vec![(destination.clone(), content.clone())];
+                if case == Case::Folder {
+                    expected.push((target.join("before.txt"), b"before".to_vec()));
+                    expected.push((target.join("after.txt"), b"after".to_vec()));
+                    expected.sort();
+                }
+                assert_eq!(contents(&target), expected, "{case:?}");
+                // A large file was continued, not written again
+                if let Some(inode) = partial_before {
+                    assert_eq!(fs::metadata(&destination).unwrap().ino(), inode);
+                }
+                if case == Case::LargeFile {
+                    render_panel(&app, "disconnect-resumed.png");
+                }
+            }
+            assert!(app.interrupted_copies.is_empty());
+            assert_eq!(interrupted(&state), []);
+            assert_eq!(contents(&state), [], "{case:?}");
+        }
+    }
+
     fn copy_of(from: &Path, to: &Path) -> Operation {
         Operation::Copy {
             paths: vec![from.to_path_buf()],

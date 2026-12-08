@@ -63,6 +63,23 @@ interrupted-tree-progress = {$files ->
         *[other] {$files} files copied
     }
 destination-folder-missing = The destination folder "{$path}" is not available.
+copy-kept-for-retry = {$error}
+    The source or destination stopped responding or is no longer there. The copy is kept: reconnect, then choose Resume under Interrupted copies.
+copy-file-continues = "{$path}" continues from the last saved point.
+copy-restarts-small = "{$path}" will be copied from the start, because only files of {$size} or more can continue part way.
+copy-restarts-connection = "{$path}" will be copied from the start, because this kind of connection can't continue a partly copied file.
+copy-restarts-replacement = "{$path}" will be copied from the start, because replacing a file can't continue part way.
+copy-restarts-unsaved = "{$path}" will be copied from the start, because no partial copy of it was saved.
+copy-source-unavailable = The source "{$path}" is not available.
+copy-not-connected = Nothing is connected at "{$path}". Reconnect it, then resume again.
+reconnect-and-resume = Reconnect, then resume again.
+copy-must-restart = "{$path}" can't be continued. {$reason}
+    It has to be copied from the start: discard this interrupted copy, then copy the file again.
+copy-source-changed = The source changed after the copy was interrupted.
+partial-copy-changed = The partly copied data no longer matches the source.
+copy-partial-gone = "{$path}" can't be continued, because the partly copied data is not there.
+    If its drive or share is not connected, connect it and resume again. Otherwise it has to be copied from the start: discard this interrupted copy, then copy the file again.
+copy-name-taken = Another file is now at "{$path}". Move or rename it, then resume again.
 discard = Discard
 discarding-copy = Discarding the partial copy of "{$name}"
 discarded-copy = Discarded the partial copy of "{$name}"

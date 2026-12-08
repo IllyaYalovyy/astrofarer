@@ -5,8 +5,8 @@
 //! The data goes into a private partial file beside the destination, while an empty file holds
 //! the destination's name, so that nothing else takes it for free. The record, kept in a local
 //! folder, names the source, the destination and the partial file and how many bytes of it are
-//! confirmed. A copy that ends removes both, so a record whose copy is not running was
-//! interrupted: [`interrupted`] lists those.
+//! confirmed. A copy that ends removes both, unless storage was disconnected under it, so a record
+//! whose copy is not running was interrupted: [`interrupted`] lists those.
 //!
 //! A record never claims more than the partial file holds: the data is saved to storage before
 //! the record that counts it, and the record is replaced in one step. The record alone is not
@@ -264,8 +264,7 @@ pub(crate) struct Filled {
 }
 
 /// What tells whether a file is still the one that was recorded: the source that was being copied
-/// or the empty file holding the destination's name. A device number that changed, as after some
-/// remounts, also counts as a different file.
+/// or the empty file holding the destination's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FileIdentity {
     pub(super) device: u64,
@@ -276,6 +275,13 @@ pub(super) struct FileIdentity {
 }
 
 impl FileIdentity {
+    /// Whether this is the file of `other`. The device number is left out: mounting a drive or
+    /// share again can change it. Resuming also compares the content already copied.
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        (self.inode, self.len, self.modified, self.modified_nanos)
+            == (other.inode, other.len, other.modified, other.modified_nanos)
+    }
+
     /// A symlink is not followed, and only a regular file has an identity.
     fn of(path: &Path) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
@@ -383,6 +389,16 @@ impl Checkpoint {
         &self.record
     }
 
+    /// Records other device numbers, as if the drives or shares had been mounted again.
+    #[cfg(test)]
+    pub(crate) fn remounted(record: &Path) -> io::Result<()> {
+        let mut checkpoint = Self::load(record)?;
+        checkpoint.source_identity.device += 1;
+        checkpoint.placeholder.device += 1;
+        checkpoint.partial_identity.0 += 1;
+        checkpoint.save(checkpoint.confirmed)
+    }
+
     pub(crate) fn source(&self) -> &Path {
         &self.source
     }
@@ -408,6 +424,12 @@ impl Checkpoint {
         self.verify
     }
 
+    /// Whether the source and the folder of the destination are there to look at.
+    pub(crate) fn reachable(&self) -> bool {
+        fs::symlink_metadata(&self.source).is_ok()
+            && folder_of(&self.destination).is_ok_and(Path::is_dir)
+    }
+
     /// The partial file, open for writing and locked, and how many of its first bytes are those
     /// of the source. Anything after them is to be written again.
     ///
@@ -420,7 +442,11 @@ impl Checkpoint {
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.partial)?;
+            .open(&self.partial)
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::NotFound => restart(io::ErrorKind::NotFound, String::new()),
+                _ => err,
+            })?;
         file.try_lock()?;
         // Whoever held the lock before may have published the file, which is then not to be
         // written to
@@ -429,7 +455,12 @@ impl Checkpoint {
             return Err(invalid("the copy is already in place"));
         }
         self.check_partial(&file, self.confirmed)?;
-        check_same_start(&source, &file, self.confirmed, controller)?;
+        check_same_start(&source, &file, self.confirmed, controller).map_err(|err| {
+            match err.kind() {
+                io::ErrorKind::InvalidData => partial_changed(),
+                _ => err,
+            }
+        })?;
         Ok((file, self.confirmed))
     }
 
@@ -525,6 +556,8 @@ impl Checkpoint {
             wait_or_stop(controller).map_err(io::Error::other)?;
             let count = (metadata.len() - offset).min(CHUNK as u64) as usize;
             source.read_exact_at(&mut buf[..count], offset)?;
+            #[cfg(test)]
+            super::destination::reach(super::destination::Stage::Write, &self.partial)?;
             file.write_all_at(&buf[..count], offset)?;
             offset += count as u64;
             on_progress(offset);
@@ -567,14 +600,14 @@ impl Checkpoint {
         file.try_lock()?;
         self.check_partial(&file, metadata.len())?;
         if file.metadata()?.len() != metadata.len() {
-            return Err(invalid("the destination of the copy has changed"));
+            return Err(partial_changed());
         }
         check_same_start(&source, &file, metadata.len(), controller)?;
         Ok((file, metadata))
     }
 
     fn check_source(&self) -> io::Result<()> {
-        if FileIdentity::of(&self.source)? != self.source_identity {
+        if !FileIdentity::of(&self.source)?.same_file(&self.source_identity) {
             return Err(source_changed());
         }
         Ok(())
@@ -589,7 +622,7 @@ impl Checkpoint {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.source)?;
         let metadata = file.metadata()?;
-        if FileIdentity::from(&metadata) != self.source_identity {
+        if !FileIdentity::from(&metadata).same_file(&self.source_identity) {
             return Err(source_changed());
         }
         Ok((file, metadata))
@@ -655,28 +688,26 @@ impl Checkpoint {
         Ok(None)
     }
 
+    /// By inode alone, as in [`FileIdentity::same_file`].
     fn is_partial(&self, metadata: &Metadata) -> bool {
-        (metadata.dev(), metadata.ino()) == self.partial_identity
+        metadata.ino() == self.partial_identity.1
     }
 
     fn is_placeholder(&self, metadata: &Metadata) -> bool {
-        metadata.is_file() && FileIdentity::from(metadata) == self.placeholder
+        metadata.is_file() && FileIdentity::from(metadata).same_file(&self.placeholder)
     }
 
     fn check_partial_name(&self) -> io::Result<()> {
         if !self.is_partial(&fs::symlink_metadata(&self.partial)?) {
-            return Err(invalid("not the partial file of this copy"));
+            return Err(partial_changed());
         }
         Ok(())
     }
 
     fn check_partial(&self, file: &File, offset: u64) -> io::Result<()> {
         let metadata = file.metadata()?;
-        if !metadata.is_file() || !self.is_partial(&metadata) {
-            return Err(invalid("not the partial file of this copy"));
-        }
-        if metadata.len() < offset {
-            return Err(invalid("the partial file is shorter than the copied bytes"));
+        if !metadata.is_file() || !self.is_partial(&metadata) || metadata.len() < offset {
+            return Err(partial_changed());
         }
         Ok(())
     }
@@ -786,8 +817,21 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// Why a partly copied file cannot be continued and has to be copied from the start.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Restart(String);
+
+fn restart(kind: io::ErrorKind, reason: String) -> io::Error {
+    io::Error::new(kind, Restart(reason))
+}
+
 fn source_changed() -> io::Error {
-    invalid("the source of the copy has changed")
+    restart(io::ErrorKind::InvalidData, fl!("copy-source-changed"))
+}
+
+fn partial_changed() -> io::Error {
+    restart(io::ErrorKind::InvalidData, fl!("partial-copy-changed"))
 }
 
 /// Removes the file at `path` if `ours` says so. Nothing being there is no failure.

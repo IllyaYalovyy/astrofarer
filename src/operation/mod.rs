@@ -278,6 +278,40 @@ fn report_to(
         })
 }
 
+/// Why the interrupted copy of `source` to `destination` was not continued, and what to do.
+fn resume_failure(err: &io::Error, source: &Path, destination: &Path) -> String {
+    let path = destination.display().to_string();
+    if let Some(folder) = destination.parent()
+        && !folder.is_dir()
+    {
+        let folder = folder.display().to_string();
+        let missing = fl!("destination-folder-missing", path = folder);
+        return format!("{missing}\n{}", fl!("reconnect-and-resume"));
+    }
+    if fs::symlink_metadata(source).is_err() {
+        let source = source.display().to_string();
+        let missing = fl!("copy-source-unavailable", path = source);
+        return format!("{missing}\n{}", fl!("reconnect-and-resume"));
+    }
+    if err
+        .get_ref()
+        .is_some_and(|cause| cause.is::<copy_checkpoint::Restart>())
+    {
+        // The only restart for something missing is that of the partial file
+        if err.kind() == io::ErrorKind::NotFound {
+            fl!("copy-partial-gone", path = path)
+        } else {
+            fl!("copy-must-restart", path = path, reason = err.to_string())
+        }
+    } else if destination::disconnected(err) {
+        format!("{err}\n{}", fl!("reconnect-and-resume"))
+    } else if err.kind() == io::ErrorKind::AlreadyExists {
+        fl!("copy-name-taken", path = path)
+    } else {
+        err.to_string()
+    }
+}
+
 /// Continue the interrupted copy of one file. Whatever stops it keeps its checkpoint, so that
 /// it can be resumed again or discarded.
 async fn resume_copy(
@@ -304,7 +338,9 @@ async fn resume_copy(
                 controller.set_progress(bytes as f32 / size.max(1) as f32);
             }
         };
-        copy_checkpoint::continue_copy(checkpoint, &running, report).await?;
+        copy_checkpoint::continue_copy(checkpoint, &running, report)
+            .await
+            .map_err(|err| io::Error::other(resume_failure(&err, &source, &destination)))?;
         io::Result::Ok((source, destination))
     })
     .await
@@ -329,6 +365,24 @@ async fn resume_tree(
         let tree =
             TreeRecord::open(&record).map_err(|err| OperationError::from_err(err, &controller))?;
         let items = tree.journal.items.clone();
+        // Unmounting can leave an empty folder, which is not to be copied from or into
+        if let Some(mount) = tree
+            .journal
+            .mounts
+            .iter()
+            .find(|mount| !destination::is_mount_point(mount))
+        {
+            let message = fl!("copy-not-connected", path = mount.display().to_string());
+            return Err(OperationError::from_err(message, &controller));
+        }
+        if let Some((from, _)) = items
+            .iter()
+            .find(|(from, _)| fs::symlink_metadata(from).is_err())
+        {
+            let missing = fl!("copy-source-unavailable", path = from.display().to_string());
+            let message = format!("{missing}\n{}", fl!("reconnect-and-resume"));
+            return Err(OperationError::from_err(message, &controller));
+        }
         // A destination folder that is gone, as on a drive that is not connected, is not
         // made again somewhere else
         if let Some(folder) = items
@@ -336,10 +390,11 @@ async fn resume_tree(
             .filter_map(|(_, to)| to.parent())
             .find(|folder| !folder.is_dir())
         {
-            let message = fl!(
+            let missing = fl!(
                 "destination-folder-missing",
                 path = folder.display().to_string()
             );
+            let message = format!("{missing}\n{}", fl!("reconnect-and-resume"));
             return Err(OperationError::from_err(message, &controller));
         }
         let context = Context::new(controller.clone())

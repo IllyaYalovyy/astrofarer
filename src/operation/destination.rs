@@ -1,11 +1,12 @@
-//! The destination side of compression, extraction and moves.
+//! The destination side of compression, extraction, copies and moves.
 //!
 //! It can be on mounted storage that goes away part way. A failure there names the stage and the
 //! place, and temporary data that cannot be removed is named too. Sources are only ever read, and
 //! nothing appears under the final name before it is complete, so the operation can be run again.
 //!
 //! A move removes sources, so it also has to tell a refusal from an answer that never came: see
-//! [`unanswered`].
+//! [`unanswered`]. A copy keeps what is needed to retry it when storage is [`disconnected`], and
+//! the [`mount_root`]s it used tell whether that storage is back.
 
 use std::cell::OnceCell;
 use std::fs;
@@ -106,6 +107,40 @@ pub(crate) fn unanswered(error: &io::Error) -> bool {
             | ErrorKind::NetworkDown
             | ErrorKind::StaleNetworkFileHandle
     )
+}
+
+/// Whether `error` tells that storage went away, so that the same step may work once it is back.
+pub(crate) fn disconnected(error: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) {
+        return true;
+    }
+    unanswered(error)
+}
+
+/// Whether another filesystem than that of its parent is at `path`. Unmounting leaves either
+/// nothing there or an ordinary folder.
+#[cfg(unix)]
+pub(crate) fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev()).ok();
+    match (device(path), path.parent().and_then(device)) {
+        (Some(here), Some(above)) => here != above,
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_mount_point(_path: &Path) -> bool {
+    false
+}
+
+/// The mount point below which `path` is, if that is not the root folder.
+pub(crate) fn mount_root(path: &Path) -> Option<std::path::PathBuf> {
+    let path = fs::canonicalize(path).ok()?;
+    path.ancestors()
+        .find(|ancestor| is_mount_point(ancestor))
+        .map(Path::to_path_buf)
 }
 
 /// The failure of a move that cannot know whether `destination` is complete.
@@ -346,6 +381,29 @@ pub(crate) mod fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_that_went_away_is_disconnected_and_a_refusal_is_not() {
+        let code = io::Error::from_raw_os_error;
+        for gone in [libc::ENOTCONN, libc::EIO, libc::ENODEV, libc::ENXIO] {
+            assert!(disconnected(&code(gone)), "{}", code(gone));
+        }
+        for refused in [libc::ENOSPC, libc::EACCES, libc::EROFS, libc::ENOENT] {
+            assert!(!disconnected(&code(refused)), "{}", code(refused));
+        }
+    }
+
+    #[test]
+    fn a_mount_root_is_found_and_an_ordinary_folder_is_not_one() {
+        // A filesystem of its own on Linux
+        let shm = Path::new("/dev/shm");
+        let tmp = tempfile::tempdir_in(shm).unwrap();
+
+        assert_eq!(mount_root(tmp.path()).as_deref(), Some(shm));
+        assert!(is_mount_point(shm));
+        assert!(!is_mount_point(tmp.path()));
+        assert!(!is_mount_point(&tmp.path().join("missing")));
+    }
 
     #[test]
     fn only_a_lost_or_unknown_answer_is_unanswered() {

@@ -51,6 +51,11 @@ This document provides a regression testing checklist for Astrofarer.
       source of another and edit a third copy, then **Resume**: only the edited copy is asked about, the
       other two are copied again, and untouched copies keep their change time (`stat`). Repeat and
       **Discard**: whole files stay, partial data goes.
+- [ ] Copy a disposable folder with a file of a few hundred MB to a mounted share or USB drive, and
+      disconnect it part way: the error says the copy is kept, and it is listed under `Interrupted copies`.
+      **Resume** while still disconnected: it says what is missing and writes nothing. Reconnect and
+      **Resume**: the copy completes byte for byte. Repeat with SMB or SFTP opened in Astrofarer (GVFS),
+      where the cut off file starts again, and say so for every kind of connection tried.
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 

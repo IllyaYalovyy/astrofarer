@@ -17,6 +17,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   one job. **Resume** compares the files already there with their sources, skips
   the matching ones, and copies those that are missing or whose source changed.
   It asks before replacing a file that differs and may not be its own.
+- A copy that fails because its network share or drive was disconnected is kept
+  under **Interrupted copies**. Reconnect and choose **Resume**: large files
+  continue where they were last saved. The message says when a file has to start
+  again. Moves are not kept.
 - A status bar below the files shows the number of items and selected items,
   their size, and the available space of the drive when it is known. Folders add
   to the size only once something else has counted them; `≥` marks a total
