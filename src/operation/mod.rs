@@ -30,6 +30,9 @@ pub use self::reader::OpReader;
 pub(crate) use self::reader::{Controlled, checkpoint};
 pub mod reader;
 
+#[cfg(unix)]
+mod copy_checkpoint;
+
 pub(crate) mod destination;
 use self::destination::{FirstError, Recorded, Stage, StagedFile};
 
