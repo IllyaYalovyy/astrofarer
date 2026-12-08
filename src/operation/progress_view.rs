@@ -1,4 +1,5 @@
-//! Views of running operations: a row of the operations panel and the body of the footer.
+//! Views of running and interrupted operations: rows of the operations panel and the body of
+//! the footer.
 //!
 //! They take plain values, so they can be drawn without an application.
 
@@ -8,9 +9,9 @@ use cosmic::widget::{self, icon};
 use cosmic::{Element, cosmic_theme, theme};
 
 use super::progress_text::{Phase, ProgressText, RateText, Rates, progress_text};
-use super::{Controller, ControllerState, Operation};
+use super::{Controller, ControllerState, InterruptedCopy, Operation};
 use crate::app::{ContextPage, Message};
-use crate::fl;
+use crate::{fl, format_size};
 
 /// A line of text that stays on one line, cut at its end when it does not fit.
 fn detail_line<'a>(text: String) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
@@ -137,6 +138,39 @@ pub fn pending_row<'a>(
     }
 
     column.push(controls).push(progress_detail(detail)).into()
+}
+
+/// An interrupted copy as a row of the operations panel: what it was, how far it got, and the
+/// choice to continue or discard it.
+pub fn interrupted_row<'a>(copy: &InterruptedCopy) -> Element<'a, Message> {
+    let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
+    let mut column = widget::column::with_capacity(4);
+    if let Some((title, _)) = Operation::ResumeCopy(copy.clone()).job() {
+        column = column.push(wrapped(widget::text::body(title)));
+    }
+    column
+        .push(wrapped(widget::text::caption(
+            copy.destination.display().to_string(),
+        )))
+        .push(detail_line(fl!(
+            "interrupted-copy-progress",
+            done = format_size(copy.copied),
+            total = format_size(copy.size)
+        )))
+        .push(
+            widget::row::with_capacity(3)
+                .push(widget::space::horizontal())
+                .push(
+                    widget::button::standard(fl!("discard"))
+                        .on_press(Message::DiscardCopy(copy.clone())),
+                )
+                .push(
+                    widget::button::suggested(fl!("resume"))
+                        .on_press(Message::ResumeCopy(copy.clone())),
+                )
+                .spacing(space_xxs),
+        )
+        .into()
 }
 
 /// The footer while operations run: bar, controls, `title`, and speed and time left of all

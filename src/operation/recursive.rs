@@ -1,6 +1,7 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+use super::copy_checkpoint::{CONFIRM_EVERY, Checkpoint};
 use super::destination::{self, Stage};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::verify::{self, Interrupted};
@@ -131,6 +132,67 @@ fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The checkpoint of a file being copied. The copy removes it however it ends, so it only lasts
+/// if the process ends first.
+struct SavedCopy {
+    checkpoint: Checkpoint,
+    /// The partial file, whose lock tells that the copy is running
+    file: fs::File,
+    /// The source as it was before it was read
+    source: fs::Metadata,
+    /// Bytes of the partial file saved to storage
+    synced: u64,
+}
+
+impl SavedCopy {
+    /// Save the first `offset` bytes of the partial file and record them. A record that cannot
+    /// be kept only means that less of the copy can be reused.
+    async fn confirm(&mut self, offset: u64) -> io::Result<()> {
+        let file = self.file.try_clone()?;
+        let mut checkpoint = self.checkpoint.clone();
+        let (checkpoint, synced) = compio::runtime::spawn_blocking(move || {
+            let synced = file.sync_all();
+            if synced.is_ok()
+                && let Err(err) = checkpoint.record_saved(&file, offset)
+            {
+                log::warn!("failed to record the copy: {err}");
+            }
+            (checkpoint, synced)
+        })
+        .await
+        .map_err(|_| io::Error::other("saving the copy stopped"))?;
+        self.checkpoint = checkpoint;
+        synced?;
+        self.synced = offset;
+        Ok(())
+    }
+
+    /// Give the complete partial file the destination's name.
+    async fn publish(&mut self) -> io::Result<()> {
+        let len = self.file.metadata()?.len();
+        self.confirm(len).await?;
+        let (checkpoint, file) = (self.checkpoint.clone(), self.file.try_clone()?);
+        let source = self.source.clone();
+        compio::runtime::spawn_blocking(move || {
+            checkpoint.publish()?;
+            // The copy is in place. What is left of the checkpoint is offered to the user.
+            if let Err(err) = checkpoint.settle(&file, &source) {
+                log::warn!("failed to finish the copy: {err}");
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::other("publishing the copy stopped"))?
+    }
+
+    /// Remove the partial file and the record.
+    fn discard(&self) {
+        if let Err(err) = self.checkpoint.discard() {
+            log::warn!("failed to remove a partial copy: {err}");
+        }
+    }
+}
+
 /// Identifier of the device holding `meta`, where the platform exposes one.
 fn device_of(meta: &fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
@@ -211,6 +273,8 @@ pub struct Context {
     moving: bool,
     /// Whether each copy is read back against its source before it counts.
     verify: bool,
+    /// Where the checkpoints of copies are kept, if they are to be recoverable.
+    recovery: Option<PathBuf>,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -249,6 +313,7 @@ impl Context {
             renamed: 0,
             moving: false,
             verify: false,
+            recovery: None,
             #[cfg(test)]
             fail_copy_after: None,
             #[cfg(test)]
@@ -593,6 +658,45 @@ impl Context {
     pub fn with_verify(mut self, verify: bool) -> Self {
         self.verify = verify;
         self
+    }
+
+    /// Keep a checkpoint in `store` for every large file that is copied to a new name, so that
+    /// it can be continued if the process ends first.
+    pub(crate) fn with_recovery(mut self, store: Option<PathBuf>) -> Self {
+        self.recovery = store;
+        self
+    }
+
+    /// The checkpoint for copying `from` to the new file `to`. `None` copies straight to `to`:
+    /// for a small file, and wherever a checkpoint cannot be kept.
+    async fn save_copy(&self, from: &Path, to: &Path) -> Option<SavedCopy> {
+        let store = self.recovery.clone()?;
+        #[cfg(feature = "gvfs")]
+        if is_gvfs_fuse_path(from) || is_gvfs_fuse_path(to) {
+            return None;
+        }
+        let source = fs::symlink_metadata(from).ok()?;
+        if !source.is_file() || source.len() < CONFIRM_EVERY {
+            return None;
+        }
+        let (from, to, verify) = (from.to_path_buf(), to.to_path_buf(), self.verify);
+        let created =
+            compio::runtime::spawn_blocking(move || Checkpoint::create(&store, &from, &to, verify))
+                .await
+                .ok()?;
+        match created {
+            Ok((checkpoint, file)) => Some(SavedCopy {
+                checkpoint,
+                file,
+                source,
+                synced: 0,
+            }),
+            // Copying straight to the name tells what is wrong with it, if anything is
+            Err(err) => {
+                log::warn!("copying without a checkpoint: {err}");
+                None
+            }
+        }
     }
 
     pub fn on_progress<F: OnProgress>(mut self, f: F) -> Self {
@@ -947,16 +1051,29 @@ impl Op {
             },
         };
 
-        let final_to = self.to.clone();
-        if overwrite {
-            self.to = temp_path_beside(&final_to);
-        }
-
         // Taken before reading, so that any change made while copying shows
         let source = SourceStamp::of(&self.from)?;
 
+        let final_to = self.to.clone();
+        // A move removes sources and a replacement takes a name that is in use, which
+        // continuing a copy does not do
+        let mut saved = if overwrite || ctx.moving {
+            None
+        } else {
+            ctx.save_copy(&self.from, &self.to).await
+        };
+        if let Some(saved) = &saved {
+            self.to = saved.checkpoint.partial().to_path_buf();
+        } else if overwrite {
+            self.to = temp_path_beside(&final_to);
+        }
+
         crate::operation::actively_writing_add(self.to.clone());
-        let mut result = self.copy(ctx, progress).await;
+        if saved.is_some() {
+            // The empty file holding the name, which gets its content only at the end
+            crate::operation::actively_writing_add(final_to.clone());
+        }
+        let mut result = self.copy(ctx, progress, &mut saved).await;
         let mut verified = None;
         if ctx.verify
             && let Ok(copied) = &mut result
@@ -972,12 +1089,29 @@ impl Op {
         if ctx.moving {
             result = result.map_err(unconfirmed_gio);
         }
-        // What may be a complete file stays under its name for the user to check
-        let keep = !overwrite && matches!(&result, Err(err) if err.is::<Unconfirmed>());
-        if result.is_err() && !keep {
-            _ = compio::fs::remove_file(&self.to).await;
+        if let Some(mut saved) = saved {
+            if result.is_err() {
+                saved.discard();
+            } else if let Err(err) = saved.publish().await {
+                saved.discard();
+                // Whoever took the held name meanwhile was told to replace the file there. This
+                // copy is then done, as when writing straight to the name, unless it is to be
+                // able to say that the destination holds what was verified.
+                if err.kind() != io::ErrorKind::AlreadyExists || ctx.verify {
+                    result = Err(ctx.commit_error(err));
+                }
+            }
+            crate::operation::actively_writing_remove(&self.to);
+            crate::operation::actively_writing_remove(&final_to);
+            self.to = final_to.clone();
+        } else {
+            // What may be a complete file stays under its name for the user to check
+            let keep = !overwrite && matches!(&result, Err(err) if err.is::<Unconfirmed>());
+            if result.is_err() && !keep {
+                _ = compio::fs::remove_file(&self.to).await;
+            }
+            crate::operation::actively_writing_remove(&self.to);
         }
-        crate::operation::actively_writing_remove(&self.to);
 
         if overwrite {
             let temp = std::mem::replace(&mut self.to, final_to);
@@ -1045,10 +1179,13 @@ impl Op {
         Ok(stamp)
     }
 
+    /// Write the content of the source to `self.to`: a new file, or the partial file of
+    /// `saved`.
     async fn copy(
         &mut self,
         ctx: &mut Context,
         mut progress: Progress,
+        saved: &mut Option<SavedCopy>,
     ) -> Result<OpResult, Box<dyn Error>> {
         let (from_file_open_result, metadata, to_file_open_result) = cosmic::iced::futures::join!(
             async {
@@ -1059,13 +1196,16 @@ impl Op {
                     .with_context(|| format!("failed to open {} for reading", self.from.display(),))
             },
             async { compio::fs::metadata(&self.from).await.ok() },
-            // This is atomic and ensures `to` is not created by any other process
             async {
-                compio::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&self.to)
-                    .await
+                let mut options = compio::fs::OpenOptions::new();
+                options.write(true);
+                if saved.is_some() {
+                    options.custom_flags(libc::O_NOFOLLOW);
+                } else {
+                    // This is atomic and ensures `to` is not created by any other process
+                    options.create_new(true);
+                }
+                options.open(&self.to).await
             }
         );
 
@@ -1073,6 +1213,13 @@ impl Op {
 
         let mut to_file = match to_file_open_result {
             Ok(file) => file,
+            // There is nothing to fall back on for a partial file that was just created
+            Err(why) if saved.is_some() => {
+                _ = from_file.close().await;
+                return Err(why)
+                    .with_context(|| format!("failed to open {} for writing", self.to.display()))
+                    .map_err(Into::into);
+            }
             #[cfg(not(feature = "gvfs"))]
             Err(why) => {
                 _ = from_file.close().await;
@@ -1093,7 +1240,9 @@ impl Op {
         progress.total_bytes = metadata.as_ref().map(|m| m.len());
         (ctx.on_progress)(self, &progress);
 
-        if let Some(metadata) = metadata.as_ref()
+        // A partial file stays private and writable until it gets its name
+        if saved.is_none()
+            && let Some(metadata) = metadata.as_ref()
             && let Err(why) = to_file.set_permissions(metadata.permissions()).await
         {
             // This error is not propagated upwards as some filesystems do not support setting permissions
@@ -1150,6 +1299,14 @@ impl Op {
                 if let std::io::ErrorKind::Unsupported = why.kind() {
                     ctx.buf = buf_out;
                     _ = futures::future::join(from_file.close(), to_file.close()).await;
+                    // GIO writes the destination itself, which leaves nothing to continue
+                    if let Some(saved) = saved.take() {
+                        saved.discard();
+                        crate::operation::actively_writing_remove(&self.to);
+                        self.to = saved.checkpoint.destination().to_path_buf();
+                        // The copy below replaces the file, which therefore has to be ours
+                        drop(fs::File::create_new(&self.to)?);
+                    }
                     // XXX: Needs updating for flushing data to disk.
                     return self
                         .gio_file_copy(ctx, progress)
@@ -1166,6 +1323,15 @@ impl Op {
 
             progress.current_bytes += count as u64;
             pos += count as u64;
+
+            if let Some(saved) = saved.as_mut()
+                && pos - saved.synced >= CONFIRM_EVERY
+                && let Err(why) = saved.confirm(pos).await
+            {
+                ctx.buf = buf_out;
+                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                return Err(why).context("failed to save")?;
+            }
 
             #[cfg(test)]
             throttle_copy(count as u64).await;
@@ -1371,6 +1537,122 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test(compio::test)]
+    async fn a_copy_with_a_checkpoint_ends_like_any_other_and_keeps_none() {
+        for verify in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (from, to, store) = (
+                tmp.path().join("big"),
+                tmp.path().join("dst"),
+                tmp.path().join("store"),
+            );
+            fs::write(&from, vec![b'n'; BIG]).unwrap();
+            fs::set_permissions(&from, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::create_dir(&to).unwrap();
+            let to = to.join("big");
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut context = Context::new(Controller::default())
+                .with_verify(verify)
+                .with_recovery(Some(store.clone()))
+                .on_progress({
+                    let (seen, to, store) = (seen.clone(), to.clone(), store.clone());
+                    move |_, progress| {
+                        let records = fs::read_dir(&store).map_or(0, Iterator::count);
+                        let held = fs::metadata(&to).map(|there| there.len()).ok();
+                        seen.borrow_mut()
+                            .push((progress.current_bytes, held, records));
+                    }
+                });
+
+            context
+                .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+                .await
+                .unwrap();
+
+            // Recorded while it ran, with its name taken but nothing in it before the end
+            assert!(
+                seen.borrow()
+                    .iter()
+                    .any(|&(bytes, held, records)| bytes > 0 && held == Some(0) && records == 1)
+            );
+            assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+            assert_eq!(names(to.parent().unwrap()), ["big"]);
+            assert_eq!(names(&store), [] as [&str; 0]);
+            let metadata = |path: &Path| fs::metadata(path).unwrap();
+            assert_eq!(metadata(&to).permissions().mode() & 0o777, 0o400);
+            assert_eq!(
+                metadata(&to).modified().unwrap(),
+                metadata(&from).modified().unwrap()
+            );
+            assert_eq!(context.op_sel.selected, [to]);
+        }
+    }
+
+    #[test(compio::test)]
+    async fn a_failed_or_cancelled_copy_removes_its_checkpoint() {
+        for cancel in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (from, to, store) = (
+                tmp.path().join("big"),
+                tmp.path().join("copy"),
+                tmp.path().join("store"),
+            );
+            fs::write(&from, vec![b'n'; BIG]).unwrap();
+            let controller = Controller::default();
+            let mut context = Context::new(controller.clone())
+                .with_recovery(Some(store.clone()))
+                .on_progress(move |_, progress| {
+                    if cancel && progress.current_bytes >= BIG as u64 / 2 {
+                        controller.cancel();
+                    }
+                });
+            if !cancel {
+                context.fail_copy_after = Some(BIG as u64 / 2);
+            }
+
+            let result = context
+                .recursive_copy_or_move([(from, to)], Method::Copy)
+                .await;
+
+            assert!(result.is_err());
+            assert_eq!(names(tmp.path()), ["big", "store"]);
+            assert_eq!(names(&store), [] as [&str; 0]);
+        }
+    }
+
+    #[test(compio::test)]
+    async fn moves_replacements_and_small_files_get_no_checkpoint() {
+        let (tmp, from, existing) = fixture();
+        let store = tmp.path().join("store");
+        let small = tmp.path().join("small");
+        fs::write(&small, "little").unwrap();
+        let moved = tmp.path().join("moved");
+        let big = tmp.path().join("big");
+        fs::write(&big, vec![b'n'; BIG]).unwrap();
+
+        for (from, to, method) in [
+            (from.clone(), existing.clone(), Method::Copy),
+            (small, tmp.path().join("small copy"), Method::Copy),
+            (
+                big,
+                moved.clone(),
+                Method::Move {
+                    cross_device_copy: false,
+                },
+            ),
+        ] {
+            replacing_context(Controller::default())
+                .with_recovery(Some(store.clone()))
+                .recursive_copy_or_move([(from, to)], method)
+                .await
+                .unwrap();
+        }
+
+        assert!(!store.exists());
+        assert_eq!(fs::read(existing).unwrap(), vec![b'n'; BIG]);
+        assert!(moved.exists());
     }
 
     /// `<tmp>/src/a.txt` holding `BIG` bytes and `<tmp>/dst/a.txt` holding "old".

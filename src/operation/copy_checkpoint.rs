@@ -2,18 +2,20 @@
 
 //! The saved record of how far the copy of a regular file got, so that it can be continued.
 //!
-//! The data goes into a private partial file beside the destination. The record, kept in a local
+//! The data goes into a private partial file beside the destination, while an empty file holds
+//! the destination's name, so that nothing else takes it for free. The record, kept in a local
 //! folder, names the source, the destination and the partial file and how many bytes of it are
-//! confirmed.
+//! confirmed. A copy that ends removes both, so a record whose copy is not running was
+//! interrupted: [`interrupted`] lists those.
 //!
 //! A record never claims more than the partial file holds: the data is saved to storage before
 //! the record that counts it, and the record is replaced in one step. The record alone is not
 //! trusted: [`Checkpoint::resume`] checks both files again and compares the confirmed bytes with
 //! the source. A process stopped while saving leaves the previous record. One stopped inside
 //! [`Checkpoint::create`] can leave empty files behind.
-
-// Copies do not make checkpoints yet.
-#![cfg_attr(not(test), expect(dead_code))]
+//!
+//! Whoever writes a partial file holds a lock on it, so that no one else continues or discards a
+//! copy that is running, in this process or another.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
@@ -25,22 +27,153 @@ use std::path::{Path, PathBuf};
 use super::{Controller, checkpoint as wait_or_stop};
 
 /// First field of a record. The number changes with the fields.
-const HEADER: &str = "astrofarer-copy-checkpoint 2";
+const HEADER: &str = "astrofarer-copy-checkpoint 3";
 
 /// Bytes read at a time.
 const CHUNK: usize = 128 * 1024;
 
-/// Bytes copied between two records of how far the copy got.
+/// Bytes copied between two records of how far the copy got. Smaller files are copied without
+/// a checkpoint.
 #[cfg(not(test))]
-const CONFIRM_EVERY: u64 = 64 * 1024 * 1024;
+pub(crate) const CONFIRM_EVERY: u64 = 64 * 1024 * 1024;
 /// Tests record often, to stop little copies after a record.
 #[cfg(test)]
-const CONFIRM_EVERY: u64 = 2 * CHUNK as u64;
+pub(crate) const CONFIRM_EVERY: u64 = 2 * CHUNK as u64;
 
-/// What tells whether a source is still the one that was being copied. A device number that
-/// changed, as after some remounts, also counts as a different source.
+/// Where the records of copies to `destination` are kept.
+#[cfg(not(test))]
+pub(crate) fn store_for(_destination: &Path) -> Option<PathBuf> {
+    store()
+}
+
+/// The folder of the records.
+#[cfg(not(test))]
+pub(crate) fn store() -> Option<PathBuf> {
+    dirs::state_dir().map(|dir| dir.join("astrofarer").join("interrupted-copies"))
+}
+
+/// Tests keep no records, so that none reaches the user's, except for the destinations they
+/// [register](test_store::Recording).
+#[cfg(test)]
+pub(crate) fn store_for(destination: &Path) -> Option<PathBuf> {
+    test_store::find(destination)
+}
+
+#[cfg(test)]
+pub(crate) fn store() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+pub(crate) mod test_store {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static STORES: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+    /// Keeps the records of copies into a folder in `store`, until dropped.
+    pub(crate) struct Recording(PathBuf);
+
+    impl Recording {
+        pub(crate) fn new(folder: &Path, store: &Path) -> Self {
+            stores().push((folder.to_path_buf(), store.to_path_buf()));
+            Self(folder.to_path_buf())
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            stores().retain(|(folder, _)| *folder != self.0);
+        }
+    }
+
+    fn stores() -> std::sync::MutexGuard<'static, Vec<(PathBuf, PathBuf)>> {
+        STORES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn find(destination: &Path) -> Option<PathBuf> {
+        stores()
+            .iter()
+            .find(|(folder, _)| destination.starts_with(folder))
+            .map(|(_, store)| store.clone())
+    }
+}
+
+/// A copy that was recorded and is not running, as it is offered to the user.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct InterruptedCopy {
+    pub record: PathBuf,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    /// Confirmed bytes
+    pub copied: u64,
+    /// Size of the source when it was being copied
+    pub size: u64,
+    /// Whether the copy was to be compared with its source
+    pub verify: bool,
+}
+
+/// The copies recorded in `store` that nothing is writing. Records that cannot be read are left
+/// where they are.
+pub(crate) fn interrupted(store: &Path) -> Vec<InterruptedCopy> {
+    let entries = match fs::read_dir(store) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                log::warn!("failed to read {}: {err}", store.display());
+            }
+            return Vec::new();
+        }
+    };
+    let mut copies: Vec<_> = entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path.extension() != Some(OsStr::new("checkpoint")) {
+                return None;
+            }
+            let checkpoint = match Checkpoint::load(&path) {
+                Ok(checkpoint) => checkpoint,
+                Err(err) => {
+                    log::warn!("failed to load {}: {err}", path.display());
+                    return None;
+                }
+            };
+            // Anything else wrong is for resuming to tell
+            if checkpoint
+                .lock(File::try_lock_shared)
+                .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
+            {
+                return None;
+            }
+            Some(InterruptedCopy {
+                record: path,
+                source: checkpoint.source,
+                destination: checkpoint.destination,
+                copied: checkpoint.confirmed,
+                size: checkpoint.source_identity.len,
+                verify: checkpoint.verify,
+            })
+        })
+        .collect();
+    copies.sort_by(|a, b| (&a.destination, &a.record).cmp(&(&b.destination, &b.record)));
+    copies
+}
+
+/// A copy that has all its bytes, to be [finished](Checkpoint::finish).
+#[derive(Debug)]
+pub(crate) struct Filled {
+    /// The partial file, locked
+    file: File,
+    source: Metadata,
+    /// Whether it already has the destination's name
+    pub(crate) published: bool,
+}
+
+/// What tells whether a file is still the one that was recorded: the source that was being copied
+/// or the empty file holding the destination's name. A device number that changed, as after some
+/// remounts, also counts as a different file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SourceIdentity {
+struct FileIdentity {
     device: u64,
     inode: u64,
     len: u64,
@@ -48,7 +181,7 @@ struct SourceIdentity {
     modified_nanos: i64,
 }
 
-impl SourceIdentity {
+impl FileIdentity {
     /// A symlink is not followed, and only a regular file has an identity.
     fn of(path: &Path) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
@@ -62,7 +195,7 @@ impl SourceIdentity {
     }
 }
 
-impl From<&Metadata> for SourceIdentity {
+impl From<&Metadata> for FileIdentity {
     fn from(metadata: &Metadata) -> Self {
         Self {
             device: metadata.dev(),
@@ -74,39 +207,47 @@ impl From<&Metadata> for SourceIdentity {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Checkpoint {
     record: PathBuf,
     source: PathBuf,
-    source_identity: SourceIdentity,
+    source_identity: FileIdentity,
     destination: PathBuf,
+    /// The empty file holding the destination's name
+    placeholder: FileIdentity,
     partial: PathBuf,
     /// Device and inode, so that another file under the same name is not taken for it
     partial_identity: (u64, u64),
     confirmed: u64,
+    verify: bool,
 }
 
 impl Checkpoint {
-    /// Starts the copy of `source` to the file `destination`: creates an empty partial file
-    /// beside it, readable only by its owner, and a record in `store` that confirms none of it.
-    /// The partial file is returned locked, so that nothing resumes the copy while it is open.
+    /// Starts the copy of `source` to the new file `destination`: takes that name with an empty
+    /// file, creates an empty partial file beside it, readable only by its owner, and a record in
+    /// `store` that confirms none of it. The partial file is returned locked, so that nothing
+    /// resumes the copy while it is open. Fails if the destination exists.
     ///
-    /// The source is identified now, so call this before reading it.
+    /// The source is identified now, so call this before reading it. `verify` is kept for
+    /// whoever continues the copy.
     pub(crate) fn create(
         store: &Path,
         source: &Path,
         destination: &Path,
+        verify: bool,
     ) -> io::Result<(Self, File)> {
         let destination = std::path::absolute(destination)?;
         let folder = folder_of(&destination)?;
         let source = std::path::absolute(source)?;
-        let source_identity = SourceIdentity::of(&source)?;
+        let source_identity = FileIdentity::of(&source)?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(store)?;
 
-        // Both are removed again if the record cannot be saved
+        // All three are removed again if the record cannot be saved
+        let held = File::create_new(&destination)?;
+        let placeholder = tempfile::TempPath::try_from_path(&destination)?;
         let partial = tempfile::Builder::new()
             .prefix(".astrofarer-")
             .suffix(".part")
@@ -122,13 +263,16 @@ impl Checkpoint {
             source,
             source_identity,
             destination,
+            placeholder: FileIdentity::from(&held.metadata()?),
             partial: partial.path().to_path_buf(),
             partial_identity: (metadata.dev(), metadata.ino()),
             confirmed: 0,
+            verify,
         };
         checkpoint.save(0)?;
 
         record.into_temp_path().keep()?;
+        placeholder.keep()?;
         let (file, _) = partial.keep()?;
         Ok((checkpoint, file))
     }
@@ -140,8 +284,34 @@ impl Checkpoint {
     }
 
     /// Where the record is, to [`Self::load`] it again.
+    #[cfg(test)]
     pub(crate) fn record(&self) -> &Path {
         &self.record
+    }
+
+    pub(crate) fn source(&self) -> &Path {
+        &self.source
+    }
+
+    pub(crate) fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    pub(crate) fn partial(&self) -> &Path {
+        &self.partial
+    }
+
+    pub(crate) fn confirmed(&self) -> u64 {
+        self.confirmed
+    }
+
+    /// Size of the source when it was being copied.
+    pub(crate) fn size(&self) -> u64 {
+        self.source_identity.len
+    }
+
+    pub(crate) fn verify(&self) -> bool {
+        self.verify
     }
 
     /// The partial file, open for writing and locked, and how many of its first bytes are those
@@ -169,40 +339,74 @@ impl Checkpoint {
         Ok((file, self.confirmed))
     }
 
-    /// Continues the copy to its end: [resumes](Self::resume) it, copies the rest of the source,
-    /// gives the partial file the destination's name and removes the record. `on_progress` is
-    /// told how many bytes are in place. Blocks; the controller can pause or stop it.
-    ///
-    /// Nothing gets the destination's name if resuming fails, if the source changes while it is
-    /// copied, or if the name is taken. A call that failed or was interrupted can be repeated.
+    /// Continues the copy to its end: [fills](Self::fill) and [finishes](Self::finish) it.
+    #[cfg(test)]
     pub(crate) fn complete(
         &mut self,
         controller: &Controller,
-        mut on_progress: impl FnMut(u64),
+        on_progress: impl FnMut(u64),
     ) -> io::Result<()> {
+        let filled = self.fill(controller, on_progress)?;
+        self.finish(filled)
+    }
+
+    /// Continues an interrupted copy until its partial file holds the whole source:
+    /// [resumes](Self::resume) it and copies the rest. `on_progress` is told how many bytes are
+    /// in place. Blocks; the controller can pause or stop it.
+    ///
+    /// A call that failed or was interrupted can be repeated.
+    pub(crate) fn fill(
+        &mut self,
+        controller: &Controller,
+        mut on_progress: impl FnMut(u64),
+    ) -> io::Result<Filled> {
         let there = match fs::symlink_metadata(&self.destination) {
             Ok(metadata) => Some(metadata),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
-        let (file, source) = match there {
-            None => {
+        match there {
+            // Stopped after publishing, before the record was removed
+            Some(metadata) if self.is_partial(&metadata) => {
+                let (file, source) = self.check_published(controller)?;
+                on_progress(source.len());
+                Ok(Filled {
+                    file,
+                    source,
+                    published: true,
+                })
+            }
+            Some(metadata) if !self.is_placeholder(&metadata) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the destination of the copy exists",
+            )),
+            // The name is free or still held for this copy
+            _ => {
                 let (file, offset) = self.resume(controller)?;
                 let source = self.copy_rest(&file, offset, controller, &mut on_progress)?;
-                self.publish()?;
-                (file, source)
+                Ok(Filled {
+                    file,
+                    source,
+                    published: false,
+                })
             }
-            // Stopped after publishing, before the record was removed
-            Some(metadata) if self.is_partial(&metadata) => self.check_published(controller)?,
-            Some(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "the destination of the copy exists",
-                ));
-            }
-        };
+        }
+    }
 
-        keep_attributes(&file, &source, &self.destination);
+    /// Gives a filled copy the destination's name and removes the record.
+    ///
+    /// Nothing gets that name if the source changed since or if the name is taken.
+    pub(crate) fn finish(&self, filled: Filled) -> io::Result<()> {
+        if !filled.published {
+            self.check_source()?;
+            self.publish()?;
+        }
+        self.settle(&filled.file, &filled.source)
+    }
+
+    /// Gives the published copy the attributes of its source, saves it and removes the record.
+    pub(crate) fn settle(&self, file: &File, source: &Metadata) -> io::Result<()> {
+        keep_attributes(file, source, &self.destination);
         file.sync_all()?;
         File::open(folder_of(&self.destination)?)?.sync_all()?;
         self.discard()
@@ -242,10 +446,14 @@ impl Checkpoint {
         Ok(metadata)
     }
 
-    /// Gives the partial file the destination's name, which nothing else may have.
-    fn publish(&self) -> io::Result<()> {
+    /// Gives the partial file the destination's name, which has to be free or still held for
+    /// this copy.
+    pub(crate) fn publish(&self) -> io::Result<()> {
         // The name is moved, so it has to still be that of the file that was written
         self.check_partial_name()?;
+        if fs::symlink_metadata(&self.destination).is_ok_and(|there| self.is_placeholder(&there)) {
+            return fs::rename(&self.partial, &self.destination);
+        }
         let mut partial = tempfile::TempPath::try_from_path(&self.partial)?;
         // It holds the work done, so it stays if it cannot be moved
         partial.disable_cleanup(true);
@@ -262,6 +470,7 @@ impl Checkpoint {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.destination)?;
+        file.try_lock()?;
         self.check_partial(&file, metadata.len())?;
         if file.metadata()?.len() != metadata.len() {
             return Err(invalid("the destination of the copy has changed"));
@@ -271,7 +480,7 @@ impl Checkpoint {
     }
 
     fn check_source(&self) -> io::Result<()> {
-        if SourceIdentity::of(&self.source)? != self.source_identity {
+        if FileIdentity::of(&self.source)? != self.source_identity {
             return Err(source_changed());
         }
         Ok(())
@@ -286,7 +495,7 @@ impl Checkpoint {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.source)?;
         let metadata = file.metadata()?;
-        if SourceIdentity::from(&metadata) != self.source_identity {
+        if FileIdentity::from(&metadata) != self.source_identity {
             return Err(source_changed());
         }
         Ok((file, metadata))
@@ -296,32 +505,68 @@ impl Checkpoint {
     /// are copied. On failure the record confirms either what it did before or `offset`.
     pub(crate) fn confirm(&mut self, file: &File, offset: u64) -> io::Result<()> {
         file.sync_all()?;
+        self.record_saved(file, offset)
+    }
+
+    /// Records that the first `offset` bytes of `file` are copied. The caller has saved them to
+    /// storage.
+    pub(crate) fn record_saved(&mut self, file: &File, offset: u64) -> io::Result<()> {
         self.check_partial(file, offset)?;
         self.save(offset)?;
         self.confirmed = offset;
         Ok(())
     }
 
-    /// Removes the partial file and the record. A file that took the place of the partial one is
-    /// left alone. Can be called again if it fails.
+    /// Removes the partial file, the empty file holding the destination's name and the record. A
+    /// file that took the place of either is left alone. Can be called again if it fails.
     pub(crate) fn discard(&self) -> io::Result<()> {
         // The record goes last, so that a partial file is never left without one
-        match fs::symlink_metadata(&self.partial) {
-            Ok(metadata) if self.is_partial(&metadata) => {
-                fs::remove_file(&self.partial)?;
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
+        remove_if(&self.partial, |there| self.is_partial(there))?;
+        remove_if(&self.destination, |there| self.is_placeholder(there))?;
         match fs::remove_file(&self.record) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
             _ => Ok(()),
         }
     }
 
+    /// Removes an interrupted copy, unless it is being written. Only what [`Self::discard`]
+    /// removes goes. Returns the name of a partial file that may be left, because what is there
+    /// cannot be told to be it or its folder cannot be reached.
+    pub(crate) fn discard_interrupted(&self) -> io::Result<Option<PathBuf>> {
+        let _lock = self.lock(File::try_lock)?;
+        let left = match fs::symlink_metadata(&self.partial) {
+            Ok(metadata) => !self.is_partial(&metadata),
+            Err(err) => {
+                err.kind() == io::ErrorKind::NotFound && !folder_of(&self.partial)?.is_dir()
+            }
+        };
+        self.discard()?;
+        Ok(left.then(|| self.partial.clone()))
+    }
+
+    /// The file of this copy, under its partial or already its final name, locked. `None` if it
+    /// is under neither. Fails with `WouldBlock` while the copy is being written.
+    fn lock(&self, lock: fn(&File) -> Result<(), fs::TryLockError>) -> io::Result<Option<File>> {
+        for path in [&self.partial, &self.destination] {
+            // Looked at before opening, which would wait on a pipe
+            if fs::symlink_metadata(path).is_ok_and(|there| self.is_partial(&there)) {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)?;
+                lock(&file)?;
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
     fn is_partial(&self, metadata: &Metadata) -> bool {
         (metadata.dev(), metadata.ino()) == self.partial_identity
+    }
+
+    fn is_placeholder(&self, metadata: &Metadata) -> bool {
+        metadata.is_file() && FileIdentity::from(metadata) == self.placeholder
     }
 
     fn check_partial_name(&self) -> io::Result<()> {
@@ -354,16 +599,20 @@ impl Checkpoint {
 
     /// Every field ends with a NUL byte, which no path contains, so a cut off record shows.
     fn encode(&self, offset: u64) -> Vec<u8> {
-        let source = &self.source_identity;
+        let identity = |file: &FileIdentity| {
+            [
+                file.device.to_string(),
+                file.inode.to_string(),
+                file.len.to_string(),
+                file.modified.to_string(),
+                file.modified_nanos.to_string(),
+            ]
+        };
         let numbers = [
-            source.device.to_string(),
-            source.inode.to_string(),
-            source.len.to_string(),
-            source.modified.to_string(),
-            source.modified_nanos.to_string(),
             self.partial_identity.0.to_string(),
             self.partial_identity.1.to_string(),
             offset.to_string(),
+            u8::from(self.verify).to_string(),
         ];
         let mut bytes = Vec::new();
         for field in [
@@ -373,9 +622,12 @@ impl Checkpoint {
             self.partial.as_os_str().as_bytes(),
         ]
         .into_iter()
-        .chain(numbers.iter().map(String::as_bytes))
+        .map(<[u8]>::to_vec)
+        .chain(identity(&self.source_identity).map(String::into_bytes))
+        .chain(identity(&self.placeholder).map(String::into_bytes))
+        .chain(numbers.map(String::into_bytes))
         {
-            bytes.extend_from_slice(field);
+            bytes.extend_from_slice(&field);
             bytes.push(0);
         }
         bytes
@@ -388,40 +640,50 @@ impl Checkpoint {
         let path = |field: &[u8]| PathBuf::from(OsStr::from_bytes(field));
 
         let fields: Vec<&[u8]> = bytes.strip_suffix(&[0])?.split(|&byte| byte == 0).collect();
+        let identity = |fields: &[&[u8]]| {
+            let &[device, inode, len, modified, modified_nanos] = fields else {
+                return None;
+            };
+            Some(FileIdentity {
+                device: number(device)?,
+                inode: number(inode)?,
+                len: number(len)?,
+                modified: number(modified)?,
+                modified_nanos: number(modified_nanos)?,
+            })
+        };
         let [
             header,
             source,
             destination,
             partial,
-            device,
-            inode,
-            len,
-            modified,
-            modified_nanos,
+            ref identities @ ..,
             partial_device,
             partial_inode,
             confirmed,
+            verify,
         ] = fields[..]
         else {
             return None;
         };
+        let (source_identity, placeholder) = identities.split_at_checked(5)?;
         if header != HEADER.as_bytes() {
             return None;
         }
         Some(Self {
             record: record.to_path_buf(),
             source: path(source),
-            source_identity: SourceIdentity {
-                device: number(device)?,
-                inode: number(inode)?,
-                len: number(len)?,
-                modified: number(modified)?,
-                modified_nanos: number(modified_nanos)?,
-            },
+            source_identity: identity(source_identity)?,
             destination: path(destination),
+            placeholder: identity(placeholder)?,
             partial: path(partial),
             partial_identity: (number(partial_device)?, number(partial_inode)?),
             confirmed: number(confirmed)?,
+            verify: match verify {
+                b"0" => false,
+                b"1" => true,
+                _ => return None,
+            },
         })
     }
 }
@@ -432,6 +694,16 @@ fn invalid(message: &str) -> io::Error {
 
 fn source_changed() -> io::Error {
     invalid("the source of the copy has changed")
+}
+
+/// Removes the file at `path` if `ours` says so. Nothing being there is no failure.
+fn remove_if(path: &Path, ours: impl FnOnce(&Metadata) -> bool) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if ours(&metadata) => fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn folder_of(path: &Path) -> io::Result<&Path> {
@@ -519,7 +791,7 @@ mod tests {
 
     impl Fixture {
         fn create(&self) -> (Checkpoint, File) {
-            Checkpoint::create(&self.store, &self.source, &self.destination).unwrap()
+            Checkpoint::create(&self.store, &self.source, &self.destination, false).unwrap()
         }
 
         /// The checkpoint of a copy that stopped after confirming [`CONFIRMED`] bytes.
@@ -531,6 +803,11 @@ mod tests {
             checkpoint
         }
 
+        /// That nothing of the copy is under the destination's name, which is still held.
+        fn assert_unpublished(&self) {
+            assert_eq!(fs::read(&self.destination).unwrap(), b"");
+        }
+
         /// That nothing was published, and the partial file and the record are as they were.
         fn assert_refused(&self, checkpoint: &Checkpoint) {
             let record = fs::read(checkpoint.record()).unwrap();
@@ -539,7 +816,7 @@ mod tests {
             assert!(reload(checkpoint).is_err());
             assert!(complete(checkpoint).is_err());
 
-            assert!(!self.destination.exists());
+            self.assert_unpublished();
             assert_eq!(fs::read(checkpoint.record()).unwrap(), record);
             assert_eq!(fs::read(&checkpoint.partial).unwrap(), partial);
         }
@@ -615,7 +892,7 @@ mod tests {
                 });
 
         assert!(stopped.is_err());
-        assert!(!fixture.destination.exists());
+        fixture.assert_unpublished();
         assert!(reload(&checkpoint).unwrap().1 >= stop_at);
 
         complete(&checkpoint).unwrap();
@@ -713,9 +990,9 @@ mod tests {
                 });
 
         assert!(result.is_err());
-        assert!(!fixture.destination.exists());
+        fixture.assert_unpublished();
         assert!(complete(&checkpoint).is_err());
-        assert!(!fixture.destination.exists());
+        fixture.assert_unpublished();
     }
 
     #[test]
@@ -735,7 +1012,7 @@ mod tests {
                 });
 
         assert!(result.is_err());
-        assert!(!fixture.destination.exists());
+        fixture.assert_unpublished();
         assert_eq!(fs::read(&checkpoint.partial).unwrap(), b"theirs");
     }
 
@@ -777,6 +1054,8 @@ mod tests {
                 .write_all_at(&fixture.data[CONFIRMED as usize..], CONFIRMED)
                 .unwrap();
             if linked {
+                // Linked only where the name was free
+                fs::remove_file(&fixture.destination).unwrap();
                 fs::hard_link(&checkpoint.partial, &fixture.destination).unwrap();
             } else {
                 fs::rename(&checkpoint.partial, &fixture.destination).unwrap();
@@ -916,13 +1195,137 @@ mod tests {
     }
 
     #[test]
+    fn only_copies_that_nothing_is_writing_are_listed() {
+        let fixture = fixture();
+        assert_eq!(interrupted(&fixture.store), []);
+        let (checkpoint, file) = fixture.create();
+        fs::write(fixture.store.join("damaged.checkpoint"), "half").unwrap();
+        fs::write(fixture.store.join("unrelated"), "mine").unwrap();
+
+        assert_eq!(interrupted(&fixture.store), []);
+        drop(file);
+
+        let listed = InterruptedCopy {
+            record: checkpoint.record().to_path_buf(),
+            source: fixture.source.clone(),
+            destination: fixture.destination.clone(),
+            copied: 0,
+            size: fixture.data.len() as u64,
+            verify: false,
+        };
+        assert_eq!(interrupted(&fixture.store), [listed]);
+        assert_eq!(entries(&fixture.store), 3);
+    }
+
+    #[test]
+    fn discarding_removes_only_the_copy_and_not_while_it_is_written() {
+        let fixture = fixture();
+        let (checkpoint, file) = fixture.create();
+        let neighbor = fixture.folder.join(".astrofarer-neighbor.part");
+        fs::write(&neighbor, "mine").unwrap();
+
+        let err = checkpoint.discard_interrupted().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(checkpoint.partial.exists() && checkpoint.record().exists());
+        drop(file);
+
+        assert_eq!(checkpoint.discard_interrupted().unwrap(), None);
+        assert_eq!(entries(&fixture.folder), 1);
+        assert_eq!(fs::read(&neighbor).unwrap(), b"mine");
+        assert_eq!(entries(&fixture.store), 0);
+        assert_eq!(fs::read(&fixture.source).unwrap(), fixture.data);
+    }
+
+    #[test]
+    fn discarding_leaves_what_it_cannot_tell_to_be_the_copy_and_says_so() {
+        // Another file took the name
+        let fixture = fixture();
+        let checkpoint = fixture.interrupted();
+        fs::rename(&checkpoint.partial, fixture.folder.join("aside")).unwrap();
+        fs::write(&checkpoint.partial, "theirs").unwrap();
+        assert_eq!(
+            checkpoint.discard_interrupted().unwrap(),
+            Some(checkpoint.partial.clone())
+        );
+        assert_eq!(fs::read(&checkpoint.partial).unwrap(), b"theirs");
+        assert_eq!(entries(&fixture.folder), 2);
+        assert_eq!(entries(&fixture.store), 0);
+
+        // The folder is gone, as with a drive that is not connected
+        let checkpoint = fixture.interrupted();
+        let away = fixture.folder.with_file_name("away");
+        fs::rename(&fixture.folder, &away).unwrap();
+        assert_eq!(
+            checkpoint.discard_interrupted().unwrap(),
+            Some(checkpoint.partial.clone())
+        );
+        // What was aside, theirs, the partial file and the one holding the destination's name
+        assert_eq!(entries(&away), 4);
+        assert_eq!(entries(&fixture.store), 0);
+    }
+
+    #[test]
+    fn discarding_a_published_copy_keeps_it() {
+        let fixture = fixture();
+        let checkpoint = fixture.interrupted();
+        fs::rename(&checkpoint.partial, &fixture.destination).unwrap();
+
+        assert_eq!(checkpoint.discard_interrupted().unwrap(), None);
+        assert!(fixture.destination.exists());
+        assert_eq!(entries(&fixture.store), 0);
+    }
+
+    #[test]
+    fn the_destination_name_is_held_until_the_copy_has_it() {
+        let fixture = fixture();
+        let checkpoint = fixture.interrupted();
+        fixture.assert_unpublished();
+        // Nothing else gets a checkpoint for the name, and trying leaves nothing behind
+        let err = Checkpoint::create(&fixture.store, &fixture.source, &fixture.destination, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(entries(&fixture.folder), 2);
+        assert_eq!(entries(&fixture.store), 1);
+
+        // A name freed meanwhile is taken by the finished copy
+        fs::remove_file(&fixture.destination).unwrap();
+        complete(&checkpoint).unwrap();
+        fixture.assert_completed();
+    }
+
+    #[test]
+    fn another_empty_file_under_the_destination_name_is_neither_replaced_nor_discarded() {
+        let fixture = fixture();
+        let checkpoint = fixture.interrupted();
+        let other = fixture.folder.with_file_name("other");
+        File::create(&other)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        fs::rename(&other, &fixture.destination).unwrap();
+
+        let err = complete(&checkpoint).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            checkpoint.publish().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(checkpoint.discard_interrupted().unwrap(), None);
+
+        fixture.assert_unpublished();
+        assert_eq!(entries(&fixture.folder), 1);
+    }
+
+    #[test]
     fn only_a_regular_file_gets_a_checkpoint() {
         let fixture = fixture();
         let link = fixture.folder.with_file_name("link");
         std::os::unix::fs::symlink(&fixture.source, &link).unwrap();
 
         for source in [&link, &fixture.folder] {
-            assert!(Checkpoint::create(&fixture.store, source, &fixture.destination).is_err());
+            assert!(
+                Checkpoint::create(&fixture.store, source, &fixture.destination, false).is_err()
+            );
         }
         assert_eq!(entries(&fixture.folder), 0);
     }

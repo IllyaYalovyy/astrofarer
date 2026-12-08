@@ -30,8 +30,9 @@ pub use self::reader::OpReader;
 pub(crate) use self::reader::{Controlled, checkpoint};
 pub mod reader;
 
-#[cfg(unix)]
-mod copy_checkpoint;
+pub(crate) mod copy_checkpoint;
+use self::copy_checkpoint::Checkpoint;
+pub use self::copy_checkpoint::InterruptedCopy;
 
 pub(crate) mod destination;
 use self::destination::{FirstError, Recorded, Stage, StagedFile};
@@ -239,6 +240,9 @@ async fn copy_or_move(
         let mut context = Context::new(controller.clone())
             .with_renamed(renamed)
             .with_verify(verify);
+        if matches!(method, Method::Copy) {
+            context = context.with_recovery(copy_checkpoint::store_for(&to));
+        }
 
         context = context.on_progress(report_progress(controller.clone()));
 
@@ -264,6 +268,101 @@ async fn copy_or_move(
     })
     .await
     .map_err(wrap_compio_spawn_error)?
+}
+
+/// Continue the interrupted copy of one file. Whatever stops it keeps its checkpoint, so that
+/// it can be resumed again or discarded.
+async fn resume_copy(
+    record: PathBuf,
+    controller: Controller,
+) -> Result<OperationSelection, OperationError> {
+    let filling = controller.clone();
+    let (checkpoint, filled) = compio::runtime::spawn_blocking(move || {
+        let mut checkpoint = Checkpoint::load(&record)?;
+        let size = checkpoint.size();
+        let source = checkpoint.source().to_path_buf();
+        let report = |bytes: u64| {
+            filling.set_snapshot(ProgressSnapshot {
+                bytes_done: bytes,
+                total_bytes: Some(size),
+                files_done: 0,
+                total_files: Some(1),
+                current_path: Some(source.clone()),
+            });
+            filling.set_progress(bytes as f32 / size.max(1) as f32);
+        };
+        report(checkpoint.confirmed());
+        let filled = checkpoint.fill(&filling, report)?;
+        io::Result::Ok((checkpoint, filled))
+    })
+    .await
+    .map_err(wrap_compio_spawn_error)?
+    .map_err(|err| OperationError::from_err(err, &controller))?;
+
+    let source = checkpoint.source().to_path_buf();
+    let destination = checkpoint.destination().to_path_buf();
+    // A copy found in place was compared as a whole already
+    if checkpoint.verify() && !filled.published {
+        let (from, copy) = (source.clone(), checkpoint.partial().to_path_buf());
+        let comparing = controller.clone();
+        // The comparison is not `Send`, as the future of an operation has to be
+        let compared = compio::runtime::spawn(async move {
+            verify::same_content(&from, &copy, &comparing)
+                .await
+                .map_err(|interrupted| match interrupted {
+                    verify::Interrupted::Source(err) | verify::Interrupted::Copy(err) => {
+                        OperationError::from_err(err, &comparing)
+                    }
+                    verify::Interrupted::Stopped(state) => {
+                        OperationError::from_state(state, &comparing)
+                    }
+                })
+        })
+        .await
+        .map_err(wrap_compio_spawn_error)??;
+        if !compared {
+            let path = destination.display().to_string();
+            let message = fl!("verification-failed", path = path);
+            return Err(OperationError::from_err(message, &controller));
+        }
+    }
+
+    compio::runtime::spawn_blocking(move || checkpoint.finish(filled))
+        .await
+        .map_err(wrap_compio_spawn_error)?
+        .map_err(|err| OperationError::from_err(err, &controller))?;
+    report_all_done(&controller);
+    Ok(OperationSelection {
+        ignored: vec![source],
+        selected: vec![destination],
+        ..OperationSelection::default()
+    })
+}
+
+/// Remove the partial file and the record of an interrupted copy, and nothing else.
+async fn discard_copy(
+    record: PathBuf,
+    controller: Controller,
+) -> Result<OperationSelection, OperationError> {
+    let left = compio::runtime::spawn_blocking(move || match Checkpoint::load(&record) {
+        Ok(checkpoint) => checkpoint.discard_interrupted(),
+        // Discarded or resumed elsewhere
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    })
+    .await
+    .map_err(wrap_compio_spawn_error)?
+    .map_err(|err| OperationError::from_err(err, &controller))?;
+    match left {
+        Some(path) => {
+            let message = fl!("temporary-left-behind", path = path.display().to_string());
+            Err(OperationError::from_kind(
+                OperationErrorType::LeftBehind(message),
+                &controller,
+            ))
+        }
+        None => Ok(OperationSelection::default()),
+    }
 }
 
 /// Report the progress of a copy or move to the controller: counts of bytes and files, and
@@ -810,6 +909,8 @@ pub enum Operation {
     Delete {
         paths: Vec<PathBuf>,
     },
+    /// Remove the partial file and the record of an interrupted copy
+    DiscardCopy(InterruptedCopy),
     /// Delete a path from the trash
     DeleteTrash {
         items: Vec<TrashItem>,
@@ -851,6 +952,8 @@ pub enum Operation {
     Restore {
         items: Vec<TrashItem>,
     },
+    /// Continue an interrupted copy
+    ResumeCopy(InterruptedCopy),
     /// Set executable and launch
     SetExecutableAndLaunch {
         path: PathBuf,
@@ -902,6 +1005,8 @@ impl fmt::Debug for Operation {
             Self::DeleteTrash { items } => {
                 f.debug_struct("DeleteTrash").field("items", items).finish()
             }
+            Self::DiscardCopy(copy) => f.debug_tuple("DiscardCopy").field(copy).finish(),
+            Self::ResumeCopy(copy) => f.debug_tuple("ResumeCopy").field(copy).finish(),
             Self::EmptyTrash => f.write_str("EmptyTrash"),
             Self::Extract {
                 paths,
@@ -1062,6 +1167,17 @@ impl Operation {
                 fl!("deleting", items = items.len(), progress = progress())
             }
             Self::EmptyTrash => fl!("emptying-trash", progress = progress()),
+            Self::DiscardCopy(copy) => fl!(
+                "discarding-copy",
+                name = file_name(&copy.destination).into_owned()
+            ),
+            Self::ResumeCopy(copy) => fl!(
+                "copying",
+                items = 1,
+                from = parent_name(&copy.source),
+                to = parent_name(&copy.destination),
+                progress = progress()
+            ),
             Self::Extract {
                 paths,
                 to,
@@ -1128,6 +1244,18 @@ impl Operation {
                     fl!("job-copying")
                 },
             ),
+            Self::ResumeCopy(copy) => (
+                fl!(
+                    "job-copy",
+                    name = label_with_others(&file_name(&copy.destination), 1),
+                    to = parent_name(&copy.destination)
+                ),
+                if copy.verify {
+                    fl!("job-copying-verifying")
+                } else {
+                    fl!("job-copying")
+                },
+            ),
             Self::Extract { paths, to, .. } => (
                 fl!("job-extract", name = item_label(paths), to = file_name(to)),
                 fl!("job-extracting"),
@@ -1170,10 +1298,14 @@ impl Operation {
             | Self::SetPermissions { path, .. }
             | Self::Verify { path, .. } => label_with_others(&file_name(path), 1),
             Self::Rename { from, .. } => label_with_others(&file_name(from), 1),
+            Self::DiscardCopy(copy) | Self::ResumeCopy(copy) => {
+                label_with_others(&file_name(&copy.destination), 1)
+            }
         };
         match self {
             Self::Compress { .. } => fl!("failed-compress", name = name),
-            Self::Copy { .. } => fl!("failed-copy", name = name),
+            Self::Copy { .. } | Self::ResumeCopy(_) => fl!("failed-copy", name = name),
+            Self::DiscardCopy(_) => fl!("failed-discard-copy", name = name),
             Self::Delete { .. } => fl!("failed-trash", name = name),
             Self::DeleteTrash { .. } | Self::PermanentlyDelete { .. } => {
                 fl!("failed-delete", name = name)
@@ -1228,6 +1360,22 @@ impl Operation {
             ),
             Self::DeleteTrash { items } => fl!("deleted", items = items.len()),
             Self::EmptyTrash => fl!("emptied-trash"),
+            Self::DiscardCopy(copy) => fl!(
+                "discarded-copy",
+                name = file_name(&copy.destination).into_owned()
+            ),
+            Self::ResumeCopy(copy) if copy.verify => fl!(
+                "copied-verified",
+                items = 1,
+                from = parent_name(&copy.source),
+                to = parent_name(&copy.destination)
+            ),
+            Self::ResumeCopy(copy) => fl!(
+                "copied",
+                items = 1,
+                from = parent_name(&copy.source),
+                to = parent_name(&copy.destination)
+            ),
             Self::Extract {
                 paths,
                 to,
@@ -1295,8 +1443,10 @@ impl Operation {
             | Self::Move { .. }
             | Self::PermanentlyDelete { .. }
             | Self::Restore { .. }
+            | Self::ResumeCopy(_)
             | Self::Verify { .. } => true,
-            Self::NewFile { .. }
+            Self::DiscardCopy(_)
+            | Self::NewFile { .. }
             | Self::NewFolder { .. }
             | Self::RemoveFromRecents { .. }
             | Self::Rename { .. }
@@ -1314,6 +1464,7 @@ impl Operation {
             Self::Copy { verify: true, .. } | Self::Move { verify: true, .. } => {
                 Some(self.completed_text())
             }
+            Self::ResumeCopy(copy) if copy.verify => Some(self.completed_text()),
             //TODO: more toasts
             _ => None,
         }
@@ -1424,6 +1575,8 @@ impl Operation {
             Self::Copy { paths, to, verify } => {
                 copy_or_move(paths, to, Method::Copy, verify, msg_tx, controller).await
             }
+            Self::DiscardCopy(copy) => discard_copy(copy.record, controller).await,
+            Self::ResumeCopy(copy) => resume_copy(copy.record, controller).await,
             Self::Delete { paths } => {
                 let total = paths.len();
                 for (i, path) in paths.into_iter().enumerate() {

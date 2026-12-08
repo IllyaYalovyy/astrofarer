@@ -56,6 +56,16 @@ pause = Pause
 resume = Resume
 job-compress = Compress {$name} into "{$to}"
 job-copy = Copy {$name} to "{$to}"
+interrupted-copies = Interrupted copies
+interrupted-copy-progress = {$done} of {$total} copied
+discard = Discard
+discarding-copy = Discarding the partial copy of "{$name}"
+discarded-copy = Discarded the partial copy of "{$name}"
+failed-discard-copy = Couldn't discard the partial copy of {$name}
+interrupted-copies-found = {$count ->
+        [one] A copy was interrupted
+        *[other] {$count} copies were interrupted
+    }
 job-extract = Extract {$name} to "{$to}"
 job-move = Move {$name} to "{$to}"
 job-test = Test archive {$name}

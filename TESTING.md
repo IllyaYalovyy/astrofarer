@@ -40,6 +40,12 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Settings -> turn on Verify copied files. Copy a disposable folder: the job says `Copying and
       verifying` and ends as `Copied and verified`. Move it to another device: the sources go only after
       their copies were compared. Cancel one while a large file is copied: its source stays.
+- [ ] Copy a disposable file of a few hundred MB and kill Astrofarer (`pkill -9 astrofarer`) part way: the
+      destination holds an empty file under that name. Start it again: a message offers `Details`, and the
+      operations panel (also Edit -> History) lists the copy under `Interrupted copies`. **Resume** completes
+      it byte for byte. Repeat and **Discard**: only the hidden partial file and the empty one go. A second window
+      opened while a copy runs does not list it. Pasting the file twice into its own folder while the first
+      copy runs makes two copies with their own names.
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 

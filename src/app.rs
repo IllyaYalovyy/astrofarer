@@ -75,11 +75,12 @@ use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
 use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
 };
+use crate::operation::copy_checkpoint;
 use crate::operation::progress_text::{ProgressTracker, Rates, combined_rate_text};
-use crate::operation::progress_view::{footer_body, pending_row};
+use crate::operation::progress_view::{footer_body, interrupted_row, pending_row};
 use crate::operation::{
-    Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
-    copy_unique_path,
+    Controller, InterruptedCopy, Operation, OperationError, OperationErrorType, OperationSelection,
+    ReplaceResult, copy_unique_path,
 };
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
@@ -449,6 +450,11 @@ pub enum Message {
     ClipboardCached(ClipboardCache),
     PendingCancel(u64),
     PendingCancelAll,
+    /// The interrupted copies that were found, and whether to point the user to them
+    InterruptedCopies(Vec<InterruptedCopy>, bool),
+    ShowInterruptedCopies(widget::ToastId),
+    ResumeCopy(InterruptedCopy),
+    DiscardCopy(InterruptedCopy),
     PendingComplete(u64, OperationSelection),
     PendingDismiss,
     PendingError(u64, OperationError),
@@ -829,6 +835,7 @@ pub struct App {
     overlap: FxHashMap<String, (window::Id, Rectangle)>,
     pending_operation_id: u64,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
+    interrupted_copies: Vec<InterruptedCopy>,
     progress_operations: BTreeSet<u64>,
     progress_trackers: BTreeMap<u64, ProgressTracker>,
     complete_operations: BTreeMap<u64, Operation>,
@@ -1379,6 +1386,32 @@ impl App {
         }
     }
 
+    /// Looks for copies that were interrupted, by this process or an earlier one.
+    fn find_interrupted_copies(&self, offer: bool) -> Task<Message> {
+        let Some(store) = copy_checkpoint::store() else {
+            return Task::none();
+        };
+        Task::future(async move {
+            let copies =
+                tokio::task::spawn_blocking(move || copy_checkpoint::interrupted(&store)).await;
+            cosmic::action::app(Message::InterruptedCopies(
+                copies.unwrap_or_default(),
+                offer,
+            ))
+        })
+    }
+
+    /// Whether `copy` is being resumed or discarded.
+    fn is_recovering(&self, copy: &InterruptedCopy) -> bool {
+        self.pending_operations.values().any(|(operation, _)| {
+            matches!(
+                operation,
+                Operation::ResumeCopy(other) | Operation::DiscardCopy(other)
+                    if other.record == copy.record
+            )
+        })
+    }
+
     fn operation(&mut self, operation: Operation) -> Task<Message> {
         let id = self.pending_operation_id;
         let controller = Controller::default();
@@ -1509,6 +1542,12 @@ impl App {
                     self.finish_test(id, path, TestVerdict::Passed, None);
                 }
 
+                if let Operation::ResumeCopy(copy) | Operation::DiscardCopy(copy) = &op {
+                    self.interrupted_copies
+                        .retain(|other| other.record != copy.record);
+                    commands.push(self.find_interrupted_copies(false));
+                }
+
                 self.complete_operations.insert(id, op);
             }
         }
@@ -1608,6 +1647,8 @@ impl App {
         tasks.push(self.show_test_results());
         // A failed or cancelled operation may have written or removed something
         tasks.push(self.query_all_available_space());
+        // A resumed copy stays interrupted, and a copy may not have removed its partial file
+        tasks.push(self.find_interrupted_copies(false));
         Task::batch(tasks)
     }
 
@@ -2347,6 +2388,19 @@ impl App {
             children.push(section.into());
         }
 
+        let interrupted: Vec<_> = self
+            .interrupted_copies
+            .iter()
+            .filter(|copy| !self.is_recovering(copy))
+            .collect();
+        if !interrupted.is_empty() {
+            let mut section = widget::settings::section().title(fl!("interrupted-copies"));
+            for copy in interrupted {
+                section = section.add(interrupted_row(copy));
+            }
+            children.push(section.into());
+        }
+
         // Archive tests are listed by verdict instead of as failed or complete operations
         let is_test = |op: &Operation| matches!(op, Operation::Verify { .. });
 
@@ -2999,6 +3053,7 @@ impl Application for App {
             overlap: FxHashMap::default(),
             pending_operation_id: 0,
             pending_operations: BTreeMap::new(),
+            interrupted_copies: Vec::new(),
             progress_operations: BTreeSet::new(),
             progress_trackers: BTreeMap::new(),
             complete_operations: BTreeMap::new(),
@@ -3029,6 +3084,9 @@ impl Application for App {
         };
 
         let mut commands = vec![app.update_config(), app.update(Message::CheckClipboard)];
+        if matches!(app.mode, Mode::App) {
+            commands.push(app.find_interrupted_copies(true));
+        }
 
         for location in flags.locations {
             if let Some(path) = location.path_opt()
@@ -4793,6 +4851,38 @@ impl Application for App {
             Message::PendingCancel(id) => {
                 self.cancel_operation(id);
             }
+            Message::InterruptedCopies(copies, offer) => {
+                self.interrupted_copies = copies;
+                if offer && !self.interrupted_copies.is_empty() {
+                    let count = self.interrupted_copies.len();
+                    return self
+                        .toasts
+                        .push(
+                            widget::toaster::Toast::new(fl!(
+                                "interrupted-copies-found",
+                                count = count
+                            ))
+                            .action(fl!("details"), Message::ShowInterruptedCopies)
+                            .duration(widget::toaster::Duration::Long),
+                        )
+                        .map(cosmic::Action::App);
+                }
+            }
+            Message::ShowInterruptedCopies(toast) => {
+                self.toasts.remove(toast);
+                self.context_page = ContextPage::EditHistory;
+                self.set_show_context(true);
+            }
+            Message::ResumeCopy(copy) => {
+                if !self.is_recovering(&copy) {
+                    return self.operation(Operation::ResumeCopy(copy));
+                }
+            }
+            Message::DiscardCopy(copy) => {
+                if !self.is_recovering(&copy) {
+                    return self.operation(Operation::DiscardCopy(copy));
+                }
+            }
             Message::PendingCancelAll => {
                 let ids: Vec<_> = self.pending_operations.keys().copied().collect();
                 for id in ids {
@@ -5455,6 +5545,10 @@ impl Application for App {
                     self.set_show_context(true);
                 }
                 self.context_page = context_page;
+                // Another window may have left or finished some since they were last looked for
+                if matches!(self.context_page, ContextPage::EditHistory) {
+                    return self.find_interrupted_copies(false);
+                }
                 // Preview status is preserved across restarts
                 if matches!(self.context_page, ContextPage::Preview(_, _)) {
                     return cosmic::task::message(cosmic::action::app(Message::SetShowDetails(
@@ -8748,6 +8842,386 @@ mod extract_tests {
         };
         assert_eq!(ids, &[id]);
         assert!(app.failed_operations[&id].2.contains(".left.part"));
+    }
+
+    /// Root of the fixture of [`interrupted_copy_child`].
+    const INTERRUPTED_VAR: &str = "ASTROFARER_TEST_INTERRUPTED_COPY";
+    const INTERRUPTED_LEN: usize = 2 * 1024 * 1024;
+
+    /// Run as a process of its own by [`kill_a_copy`]: pastes `source/big.bin` into `target`
+    /// and stays half way until it is killed.
+    #[test]
+    fn interrupted_copy_child() {
+        use crate::operation::copy_checkpoint::test_store::Recording;
+        use crate::operation::reader::throttle::Throttle;
+
+        let Some(root) = std::env::var_os(INTERRUPTED_VAR).map(PathBuf::from) else {
+            return;
+        };
+        // Not to be left behind, should the test that started it be stopped
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            std::process::exit(1);
+        });
+        let _recording = Recording::new(&root.join("target"), &root.join("state"));
+        let _held = Throttle::holding(&root.join("source"), INTERRUPTED_LEN as u64 / 2);
+        let copy = Operation::Copy {
+            paths: vec![root.join("source/big.bin")],
+            to: root.join("target"),
+            verify: root.join("verify").exists(),
+        };
+        let _ = perform(copy, Controller::default());
+        panic!("the copy was to be killed");
+    }
+
+    type Performed = std::thread::JoinHandle<Result<OperationSelection, OperationError>>;
+
+    /// Runs the operation on a thread of its own. Gives its result and what it asks.
+    fn start(operation: Operation, controller: Controller) -> (Performed, mpsc::Receiver<Message>) {
+        let (tx, asked) = mpsc::channel(1);
+        let performed = std::thread::spawn(move || {
+            compio::runtime::Runtime::new().unwrap().block_on(async {
+                let tx = Arc::new(tokio::sync::Mutex::new(tx));
+                operation.perform(&tx, controller).await
+            })
+        });
+        (performed, asked)
+    }
+
+    fn perform(
+        operation: Operation,
+        controller: Controller,
+    ) -> Result<OperationSelection, OperationError> {
+        start(operation, controller).0.join().unwrap()
+    }
+
+    /// Starts a copy in another process and kills it once part of it is recorded, as a crash or
+    /// the end of the session would.
+    fn kill_a_copy(root: &Path) {
+        use crate::operation::copy_checkpoint::{Checkpoint, interrupted};
+
+        /// Kills the process however this function ends.
+        struct Killed(std::process::Child);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::extract_tests::interrupted_copy_child"])
+            .env(INTERRUPTED_VAR, root)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = Killed(child);
+        let state = root.join("state");
+        // Only records, not the files they are staged in before replacing one
+        let recorded = || {
+            fs::read_dir(&state).into_iter().flatten().any(|entry| {
+                let path = entry.unwrap().path();
+                path.extension().is_some_and(|ext| ext == "checkpoint")
+                    && Checkpoint::load(&path)
+                        .is_ok_and(|saved| saved.confirmed() >= INTERRUPTED_LEN as u64 / 4)
+            })
+        };
+        let start = std::time::Instant::now();
+        while !recorded() {
+            assert!(child.0.try_wait().unwrap().is_none(), "the copy ended");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "nothing recorded"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A copy that is running is not offered
+        assert_eq!(interrupted(&state), []);
+        // Sends SIGKILL, which gives the copy no chance to clean up
+        drop(child);
+    }
+
+    /// Clicks the button `label` of the operations panel.
+    fn click_panel(app: &App, label: &str) -> Message {
+        let at = panel_text(app, label).center();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            PANEL,
+            app.edit_history(),
+        );
+        ui.point_at(at);
+        let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages().next().expect("the button does nothing")
+    }
+
+    fn panel_shows(app: &App, text: &str) -> bool {
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            PANEL,
+            app.edit_history(),
+        )
+        .find(text.to_owned())
+        .is_ok()
+    }
+
+    /// Every file below `dir` with its content.
+    fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = walkdir::WalkDir::new(dir)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| (entry.path().to_path_buf(), fs::read(entry.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_copy_killed_midway_is_offered_after_a_restart_to_resume_or_discard() {
+        use crate::operation::copy_checkpoint::interrupted;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            Resume,
+            ResumeVerified,
+            Discard,
+            /// The source changed, so only discarding is left
+            Changed,
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let data: Vec<u8> = (0..INTERRUPTED_LEN).map(|i| (i % 251) as u8).collect();
+
+        for case in [
+            Case::Resume,
+            Case::ResumeVerified,
+            Case::Discard,
+            Case::Changed,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (source, target, state) =
+                (root.join("source"), root.join("target"), root.join("state"));
+            for dir in [&source, &target, &state] {
+                fs::create_dir(dir).unwrap();
+            }
+            if case == Case::ResumeVerified {
+                fs::write(root.join("verify"), "").unwrap();
+            }
+            fs::write(source.join("big.bin"), &data).unwrap();
+            // Neighbors that look like what a copy leaves, and are not part of this one
+            fs::write(target.join("big.bin.bak"), "mine").unwrap();
+            fs::write(target.join(".astrofarer-other.part"), "another").unwrap();
+            fs::write(state.join("notes"), "mine").unwrap();
+            let unrelated = contents(&target);
+
+            kill_a_copy(root);
+            let destination = target.join("big.bin");
+            // The name is held, and the data is in the partial file
+            assert_eq!(fs::read(&destination).unwrap(), b"", "{case:?}");
+            assert_eq!(contents(&target).len(), 4, "{case:?}");
+
+            // The application started afterwards
+            let copies = interrupted(&state);
+            let [copy] = &copies[..] else {
+                panic!("{case:?}: {copies:?}");
+            };
+            assert_eq!(copy.source, source.join("big.bin"));
+            assert_eq!(copy.destination, destination);
+            assert_eq!(copy.size, data.len() as u64);
+            assert!(
+                copy.copied >= data.len() as u64 / 4 && copy.copied < copy.size,
+                "{copy:?}"
+            );
+            assert_eq!(copy.verify, case == Case::ResumeVerified);
+            let mut app = app_in(root);
+            let _toast = app.update(Message::InterruptedCopies(copies.clone(), true));
+            panel_text(&app, &fl!("interrupted-copies"));
+            let title = Operation::ResumeCopy(copy.clone()).job().unwrap().0;
+            panel_text(&app, &title);
+            if case == Case::Resume {
+                render_panel(&app, "recovery-offered.png");
+            }
+
+            if case == Case::Changed {
+                fs::write(source.join("big.bin"), "rewritten").unwrap();
+                let id = app.pending_operation_id;
+                let click = click_panel(&app, &fl!("resume"));
+                let _queued = app.update(click);
+                let (operation, controller) = app.pending_operations[&id].clone();
+                let error = perform(operation, controller).unwrap_err();
+                let _ = app.update(Message::PendingError(id, error));
+                assert!(matches!(
+                    app.dialog_pages.front(),
+                    Some(DialogPage::FailedOperations(ids)) if ids[..] == [id]
+                ));
+                // Still offered, as it was
+                assert_eq!(interrupted(&state), copies);
+                assert_eq!(fs::read(&destination).unwrap(), b"");
+                assert_eq!(contents(&target).len(), 4);
+                panel_text(&app, &title);
+                render_panel(&app, "recovery-resume-failed.png");
+            }
+
+            let resume = matches!(case, Case::Resume | Case::ResumeVerified);
+            let label = if resume {
+                fl!("resume")
+            } else {
+                fl!("discard")
+            };
+            let id = app.pending_operation_id;
+            let click = click_panel(&app, &label);
+            assert!(match &click {
+                Message::ResumeCopy(chosen) => resume && chosen == copy,
+                Message::DiscardCopy(chosen) => !resume && chosen == copy,
+                _ => false,
+            });
+            let _queued = app.update(click.clone());
+            // A second click that was on its way starts nothing
+            let _again = app.update(click);
+            assert_eq!(app.pending_operations.len(), 1);
+            assert!(!panel_shows(&app, &fl!("interrupted-copies")));
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let done = perform(operation, controller).unwrap();
+            let _ = app.update(Message::PendingComplete(id, done));
+
+            assert!(app.interrupted_copies.is_empty());
+            assert!(!panel_shows(&app, &fl!("interrupted-copies")));
+            assert_eq!(interrupted(&state), []);
+            let left: Vec<_> = contents(&state)
+                .into_iter()
+                .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "checkpoint"))
+                .collect();
+            assert_eq!(left, []);
+            assert_eq!(fs::read(state.join("notes")).unwrap(), b"mine");
+            let mut expected = unrelated.clone();
+            if resume {
+                expected.push((destination, data.clone()));
+                expected.sort();
+                assert_eq!(fs::read(source.join("big.bin")).unwrap(), data);
+            } else if case == Case::Discard {
+                assert_eq!(fs::read(source.join("big.bin")).unwrap(), data);
+            }
+            assert_eq!(contents(&target), expected, "{case:?}");
+            if case == Case::Resume {
+                render_panel(&app, "recovery-resumed.png");
+            }
+        }
+    }
+
+    fn copy_of(from: &Path, to: &Path) -> Operation {
+        Operation::Copy {
+            paths: vec![from.to_path_buf()],
+            to: to.to_path_buf(),
+            verify: false,
+        }
+    }
+
+    #[test]
+    fn duplicating_a_large_file_again_while_it_is_copied_makes_two_copies() {
+        use crate::operation::copy_checkpoint::test_store::Recording;
+        use crate::operation::reader::throttle::Throttle;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (folder, state) = (tmp.path().join("folder"), tmp.path().join("state"));
+        fs::create_dir(&folder).unwrap();
+        let data: Vec<u8> = (0..INTERRUPTED_LEN).map(|i| (i % 251) as u8).collect();
+        let source = folder.join("big.bin");
+        fs::write(&source, &data).unwrap();
+        let _recording = Recording::new(&folder, &state);
+        let quarter = INTERRUPTED_LEN as u64 / 4;
+        let held = Throttle::holding(&source, quarter);
+
+        let first = Controller::default();
+        let (first_copy, _) = start(copy_of(&source, &folder), first.clone());
+        wait_for_bytes(&first, quarter);
+        let second = Controller::default();
+        let (second_copy, _) = start(copy_of(&source, &folder), second.clone());
+        wait_for_bytes(&second, quarter);
+
+        // Each took a name of its own before copying
+        let copies = ["big (Copy 1).bin", "big (Copy 2).bin"].map(|name| folder.join(name));
+        for copy in &copies {
+            assert_eq!(fs::read(copy).unwrap(), b"", "{copy:?}");
+        }
+        drop(held);
+        first_copy.join().unwrap().unwrap();
+        second_copy.join().unwrap().unwrap();
+
+        for copy in &copies {
+            assert_eq!(fs::read(copy).unwrap(), data, "{copy:?}");
+        }
+        assert_eq!(contents(&folder).len(), 3);
+        assert_eq!(contents(&state), []);
+    }
+
+    #[test]
+    fn a_second_copy_to_a_name_being_copied_asks_before_copying() {
+        use crate::operation::ReplaceResult;
+        use crate::operation::copy_checkpoint::test_store::Recording;
+        use crate::operation::reader::throttle::Throttle;
+
+        for answer in [ReplaceResult::Replace(false), ReplaceResult::KeepBoth] {
+            let tmp = tempfile::tempdir().unwrap();
+            let [large, other, target, state] =
+                ["large", "other", "target", "state"].map(|name| tmp.path().join(name));
+            for dir in [&large, &other, &target] {
+                fs::create_dir(dir).unwrap();
+            }
+            let data: Vec<u8> = (0..INTERRUPTED_LEN).map(|i| (i % 251) as u8).collect();
+            fs::write(large.join("name.bin"), &data).unwrap();
+            fs::write(other.join("name.bin"), "other").unwrap();
+            let _recording = Recording::new(&target, &state);
+            let quarter = INTERRUPTED_LEN as u64 / 4;
+            let held = Throttle::holding(&large, quarter);
+
+            let first = Controller::default();
+            let (first_copy, _) = start(copy_of(&large.join("name.bin"), &target), first.clone());
+            wait_for_bytes(&first, quarter);
+            let second = Controller::default();
+            let (second_copy, mut asked) =
+                start(copy_of(&other.join("name.bin"), &target), second.clone());
+
+            let message = next_question(&mut asked);
+            let Message::DialogPush(DialogPage::Replace { tx, .. }, _) = message else {
+                panic!("{message:?}");
+            };
+            assert_eq!(second.snapshot().bytes_done, 0);
+            tx.try_send(answer).unwrap();
+            second_copy.join().unwrap().unwrap();
+            drop(held);
+            first_copy.join().unwrap().unwrap();
+
+            let mut expected = if answer == ReplaceResult::KeepBoth {
+                vec![
+                    (target.join("name.bin"), data.clone()),
+                    (target.join("name (Copy 1).bin"), b"other".to_vec()),
+                ]
+            } else {
+                // The later choice to replace stays
+                vec![(target.join("name.bin"), b"other".to_vec())]
+            };
+            expected.sort();
+            assert_eq!(contents(&target), expected, "{answer:?}");
+            assert_eq!(contents(&state), [], "{answer:?}");
+        }
+    }
+
+    /// The next thing an operation asks.
+    fn next_question(asked: &mut mpsc::Receiver<Message>) -> Message {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(message) = asked.try_recv() {
+                return message;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "nothing asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn menu_offers_extract(app: &App, render: Option<&str>) -> bool {
