@@ -669,6 +669,67 @@ fn finish_tgz<W: io::Write>(archive: TgzBuilder<W>) -> io::Result<W> {
         .map_err(io::IntoInnerError::into_error)
 }
 
+/// Writes a tar.zst archive. The checks are on the uncompressed side, as for tar.gz. The frame
+/// carries a checksum of the content, which is what lets a test notice damaged data.
+type TarZstBuilder<W> =
+    tar::Builder<Controlled<zstd::stream::write::Encoder<'static, io::BufWriter<W>>>>;
+
+fn tar_zst_builder<W: io::Write>(
+    writer: W,
+    controller: Controller,
+) -> io::Result<TarZstBuilder<W>> {
+    let mut encoder = zstd::stream::write::Encoder::new(
+        io::BufWriter::new(writer),
+        zstd::DEFAULT_COMPRESSION_LEVEL,
+    )?;
+    encoder.include_checksum(true)?;
+    Ok(tar::Builder::new(Controlled::new(encoder, controller)))
+}
+
+/// Finish a tar.zst archive, reporting errors from the tar trailer, the end of the zstd frame and
+/// the final flush, and return the underlying writer.
+fn finish_tar_zst<W: io::Write>(archive: TarZstBuilder<W>) -> io::Result<W> {
+    archive
+        .into_inner()?
+        .into_inner()
+        .finish()?
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)
+}
+
+/// Adds each of `paths`, named relative to `base`, to the TAR `archive`.
+fn append_paths<W: io::Write>(
+    archive: &mut tar::Builder<W>,
+    paths: &[PathBuf],
+    base: &Path,
+    controller: &Controller,
+    failed: &dyn Fn(&dyn Display) -> OperationError,
+) -> Result<(), OperationError> {
+    let total_paths = paths.len();
+    let sizes = file_sizes(paths, controller)?;
+    let mut bytes_done = 0u64;
+    let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
+    for (i, path) in paths.iter().enumerate() {
+        checkpoint(controller)?;
+
+        controller.set_progress((i as f32) / total_paths as f32);
+        report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
+
+        if let Some(relative_path) = path
+            .strip_prefix(base)
+            .map_err(|e| OperationError::from_err(e, controller))?
+            .to_str()
+        {
+            archive
+                .append_path_with_name(path, relative_path)
+                .map_err(|e| failed(&e))?;
+        }
+        bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
+    }
+    report_all_done(controller);
+    Ok(())
+}
+
 /// Finish a zip archive, reporting errors from the central directory and the final flush, and
 /// return the underlying writer.
 fn finish_zip<W: io::Write + io::Seek>(archive: zip::ZipWriter<io::BufWriter<W>>) -> io::Result<W> {
@@ -746,31 +807,17 @@ fn write_archive(
     match archive_type {
         ArchiveType::Tgz => {
             let mut archive = tgz_builder(output, controller.clone());
-
-            let total_paths = paths.len();
-            let sizes = file_sizes(paths, controller)?;
-            let mut bytes_done = 0u64;
-            let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
-            for (i, path) in paths.iter().enumerate() {
-                checkpoint(controller)?;
-
-                controller.set_progress((i as f32) / total_paths as f32);
-                report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
-
-                if let Some(relative_path) = path
-                    .strip_prefix(base)
-                    .map_err(|e| OperationError::from_err(e, controller))?
-                    .to_str()
-                {
-                    archive
-                        .append_path_with_name(path, relative_path)
-                        .map_err(|e| failed(&e))?;
-                }
-                bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
-            }
-            report_all_done(controller);
-
+            append_paths(&mut archive, paths, base, controller, &failed)?;
             let file = finish_tgz(archive).map_err(|e| failed(&e))?;
+            file.get_ref()
+                .sync()
+                .map_err(|e| Stage::Save.error(to, &e, controller))?;
+        }
+        ArchiveType::TarZst => {
+            let mut archive =
+                tar_zst_builder(output, controller.clone()).map_err(|e| failed(&e))?;
+            append_paths(&mut archive, paths, base, controller, &failed)?;
+            let file = finish_tar_zst(archive).map_err(|e| failed(&e))?;
             file.get_ref()
                 .sync()
                 .map_err(|e| Stage::Save.error(to, &e, controller))?;
@@ -2152,6 +2199,35 @@ mod tests {
         let (archive, fail) = build();
         fail.set(true);
         let err = super::finish_tgz(archive).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn finishing_tar_zst_reports_write_errors() {
+        let build = || {
+            let (sink, fail) = failing_sink();
+            let mut archive = super::tar_zst_builder(sink, Controller::default()).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(5);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "a.txt", &b"hello"[..])
+                .unwrap();
+            (archive, fail)
+        };
+
+        let (archive, _) = build();
+        let finished = super::finish_tar_zst(archive).unwrap();
+        assert!(
+            finished
+                .data
+                .get_ref()
+                .starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        );
+
+        let (archive, fail) = build();
+        fail.set(true);
+        let err = super::finish_tar_zst(archive).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     }
 

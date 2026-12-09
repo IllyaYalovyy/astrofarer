@@ -118,6 +118,7 @@ extract-to = Extract To...
 extract-to-title = Extract to folder
 extract-invalid-zip = "{$name}" is damaged or is not a valid ZIP archive.
 extract-invalid-gzip-tar = "{$name}" is damaged or is not a gzip-compressed TAR archive.
+extract-invalid-zstd-tar = "{$name}" is damaged or is not a Zstandard-compressed TAR archive.
 extract-unsupported = "{$name}" is not a supported archive.
 
 ## Archive test results

@@ -1063,6 +1063,38 @@ async fn compress_then_extract_tgz_round_trips() {
     round_trip(ArchiveType::Tgz).await;
 }
 
+#[test(compio::test)]
+async fn compress_then_extract_tar_zst_round_trips() {
+    round_trip(ArchiveType::TarZst).await;
+}
+
+/// The archive that `Compress` writes passes Test Archive, and the same stream cut short does not.
+#[test(compio::test)]
+async fn tar_zst_made_by_compress_passes_and_a_truncated_one_fails_the_test() {
+    let tmp = tempdir().unwrap();
+    let proj = project_tree(tmp.path());
+    let archive = tmp.path().join("proj.tar.zst");
+    perform(compress_op(&[&proj], &archive, ArchiveType::TarZst))
+        .await
+        .ok();
+    let bytes = fs::read(&archive).unwrap();
+    assert_eq!(bytes[..4], [0x28, 0xb5, 0x2f, 0xfd], "a zstd frame");
+
+    let verify = |path: &Path| Operation::Verify {
+        path: path.to_path_buf(),
+        password: None,
+    };
+    perform(verify(&archive)).await.ok();
+
+    let cut = tmp.path().join("cut.tar.zst");
+    for len in [0, 4, bytes.len() / 2, bytes.len() - 1] {
+        fs::write(&cut, &bytes[..len]).unwrap();
+        let out = perform(verify(&cut)).await;
+        let message = out.err();
+        assert!(message.contains("is damaged or is not"), "{len}: {message}");
+    }
+}
+
 /// Contents of `project_tree`: "hello", a script and three bytes of data.
 const PROJECT_BYTES: u64 = 5 + 10 + 3;
 /// The project folder, its two sub folders and its three files.

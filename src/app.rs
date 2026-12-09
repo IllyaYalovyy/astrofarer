@@ -546,18 +546,20 @@ pub enum ContextPage {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ArchiveType {
     Tgz,
+    TarZst,
     #[default]
     Zip,
 }
 
 impl ArchiveType {
     pub const fn all() -> &'static [Self] {
-        &[Self::Tgz, Self::Zip]
+        &[Self::Tgz, Self::TarZst, Self::Zip]
     }
 
     pub const fn extension(&self) -> &str {
         match self {
             Self::Tgz => ".tgz",
+            Self::TarZst => ".tar.zst",
             Self::Zip => ".zip",
         }
     }
@@ -8274,8 +8276,13 @@ mod compress_dialog_tests {
                         .read_to_string(&mut contents)
                         .unwrap();
                 }
-                ArchiveType::Tgz => {
-                    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+                ArchiveType::Tgz | ArchiveType::TarZst => {
+                    let reader: Box<dyn Read> = if archive_type == ArchiveType::Tgz {
+                        Box::new(flate2::read::GzDecoder::new(file))
+                    } else {
+                        Box::new(zstd::stream::read::Decoder::new(file).unwrap())
+                    };
+                    let mut tar = tar::Archive::new(reader);
                     for entry in tar.entries().unwrap() {
                         let mut entry = entry.unwrap();
                         let mut name = entry.path().unwrap().to_str().unwrap().to_string();

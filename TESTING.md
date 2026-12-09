@@ -34,8 +34,9 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Double-click a disposable ZIP and TGZ with an archive manager installed: it opens them and nothing
       is extracted. Without one (even with Astrofarer set as the ZIP default in `mimeapps.list`), Open
       With appears, does not list Astrofarer, and no new Astrofarer window opens.
-- [ ] Select a disposable ZIP, TGZ, TGZ cut short and `.tar` -> Test archive: one dialog reports Passed,
-      Passed, Failed and Incomplete, and no file or folder appears. An encrypted ZIP asks for its password;
+- [ ] Compress a disposable folder as `.tar.zst`, then Extract it: the folder comes back unchanged. Select a
+      disposable ZIP, TGZ, TAR.ZST, TGZ cut short, TAR.ZST cut short and `.tar` -> Test archive: one dialog
+      reports Passed, Passed, Passed, Failed, Failed and Incomplete, and no file or folder appears. An encrypted ZIP asks for its password;
       closing that prompt, or cancelling a running test, reports Incomplete.
 - [ ] Settings -> turn on Verify copied files. Copy a disposable folder: the job says `Copying and
       verifying` and ends as `Copied and verified`. Move it to another device: the sources go only after

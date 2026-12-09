@@ -24,6 +24,7 @@ pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
     "application/gzip",
     "application/x-compressed-tar",
     "application/x-tar",
+    "application/x-zstd-compressed-tar",
     "application/zip",
     #[cfg(feature = "bzip2")]
     "application/x-bzip",
@@ -44,7 +45,9 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".tar.gz",
     ".tar.lzma",
     ".tar.xz",
+    ".tar.zst",
     ".tgz",
+    ".tzst",
     ".tar",
     ".zip",
 ];
@@ -136,7 +139,10 @@ pub fn can_extract(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
 /// Whether to offer [`verify`] for a file reported as `mime`; see [`can_extract`].
 pub fn can_verify(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
     match mime.essence_str() {
-        "application/zip" | "application/gzip" | "application/x-compressed-tar" => true,
+        "application/zip"
+        | "application/gzip"
+        | "application/x-compressed-tar"
+        | "application/x-zstd-compressed-tar" => true,
         // The other supported formats cannot be checked
         other => !SUPPORTED_ARCHIVE_TYPES.contains(&other) && can_extract(mime, file),
     }
@@ -188,6 +194,14 @@ pub fn extract(
             // Look at the first header before anything is created in the destination
             check_gzip_tar(path).map_err(|e| read_error(e, invalid, controller))?;
             let mut reader = flate2::read::GzDecoder::new(open()?);
+            unpack(&mut reader, &|e| read_error(e, invalid, controller))
+        }
+        "application/x-zstd-compressed-tar" => {
+            let invalid = || fl!("extract-invalid-zstd-tar", name = name());
+            // Look at the first header before anything is created in the destination
+            check_zstd_tar(path).map_err(|e| read_error(e, invalid, controller))?;
+            let mut reader =
+                zstd_decoder(open()?).map_err(|e| read_error(e, invalid, controller))?;
             unpack(&mut reader, &|e| read_error(e, invalid, controller))
         }
         "application/x-tar" => unpack(&mut open()?, &plain),
@@ -266,6 +280,13 @@ pub fn verify(
                 Err(_) if !named_tar && is_other_gzip(path, controller) => Err(unsupported()),
                 Err(e) => Err(read_error(e, invalid, controller)),
             }
+        }
+        "application/x-zstd-compressed-tar" => {
+            let invalid = || found_damage(fl!("extract-invalid-zstd-tar", name = name()));
+            open_zstd(path, controller)
+                .and_then(|reader| verify_tar(reader, controller))
+                .map(drop)
+                .map_err(|e| read_error(e, invalid, controller))
         }
         "application/zip" => {
             let invalid = || found_damage(fl!("extract-invalid-zip", name = name()));
@@ -399,8 +420,29 @@ fn check_zip<R: io::Read + io::Seek>(
 /// Returns the number of entries.
 fn verify_gzip_tar(path: &Path, controller: &Controller) -> io::Result<u64> {
     let file = io::BufReader::new(OpReader::new(path, controller.clone())?);
+    verify_tar(GzipMembers::new(file), controller)
+}
+
+/// The decompressed stream of the zstd file at `path`. A frame that ends early is an error, and
+/// so is a frame whose checksum does not match.
+fn open_zstd(path: &Path, controller: &Controller) -> io::Result<impl Read> {
+    zstd_decoder(io::BufReader::new(OpReader::new(path, controller.clone())?))
+}
+
+/// Decompresses `reader`. An empty file is no zstd stream, though the decoder would read it as an
+/// empty one.
+fn zstd_decoder<R: BufRead>(mut reader: R) -> io::Result<impl Read> {
+    if reader.fill_buf()?.is_empty() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    zstd::stream::read::Decoder::with_buffer(reader)
+}
+
+/// Reads every entry of the TAR in `reader`, and then the rest of the stream, which is where a
+/// compressed stream keeps its checksum. Returns the number of entries.
+fn verify_tar(reader: impl Read, controller: &Controller) -> io::Result<u64> {
     // The checks for cancellation are on the unpacked side, as in `unpack_tar`
-    let reader = Controlled::new(GzipMembers::new(file), controller.clone());
+    let reader = Controlled::new(reader, controller.clone());
     let mut archive = tar::Archive::new(reader);
     let mut buffer = vec![0; ARCHIVE_CHUNK];
     let mut entries = 0;
@@ -498,6 +540,14 @@ fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> i
 fn check_gzip_tar(path: &Path) -> io::Result<()> {
     let file = fs::File::open(path)?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(file)));
+    archive.entries()?.next().transpose()?;
+    Ok(())
+}
+
+/// Fails unless `path` starts like a zstd-compressed TAR.
+fn check_zstd_tar(path: &Path) -> io::Result<()> {
+    let file = io::BufReader::new(fs::File::open(path)?);
+    let mut archive = tar::Archive::new(zstd_decoder(file)?);
     archive.entries()?.next().transpose()?;
     Ok(())
 }
@@ -1268,6 +1318,13 @@ mod verify_tests {
         encoder.finish().unwrap()
     }
 
+    fn zstd_frame(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.include_checksum(true).unwrap();
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
     /// Two files, the first long enough to need several reads.
     fn tar_of_two() -> Vec<u8> {
         let mut tar = tar::Builder::new(Vec::new());
@@ -1331,6 +1388,41 @@ mod verify_tests {
         let members = [gzip(head, 6), gzip(tail, 6)].concat();
         passes("members.tgz", &members);
         passes("padded.tgz", &[&members[..], &[0; 20_000]].concat());
+    }
+
+    #[test]
+    fn zstd_tar_passes_and_every_truncation_fails() {
+        let tar = tar_of_two();
+        let frame = zstd_frame(&tar);
+        passes("two.tar.zst", &frame);
+        let (head, tail) = tar.split_at(1000);
+        passes(
+            "frames.tar.zst",
+            &[zstd_frame(head), zstd_frame(tail)].concat(),
+        );
+        // An empty TAR is still a TAR
+        passes("empty.tar.zst", &zstd_frame(&[0; 1024]));
+        for len in 0..frame.len() {
+            fails("cut.tar.zst", &frame[..len]);
+        }
+        // Not compressed at all
+        fails("plain.tar.zst", &tar);
+        fails("garbage.tar.zst", b"not a zstd stream");
+        fails("two.tar.zst", &[&frame[..], b"garbage"].concat());
+        // Compressed, but not a TAR
+        fails(
+            "text.tar.zst",
+            &zstd_frame(&b"a single compressed file".repeat(100)),
+        );
+    }
+
+    #[test]
+    fn damaged_zstd_tar_fails() {
+        let frame = zstd_frame(&tar_of_two());
+        // The checksum that ends the frame, and what it covers
+        for at in [frame.len() - 4, frame.len() - 1, frame.len() / 2, 20] {
+            fails("data.tar.zst", &flipped(&frame, at));
+        }
     }
 
     #[test]

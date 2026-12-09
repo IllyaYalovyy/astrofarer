@@ -46,6 +46,7 @@ xdg-mime = { git = "https://github.com/ebassi/xdg-mime-rs" }
 bzip2 = { version = "0.6", optional = true }           #TODO: replace with pure Rust crate
 flate2 = "1.1"
 tar = "0.4.46"
+zstd = "0.14"
 lzma-rust2 = { version = "0.25", optional = true }
 ordermap = { version = "1.2.2", features = ["serde"] }
 # Internationalization

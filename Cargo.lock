@@ -455,6 +455,7 @@ dependencies = [
  "xdg-mime",
  "xdgen",
  "zip",
+ "zstd",
 ]
 
 [[package]]
