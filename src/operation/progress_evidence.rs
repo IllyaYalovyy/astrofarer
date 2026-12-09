@@ -185,14 +185,14 @@ mod cases {
         controller: &Controller,
         rates: &Rates,
     ) {
-        let paused = controller.is_paused();
+        let status = controller.status();
         let row = pending_row(0, op, controller, rates);
         let footer = footer_body(
-            op.pending_text(controller.progress(), controller.state()),
+            op.pending_text(controller.progress(), status),
             controller.progress(),
-            paused,
+            controller.is_paused(),
             1,
-            combined_rate_text([rates], paused),
+            combined_rate_text([rates], status),
         );
         let view: cosmic::Element<'_, Message> = widget::column::with_children([
             widget::container(row).padding(12).into(),
@@ -244,8 +244,9 @@ mod cases {
             let finished = handle.is_finished();
             let snapshot = controller.snapshot();
             let state = controller.state();
+            let status = controller.status();
             // The same call the application's tick makes
-            tracker.update(&snapshot, state);
+            tracker.update(&snapshot, status);
             let bar = controller.progress();
             let now = Instant::now();
             let elapsed = now - start;
@@ -262,7 +263,7 @@ mod cases {
                 log,
                 "{} {:?} {:.4} {} {:?} {} {:?} {} {} {}",
                 elapsed.as_millis(),
-                state,
+                status,
                 bar,
                 snapshot.bytes_done,
                 snapshot.total_bytes,
@@ -281,7 +282,7 @@ mod cases {
             )
             .unwrap();
             let wanted = script(elapsed, &controller, rates);
-            tracker.update(&controller.snapshot(), controller.state());
+            tracker.update(&controller.snapshot(), controller.status());
             let due = last_frame.is_none_or(|at| now - at >= FRAME_EVERY);
             if wanted || due || finished {
                 render_frame(out, frames, &op, &controller, tracker.rates());

@@ -7,6 +7,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Pausing a transfer or archive job shows **Pausing** until its work has
+  actually stopped, then **Paused**, and **Resuming** until it goes on again.
+  Progress stays where it was. A file that GVFS copies by itself cannot be
+  paused part way: the job stays **Pausing** until that file is done.
 - A copy of a large file (64 MiB or more) that was cut short because
   Astrofarer or the computer stopped is listed in the operations panel after a
   restart. **Resume** continues it and **Discard** removes only its partial

@@ -76,7 +76,9 @@ use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
 };
 use crate::operation::copy_checkpoint;
-use crate::operation::progress_text::{ProgressTracker, Rates, combined_rate_text};
+use crate::operation::progress_text::{
+    ProgressTracker, Rates, combined_rate_text, combined_status,
+};
 use crate::operation::progress_view::{footer_body, interrupted_row, pending_row};
 use crate::operation::{
     Controller, InterruptedCopy, Operation, OperationError, OperationErrorType, OperationSelection,
@@ -1373,7 +1375,7 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Give every pending operation's estimator its latest counts and state, and forget the
+    /// Give every pending operation's estimator its latest counts and status, and forget the
     /// estimators of operations that are gone.
     fn update_progress_trackers(&mut self) {
         self.progress_trackers
@@ -1382,8 +1384,20 @@ impl App {
             self.progress_trackers
                 .entry(*id)
                 .or_default()
-                .update(&controller.snapshot(), controller.state());
+                .update(&controller.snapshot(), controller.status());
         }
+    }
+
+    /// Whether what is shown of the pending operations can still change by itself. A pause
+    /// settles only once the worker waits and its estimator has seen that.
+    fn progress_is_changing(&self) -> bool {
+        self.pending_operations.iter().any(|(id, (_, controller))| {
+            !(controller.is_paused()
+                && self
+                    .progress_trackers
+                    .get(id)
+                    .is_some_and(ProgressTracker::is_paused))
+        })
     }
 
     /// Looks for copies that were interrupted, by this process or an earlier one.
@@ -2420,7 +2434,7 @@ impl App {
                 }
                 let progress = controller.progress();
                 section = section.add(widget::column::with_children([
-                    widget::text::body(op.pending_text(progress, controller.state())).into(),
+                    widget::text::body(op.pending_text(progress, controller.status())).into(),
                     widget::text::body(error).into(),
                 ]));
             }
@@ -7055,7 +7069,7 @@ impl Application for App {
                 }
                 let progress = controller.progress();
                 if title.is_empty() {
-                    title = op.pending_text(progress, controller.state());
+                    title = op.pending_text(progress, controller.status());
                 }
                 total_progress += progress;
                 count += 1;
@@ -7088,7 +7102,12 @@ impl Application for App {
             }
         }
 
-        let footer_rates = combined_rate_text(rates, all_paused);
+        let status = combined_status(
+            self.pending_operations
+                .values()
+                .map(|(_, controller)| controller.status()),
+        );
+        let footer_rates = combined_rate_text(rates, status);
 
         Some(footer_body(
             title,
@@ -7579,11 +7598,7 @@ impl Application for App {
 
             if self.core.main_window_id().is_some() {
                 // Force refresh the UI every 100ms while an operation is active.
-                if self
-                    .pending_operations
-                    .values()
-                    .any(|(_, controller)| !controller.is_paused())
-                {
+                if self.progress_is_changing() {
                     subscriptions.push(
                         cosmic::iced::time::every(Duration::from_millis(100))
                             .map(|_| Message::ProgressTick),
@@ -9939,6 +9954,187 @@ mod extract_tests {
         }
     }
 
+    /// Asserts that the footer says `text`, and renders it to the artifact `name`.
+    fn footer_shows(app: &App, text: &str, name: &str) {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            PANEL,
+            app.footer().expect("a footer"),
+        );
+        ui.find(text.to_owned())
+            .unwrap_or_else(|err| panic!("{text:?} is not in the footer: {err}"));
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the footer")
+                .matches_image(PathBuf::from(artifacts).join(name))
+                .expect("write the footer render");
+        }
+    }
+
+    #[test]
+    fn a_throttled_copy_holds_still_while_paused_and_ends_with_the_same_bytes() {
+        use crate::clipboard::{ClipboardKind, ClipboardPaste};
+        use crate::operation::ControllerStatus;
+        use crate::operation::reader::throttle::Throttle;
+        use std::sync::atomic::Ordering;
+
+        // Copied in 32 pieces of 128 KiB
+        const LEN: usize = 4 * 1024 * 1024;
+        const DELAY: Duration = Duration::from_millis(25);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let wait_until = |what: &str, reached: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !reached() {
+                assert!(start.elapsed() < Duration::from_secs(30), "never {what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        for cancel_while_paused in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (source, target) = (dir.join("source"), dir.join("target"));
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(source.join("video.bin"), &data).unwrap();
+            let copied = target.join("video.bin");
+
+            let throttle = Throttle::new(&source, DELAY);
+            throttle.hold_at(LEN as u64 / 4);
+            let pieces = throttle.checkpoints();
+
+            let mut app = app_in(dir);
+            let id = app.pending_operation_id;
+            // The unrun task owns the primary controller: dropping it would cancel the job
+            let _task = app.update(Message::PasteContents(
+                target.clone(),
+                ClipboardPaste {
+                    kind: ClipboardKind::Copy,
+                    paths: vec![source.join("video.bin")],
+                },
+            ));
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let job = controller.clone();
+
+            // The operation thread, which the test can keep busy as another job would
+            let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                compio::runtime::Runtime::new().unwrap().block_on(async {
+                    let copy = async {
+                        let (tx, _rx) = mpsc::channel(1);
+                        let tx = Arc::new(tokio::sync::Mutex::new(tx));
+                        done_tx.send(operation.perform(&tx, job).await).unwrap();
+                    };
+                    let busy = async {
+                        if let Ok((entered, release)) = busy_rx.await {
+                            let entered: std::sync::mpsc::Sender<()> = entered;
+                            let release: std::sync::mpsc::Receiver<()> = release;
+                            entered.send(()).unwrap();
+                            _ = release.recv();
+                        }
+                    };
+                    cosmic::iced::futures::future::join(copy, busy).await;
+                });
+            });
+            let phase = |app: &App| {
+                let (operation, controller) = &app.pending_operations[&id];
+                let (_, activity) = operation.job().unwrap();
+                Phase::of(&controller.snapshot(), controller.status())
+                    .text(&activity, controller.progress())
+            };
+            // The first word of the phase line, without the marks around a placeholder
+            let word = |app: &App| {
+                let phase = phase(app).replace(['\u{2068}', '\u{2069}'], "");
+                phase.split(' ').next().unwrap_or_default().to_owned()
+            };
+            let click = |app: &App, from_right| {
+                click_below_title(app, id, from_right, PANEL.height).expect("a button")
+            };
+
+            // Held in the middle of its ninth piece, where it cannot act on a pause yet
+            wait_until("a quarter done", &|| pieces.load(Ordering::SeqCst) == 9);
+            let _ = app.update(Message::ProgressTick);
+            let pause = click(&app, 72.0);
+            assert!(matches!(pause, Message::PendingPause(_, true)));
+            let _ = app.update(pause);
+            assert_eq!(controller.status(), ControllerStatus::Pausing);
+            assert_eq!(word(&app), "Pausing");
+            panel_text(&app, &phase(&app));
+            footer_shows(&app, &fl!("progress-state-pausing"), "footer-pausing.png");
+            render_panel(&app, "copy-pausing.png");
+            assert!(app.progress_is_changing());
+
+            // It finishes the piece it is on, and waits
+            throttle.hold_at(u64::MAX);
+            wait_until("paused", &|| {
+                controller.status() == ControllerStatus::Paused
+            });
+            let _ = app.update(Message::ProgressTick);
+            assert!(!app.progress_is_changing());
+            let progress = || {
+                (
+                    controller.snapshot(),
+                    controller.progress(),
+                    fs::metadata(&copied).unwrap().len(),
+                    pieces.load(Ordering::SeqCst),
+                )
+            };
+            let paused_at = progress();
+            assert_eq!(paused_at.0.bytes_done, 9 * 128 * 1024);
+            assert_eq!(paused_at.2, paused_at.0.bytes_done);
+            // Long enough for the rest of the copy, had it gone on
+            std::thread::sleep(DELAY * 40);
+            assert_eq!(progress(), paused_at, "the copy advanced while paused");
+            assert!(done.try_recv().is_err());
+            assert_eq!(word(&app), "Paused");
+            panel_text(&app, &phase(&app));
+            footer_shows(&app, &fl!("progress-state-paused"), "footer-paused.png");
+            render_panel(&app, "copy-paused.png");
+
+            if cancel_while_paused {
+                drop(busy_tx);
+                let cancel = click(&app, 36.0);
+                let _ = app.update(cancel);
+                let result = done.recv_timeout(Duration::from_secs(30)).unwrap();
+                let _ = app.update(Message::PendingError(id, result.unwrap_err()));
+                assert!(!copied.exists(), "the partial copy is removed");
+            } else {
+                let (entered_tx, entered) = std::sync::mpsc::channel();
+                let (release, release_rx) = std::sync::mpsc::channel();
+                busy_tx.send((entered_tx, release_rx)).unwrap();
+                entered.recv_timeout(Duration::from_secs(30)).unwrap();
+
+                let resume = click(&app, 72.0);
+                assert!(matches!(resume, Message::PendingPause(_, false)));
+                let _ = app.update(resume);
+                assert_eq!(controller.status(), ControllerStatus::Resuming);
+                assert_eq!(word(&app), "Resuming");
+                panel_text(&app, &phase(&app));
+                footer_shows(&app, &fl!("progress-state-resuming"), "footer-resuming.png");
+                render_panel(&app, "copy-resuming.png");
+                assert!(app.progress_is_changing());
+                assert_eq!(progress(), paused_at);
+
+                release.send(()).unwrap();
+                let result = done.recv_timeout(Duration::from_secs(30)).unwrap();
+                assert_eq!(controller.snapshot().bytes_done, LEN as u64);
+                // Went on from where it was: no piece was copied twice
+                assert_eq!(pieces.load(Ordering::SeqCst), 32);
+                let _ = app.update(Message::PendingComplete(id, result.unwrap()));
+                assert_eq!(fs::read(&copied).unwrap(), data);
+            }
+            worker.join().unwrap();
+            assert!(app.pending_operations.is_empty());
+            assert_eq!(fs::read(source.join("video.bin")).unwrap(), data);
+        }
+    }
+
     #[test]
     fn a_running_archive_test_and_a_copy_are_told_apart_and_cancelled_alone() {
         use crate::clipboard::{ClipboardKind, ClipboardPaste};
@@ -10020,7 +10216,7 @@ mod extract_tests {
             let phase = |app: &App, id| {
                 let (operation, controller) = &app.pending_operations[&id];
                 let (_, activity) = operation.job().unwrap();
-                Phase::of(&controller.snapshot(), controller.state())
+                Phase::of(&controller.snapshot(), controller.status())
                     .text(&activity, controller.progress())
             };
             assert!(plain(&phase(&app, test)).starts_with("Testing ("));
@@ -10098,7 +10294,10 @@ mod extract_tests {
             wait_for_bytes(&controller(&app, kept), 2 * quarter);
             let pause = click_below_title(&app, kept, 72.0, PANEL.height).unwrap();
             let _ = app.update(pause);
-            assert_eq!(plain(&phase(&app, kept)).split(' ').next(), Some("Paused"));
+            // Pausing until the held job gets to where it can wait
+            let word = plain(&phase(&app, kept));
+            let word = word.split(' ').next();
+            assert!(matches!(word, Some("Pausing" | "Paused")), "{word:?}");
             render_panel(
                 &app,
                 &format!("jobs-paused-{}.png", u8::from(cancel_the_test)),

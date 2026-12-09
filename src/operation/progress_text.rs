@@ -4,7 +4,7 @@
 //! it can be tested without a window. [`ProgressTracker`] turns the byte counts of an operation
 //! into speed and time remaining that change about once per second, however often it is fed.
 
-use astrofarer_core::controller::ControllerState;
+use astrofarer_core::controller::ControllerStatus;
 use astrofarer_core::estimator::{Clock, Estimator, SystemClock};
 use astrofarer_core::progress::ProgressSnapshot;
 use std::path::Path;
@@ -117,7 +117,7 @@ impl Rates {
     }
 }
 
-/// Speed and time remaining as text, or the paused state in their place.
+/// Speed and time remaining as text, or the state of a pause in their place.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RateText {
     pub speed: Option<String>,
@@ -131,15 +131,27 @@ impl RateText {
     }
 }
 
-/// Text for `rates` in `state`. A paused operation shows that instead of numbers, and one
-/// that is finished, cancelled or failed has no speed to speak of.
-pub fn rate_text(rates: &Rates, state: ControllerState, finished: bool) -> RateText {
-    match state {
-        ControllerState::Paused => RateText {
-            paused: Some(fl!("progress-state-paused")),
+/// The word for a pause that is asked for, reached or being left.
+fn pause_word(status: ControllerStatus) -> Option<String> {
+    match status {
+        ControllerStatus::Pausing => Some(fl!("progress-state-pausing")),
+        ControllerStatus::Paused => Some(fl!("progress-state-paused")),
+        ControllerStatus::Resuming => Some(fl!("progress-state-resuming")),
+        _ => None,
+    }
+}
+
+/// Text for `rates` in `status`. An operation that is pausing, paused or resuming says that
+/// instead of numbers, and one that is finished, cancelled or failed has no speed to speak of.
+pub fn rate_text(rates: &Rates, status: impl Into<ControllerStatus>, finished: bool) -> RateText {
+    match status.into() {
+        status @ (ControllerStatus::Pausing
+        | ControllerStatus::Paused
+        | ControllerStatus::Resuming) => RateText {
+            paused: pause_word(status),
             ..RateText::default()
         },
-        ControllerState::Running if !finished => RateText {
+        ControllerStatus::Running if !finished => RateText {
             speed: rates.speed.map(format_speed),
             // A time of zero is no information: the work is not done until it reports so
             remaining: rates
@@ -152,18 +164,36 @@ pub fn rate_text(rates: &Rates, state: ControllerState, finished: bool) -> RateT
     }
 }
 
-/// Text for the footer: speed and time left of all running operations together, or that they
-/// are paused.
+/// The one status of several operations, for the footer.
+///
+/// It is a pause only if all are asked to pause, and reached only once all are paused. It is
+/// resuming while some are and none is running yet.
+pub fn combined_status(statuses: impl IntoIterator<Item = ControllerStatus>) -> ControllerStatus {
+    let (mut all_pausing, mut pausing, mut resuming, mut running) = (true, false, false, false);
+    for status in statuses {
+        pausing |= status == ControllerStatus::Pausing;
+        resuming |= status == ControllerStatus::Resuming;
+        running |= status == ControllerStatus::Running;
+        all_pausing &= matches!(status, ControllerStatus::Pausing | ControllerStatus::Paused);
+    }
+    if all_pausing && pausing {
+        ControllerStatus::Pausing
+    } else if all_pausing {
+        ControllerStatus::Paused
+    } else if resuming && !running {
+        ControllerStatus::Resuming
+    } else {
+        ControllerStatus::Running
+    }
+}
+
+/// Text for the footer: speed and time left of all running operations together, or the state
+/// of a pause as given by [`combined_status`].
 pub fn combined_rate_text<'a>(
     rates: impl IntoIterator<Item = &'a Rates>,
-    all_paused: bool,
+    status: ControllerStatus,
 ) -> RateText {
-    let state = if all_paused {
-        ControllerState::Paused
-    } else {
-        ControllerState::Running
-    };
-    rate_text(&Rates::combine(rates), state, false)
+    rate_text(&Rates::combine(rates), status, false)
 }
 
 /// The lines of detail under an operation's title. Unknown values are `None`, never zero.
@@ -205,7 +235,7 @@ pub fn is_finished(snapshot: &ProgressSnapshot) -> bool {
 pub fn progress_text(
     snapshot: &ProgressSnapshot,
     rates: &Rates,
-    state: ControllerState,
+    status: impl Into<ControllerStatus>,
 ) -> ProgressText {
     let bytes = snapshot
         .total_bytes
@@ -236,7 +266,7 @@ pub fn progress_text(
     ProgressText {
         bytes,
         files,
-        rates: rate_text(rates, state, is_finished(snapshot)),
+        rates: rate_text(rates, status, is_finished(snapshot)),
         item,
     }
 }
@@ -249,25 +279,31 @@ pub enum Phase {
     Working,
     /// Everything counted is done, and the result is being saved.
     Finishing,
+    /// Told to pause, and still at work.
+    Pausing,
     Paused,
+    /// Told to go on, and not yet at work.
+    Resuming,
     /// Told to stop, and not yet stopped.
     Cancelling,
     Failed,
 }
 
 impl Phase {
-    pub fn of(snapshot: &ProgressSnapshot, state: ControllerState) -> Self {
-        match state {
-            ControllerState::Paused => Self::Paused,
-            ControllerState::Cancelled => Self::Cancelling,
-            ControllerState::Failed => Self::Failed,
-            ControllerState::Running
+    pub fn of(snapshot: &ProgressSnapshot, status: impl Into<ControllerStatus>) -> Self {
+        match status.into() {
+            ControllerStatus::Pausing => Self::Pausing,
+            ControllerStatus::Paused => Self::Paused,
+            ControllerStatus::Resuming => Self::Resuming,
+            ControllerStatus::Cancelled => Self::Cancelling,
+            ControllerStatus::Failed => Self::Failed,
+            ControllerStatus::Running
                 if snapshot.total_bytes.is_none() && snapshot.total_files.is_none() =>
             {
                 Self::Preparing
             }
-            ControllerState::Running if is_finished(snapshot) => Self::Finishing,
-            ControllerState::Running => Self::Working,
+            ControllerStatus::Running if is_finished(snapshot) => Self::Finishing,
+            ControllerStatus::Running => Self::Working,
         }
     }
 
@@ -275,15 +311,14 @@ impl Phase {
     /// of it is done.
     pub fn text(self, activity: &str, ratio: f32) -> String {
         let percent = (ratio * 100.0) as i32;
+        let with_percent = |phase: String| fl!("job-percent", phase = phase, percent = percent);
         match self {
             Self::Preparing => fl!("job-preparing"),
             Self::Working => fl!("job-percent", phase = activity, percent = percent),
             Self::Finishing => fl!("job-finishing"),
-            Self::Paused => fl!(
-                "job-percent",
-                phase = fl!("progress-state-paused"),
-                percent = percent
-            ),
+            Self::Pausing => with_percent(fl!("progress-state-pausing")),
+            Self::Paused => with_percent(fl!("progress-state-paused")),
+            Self::Resuming => with_percent(fl!("progress-state-resuming")),
             Self::Cancelling => fl!("job-cancelling"),
             Self::Failed => fl!("failed"),
         }
@@ -329,24 +364,31 @@ impl<C: Clock + Clone> ProgressTracker<C> {
         &self.shown
     }
 
-    /// Take the operation's current counts and state.
+    /// Whether the last update found the work stopped by a pause.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Take the operation's current counts and status.
     ///
-    /// Pausing blanks the rates at once and stops the estimator's clock, so after a resume the
-    /// speed continues from before the pause instead of dropping to zero or spiking.
-    pub fn update(&mut self, snapshot: &ProgressSnapshot, state: ControllerState) {
-        match state {
-            ControllerState::Paused => {
+    /// A pause blanks the rates at once. The estimator's clock stops only while the worker
+    /// waits, so what it still does while pausing is timed, and after a resume the speed
+    /// continues from before the pause instead of dropping to zero or spiking.
+    pub fn update(&mut self, snapshot: &ProgressSnapshot, status: impl Into<ControllerStatus>) {
+        let status = status.into();
+        match status {
+            ControllerStatus::Paused | ControllerStatus::Resuming => {
                 self.estimator.pause();
                 self.paused = true;
                 self.shown = Rates::default();
                 self.refreshed_at = None;
                 return;
             }
-            ControllerState::Cancelled | ControllerState::Failed => {
+            ControllerStatus::Cancelled | ControllerStatus::Failed => {
                 self.shown = Rates::default();
                 return;
             }
-            ControllerState::Running => {}
+            ControllerStatus::Running | ControllerStatus::Pausing => {}
         }
         if self.paused {
             self.estimator.resume();
@@ -361,6 +403,11 @@ impl<C: Clock + Clone> ProgressTracker<C> {
             return;
         };
         self.estimator.record(snapshot.bytes_done.min(total));
+        if status == ControllerStatus::Pausing {
+            self.shown = Rates::default();
+            self.refreshed_at = None;
+            return;
+        }
 
         let now = self.clock.now();
         let due = self
@@ -385,6 +432,7 @@ impl<C: Clock + Clone> ProgressTracker<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astrofarer_core::controller::ControllerState;
     use astrofarer_core::estimator::ManualClock;
     use std::path::PathBuf;
 
@@ -808,6 +856,67 @@ mod tests {
         }
         let after = tracker.rates().speed.expect("speed after resume");
         assert!((after - 1_000.0).abs() < 100.0, "{after}");
+    }
+
+    #[test]
+    fn a_pause_on_its_way_is_named_and_does_not_distort_the_speed() {
+        let clock = ManualClock::default();
+        let mut tracker = ProgressTracker::new(&clock);
+        let total = 100_000_000;
+        let mut done = 0;
+        let mut step = |status, moving: bool, tracker: &mut ProgressTracker<&ManualClock>| {
+            tracker.update(&running(done, total), status);
+            clock.advance(Duration::from_millis(100));
+            done += if moving { 100 } else { 0 };
+        };
+        for _ in 0..=100 {
+            step(ControllerStatus::Running, true, &mut tracker);
+        }
+        // Still at work for two seconds after being told to pause, then waiting for a minute,
+        // then told to go on and not yet at work for another
+        for _ in 0..20 {
+            step(ControllerStatus::Pausing, true, &mut tracker);
+            assert_eq!(tracker.rates(), &Rates::default());
+        }
+        for status in [ControllerStatus::Paused, ControllerStatus::Resuming] {
+            for _ in 0..600 {
+                step(status, false, &mut tracker);
+                assert_eq!(tracker.rates(), &Rates::default());
+            }
+        }
+        for _ in 0..30 {
+            step(ControllerStatus::Running, true, &mut tracker);
+            let speed = tracker.rates().speed.expect("the speed from before");
+            assert!((speed - 1_000.0).abs() < 50.0, "{speed}");
+        }
+
+        for (status, word) in [
+            (ControllerStatus::Pausing, "Pausing"),
+            (ControllerStatus::Paused, "Paused"),
+            (ControllerStatus::Resuming, "Resuming"),
+        ] {
+            let text = rate_text(tracker.rates(), status, false);
+            assert_eq!(text.paused.map(plain).as_deref(), Some(word));
+            assert_eq!((text.speed, text.remaining), (None, None));
+            let phase = Phase::of(&running(30, 100), status).text("Copying", 0.3);
+            assert_eq!(plain(phase), format!("{word} (30%)"));
+        }
+    }
+
+    #[test]
+    fn the_footer_is_paused_only_once_every_operation_is() {
+        use ControllerStatus::{Cancelled, Paused, Pausing, Resuming, Running};
+        for (statuses, combined) in [
+            (&[Running, Paused][..], Running),
+            (&[Pausing, Paused], Pausing),
+            (&[Paused, Paused], Paused),
+            (&[Resuming, Paused], Resuming),
+            (&[Resuming, Running], Running),
+            (&[Cancelled, Paused], Running),
+        ] {
+            let found = combined_status(statuses.iter().copied());
+            assert_eq!(found, combined, "{statuses:?}");
+        }
     }
 
     #[test]

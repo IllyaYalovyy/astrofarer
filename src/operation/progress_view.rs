@@ -39,7 +39,7 @@ fn detail_cells<'a>(first: Option<String>, second: Option<String>) -> Option<Ele
     Some(widget::row::with_children([cell(first), cell(second)]).into())
 }
 
-/// Speed and time left side by side, or the paused state in their place.
+/// Speed and time left side by side, or the state of a pause in their place.
 fn rate_row<'a>(text: RateText) -> Element<'a, Message> {
     if let Some(paused) = text.paused {
         return detail_line(paused).into();
@@ -80,12 +80,13 @@ pub fn pending_row<'a>(
     let progress_bar_height = Length::Fixed(4.0);
     let progress = controller.progress();
     let state = controller.state();
+    let status = controller.status();
     let snapshot = controller.snapshot();
-    let mut detail = progress_text(&snapshot, rates, state);
+    let mut detail = progress_text(&snapshot, rates, status);
 
     let mut column = widget::column::with_capacity(4);
     if let Some((title, activity)) = op.job() {
-        let phase = Phase::of(&snapshot, state).text(&activity, progress);
+        let phase = Phase::of(&snapshot, status).text(&activity, progress);
         // The phase line says so already
         detail.rates.paused = None;
         column = column
@@ -93,7 +94,7 @@ pub fn pending_row<'a>(
             .push(wrapped(widget::text::caption(phase)));
     } else {
         column = column.push(wrapped(widget::text::body(
-            op.pending_text(progress, state),
+            op.pending_text(progress, status),
         )));
     }
 

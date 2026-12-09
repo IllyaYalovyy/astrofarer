@@ -1,6 +1,6 @@
 use crate::progress::ProgressSnapshot;
 use crate::runtime::sync::Notify;
-use crate::sync::atomic::{self, AtomicU16};
+use crate::sync::atomic::{self, AtomicU16, AtomicUsize};
 use crate::sync::{Arc, Mutex, PoisonError};
 use atomic_float::AtomicF32;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
@@ -15,12 +15,57 @@ pub enum ControllerState {
     Running,
 }
 
+/// What an operation is doing: the state it was asked for together with whether its worker
+/// has acted on it. A pause or resume is only a request until the worker gets to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerStatus {
+    Running,
+    /// Asked to pause, and still at work.
+    Pausing,
+    /// Waiting in [`Controller::check`]: nothing advances.
+    Paused,
+    /// Asked to go on, and still waiting.
+    Resuming,
+    Cancelled,
+    Failed,
+}
+
+/// For callers that only know what was asked, which they take as done.
+impl From<ControllerState> for ControllerStatus {
+    fn from(state: ControllerState) -> Self {
+        match state {
+            ControllerState::Cancelled => Self::Cancelled,
+            ControllerState::Failed => Self::Failed,
+            ControllerState::Paused => Self::Paused,
+            ControllerState::Running => Self::Running,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ControllerInner {
     state: AtomicU16,
+    /// Calls of [`Controller::check`] now waiting for a pause to end.
+    waiting: AtomicUsize,
     progress: AtomicF32,
     snapshot: Mutex<ProgressSnapshot>,
     notify: Notify,
+}
+
+/// Counts a waiting [`Controller::check`] until it returns or is dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, atomic::Ordering::Release);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, atomic::Ordering::Release);
+    }
 }
 
 #[derive(Debug)]
@@ -35,6 +80,7 @@ impl Default for Controller {
             primary: true,
             inner: Arc::new(ControllerInner {
                 state: AtomicU16::new(ControllerState::Running.into()),
+                waiting: AtomicUsize::new(0),
                 progress: AtomicF32::new(0.0),
                 snapshot: Mutex::new(ProgressSnapshot::default()),
                 notify: Notify::new(),
@@ -44,13 +90,18 @@ impl Default for Controller {
 }
 
 impl Controller {
+    /// Returns at once while running and waits while paused. Workers call this between
+    /// pieces of their work, which is what makes them pause.
     pub async fn check(&self) -> Result<(), ControllerState> {
+        let mut waiting = None;
         loop {
             let notified = self.inner.notify.notified();
             match self.state() {
                 ControllerState::Cancelled => return Err(ControllerState::Cancelled),
                 ControllerState::Failed => return Err(ControllerState::Failed),
-                ControllerState::Paused => (),
+                ControllerState::Paused => {
+                    waiting.get_or_insert_with(|| Waiting::new(&self.inner.waiting));
+                }
                 ControllerState::Running => return Ok(()),
             }
 
@@ -107,6 +158,16 @@ impl Controller {
     pub fn state(&self) -> ControllerState {
         ControllerState::try_from(self.inner.state.load(atomic::Ordering::Relaxed))
             .unwrap_or(ControllerState::Failed)
+    }
+
+    /// The state asked for and whether the worker has reached it.
+    pub fn status(&self) -> ControllerStatus {
+        let waiting = self.inner.waiting.load(atomic::Ordering::Acquire) > 0;
+        match (self.state(), waiting) {
+            (ControllerState::Paused, false) => ControllerStatus::Pausing,
+            (ControllerState::Running, true) => ControllerStatus::Resuming,
+            (state, _) => state.into(),
+        }
     }
 
     pub fn set_state(&self, state: ControllerState) {

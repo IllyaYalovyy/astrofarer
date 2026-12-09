@@ -1,6 +1,6 @@
 #![cfg(not(shuttle))]
 
-use astrofarer_core::controller::{Controller, ControllerState};
+use astrofarer_core::controller::{Controller, ControllerState, ControllerStatus};
 use proptest::prelude::*;
 use std::{
     future::Future,
@@ -74,6 +74,46 @@ fn pause_and_resume_running_operation() {
         pin!(controller.check()).poll(&mut context),
         Poll::Ready(Ok(()))
     );
+}
+
+#[test]
+fn a_pause_or_resume_is_pending_until_the_worker_acts_on_it() {
+    let controller = Controller::default();
+    let mut context = Context::from_waker(Waker::noop());
+    assert_eq!(controller.status(), ControllerStatus::Running);
+
+    controller.pause();
+    assert_eq!(controller.status(), ControllerStatus::Pausing);
+    {
+        let mut worker = pin!(controller.check());
+        assert!(worker.as_mut().poll(&mut context).is_pending());
+        assert_eq!(controller.status(), ControllerStatus::Paused);
+
+        controller.unpause();
+        assert_eq!(controller.status(), ControllerStatus::Resuming);
+        // Paused again before the worker woke: it never left
+        controller.pause();
+        assert!(worker.as_mut().poll(&mut context).is_pending());
+        assert_eq!(controller.status(), ControllerStatus::Paused);
+
+        controller.unpause();
+        assert_eq!(worker.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+        assert_eq!(controller.status(), ControllerStatus::Running);
+    }
+
+    // A wait that is given up is not counted
+    controller.pause();
+    {
+        let mut worker = pin!(controller.check());
+        assert!(worker.as_mut().poll(&mut context).is_pending());
+    }
+    assert_eq!(controller.status(), ControllerStatus::Pausing);
+
+    let mut worker = pin!(controller.check());
+    assert!(worker.as_mut().poll(&mut context).is_pending());
+    controller.cancel();
+    assert_eq!(controller.status(), ControllerStatus::Cancelled);
+    assert!(worker.as_mut().poll(&mut context).is_ready());
 }
 
 #[test]

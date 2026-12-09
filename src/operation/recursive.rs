@@ -1,6 +1,8 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+#[cfg(feature = "gvfs")]
+use super::ControllerState;
 use super::copy_checkpoint::{self, CONFIRM_EVERY, Checkpoint, FileIdentity};
 use super::destination::{self, Stage};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
@@ -1888,7 +1890,6 @@ impl Op {
         let to = gio::File::for_path(&self.to);
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
 
         let task = compio::runtime::spawn_blocking(move || {
             let glib_context = glib::MainContext::new();
@@ -1917,10 +1918,8 @@ impl Op {
                     });
 
                     let mut progress_fut = progress_fut.fuse();
-                    let mut pause_rx2 = pause_rx.clone();
 
                     loop {
-                        let until_paused = std::pin::pin!(pause_rx.wait_for(|paused| *paused));
                         futures::select! {
                             _ = &mut progress_fut => {},
 
@@ -1928,10 +1927,6 @@ impl Op {
                                 _ = tx.send(result.map(|_| ()));
                                 glib_loop2.quit();
                                 return;
-                            }
-
-                            _ = until_paused.fuse() => {
-                                _ = pause_rx2.wait_for(|paused| !*paused).await;
                             }
                         }
                     }
@@ -1945,8 +1940,9 @@ impl Op {
         let mut task = task.fuse();
         let mut rx = rx.fuse();
 
+        // GIO has no way to pause a copy it is making, so this neither waits nor lets the
+        // controller say it is paused. The pause takes effect at the next checkpoint.
         loop {
-            let until_paused = std::pin::pin!(ctx.controller.until_paused());
             futures::select! {
                 value = progress_rx.recv().fuse() => {
                     if let Some(current_bytes) = value {
@@ -1956,7 +1952,9 @@ impl Op {
                             last_progress_update = current;
                             (ctx.on_progress)(self, &progress);
                             // Also check if the progress was cancelled.
-                            if let Err(state) = ctx.controller.check().await {
+                            let state = ctx.controller.state();
+                            if matches!(state, ControllerState::Cancelled | ControllerState::Failed)
+                            {
                                 tracing::warn!(
                                     "operation to copy from {:?} to {:?} cancelled",
                                     self.from,
@@ -1973,13 +1971,6 @@ impl Op {
                 result = rx => return result.unwrap(),
 
                 _ = task => (),
-
-                _ = until_paused.fuse() => {
-                    // Pauses an active copy while the controller state is paused.
-                    _ = pause_tx.send(true);
-                    ctx.controller.until_unpaused().await;
-                    _ = pause_tx.send(false);
-                }
             }
         }
     }

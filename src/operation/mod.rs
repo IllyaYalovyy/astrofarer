@@ -20,7 +20,7 @@ use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
 
-pub use self::controller::{Controller, ControllerState};
+pub use self::controller::{Controller, ControllerState, ControllerStatus};
 pub use astrofarer_core::controller;
 
 pub use notifiers::*;
@@ -1208,13 +1208,16 @@ impl std::fmt::Display for OperationError {
 }
 
 impl Operation {
-    pub fn pending_text(&self, ratio: f32, state: ControllerState) -> String {
+    pub fn pending_text(&self, ratio: f32, status: impl Into<ControllerStatus>) -> String {
         let percent = (ratio * 100.0) as i32;
-        let progress = || match state {
-            ControllerState::Running => fl!("progress", percent = percent),
-            ControllerState::Paused => fl!("progress-paused", percent = percent),
-            ControllerState::Cancelled => fl!("progress-cancelled", percent = percent),
-            ControllerState::Failed => fl!("progress-failed", percent = percent),
+        let status = status.into();
+        let progress = || match status {
+            ControllerStatus::Running => fl!("progress", percent = percent),
+            ControllerStatus::Pausing => fl!("progress-pausing", percent = percent),
+            ControllerStatus::Paused => fl!("progress-paused", percent = percent),
+            ControllerStatus::Resuming => fl!("progress-resuming", percent = percent),
+            ControllerStatus::Cancelled => fl!("progress-cancelled", percent = percent),
+            ControllerStatus::Failed => fl!("progress-failed", percent = percent),
         };
         match self {
             Self::Compress { paths, to, .. } => fl!(

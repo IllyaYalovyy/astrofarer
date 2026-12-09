@@ -70,8 +70,9 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Many-small-files copy (thousands of files plus one large file in the same folder): the bar
       never moves backwards or waits at a file-count boundary; the file name changes quickly
       without moving the speed and time cells; the footer shows the same speed and time left.
-- [ ] Pause and resume a running copy: while paused, speed and time left are replaced by
-      `Paused` and the bar stops; after resume the speed returns within about a second and does not
+- [ ] Pause and resume a running copy: the row and footer say `Pausing` until the copy has stopped, then
+      `Paused` (often at once); speed and time left are gone, and the bar, bytes and destination size
+      stay as they are. `Resuming` shows until it goes on; after resume the speed returns within about a second and does not
       jump far above the speed from before the pause.
 - [ ] Move a folder to another device (for example a USB drive): bytes, files, speed and time left
       are shown while it copies and removes the sources; a rename-only move on one device shows no

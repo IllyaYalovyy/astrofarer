@@ -2,7 +2,7 @@
 
 use astrofarer_core::{
     channel::channel,
-    controller::{Controller, ControllerState},
+    controller::{Controller, ControllerState, ControllerStatus},
     progress::ProgressSnapshot,
 };
 use shuttle::{check_random, check_random_with_seed, future, sync::Arc, thread};
@@ -95,6 +95,26 @@ fn pause_notification_is_not_lost() {
             let task = future::spawn(async move { waiter.until_paused().await });
             controller.pause();
             future::block_on(task).unwrap();
+        },
+        1000,
+    );
+}
+
+#[test]
+fn a_resumed_worker_stops_counting_as_waiting() {
+    check_random(
+        || {
+            let controller = Arc::new(Controller::default());
+            controller.pause();
+            let worker = controller.clone();
+            let task = future::spawn(async move { worker.check().await });
+            let resumer = controller.clone();
+            let resume = thread::spawn(move || resumer.unpause());
+            future::block_on(async {
+                assert_eq!(task.await.unwrap(), Ok(()));
+            });
+            resume.join().unwrap();
+            assert_eq!(controller.status(), ControllerStatus::Running);
         },
         1000,
     );

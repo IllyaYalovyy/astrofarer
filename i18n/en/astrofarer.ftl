@@ -288,8 +288,12 @@ pending = Pending
 progress = {$percent}%
 progress-cancelled = {$percent}%, cancelled
 progress-failed = {$percent}%, failed
+progress-pausing = {$percent}%, pausing
 progress-paused = {$percent}%, paused
+progress-resuming = {$percent}%, resuming
+progress-state-pausing = Pausing
 progress-state-paused = Paused
+progress-state-resuming = Resuming
 progress-bytes = {$done} of {$total}
 progress-files = {$done} of {$total} {$total ->
         [one] file
