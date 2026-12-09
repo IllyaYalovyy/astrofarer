@@ -24,7 +24,7 @@ use super::reader::throttle::Throttle;
 use super::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
 };
-use crate::app::{ArchiveType, DialogPage, Message};
+use crate::app::{ArchiveType, CompressionLevel, DialogPage, Message};
 use crate::fl;
 
 type Selection = Result<OperationSelection, OperationError>;
@@ -1001,6 +1001,7 @@ fn compress_op(paths: &[&Path], to: &Path, archive_type: ArchiveType) -> Operati
         paths: paths.iter().map(|p| p.to_path_buf()).collect(),
         to: to.to_path_buf(),
         archive_type,
+        level: CompressionLevel::default(),
         password: None,
     }
 }
@@ -1066,6 +1067,86 @@ async fn compress_then_extract_tgz_round_trips() {
 #[test(compio::test)]
 async fn compress_then_extract_tar_zst_round_trips() {
     round_trip(ArchiveType::TarZst).await;
+}
+
+/// Text that Deflate levels 1 and 9 compress differently.
+fn compressible_text() -> String {
+    (0..2000)
+        .map(|i| format!("line {i} {}\n", i * i % 97))
+        .collect()
+}
+
+/// `content` deflated at `level` by the encoder the ZIP writer uses.
+fn deflate(content: &[u8], level: CompressionLevel) -> Vec<u8> {
+    use std::io::Write;
+    let level = flate2::Compression::new(level.deflate_level());
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), level);
+    encoder.write_all(content).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// The level the archive was written at. A ZIP entry holds the text file deflated exactly as the
+/// encoder does at that level; it is read in one piece, so the bytes cannot depend on how it was
+/// fed. A gzip header records whether the fastest or the best level wrote it.
+fn assert_written_at(archive: &Path, archive_type: ArchiveType, level: CompressionLevel) {
+    use std::io::Read;
+    match archive_type {
+        ArchiveType::Zip => {
+            let mut zip = zip::ZipArchive::new(fs::File::open(archive).unwrap()).unwrap();
+            let index = zip.index_for_name("proj/text.txt").unwrap();
+            let mut entry = zip.by_index_raw(index).unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+            let mut raw = Vec::new();
+            entry.read_to_end(&mut raw).unwrap();
+            let expected = deflate(compressible_text().as_bytes(), level);
+            assert_eq!(raw, expected, "{level:?}");
+        }
+        ArchiveType::Tgz => {
+            let flag = match level {
+                CompressionLevel::Fast => 4,
+                CompressionLevel::Normal => 0,
+                CompressionLevel::High => 2,
+            };
+            assert_eq!(fs::read(archive).unwrap()[8], flag, "{level:?}");
+        }
+        ArchiveType::TarZst => unreachable!(),
+    }
+}
+
+#[test(compio::test)]
+async fn compression_levels_write_readable_archives_at_that_level() {
+    for &archive_type in ArchiveType::all() {
+        if !archive_type.has_levels() {
+            continue;
+        }
+        let mut sizes = Vec::new();
+        for level in [CompressionLevel::Fast, CompressionLevel::High] {
+            let tmp = tempdir().unwrap();
+            let proj = project_tree(tmp.path());
+            write(&proj.join("text.txt"), &compressible_text(), 0o644);
+            let before = snapshot(&proj);
+            let archive = tmp.path().join(format!("proj{}", archive_type.extension()));
+
+            perform(Operation::Compress {
+                paths: vec![proj.clone()],
+                to: archive.clone(),
+                archive_type,
+                level,
+                password: None,
+            })
+            .await
+            .ok();
+            assert_written_at(&archive, archive_type, level);
+            sizes.push(fs::metadata(&archive).unwrap().len());
+
+            let out = tmp.path().join("out");
+            fs::create_dir(&out).unwrap();
+            perform(extract_op(&archive, &out, None)).await.ok();
+            let extracted = out.join("proj/proj");
+            assert_eq!(snapshot(&extracted), before, "{archive_type:?} {level:?}");
+        }
+        assert!(sizes[1] < sizes[0], "{archive_type:?}: high {sizes:?}");
+    }
 }
 
 /// The archive that `Compress` writes passes Test Archive, and the same stream cut short does not.
@@ -1549,6 +1630,7 @@ async fn zip_with_password_requires_that_password_to_extract() {
         paths: vec![proj.clone()],
         to: archive.clone(),
         archive_type: ArchiveType::Zip,
+        level: CompressionLevel::default(),
         password: Some("s3cret".into()),
     })
     .await
@@ -2693,6 +2775,7 @@ async fn failed_encrypted_operations_show_action_item_and_cause_only() {
         paths: vec![proj.clone()],
         to: archive.clone(),
         archive_type: ArchiveType::Zip,
+        level: CompressionLevel::default(),
         password: Some(PASSWORD.into()),
     };
     assert_eq!(plain(&compress.failed_text()), "Couldn't compress \"proj\"");

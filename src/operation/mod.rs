@@ -13,7 +13,7 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
-use crate::app::{ArchiveType, DialogPage, Message, REPLACE_BUTTON_ID};
+use crate::app::{ArchiveType, CompressionLevel, DialogPage, Message, REPLACE_BUTTON_ID};
 use crate::config::IconSizes;
 use crate::item::item_from_path;
 use crate::spawn_detached::spawn_detached;
@@ -651,9 +651,14 @@ fn create_staging_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
 /// one call, and well compressed data seldom reaches the output.
 type TgzBuilder<W> = tar::Builder<Controlled<flate2::write::GzEncoder<io::BufWriter<W>>>>;
 
-fn tgz_builder<W: io::Write>(writer: W, controller: Controller) -> TgzBuilder<W> {
+fn tgz_builder<W: io::Write>(
+    writer: W,
+    level: CompressionLevel,
+    controller: Controller,
+) -> TgzBuilder<W> {
+    let level = flate2::Compression::new(level.deflate_level());
     tar::Builder::new(Controlled::new(
-        flate2::write::GzEncoder::new(io::BufWriter::new(writer), flate2::Compression::default()),
+        flate2::write::GzEncoder::new(io::BufWriter::new(writer), level),
         controller,
     ))
 }
@@ -787,12 +792,14 @@ fn publish_staging_file(
 
 /// Writes the archive of `paths` into `file`, its staging file, and saves it to storage. A failure
 /// of that file is reported as one of the destination `to`; the sources are only read.
+#[allow(clippy::too_many_arguments)]
 fn write_archive(
     file: StagedFile,
     to: &Path,
     paths: &[PathBuf],
     base: &Path,
     archive_type: ArchiveType,
+    level: CompressionLevel,
     password: &Option<String>,
     controller: &Controller,
 ) -> Result<(), OperationError> {
@@ -806,7 +813,7 @@ fn write_archive(
 
     match archive_type {
         ArchiveType::Tgz => {
-            let mut archive = tgz_builder(output, controller.clone());
+            let mut archive = tgz_builder(output, level, controller.clone());
             append_paths(&mut archive, paths, base, controller, &failed)?;
             let file = finish_tgz(archive).map_err(|e| failed(&e))?;
             file.get_ref()
@@ -871,6 +878,10 @@ fn write_archive(
                             // The large file option must be enabled for files above 4 GiB
                             zip_options = zip_options.large_file(true);
                         }
+                        // Directories are stored, and a stored entry takes no level
+                        zip_options = zip_options
+                            .compression_method(zip::CompressionMethod::Deflated)
+                            .compression_level(Some(i64::from(level.deflate_level())));
                         archive
                             .start_file(relative_path, zip_options)
                             .map_err(|e| failed(&e))?;
@@ -1018,6 +1029,8 @@ pub enum Operation {
         paths: Vec<PathBuf>,
         to: PathBuf,
         archive_type: ArchiveType,
+        /// Ignored by tar.zst, which always uses the zstd default
+        level: CompressionLevel,
         password: Option<String>,
     },
     /// Copy items
@@ -1109,12 +1122,14 @@ impl fmt::Debug for Operation {
                 paths,
                 to,
                 archive_type,
+                level,
                 password,
             } => f
                 .debug_struct("Compress")
                 .field("paths", paths)
                 .field("to", to)
                 .field("archive_type", archive_type)
+                .field("level", level)
                 .field("password", &RedactedPassword(password))
                 .finish(),
             Self::Copy { paths, to, verify } => f
@@ -1617,6 +1632,7 @@ impl Operation {
                 paths,
                 to,
                 archive_type,
+                level,
                 password,
             } => {
                 let controller_c = controller.clone();
@@ -1677,6 +1693,7 @@ impl Operation {
                                     &paths,
                                     &base,
                                     archive_type,
+                                    level,
                                     &password,
                                     &controller,
                                 )
@@ -2131,6 +2148,7 @@ mod tests {
     use tokio::sync;
 
     use super::{Controller, Operation, OperationError, OperationSelection, ReplaceResult};
+    use crate::app::CompressionLevel;
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
         simple_fs,
@@ -2182,7 +2200,8 @@ mod tests {
     fn finishing_tgz_reports_write_errors() {
         let build = || {
             let (sink, fail) = failing_sink();
-            let mut archive = super::tgz_builder(sink, Controller::default());
+            let mut archive =
+                super::tgz_builder(sink, CompressionLevel::default(), Controller::default());
             let mut header = tar::Header::new_gnu();
             header.set_size(5);
             header.set_cksum();

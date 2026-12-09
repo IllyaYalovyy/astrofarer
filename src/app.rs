@@ -563,6 +563,41 @@ impl ArchiveType {
             Self::Zip => ".zip",
         }
     }
+
+    /// Whether the creation dialog offers a [`CompressionLevel`] for this type.
+    pub const fn has_levels(&self) -> bool {
+        matches!(self, Self::Tgz | Self::Zip)
+    }
+}
+
+/// How hard a ZIP or tar.gz archive is compressed. Both use Deflate.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CompressionLevel {
+    Fast,
+    #[default]
+    Normal,
+    High,
+}
+
+impl CompressionLevel {
+    pub const ALL: [Self; 3] = [Self::Fast, Self::Normal, Self::High];
+
+    /// The Deflate level, from 1 (fastest) to 9 (smallest). Normal is the writers' default.
+    pub const fn deflate_level(self) -> u32 {
+        match self {
+            Self::Fast => 1,
+            Self::Normal => 6,
+            Self::High => 9,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Fast => fl!("compression-fast"),
+            Self::Normal => fl!("compression-normal"),
+            Self::High => fl!("compression-high"),
+        }
+    }
 }
 
 impl AsRef<str> for ArchiveType {
@@ -620,6 +655,7 @@ pub enum DialogPage {
         to: PathBuf,
         name: String,
         archive_type: ArchiveType,
+        level: CompressionLevel,
         password: Option<String>,
     },
     EmptyTrash,
@@ -3635,6 +3671,7 @@ impl Application for App {
                             to,
                             name,
                             archive_type,
+                            level: CompressionLevel::default(),
                             password: None,
                         },
                         Some(self.dialog_text_input.clone()),
@@ -3847,6 +3884,7 @@ impl Application for App {
                             to,
                             name,
                             archive_type,
+                            level,
                             password,
                         } => {
                             let extension = archive_type.extension();
@@ -3856,6 +3894,7 @@ impl Application for App {
                                 paths: paths.into_vec(),
                                 to,
                                 archive_type,
+                                level,
                                 // A password typed and then erased means no password
                                 password: password.filter(|password| !password.is_empty()),
                             }));
@@ -6322,6 +6361,7 @@ impl Application for App {
                 to,
                 name,
                 archive_type,
+                level,
                 password,
             } => {
                 let mut dialog = widget::dialog().title(fl!("create-archive"));
@@ -6376,6 +6416,7 @@ impl Application for App {
                                             to: to.clone(),
                                             name,
                                             archive_type: *archive_type,
+                                            level: *level,
                                             password: password.clone(),
                                         })
                                     })
@@ -6394,6 +6435,7 @@ impl Application for App {
                                         to: to.clone(),
                                         name: name.clone(),
                                         archive_type: archive_types[index],
+                                        level: *level,
                                         password: password.clone(),
                                     })
                                 }),
@@ -6404,6 +6446,28 @@ impl Application for App {
                         ])
                         .spacing(space_xxs),
                     );
+
+                if archive_type.has_levels() {
+                    let levels = CompressionLevel::ALL;
+                    dialog = dialog.control(widget::column::with_children([
+                        widget::text::body(fl!("compression-level")).into(),
+                        Element::from(widget::dropdown(
+                            levels.map(CompressionLevel::label).to_vec(),
+                            levels.iter().position(|x| x == level),
+                            move |index| index,
+                        ))
+                        .map(move |index| {
+                            Message::DialogUpdate(DialogPage::Compress {
+                                paths: paths.clone(),
+                                to: to.clone(),
+                                name: name.clone(),
+                                archive_type: *archive_type,
+                                level: levels[index],
+                                password: password.clone(),
+                            })
+                        }),
+                    ]));
+                }
 
                 if *archive_type == ArchiveType::Zip {
                     let password_unwrapped = password.clone().unwrap_or_default();
@@ -6417,6 +6481,7 @@ impl Application for App {
                                     to: to.clone(),
                                     name: name.clone(),
                                     archive_type: *archive_type,
+                                    level: *level,
                                     password: Some(password_unwrapped),
                                 })
                             })
@@ -8219,6 +8284,51 @@ mod compress_dialog_tests {
     }
 
     #[test]
+    fn the_chosen_compression_level_reaches_the_operation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("notes.txt"), "text").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(dir);
+
+        for (archive_type, level) in [
+            (ArchiveType::Zip, CompressionLevel::Fast),
+            (ArchiveType::Tgz, CompressionLevel::High),
+        ] {
+            compress(&mut app, dir, "notes.txt");
+            let mut page = app.dialog_pages.front().unwrap().clone();
+            let DialogPage::Compress {
+                archive_type: chosen_type,
+                level: chosen_level,
+                ..
+            } = &mut page
+            else {
+                panic!("no archive dialog");
+            };
+            assert_eq!(*chosen_level, CompressionLevel::Normal);
+            *chosen_type = archive_type;
+            *chosen_level = level;
+            let _ = app.update(Message::DialogUpdate(page));
+            let id = app.pending_operation_id;
+            let _queued = app.update(Message::DialogComplete);
+            let (operation, _controller) = app.pending_operations.remove(&id).unwrap();
+            let Operation::Compress {
+                archive_type: queued_type,
+                level: queued_level,
+                ..
+            } = operation
+            else {
+                panic!("not a compression: {operation:?}");
+            };
+            assert_eq!((queued_type, queued_level), (archive_type, level));
+        }
+    }
+
+    #[test]
     fn a_selected_folder_is_archived_under_its_whole_name() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -8363,6 +8473,7 @@ mod compress_dialog_tests {
                 to: dir.to_path_buf(),
                 name: "photos".into(),
                 archive_type: ArchiveType::Zip,
+                level: CompressionLevel::default(),
                 password: None,
             },
             None,

@@ -107,6 +107,10 @@ job-percent = {$phase} ({$percent}%)
 
 ## Compress Dialog
 create-archive = Create archive
+compression-level = Compression
+compression-fast = Fast
+compression-normal = Normal
+compression-high = High
 
 ## Copy To Dialog
 copy-to-title = Select copy destination
