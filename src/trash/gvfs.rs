@@ -1,6 +1,5 @@
 use gio::prelude::*;
 use mime_guess::mime;
-use regex::Regex;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +10,7 @@ use crate::err_str;
 use crate::item::{Item, ItemMetadata, ItemState, ItemThumbnail, SearchItem, folder_icon};
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
+use crate::scan::SearchQuery;
 use crate::trash::{Trash, TrashExt, TrashItemSize, trash_files_dir};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -345,7 +345,7 @@ impl TrashExt for Trash {
         items
     }
 
-    fn scan_search<F: Fn(SearchItem) -> bool + Sync>(callback: F, regex: &Regex) {
+    fn scan_search<F: Fn(SearchItem) -> bool + Sync>(callback: F, query: &SearchQuery) {
         let entries = match Self::list() {
             Ok(entries) => entries,
             Err(err) => {
@@ -357,7 +357,14 @@ impl TrashExt for Trash {
         for entry in entries {
             let name = entry.name.to_string_lossy();
             let size = entry.size;
-            if regex.is_match(&name) && !callback(SearchItem::Trash(entry, size)) {
+            let (is_dir, bytes) = match size {
+                TrashItemSize::Bytes(bytes) => (false, bytes),
+                TrashItemSize::Entries(_) => (true, 0),
+            };
+            if query.matches_name(&name)
+                && query.matches_filters(&name, is_dir, bytes)
+                && !callback(SearchItem::Trash(entry, size))
+            {
                 break;
             }
         }

@@ -1,9 +1,9 @@
 use cosmic::widget;
-use regex::Regex;
 use std::path::Path;
 
 use crate::config::IconSizes;
 use crate::item::{Item, SearchItem};
+use crate::scan::SearchQuery;
 
 #[cfg(feature = "gvfs")]
 #[path = "gvfs.rs"]
@@ -42,7 +42,7 @@ pub trait TrashExt {
 
     fn scan(_sizes: IconSizes) -> Vec<Item>;
 
-    fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _regex: &Regex);
+    fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _query: &SearchQuery);
 
     fn icon(icon_size: u16) -> widget::icon::Handle {
         widget::icon::from_name(if Self::is_empty() {

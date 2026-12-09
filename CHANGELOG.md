@@ -7,6 +7,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Searches can be filtered by file type and size. Add `type:pdf` (an
+  extension), `type:image` (a kind of file), `type:image/png`, `type:folder` or
+  `type:file`, several separated by commas, and `size>=10MB` or `size<1GB`
+  (also `>`, `<=`, and units B, KB, MB, GB, TB or KiB, MiB, GiB, TiB) to the
+  search text. Results must match every filter; size filters leave out folders.
+  Filters alone, such as `type:pdf size>1MB`, search every name.
 - **New document**, in the File menu and the menu of a folder's empty area,
   lists the files of your Templates folder (`XDG_TEMPLATES_DIR`), with its
   subfolders as submenus. Choosing one copies its contents into the folder under

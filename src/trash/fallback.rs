@@ -1,5 +1,4 @@
 use mime_guess::mime;
-use regex::Regex;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,6 +6,7 @@ use std::time::SystemTime;
 
 use crate::config::IconSizes;
 use crate::item::{Item, SearchItem};
+use crate::scan::SearchQuery;
 use crate::trash::{Trash, TrashExt, TrashItemSize, trash_files_dir};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -54,5 +54,5 @@ impl TrashExt for Trash {
         Vec::new()
     }
 
-    fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _regex: &Regex) {}
+    fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _query: &SearchQuery) {}
 }

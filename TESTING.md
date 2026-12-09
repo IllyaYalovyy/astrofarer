@@ -108,6 +108,8 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Directories can be sorted at top or inline.
 - [ ] Settings -> Theme works.
 - [ ] Settings -> Type to Search affects behavior as designed.
+- [ ] In a disposable folder, search `report type:pdf size>=1KB size<=10KB`: only PDFs named report of 1 to 10 KB
+      appear, including those in subfolders. Without filters, the same name search finds them all again.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size
