@@ -123,6 +123,11 @@ extract-invalid-7z = "{$name}" is damaged or is not a valid 7z archive.
 extract-unsupported-7z-method = "{$name}" is compressed with {$method}, which cannot be read.
 extract-unsupported-7z = "{$name}" uses a feature of the 7z format that cannot be read, such as a newer format version.
 extract-7z-too-large = "{$name}" needs more memory to unpack than is allowed.
+extract-invalid-rar = "{$name}" is damaged or is not a valid RAR archive.
+extract-encrypted-rar = "{$name}" is encrypted, and encrypted RAR archives cannot be read.
+extract-unsupported-rar = "{$name}" uses a feature of the RAR format that cannot be read.
+extract-rar-volume = "{$name}" is one part of a RAR archive split into several files, which cannot be read.
+extract-rar-needs-libarchive = "{$name}" is a RAR archive, which can be read only when libarchive is installed.
 extract-unsupported = "{$name}" is not a supported archive.
 
 ## Archive test results
@@ -135,6 +140,11 @@ test-cancelled = The test was cancelled.
 test-no-password = No password was given.
 test-password-or-damage = The password may be wrong, or the archive is damaged.
 test-unsupported = "{$name}" is in a format that cannot be tested.
+test-rar-encrypted = {$count ->
+    [one] One file in "{$name}" is encrypted and cannot be checked. No damage was found in what could be checked.
+   *[other] {$count} files in "{$name}" are encrypted and cannot be checked. No damage was found in what could be checked.
+}
+test-rar-unchecked = Some files in "{$name}" are stored without compression or carry no checksum, so they cannot be checked. No damage was found in what could be checked.
 test-close = Close
 
 ## Empty Trash Dialog

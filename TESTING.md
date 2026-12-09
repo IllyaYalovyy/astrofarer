@@ -37,6 +37,11 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Make a disposable `.7z` with 7-Zip (a folder with a file and an empty file), then Extract it: the folder comes back
       unchanged. Test archive reports Passed, and Failed for a copy cut short. One that holds files compressed
       with Deflate64, which cannot be read, says so by name and creates nothing; an encrypted one asks for its password.
+- [ ] With libarchive installed, Extract a disposable RAR5 and RAR 4 archive (the fixtures in `samples/archive`
+      will do): the files come back unchanged. Test archive reports a compressed one Passed, a copy cut short or
+      with a changed byte Failed, and one with files stored without compression or encrypted Incomplete, saying
+      which. An encrypted RAR or one part of a split RAR is not extracted and says why. Without libarchive,
+      RAR files offer no Extract or Test archive.
 - [ ] Compress a disposable folder as `.tar.zst`, then Extract it: the folder comes back unchanged. Select a
       disposable ZIP, TGZ, TAR.ZST, TGZ cut short, TAR.ZST cut short and `.tar` -> Test archive: one dialog
       reports Passed, Passed, Passed, Failed, Failed and Incomplete, and no file or folder appears. An encrypted ZIP asks for its password;

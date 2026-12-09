@@ -1,4 +1,5 @@
 use crate::fl;
+use crate::libarchive;
 use crate::mime_icon::{is_mime_subclass_of, mime_for_path};
 use crate::operation::destination::{self, FirstError, Recorded, Stage};
 use crate::operation::{
@@ -28,6 +29,10 @@ pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
     "application/x-zstd-compressed-tar",
     "application/x-7z-compressed",
     "application/zip",
+    // Read only when the system has libarchive; see `can_extract`
+    "application/vnd.rar",
+    "application/x-rar",
+    "application/x-rar-compressed",
     #[cfg(feature = "bzip2")]
     "application/x-bzip",
     #[cfg(feature = "bzip2")]
@@ -44,6 +49,7 @@ pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".7z",
+    ".rar",
     ".tar.bz2",
     ".tar.gz",
     ".tar.lzma",
@@ -55,12 +61,21 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".zip",
 ];
 
+/// The reported types of RAR archives.
+const RAR_TYPES: &[&str] = &[
+    "application/vnd.rar",
+    "application/x-rar",
+    "application/x-rar-compressed",
+];
+
 /// Archive format told by the first bytes of a file, whatever its name claims.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Content {
     Zip,
     Gzip,
     SevenZ,
+    /// RAR 1.5 to 4, or RAR5.
+    Rar,
 }
 
 impl Content {
@@ -75,6 +90,8 @@ impl Content {
             [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => Some(Self::Zip),
             [0x1f, 0x8b, ..] => Some(Self::Gzip),
             [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Some(Self::SevenZ),
+            [b'R', b'a', b'r', b'!', 0x1a, 0x07, 0x00, ..]
+            | [b'R', b'a', b'r', b'!', 0x1a, 0x07, 0x01, 0x00, ..] => Some(Self::Rar),
             _ => None,
         }
     }
@@ -84,6 +101,7 @@ impl Content {
             Self::Zip => "application/zip",
             Self::Gzip => "application/gzip",
             Self::SevenZ => "application/x-7z-compressed",
+            Self::Rar => "application/vnd.rar",
         }
     }
 }
@@ -119,6 +137,7 @@ fn holds_archive(path: &Path, metadata: &fs::Metadata) -> bool {
             let archive = head(path).is_some_and(|head| match Content::from_head(&head) {
                 // Only a ZIP can name its own type in the first entry
                 Some(Content::Zip) => head.get(30..38) != Some(b"mimetype"),
+                Some(Content::Rar) => libarchive::available(),
                 other => other.is_some(),
             });
             cache.insert(path.to_path_buf(), (modified, len, archive));
@@ -130,17 +149,22 @@ fn holds_archive(path: &Path, metadata: &fs::Metadata) -> bool {
 /// Whether to offer extraction of a file reported as `mime`. `file` is read if the type alone
 /// does not tell; pass `None` when reading it could be slow.
 pub fn can_extract(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
+    if RAR_TYPES.contains(&mime.essence_str()) {
+        return libarchive::available();
+    }
     if SUPPORTED_ARCHIVE_TYPES.iter().any(|t| *mime == *t) {
         return true;
     }
-    // Documents and packages built on ZIP or gzip are reported correctly and are not archives
-    // to the user.
-    let container = [Content::Zip, Content::Gzip].iter().any(|content| {
-        content
-            .mime_type()
-            .parse()
-            .is_ok_and(|base| is_mime_subclass_of(mime, &base))
-    });
+    // Documents and packages built on ZIP, gzip or RAR, such as comic books, are reported
+    // correctly and are not archives to the user.
+    let container = [Content::Zip, Content::Gzip, Content::Rar]
+        .iter()
+        .any(|content| {
+            content
+                .mime_type()
+                .parse()
+                .is_ok_and(|base| is_mime_subclass_of(mime, &base))
+        });
     !container && file.is_some_and(|(path, metadata)| holds_archive(path, metadata))
 }
 
@@ -152,6 +176,7 @@ pub fn can_verify(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
         | "application/x-compressed-tar"
         | "application/x-zstd-compressed-tar"
         | "application/x-7z-compressed" => true,
+        rar if RAR_TYPES.contains(&rar) => libarchive::available(),
         // The other supported formats cannot be checked
         other => !SUPPORTED_ARCHIVE_TYPES.contains(&other) && can_extract(mime, file),
     }
@@ -263,6 +288,32 @@ pub fn extract(
                 ),
             })
         }
+        rar if RAR_TYPES.contains(&rar) => {
+            let invalid = || fl!("extract-invalid-rar", name = name());
+            if let Some(limit) = rar_limit(path, controller)? {
+                return Err(OperationError::from_err(limit, controller));
+            }
+            // libarchive does not notice when the last entries are cut off, so the headers are
+            // followed to the end first
+            let file = fs::File::open(path).map_err(plain)?;
+            match rar_unchecked_files(Controlled::new(file, controller.clone()), controller) {
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(read_error(e, invalid, controller));
+                }
+                Err(e) if controller.is_cancelled() || system_cause(&e).is_some() => {
+                    return Err(plain(e));
+                }
+                _ => {}
+            }
+            let reader = Recorded::new(
+                OpReader::new(path, controller.clone()).map_err(plain)?,
+                source.clone(),
+            );
+            rar_extract(reader, new_dir, controller).map_err(|e| {
+                write_failure(&e, &source, destination, controller)
+                    .unwrap_or_else(|| rar_error(e, invalid, &name(), controller))
+            })
+        }
         #[cfg(feature = "bzip2")]
         "application/x-bzip"
         | "application/x-bzip-compressed-tar"
@@ -281,8 +332,9 @@ pub fn extract(
     }
 }
 
-/// Reads the ZIP, 7z or compressed TAR at `path` to its end, checking every entry and the
-/// checksums the format carries. Nothing is written anywhere, so it can simply be run again after
+/// Reads the ZIP, 7z, RAR or compressed TAR at `path` to its end, checking every entry and the
+/// checksums the format carries. An archive with entries that could not be checked fails without
+/// being called damaged, which reports the test as incomplete. Nothing is written anywhere, so it can simply be run again after
 /// it was stopped.
 pub fn verify(
     path: &Path,
@@ -331,6 +383,10 @@ pub fn verify(
         "application/x-7z-compressed" => {
             let invalid = || found_damage(fl!("extract-invalid-7z", name = name()));
             verify_7z(path, password.as_deref(), invalid, controller)
+        }
+        rar if RAR_TYPES.contains(&rar) => {
+            let invalid = || found_damage(fl!("extract-invalid-rar", name = name()));
+            verify_rar(path, invalid, controller)
         }
         _ => Err(unsupported()),
     };
@@ -1018,13 +1074,18 @@ fn sevenz_modified(entry: &ArchiveEntry) -> Option<SystemTime> {
 
 /// The path of a 7z entry below the destination, or `None` if it is empty, absolute or leads out.
 fn sevenz_enclosed_name(name: &str) -> Option<PathBuf> {
-    use std::path::Component;
-
     if name.contains('\0') {
         return None;
     }
+    enclosed_name(Path::new(name))
+}
+
+/// The path of an entry below the destination, or `None` if it is empty, absolute or leads out.
+fn enclosed_name(name: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
     let mut path = PathBuf::new();
-    for component in Path::new(name).components() {
+    for component in name.components() {
         match component {
             Component::Normal(part) => path.push(part),
             Component::CurDir => {}
@@ -1158,6 +1219,21 @@ fn sevenz_extract<R: Read + io::Seek>(
     })?;
 
     report_all_done(controller);
+    finish_unpacking(modes, times, dirty_fds, target_dirs, directory, controller)?;
+    Ok(())
+}
+
+/// Sets the `modes` and `times` of what was unpacked into `directory` and saves it, once
+/// everything is in place. `times` tells which paths are symlinks, whose own time is set.
+fn finish_unpacking(
+    mut modes: Vec<(PathBuf, u32)>,
+    times: Vec<(PathBuf, SystemTime, bool)>,
+    dirty_fds: Vec<fs::File>,
+    target_dirs: HashSet<PathBuf>,
+    directory: &Path,
+    controller: &Controller,
+) -> io::Result<()> {
+    let check = || checkpoint(controller).map_err(io::Error::other);
     #[cfg(unix)]
     {
         use std::cmp::Reverse;
@@ -1171,7 +1247,7 @@ fn sevenz_extract<R: Read + io::Seek>(
         }
     }
     #[cfg(not(unix))]
-    drop(modes);
+    modes.clear();
     for (path, modified, is_symlink) in times {
         check()?;
         let time = filetime::FileTime::from_system_time(modified);
@@ -1298,6 +1374,549 @@ fn sevenz_error(
             log::warn!("invalid archive: {error:?}");
             explain(invalid())
         }
+    }
+}
+
+/// Why the RAR archive at `path` cannot be read here, if it cannot: libarchive is missing, or the
+/// file is one volume of several, whose entries can continue in files that are not read.
+fn rar_limit(path: &Path, controller: &Controller) -> Result<Option<String>, OperationError> {
+    let name = display_name(path);
+    if !libarchive::available() {
+        return Ok(Some(fl!("extract-rar-needs-libarchive", name = name)));
+    }
+    let mut head = Vec::with_capacity(64);
+    fs::File::open(path)
+        .and_then(|file| file.take(64).read_to_end(&mut head))
+        .map_err(|e| OperationError::from_err(e, controller))?;
+    Ok(rar_is_volume(&head).then(|| fl!("extract-rar-volume", name = name)))
+}
+
+/// Whether the main header, after the signature at the start of `head`, marks a volume of an
+/// archive split into several. A head that cannot be parsed is left for libarchive to judge.
+fn rar_is_volume(head: &[u8]) -> bool {
+    match head {
+        // RAR 4: the main header has type 0x73, and flag 0x0001 for a volume
+        [
+            b'R',
+            b'a',
+            b'r',
+            b'!',
+            0x1a,
+            0x07,
+            0x00,
+            _,
+            _,
+            0x73,
+            flags,
+            ..,
+        ] => flags & 0x01 != 0,
+        // RAR5: after a CRC, the size, type 1 for the main header, its flags with the sizes they
+        // announce, and then the archive flags, with 0x0001 for a volume
+        [
+            b'R',
+            b'a',
+            b'r',
+            b'!',
+            0x1a,
+            0x07,
+            0x01,
+            0x00,
+            _,
+            _,
+            _,
+            _,
+            rest @ ..,
+        ] => {
+            let mut fields = Rar5Fields(rest);
+            let mut volume = || {
+                fields.vint()?;
+                if fields.vint()? != 1 {
+                    return None;
+                }
+                let flags = fields.vint()?;
+                for announced in [0x01, 0x02] {
+                    if flags & announced != 0 {
+                        fields.vint()?;
+                    }
+                }
+                Some(fields.vint()? & 0x01 != 0)
+            };
+            volume().unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// The fields of a RAR5 header, read from the front.
+struct Rar5Fields<'a>(&'a [u8]);
+
+impl<'a> Rar5Fields<'a> {
+    /// A number of up to ten bytes of seven bits each, the lowest first, the last without its
+    /// high bit set.
+    fn vint(&mut self) -> Option<u64> {
+        let mut value = 0u64;
+        for (i, &byte) in self.0.iter().enumerate().take(10) {
+            value |= u64::from(byte & 0x7f) << (7 * i);
+            if byte & 0x80 == 0 {
+                self.0 = &self.0[i + 1..];
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let (bytes, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(*bytes))
+    }
+
+    fn take(&mut self, len: u64) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(usize::try_from(len).ok()?)?;
+        self.0 = rest;
+        Some(taken)
+    }
+}
+
+/// The number of files with data in the RAR archive read from `source` whose checksum libarchive
+/// does not check: those stored without compression, and in RAR5 those that carry none.
+///
+/// libarchive has read the same headers without fault before, so an error here tells only that
+/// the number is unknown.
+fn rar_unchecked_files(
+    mut source: impl Read + io::Seek,
+    controller: &Controller,
+) -> io::Result<u64> {
+    let len = source.seek(io::SeekFrom::End(0))?;
+    source.rewind()?;
+    let mut source = io::BufReader::new(source);
+    let mut signature = [0; 7];
+    source.read_exact(&mut signature)?;
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed RAR header");
+    if signature != *b"Rar!\x1a\x07\x00" {
+        let mut last = [0];
+        source.read_exact(&mut last)?;
+        if signature != *b"Rar!\x1a\x07\x01" || last != [0] {
+            return Err(malformed());
+        }
+        return rar5_unchecked_files(source, len, controller);
+    }
+    let mut unchecked = 0;
+    loop {
+        checkpoint(controller).map_err(io::Error::other)?;
+        // The CRC, type, flags and size of the header, which libarchive checked. libarchive
+        // accepts an archive that ends without an end header.
+        if source.fill_buf()?.is_empty() {
+            return Ok(unchecked);
+        }
+        let mut start = [0; 7];
+        source.read_exact(&mut start)?;
+        let kind = start[2];
+        let flags = u16::from_le_bytes([start[3], start[4]]);
+        let size = usize::from(u16::from_le_bytes([start[5], start[6]]));
+        let mut header = vec![0; size.checked_sub(7).ok_or_else(malformed)?];
+        source.read_exact(&mut header)?;
+        let field = |at: usize| -> io::Result<u64> {
+            let bytes = header.get(at - 7..at - 3).ok_or_else(malformed)?;
+            Ok(u64::from(u32::from_le_bytes(bytes.try_into().unwrap())))
+        };
+        // Blocks with data after them say how much in their first field
+        let mut data = if flags & 0x8000 != 0 { field(7)? } else { 0 };
+        match kind {
+            // A file. The high halves of its sizes are kept after its attributes if it is large.
+            0x74 => {
+                let large = flags & 0x0100 != 0;
+                if large {
+                    data |= field(32)? << 32;
+                }
+                let size = field(11)? | if large { field(36)? << 32 } else { 0 };
+                let stored = *header.get(25 - 7).ok_or_else(malformed)? == 0x30;
+                let directory = flags & 0x00e0 == 0x00e0;
+                if stored && !directory && size > 0 {
+                    unchecked += 1;
+                }
+            }
+            // The end of the archive
+            0x7b => return Ok(unchecked),
+            _ => {}
+        }
+        skip_rar_data(&mut source, data, len)?;
+    }
+}
+
+/// Skips `data` bytes of `source`, which fails like a read if that passes its end at `len`.
+fn skip_rar_data(source: &mut (impl BufRead + io::Seek), data: u64, len: u64) -> io::Result<()> {
+    let data = i64::try_from(data).map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+    source.seek_relative(data)?;
+    if source.stream_position()? > len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+/// [`rar_unchecked_files`] for RAR5, after the signature, in a file of `len` bytes.
+fn rar5_unchecked_files(
+    mut source: impl BufRead + io::Seek,
+    len: u64,
+    controller: &Controller,
+) -> io::Result<u64> {
+    // The format allows no larger header
+    const MAX_HEADER: u64 = 2 * 1024 * 1024;
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed RAR5 header");
+    let mut unchecked = 0;
+    loop {
+        checkpoint(controller).map_err(io::Error::other)?;
+        // The CRC of the header, which libarchive checked, and then its size. libarchive
+        // accepts an archive that ends without an end header.
+        if source.fill_buf()?.is_empty() {
+            return Ok(unchecked);
+        }
+        source.read_exact(&mut [0; 4])?;
+        let mut size = Vec::with_capacity(10);
+        while size.last().is_none_or(|byte| byte & 0x80 != 0) && size.len() < 10 {
+            let mut byte = [0];
+            source.read_exact(&mut byte)?;
+            size.push(byte[0]);
+        }
+        let size = Rar5Fields(&size).vint().ok_or_else(malformed)?;
+        if size > MAX_HEADER {
+            return Err(malformed());
+        }
+        let mut header = vec![0; size as usize];
+        source.read_exact(&mut header)?;
+
+        let mut fields = Rar5Fields(&header);
+        let (kind, flags) = (fields.vint(), fields.vint());
+        let (Some(kind), Some(flags)) = (kind, flags) else {
+            return Err(malformed());
+        };
+        let extra = if flags & 0x01 != 0 {
+            fields.vint()
+        } else {
+            Some(0)
+        };
+        let data = if flags & 0x02 != 0 {
+            fields.vint()
+        } else {
+            Some(0)
+        };
+        let (Some(extra), Some(data)) = (extra, data) else {
+            return Err(malformed());
+        };
+        match kind {
+            // A file
+            2 => {
+                let extra = header
+                    .len()
+                    .checked_sub(usize::try_from(extra).map_err(|_| malformed())?)
+                    .and_then(|start| header.get(start..))
+                    .ok_or_else(malformed)?;
+                if rar5_file_unchecked(fields, extra).ok_or_else(malformed)? {
+                    unchecked += 1;
+                }
+            }
+            // The end of the archive
+            5 => return Ok(unchecked),
+            _ => {}
+        }
+        skip_rar_data(&mut source, data, len)?;
+    }
+}
+
+/// Whether the RAR5 file header whose own fields are in `fields`, and whose extra area is
+/// `extra`, describes data that libarchive does not check.
+fn rar5_file_unchecked(mut fields: Rar5Fields, extra: &[u8]) -> Option<bool> {
+    let flags = fields.vint()?;
+    let size = fields.vint()?;
+    fields.vint()?;
+    if flags & 0x02 != 0 {
+        fields.u32()?;
+    }
+    let crc = if flags & 0x04 != 0 {
+        Some(fields.u32()?)
+    } else {
+        None
+    };
+    let stored = (fields.vint()? >> 7) & 0x07 == 0;
+    // A folder or an empty file has no data
+    if flags & 0x01 != 0 || size == 0 {
+        return Some(false);
+    }
+    if stored {
+        return Some(true);
+    }
+    // libarchive passes over a stored CRC of zero
+    if crc.is_some_and(|crc| crc != 0) {
+        return Some(false);
+    }
+    let mut records = Rar5Fields(extra);
+    while !records.0.is_empty() {
+        let len = records.vint()?;
+        let mut record = Rar5Fields(records.take(len)?);
+        // A BLAKE2sp hash
+        if record.vint()? == 0x02 && record.vint()? == 0 {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// The path of a RAR entry below the destination, or `None` if it is empty, absolute or leads
+/// out.
+fn rar_enclosed_name(name: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(name))
+    };
+    #[cfg(not(unix))]
+    let name = Path::new(std::str::from_utf8(name).ok()?);
+    enclosed_name(name)
+}
+
+/// An error for an entry that libarchive could tell is encrypted, which it cannot read.
+fn rar_encrypted() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        libarchive::ArchiveError {
+            message: "encrypted entry".into(),
+            encrypted: true,
+        },
+    )
+}
+
+/// Unpacks the RAR archive read from `source` into the empty folder `directory`. Entries that
+/// would reach outside of it are refused, as are links that point out of it. libarchive checks
+/// the checksum of each compressed file once its end is read; see [`rar_unchecked_files`].
+fn rar_extract(source: impl Read, directory: &Path, controller: &Controller) -> io::Result<()> {
+    use libarchive::Kind;
+
+    let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_owned());
+    let mut archive = libarchive::Reader::new(source)?;
+    let check = || checkpoint(controller).map_err(io::Error::other);
+    let mut buffer = vec![0; ARCHIVE_CHUNK];
+    let mut files_done = 0u64;
+    let mut dirty_fds = Vec::with_capacity(SYNC_BATCH);
+    let mut target_dirs = HashSet::new();
+    // What is set once everything is in place, as it would change or hinder the unpacking
+    let mut modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut times: Vec<(PathBuf, SystemTime, bool)> = Vec::new();
+
+    while let Some(header) = archive.next()? {
+        check()?;
+        if header.encrypted {
+            return Err(rar_encrypted());
+        }
+        let relative =
+            rar_enclosed_name(&header.path).ok_or_else(|| invalid("Invalid file path"))?;
+        let outpath = directory.join(&relative);
+        // Never write through a symlink, whether it came from this archive or already existed
+        ensure_no_symlink_components(directory, &relative).map_err(io::Error::other)?;
+        controller.update_snapshot(|snapshot| {
+            snapshot.files_done = files_done;
+            snapshot.current_path = Some(outpath.clone());
+        });
+        if let Some(parent) = outpath.parent() {
+            make_writable_dir_all(parent, &mut target_dirs)?;
+        }
+        match header.kind {
+            Kind::Directory => {
+                make_writable_dir_all(&outpath, &mut target_dirs)?;
+                if let Some(modified) = header.modified {
+                    times.push((outpath.clone(), modified, false));
+                }
+                modes.push((outpath, header.mode));
+                continue;
+            }
+            Kind::Symlink(target) => {
+                if target.len() as u64 > MAX_SYMLINK_TARGET_LEN {
+                    return Err(invalid("Symlink target too long"));
+                }
+                ensure_symlink_target_inside(&relative, &target).map_err(io::Error::other)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt;
+                    std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &outpath)?;
+                }
+                #[cfg(not(unix))]
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "Symbolic links"));
+                if let Some(modified) = header.modified {
+                    times.push((outpath, modified, true));
+                }
+            }
+            Kind::Hardlink(target) => {
+                // Only to a file that this archive unpacked before, without passing a symlink
+                let target =
+                    rar_enclosed_name(&target).ok_or_else(|| invalid("Invalid link target"))?;
+                ensure_no_symlink_components(directory, &target).map_err(io::Error::other)?;
+                let target = directory.join(target);
+                if !target.is_file() {
+                    return Err(invalid("Hard link to a file that is not unpacked"));
+                }
+                fs::hard_link(target, &outpath)?;
+            }
+            Kind::File => {
+                let mut outfile = fs::File::create(&outpath)?;
+                let mut current = 0u64;
+                loop {
+                    check()?;
+                    let count = match archive.read(&mut buffer) {
+                        Ok(count) => count,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    destination::reach(Stage::Write, &outpath)?;
+                    outfile.write_all(&buffer[..count])?;
+                    current += count as u64;
+                }
+                if header.size.is_some_and(|size| size != current) {
+                    return Err(invalid("Entry is shorter than listed"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // The bits that grant more than access are not carried over
+                    outfile.set_permissions(fs::Permissions::from_mode(header.mode & 0o777))?;
+                }
+                if let Some(modified) = header.modified {
+                    outfile.set_modified(modified)?;
+                }
+                dirty_fds.push(outfile);
+                if dirty_fds.len() >= SYNC_BATCH {
+                    for fd in dirty_fds.drain(..) {
+                        save(&fd, directory)?;
+                    }
+                }
+            }
+            Kind::Other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    libarchive::ArchiveError {
+                        message: "special files are not supported".into(),
+                        encrypted: false,
+                    },
+                ));
+            }
+        }
+        files_done += 1;
+    }
+    controller.update_snapshot(|snapshot| snapshot.files_done = files_done);
+    report_all_done(controller);
+    finish_unpacking(modes, times, dirty_fds, target_dirs, directory, controller)
+}
+
+/// Reads the RAR archive at `path` to its end, which has libarchive check the checksums of its
+/// headers and of its compressed files. Files that cannot be checked, as they are encrypted or
+/// their checksum is not checked by libarchive, make the test incomplete once the others are
+/// read. Nothing is written anywhere.
+fn verify_rar(
+    path: &Path,
+    invalid: impl Fn() -> String,
+    controller: &Controller,
+) -> Result<(), OperationError> {
+    let name = display_name(path);
+    let explain = |message: String| OperationError::from_err(message, controller);
+    if let Some(limit) = rar_limit(path, controller)? {
+        return Err(explain(limit));
+    }
+    let reader = OpReader::new(path, controller.clone())
+        .map_err(|e| OperationError::from_err(e, controller))?;
+    let encrypted =
+        check_rar(reader, controller).map_err(|e| rar_error(e, &invalid, &name, controller))?;
+    let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
+    let unchecked = match rar_unchecked_files(Controlled::new(file, controller.clone()), controller)
+    {
+        Ok(unchecked) => Ok(unchecked),
+        Err(e)
+            if controller.is_cancelled()
+                || controller.is_failed()
+                || system_cause(&e).is_some() =>
+        {
+            return Err(OperationError::from_err(e, controller));
+        }
+        // libarchive does not notice when the last entries are cut off
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            log::warn!("RAR archive is cut short: {e}");
+            return Err(explain(invalid()));
+        }
+        Err(e) => Err(e),
+    };
+    if encrypted > 0 {
+        return Err(explain(fl!(
+            "test-rar-encrypted",
+            name = name.as_str(),
+            count = encrypted
+        )));
+    }
+    match unchecked {
+        Ok(0) => Ok(()),
+        unchecked => {
+            log::warn!("RAR files that libarchive does not check: {unchecked:?}");
+            Err(explain(fl!("test-rar-unchecked", name = name)))
+        }
+    }
+}
+
+/// Reads every entry of the RAR archive from `source`, returning how many were encrypted and so
+/// could not be read.
+fn check_rar(source: impl Read, controller: &Controller) -> io::Result<u64> {
+    let mut archive = libarchive::Reader::new(source)?;
+    let mut buffer = vec![0; ARCHIVE_CHUNK];
+    let (mut files_done, mut encrypted) = (0u64, 0u64);
+    while let Some(header) = archive.next()? {
+        checkpoint(controller).map_err(io::Error::other)?;
+        if header.encrypted {
+            encrypted += 1;
+            continue;
+        }
+        if header.kind == libarchive::Kind::Directory {
+            continue;
+        }
+        // The file fails at its end if its checksum does not match
+        let read = consume(&mut archive, &mut buffer, controller, |_| {})?;
+        if header.size.is_some_and(|size| size != read) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Entry is shorter than listed",
+            ));
+        }
+        files_done += 1;
+        controller.update_snapshot(|snapshot| snapshot.files_done = files_done);
+    }
+    Ok(encrypted)
+}
+
+/// Explains an error met while reading a RAR archive. What libarchive cannot read is told apart
+/// from damage, and so is a failure of the system or a stopped operation.
+fn rar_error(
+    error: io::Error,
+    invalid: impl FnOnce() -> String,
+    name: &str,
+    controller: &Controller,
+) -> OperationError {
+    let explain = |message: String| OperationError::from_err(message, controller);
+    let reported = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<libarchive::ArchiveError>());
+    match reported {
+        _ if controller.is_cancelled()
+            || controller.is_failed()
+            || system_cause(&error).is_some() =>
+        {
+            OperationError::from_err(error, controller)
+        }
+        Some(reported) if reported.encrypted => {
+            log::warn!("encrypted RAR: {reported}");
+            explain(fl!("extract-encrypted-rar", name = name))
+        }
+        Some(reported) if reported.is_unsupported() => {
+            log::warn!("unsupported RAR: {reported}");
+            explain(fl!("extract-unsupported-rar", name = name))
+        }
+        _ => read_error(error, invalid, controller),
     }
 }
 
@@ -2270,5 +2889,541 @@ mod verify_tests {
             let error = verify(&path, &None, &Controller::default()).unwrap_err();
             assert!(error.to_string().contains("cannot be tested"), "{error}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rar_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    // Made by WinRAR, from the tests of libarchive; see samples/archive/README.md. The files in
+    // RAR4 are stored without compression.
+    const RAR4: &[u8] = include_bytes!("../samples/archive/fixture.rar");
+    // One file of 20131111 bytes, compressed
+    const RAR4_COMPRESSED: &[u8] = include_bytes!("../samples/archive/fixture-rar4-compressed.rar");
+    const RAR4_ENCRYPTED: &[u8] = include_bytes!("../samples/archive/fixture-encrypted.rar");
+    const RAR5: &[u8] = include_bytes!("../samples/archive/fixture-rar5.rar");
+    const RAR5_BLAKE2: &[u8] = include_bytes!("../samples/archive/fixture-rar5-blake2.rar");
+    // A file with a hard link and a symlink to it, all with names beyond ASCII
+    const RAR5_LINKS: &[u8] = include_bytes!("../samples/archive/fixture-rar5-links.rar");
+    // a.txt and c.txt are stored, b.txt and d.txt are compressed and encrypted
+    const RAR5_ENCRYPTED: &[u8] = include_bytes!("../samples/archive/fixture-rar5-encrypted.rar");
+
+    // As unpacked by The Unarchiver, which does not use libarchive
+    const RAR4_COMPRESSED_SHA256: &str =
+        "49a84a381599f749f93beaf486f3d661883d45659d9f46bfde9d34f72644f208";
+    const RAR5_SHA256: &str = "588870a2dade35c2650fbb7898c9a9c7f21fce7c281198604e8d0c9737f2c375";
+    const RAR5_BLAKE2_SHA256: &str =
+        "1e98540238b2b13d1a22f4f4fa8e2eb6c66e24d46115ffdfafd3f3f981b212e7";
+
+    /// The packages recommend libarchive, and these tests need it.
+    fn require_libarchive() {
+        assert!(
+            libarchive::available(),
+            "libarchive.so.13 is needed to read RAR archives"
+        );
+    }
+
+    /// Extracts `bytes`, stored as `archive.rar`, into the empty folder `dest` of a new folder.
+    fn extract_rar(bytes: &[u8]) -> (tempfile::TempDir, Result<(), OperationError>) {
+        require_libarchive();
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive.rar");
+        fs::write(&archive, bytes).unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let result = extract(&archive, &dest, tmp.path(), &None, &Controller::default());
+        fs::remove_file(archive).unwrap();
+        (tmp, result)
+    }
+
+    /// Tests `bytes` stored as `name`, and checks that this left the folder as it was.
+    fn check(name: &str, bytes: &[u8]) -> Result<(), OperationError> {
+        require_libarchive();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let listing = || -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            walkdir::WalkDir::new(tmp.path())
+                .into_iter()
+                .map(|e| e.unwrap().into_path())
+                .map(|path| (path.clone(), fs::read(path).ok()))
+                .collect()
+        };
+        let before = listing();
+        let result = verify(&path, &None, &Controller::default());
+        assert_eq!(listing(), before, "{name}: testing changed the folder");
+        result
+    }
+
+    #[track_caller]
+    fn passes(name: &str, bytes: &[u8]) {
+        if let Err(error) = check(name, bytes) {
+            panic!("{name}: {error}");
+        }
+    }
+
+    #[track_caller]
+    fn fails(name: &str, bytes: &[u8]) {
+        let error = check(name, bytes).expect_err(name);
+        assert!(
+            matches!(error.kind, OperationErrorType::Damaged(_)),
+            "{name}: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("is damaged or is not a valid RAR"),
+            "{name}: {error}"
+        );
+    }
+
+    /// The test could not check everything, so it neither passes nor claims damage.
+    #[track_caller]
+    fn incomplete(name: &str, bytes: &[u8]) -> String {
+        let error = check(name, bytes).expect_err(name);
+        assert!(
+            !matches!(error.kind, OperationErrorType::Damaged(_)),
+            "{name}: {error:?}"
+        );
+        error.to_string()
+    }
+
+    fn unchecked(bytes: &[u8]) -> u64 {
+        rar_unchecked_files(io::Cursor::new(bytes), &Controller::default()).unwrap()
+    }
+
+    fn sha256(path: &Path) -> String {
+        Sha256::digest(fs::read(path).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum()
+    }
+
+    fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        bytes[at] ^= 0x10;
+        bytes
+    }
+
+    fn position(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap()
+    }
+
+    /// The start of the RAR 4 file header holding `name`, and the size of that header.
+    fn rar4_header(bytes: &[u8], name: &[u8]) -> (usize, usize) {
+        // The name follows 32 bytes of fixed fields in a header of type 0x74
+        let block = position(bytes, name) - 32;
+        assert_eq!(bytes[block + 2], 0x74);
+        let size = u16::from_le_bytes([bytes[block + 5], bytes[block + 6]]);
+        (block, size as usize)
+    }
+
+    /// Sets the CRC of the RAR 4 header at `block` to match what it holds.
+    fn rar4_seal(bytes: &mut [u8], block: usize, size: usize) {
+        let crc = crc32(&bytes[block + 2..block + size]) as u16;
+        bytes[block..block + 2].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// `RAR4` with the entry `from` renamed to `to`, of the same length.
+    fn rar4_renamed(from: &[u8], to: &[u8]) -> Vec<u8> {
+        let mut bytes = RAR4.to_vec();
+        let (block, size) = rar4_header(&bytes, from);
+        bytes[block + 32..block + 32 + to.len()].copy_from_slice(to);
+        rar4_seal(&mut bytes, block, size);
+        bytes
+    }
+
+    /// `RAR5` with the CRC stored for its file set to zero, which libarchive takes for none.
+    fn rar5_without_crc() -> Vec<u8> {
+        let mut bytes = RAR5.to_vec();
+        let mut at = 8;
+        loop {
+            let mut fields = Rar5Fields(&bytes[at + 4..]);
+            let size = fields.vint().unwrap() as usize;
+            let start = bytes.len() - fields.0.len();
+            let mut fields = Rar5Fields(&bytes[start..start + size]);
+            let kind = fields.vint().unwrap();
+            let flags = fields.vint().unwrap();
+            let [_, data] = [0x01, 0x02].map(|flag| {
+                if flags & flag != 0 {
+                    fields.vint().unwrap()
+                } else {
+                    0
+                }
+            });
+            if kind == 2 {
+                let file_flags = fields.vint().unwrap();
+                assert_eq!(file_flags & 0x04, 0x04, "a CRC is stored");
+                fields.vint().unwrap();
+                fields.vint().unwrap();
+                if file_flags & 0x02 != 0 {
+                    fields.u32().unwrap();
+                }
+                let crc = start + size - fields.0.len();
+                bytes[crc..crc + 4].fill(0);
+                let sealed = crc32(&bytes[at + 4..start + size]);
+                bytes[at..at + 4].copy_from_slice(&sealed.to_le_bytes());
+                return bytes;
+            }
+            at = start + size + data as usize;
+        }
+    }
+
+    #[test]
+    fn rar4_fixture_unpacks_to_what_it_holds() {
+        let (tmp, result) = extract_rar(RAR4);
+        result.unwrap();
+        let dest = tmp.path().join("dest");
+        let text = "test text document\r\n";
+        assert_eq!(fs::read_to_string(dest.join("test.txt")).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(dest.join("testdir/test.txt")).unwrap(),
+            text
+        );
+        assert_eq!(
+            fs::read_link(dest.join("testlink")).unwrap(),
+            Path::new("test.txt")
+        );
+        assert!(dest.join("testemptydir").is_dir());
+        assert_eq!(
+            walkdir::WalkDir::new(&dest)
+                .min_depth(1)
+                .into_iter()
+                .count(),
+            5
+        );
+        // 2011-06-26 14:53 as WinRAR stored it, in the time zone it was made in
+        let modified = fs::metadata(dest.join("test.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(1_309_099_980);
+        let off = modified
+            .duration_since(expected)
+            .unwrap_or_else(|e| e.duration());
+        assert!(off.as_secs() <= 24 * 3600, "{modified:?}");
+    }
+
+    #[test]
+    fn rar5_links_and_names_beyond_ascii_unpack() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (tmp, result) = extract_rar(RAR5_LINKS);
+        result.unwrap();
+        let dest = tmp.path().join("dest");
+        let file = dest.join("\u{1f44b}\u{1f30e}.txt");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Hello, world!");
+        let hard =
+            dest.join("\u{24bd}\u{24d0}\u{24e1}\u{24d3} \u{24c1}\u{24d8}\u{24dd}\u{24da}.txt");
+        let hard = fs::symlink_metadata(hard).unwrap();
+        assert!(hard.is_file());
+        assert_eq!(hard.ino(), fs::metadata(&file).unwrap().ino());
+        let symbolic = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.is_symlink())
+            .unwrap();
+        assert_eq!(
+            fs::read_link(symbolic).unwrap(),
+            Path::new("\u{1f44b}\u{1f30e}.txt")
+        );
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn compressed_rar_fixtures_unpack_to_what_they_hold() {
+        for (bytes, name, digest) in [
+            (
+                RAR4_COMPRESSED,
+                "multi_lzss_blocks_test.txt",
+                RAR4_COMPRESSED_SHA256,
+            ),
+            (RAR5, "test.bin", RAR5_SHA256),
+            (RAR5_BLAKE2, "cebula.txt", RAR5_BLAKE2_SHA256),
+        ] {
+            let (tmp, result) = extract_rar(bytes);
+            result.unwrap();
+            let dest = tmp.path().join("dest");
+            assert_eq!(sha256(&dest.join(name)), digest, "{name}");
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn compressed_rar_fixtures_pass_the_test() {
+        passes("rar4.rar", RAR4_COMPRESSED);
+        passes("rar5.rar", RAR5);
+        passes("blake2.rar", RAR5_BLAKE2);
+        // Told by what it holds, not by its name
+        passes("misnamed.txt", RAR5);
+    }
+
+    #[test]
+    fn damaged_rar_fails() {
+        // A header
+        let (block, _) = rar4_header(RAR4, b"testlink");
+        fails("header.rar", &flipped(RAR4, block + 8));
+        // Compressed data, which no longer matches its checksum
+        for at in [3_000, 9_000, 15_000] {
+            fails("rar4.rar", &flipped(RAR4_COMPRESSED, at));
+        }
+        for (name, fixture) in [("rar5.rar", RAR5), ("blake2.rar", RAR5_BLAKE2)] {
+            for at in (fixture.len() / 2..fixture.len() - 40).step_by(17) {
+                let error = check(name, &flipped(fixture, at)).expect_err(name);
+                // libarchive can also take damage for a feature it cannot read, so that is
+                // incomplete; it never passes
+                assert!(
+                    !error.to_string().contains("No damage was found"),
+                    "{name} with byte {at} flipped: {error}"
+                );
+            }
+        }
+        // Cut short before the last file is complete
+        for fixture in [RAR4, RAR4_COMPRESSED, RAR5, RAR5_BLAKE2] {
+            for len in [0, 7, 30, fixture.len() / 2, fixture.len() - 30] {
+                fails("cut.rar", &fixture[..len]);
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_rar_is_reported_when_unpacking() {
+        let (_tmp, result) = extract_rar(&flipped(RAR4_COMPRESSED, 9_000));
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("is damaged or is not a valid RAR"),
+            "{error}"
+        );
+        // libarchive itself reads this one as if it ended after testdir/test.txt
+        let (block, _) = rar4_header(RAR4, b"testdir\\test.txt");
+        let (tmp, result) = extract_rar(&RAR4[..block + 40]);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("is damaged or is not a valid RAR"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(tmp.path().join("dest")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancelled_rar_unpack_reports_the_stop() {
+        use crate::operation::reader::throttle::Throttle;
+        require_libarchive();
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive.rar");
+        fs::write(&archive, RAR4_COMPRESSED).unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        // Held inside the one large file, until cancelled
+        let held = Throttle::holding(&dest, 1);
+        let controller = Controller::default();
+        let unpacking = std::thread::spawn({
+            let (dest, root, controller) =
+                (dest.clone(), tmp.path().to_owned(), controller.clone());
+            move || extract(&archive, &dest, &root, &None, &controller)
+        });
+        while held.checkpoints().load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        controller.cancel();
+        let error = unpacking.join().unwrap().unwrap_err().to_string();
+        assert!(!error.contains("damaged"), "{error}");
+        assert!(controller.is_cancelled());
+        let written = fs::metadata(dest.join("multi_lzss_blocks_test.txt")).unwrap();
+        assert!(written.len() < 20_131_111, "{written:?}");
+    }
+
+    #[test]
+    fn stored_files_that_libarchive_does_not_check_make_the_test_incomplete() {
+        // libarchive compares the checksums of compressed files only
+        assert_eq!(
+            unchecked(RAR4),
+            3,
+            "test.txt, testlink and testdir/test.txt"
+        );
+        assert_eq!(unchecked(RAR5_ENCRYPTED), 2, "a.txt and c.txt");
+        for compressed in [RAR4_COMPRESSED, RAR5, RAR5_BLAKE2] {
+            assert_eq!(unchecked(compressed), 0);
+        }
+        let error = incomplete("rar4.rar", RAR4);
+        assert!(error.contains("stored without compression"), "{error}");
+        // Damage to such a file goes unseen, which is why it is not called intact
+        let damaged = flipped(RAR4, position(RAR4, b"test text") + 2);
+        let error = incomplete("rar4.rar", &damaged);
+        assert!(error.contains("stored without compression"), "{error}");
+    }
+
+    #[test]
+    fn rar5_file_without_a_checksum_makes_the_test_incomplete() {
+        let without = rar5_without_crc();
+        assert_eq!(unchecked(&without), 1);
+        let error = incomplete("unchecked.rar", &without);
+        assert!(error.contains("carry no checksum"), "{error}");
+        // The data is the same, and still unpacks
+        let (tmp, result) = extract_rar(&without);
+        result.unwrap();
+        assert_eq!(sha256(&tmp.path().join("dest/test.bin")), RAR5_SHA256);
+    }
+
+    #[test]
+    fn encrypted_files_make_the_test_incomplete() {
+        for (name, bytes) in [("rar4.rar", RAR4_ENCRYPTED), ("rar5.rar", RAR5_ENCRYPTED)] {
+            let error = incomplete(name, bytes);
+            // Fluent isolates the number and the name
+            assert!(error.contains("2\u{2069} files in"), "{name}: {error}");
+            assert!(
+                error.contains("are encrypted and cannot be checked"),
+                "{name}: {error}"
+            );
+        }
+        // What is not encrypted is still checked: the header of c.txt
+        let damaged = flipped(RAR5_ENCRYPTED, position(RAR5_ENCRYPTED, b"c.txt"));
+        fails("mixed.rar", &damaged);
+    }
+
+    #[test]
+    fn encrypted_rar_is_not_unpacked_or_called_damaged() {
+        for bytes in [RAR4_ENCRYPTED, RAR5_ENCRYPTED] {
+            let (_tmp, result) = extract_rar(bytes);
+            let error = result.unwrap_err();
+            // libarchive cannot decrypt, so no password is asked for
+            assert!(
+                !matches!(
+                    error.kind,
+                    OperationErrorType::PasswordRequired | OperationErrorType::Damaged(_)
+                ),
+                "{error:?}"
+            );
+            let error = error.to_string();
+            assert!(
+                error.contains("encrypted RAR archives cannot be read"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_rar_does_not_escape() {
+        for (name, bytes) in [
+            (
+                "parent.rar",
+                rar4_renamed(b"testdir\\test.txt", b"..\\x\\escaped.txt"),
+            ),
+            (
+                "absolute.rar",
+                rar4_renamed(b"testdir\\test.txt", b"/x/abs/escaped.t"),
+            ),
+        ] {
+            let (tmp, result) = extract_rar(&bytes);
+            let error = result.expect_err(name).to_string();
+            assert!(
+                error.contains("is damaged or is not a valid RAR"),
+                "{name}: {error}"
+            );
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "{name}");
+            assert!(!Path::new("/x/abs").exists(), "{name}");
+        }
+
+        // A link that points out of the destination
+        let mut bytes = RAR4.to_vec();
+        let (block, size) = rar4_header(&bytes, b"testlink");
+        let data = block + size;
+        bytes[data..data + 8].copy_from_slice(b"../../xx");
+        let crc = crc32(b"../../xx");
+        bytes[block + 16..block + 20].copy_from_slice(&crc.to_le_bytes());
+        rar4_seal(&mut bytes, block, size);
+        let (tmp, result) = extract_rar(&bytes);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("is damaged or is not a valid RAR"),
+            "{error}"
+        );
+        assert!(fs::symlink_metadata(tmp.path().join("dest/testlink")).is_err());
+    }
+
+    #[test]
+    fn volumes_of_a_split_archive_are_told_apart() {
+        // The starts of volumes made by WinRAR, from the tests of libarchive
+        let hex = |text: &str| -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        for volume in [
+            // RAR 4, first volume
+            "526172211a07005a6e7311010d00000000000000339474c2",
+            // RAR5, first and last volume
+            "526172211a070100550041cf0c01050801070101eff68080",
+            "526172211a070100c223abb00d0105080307070101f0c680",
+        ] {
+            assert!(rar_is_volume(&hex(volume)), "{volume}");
+        }
+        for single in [
+            RAR4,
+            RAR4_COMPRESSED,
+            RAR4_ENCRYPTED,
+            RAR5,
+            RAR5_BLAKE2,
+            RAR5_ENCRYPTED,
+        ] {
+            assert!(!rar_is_volume(single));
+        }
+        // Too short to tell
+        assert!(!rar_is_volume(&RAR5[..12]));
+
+        let mut volume = RAR4.to_vec();
+        volume[10] |= 1;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("split.part1.rar");
+        fs::write(&path, &volume).unwrap();
+        let error = verify(&path, &None, &Controller::default()).unwrap_err();
+        assert!(!matches!(error.kind, OperationErrorType::Damaged(_)));
+        assert!(
+            error.to_string().contains("split into several files"),
+            "{error}"
+        );
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let error = extract(&path, &dest, tmp.path(), &None, &Controller::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("split into several files"), "{error}");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rar_is_offered_as_far_as_libarchive_reads_it() {
+        require_libarchive();
+        let tmp = tempfile::tempdir().unwrap();
+        for mime in RAR_TYPES {
+            let mime: Mime = mime.parse().unwrap();
+            assert!(can_extract(&mime, None), "{mime}");
+            assert!(can_verify(&mime, None), "{mime}");
+        }
+        // Told by what it holds when its name says nothing
+        let unnamed = tmp.path().join("download");
+        fs::write(&unnamed, RAR5).unwrap();
+        let metadata = fs::metadata(&unnamed).unwrap();
+        let octets: Mime = "application/octet-stream".parse().unwrap();
+        assert!(can_extract(&octets, Some((&unnamed, &metadata))));
+        // A comic book is RAR inside, but not an archive to the user
+        let comic: Mime = "application/vnd.comicbook-rar".parse().unwrap();
+        let book = tmp.path().join("book.cbr");
+        fs::write(&book, RAR5).unwrap();
+        let metadata = fs::metadata(&book).unwrap();
+        assert!(!can_extract(&comic, Some((&book, &metadata))));
     }
 }

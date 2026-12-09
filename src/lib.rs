@@ -16,6 +16,7 @@ use crate::location::Location;
 mod about;
 pub mod app;
 mod archive;
+mod libarchive;
 pub use astrofarer_core::channel;
 pub mod clipboard;
 pub mod columns;

@@ -37,6 +37,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - 7z archives can be extracted and tested, with a password if they are
   encrypted. A 7z that uses a compression method or a format feature that cannot be read
   says so, and nothing is extracted from it.
+- RAR and RAR5 archives can be extracted and tested when the system's
+  libarchive is installed; the packages recommend it. Encrypted RAR files and
+  archives split into several files cannot be read, and say so. Test archive
+  reports a RAR as Incomplete when libarchive cannot check all of it: files
+  stored without compression, files without a checksum and encrypted files.
 - **Test archive** in the context menu checks ZIP and gzip-compressed TAR
   files for damage by reading every entry, without extracting anything. Each
   selected archive is reported as Passed, Failed or Incomplete.

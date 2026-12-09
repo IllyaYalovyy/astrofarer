@@ -9843,6 +9843,77 @@ mod extract_tests {
     }
 
     #[test]
+    fn testing_rar_archives_reports_what_libarchive_cannot_check() {
+        assert!(
+            crate::libarchive::available(),
+            "libarchive.so.13 is needed to read RAR archives"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Made by WinRAR; see samples/archive/README.md
+        let mut damaged = include_bytes!("../samples/archive/fixture-rar4-compressed.rar").to_vec();
+        damaged[9_000] ^= 0x10;
+        for (name, bytes) in [
+            (
+                "compressed.rar",
+                &include_bytes!("../samples/archive/fixture-rar5.rar")[..],
+            ),
+            (
+                "stored.rar",
+                include_bytes!("../samples/archive/fixture.rar"),
+            ),
+            (
+                "encrypted.rar",
+                include_bytes!("../samples/archive/fixture-rar5-encrypted.rar"),
+            ),
+            ("damaged.rar", &damaged),
+        ] {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let mut app = app_in(dir);
+        select_all(&mut app, dir, &["compressed.rar"]);
+        assert!(menu_offers(&app, Action::ExtractHere, None));
+        assert!(menu_offers(&app, Action::VerifyArchive, None));
+
+        select_all(
+            &mut app,
+            dir,
+            &[
+                "compressed.rar",
+                "stored.rar",
+                "encrypted.rar",
+                "damaged.rar",
+            ],
+        );
+        let first = app.pending_operation_id;
+        let _queued = app.update(Action::VerifyArchive.message(None));
+        assert_eq!(app.pending_operations.len(), 4);
+        run_queued(&mut app, first);
+
+        assert_eq!(
+            close_results(&mut app, Some("test-rar-results.png")),
+            [
+                "Failed: \"damaged.rar\"\n\
+                 \"damaged.rar\" is damaged or is not a valid RAR archive.",
+                "Incomplete: \"encrypted.rar\"\n\
+                 2 files in \"encrypted.rar\" are encrypted and cannot be checked. \
+                 No damage was found in what could be checked.",
+                "Incomplete: \"stored.rar\"\n\
+                 Some files in \"stored.rar\" are stored without compression or carry no \
+                 checksum, so they cannot be checked. No damage was found in what could be \
+                 checked.",
+                "Passed: \"compressed.rar\"",
+            ]
+        );
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 4);
+    }
+
+    #[test]
     fn a_cancelled_test_is_incomplete_even_if_its_work_was_done() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

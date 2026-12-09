@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install libclang-dev libglib2.0-dev libxkbcommon-dev
+      - run: sudo apt-get update && sudo apt-get install libclang-dev libglib2.0-dev libxkbcommon-dev libarchive13t64
       - run: ./scripts/check.sh test
 
   coverage:
@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install libclang-dev libglib2.0-dev libxkbcommon-dev
+      - run: sudo apt-get update && sudo apt-get install libclang-dev libglib2.0-dev libxkbcommon-dev libarchive13t64
       - run: rustup component add llvm-tools-preview
       - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
       - run: ./scripts/coverage.sh

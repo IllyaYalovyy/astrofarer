@@ -1495,6 +1495,48 @@ async fn encrypted_7z_requires_its_password_to_extract() {
 }
 
 #[test(compio::test)]
+async fn extract_rar_unpacks_the_fixture_into_its_own_folder() {
+    assert!(crate::libarchive::available(), "libarchive.so.13 is needed");
+    let tmp = tempdir().unwrap();
+    // RAR5 made by WinRAR, with test.bin compressed in it
+    let (archive, out) = sevenz_fixture(
+        tmp.path(),
+        "fixture.rar",
+        include_bytes!("../../samples/archive/fixture-rar5.rar"),
+    );
+
+    let seen = perform_counting(extract_op(&archive, &out, None)).await;
+
+    assert_eq!(
+        fs::metadata(out.join("fixture/test.bin")).unwrap().len(),
+        1200
+    );
+    assert_eq!(snapshot(&out).len(), 2, "{:?}", snapshot(&out));
+    assert_eq!(seen.files_done, 1);
+}
+
+#[test(compio::test)]
+async fn extract_encrypted_rar_says_why_and_leaves_nothing() {
+    assert!(crate::libarchive::available(), "libarchive.so.13 is needed");
+    let tmp = tempdir().unwrap();
+    // a.txt comes before the first encrypted file, and is unpacked before that fails
+    let (archive, out) = sevenz_fixture(
+        tmp.path(),
+        "fixture.rar",
+        include_bytes!("../../samples/archive/fixture-rar5-encrypted.rar"),
+    );
+
+    let outcome = perform(extract_op(&archive, &out, Some("anything"))).await;
+
+    let error = outcome.result.unwrap_err().to_string();
+    assert!(
+        error.contains("encrypted RAR archives cannot be read"),
+        "{error}"
+    );
+    assert!(snapshot(&out).is_empty(), "{:?}", snapshot(&out));
+}
+
+#[test(compio::test)]
 async fn zip_with_password_requires_that_password_to_extract() {
     let tmp = tempdir().unwrap();
     let proj = project_tree(tmp.path());

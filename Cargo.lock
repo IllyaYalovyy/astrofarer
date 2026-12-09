@@ -419,6 +419,7 @@ dependencies = [
  "jxl-image-rs-integration",
  "libc",
  "libcosmic",
+ "libloading",
  "log",
  "lzma-rust2 0.25.0",
  "md-5",

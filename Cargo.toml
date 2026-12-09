@@ -49,6 +49,8 @@ tar = "0.4.46"
 zstd = "0.14"
 lzma-rust2 = { version = "0.25", optional = true }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
+# Loads the system's libarchive, which reads RAR, when it is installed
+libloading = "0.8"
 ordermap = { version = "1.2.2", features = ["serde"] }
 # Internationalization
 i18n-embed = { version = "0.16", features = [

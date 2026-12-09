@@ -12,6 +12,8 @@ Requires:       cosmic-icon-theme >= 1.11.0
 Requires:       gvfs
 Requires:       gvfs-fuse
 Requires:       xdg-utils
+# Loaded when present, to read RAR archives
+Recommends:     libarchive
 
 %description
 Independent file manager for the COSMIC desktop. Includes the Astrofarer
