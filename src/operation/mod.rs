@@ -43,6 +43,8 @@ use self::destination::{FirstError, Recorded, Stage, StagedFile};
 
 pub(crate) mod extraction;
 
+mod template;
+
 pub mod progress_text;
 pub mod progress_view;
 
@@ -1082,6 +1084,11 @@ pub enum Operation {
     NewFolder {
         path: PathBuf,
     },
+    /// Create a file in `to` with the contents of a template, under a name not yet taken
+    NewFromTemplate {
+        template: PathBuf,
+        to: PathBuf,
+    },
     /// Permanently delete items, skipping the trash
     PermanentlyDelete {
         paths: Box<[PathBuf]>,
@@ -1181,6 +1188,11 @@ impl fmt::Debug for Operation {
                 .finish(),
             Self::NewFile { path } => f.debug_struct("NewFile").field("path", path).finish(),
             Self::NewFolder { path } => f.debug_struct("NewFolder").field("path", path).finish(),
+            Self::NewFromTemplate { template, to } => f
+                .debug_struct("NewFromTemplate")
+                .field("template", template)
+                .field("to", to)
+                .finish(),
             Self::PermanentlyDelete { paths } => f
                 .debug_struct("PermanentlyDelete")
                 .field("paths", paths)
@@ -1358,6 +1370,11 @@ impl Operation {
                 name = file_name(path),
                 parent = parent_name(path)
             ),
+            Self::NewFromTemplate { template, to } => fl!(
+                "creating",
+                name = file_name(template),
+                parent = file_name(to)
+            ),
             Self::PermanentlyDelete { paths } => fl!("permanently-deleting", items = paths.len()),
             Self::Rename { from, to } => {
                 fl!("renaming", from = file_name(from), to = file_name(to))
@@ -1450,6 +1467,7 @@ impl Operation {
             | Self::SetPermissions { path, .. }
             | Self::Verify { path, .. } => label_with_others(&file_name(path), 1),
             Self::Rename { from, .. } => label_with_others(&file_name(from), 1),
+            Self::NewFromTemplate { template, .. } => label_with_others(&file_name(template), 1),
             Self::DiscardCopy(copy) | Self::ResumeCopy(copy) => {
                 label_with_others(&file_name(&copy.destination), copy.items())
             }
@@ -1465,7 +1483,9 @@ impl Operation {
             Self::EmptyTrash => fl!("failed-empty-trash"),
             Self::Extract { .. } => fl!("failed-extract", name = name),
             Self::Move { .. } => fl!("failed-move", name = name),
-            Self::NewFile { .. } | Self::NewFolder { .. } => fl!("failed-create", name = name),
+            Self::NewFile { .. } | Self::NewFolder { .. } | Self::NewFromTemplate { .. } => {
+                fl!("failed-create", name = name)
+            }
             Self::RemoveFromRecents { .. } => fl!("failed-remove-from-recents", name = name),
             Self::Rename { .. } => fl!("failed-rename", name = name),
             Self::Restore { .. } => fl!("failed-restore", name = name),
@@ -1565,6 +1585,11 @@ impl Operation {
                 name = file_name(path),
                 parent = parent_name(path)
             ),
+            Self::NewFromTemplate { template, to } => fl!(
+                "created",
+                name = file_name(template),
+                parent = file_name(to)
+            ),
             Self::PermanentlyDelete { paths } => fl!("permanently-deleted", items = paths.len()),
             Self::RemoveFromRecents { paths } => fl!("removed-from-recents", items = paths.len()),
             Self::Rename { from, to } => fl!("renamed", from = file_name(from), to = file_name(to)),
@@ -1600,6 +1625,7 @@ impl Operation {
             Self::DiscardCopy(_)
             | Self::NewFile { .. }
             | Self::NewFolder { .. }
+            | Self::NewFromTemplate { .. }
             | Self::RemoveFromRecents { .. }
             | Self::Rename { .. }
             | Self::SetExecutableAndLaunch { .. }
@@ -1947,6 +1973,19 @@ impl Operation {
             }
             .await
             .map_err(wrap_compio_spawn_error)?,
+            Self::NewFromTemplate { template, to } => {
+                let controller = controller.clone();
+                compio::runtime::spawn_blocking(move || {
+                    let path = template::create(&template, &to, &controller)?;
+                    Ok(OperationSelection {
+                        ignored: Vec::new(),
+                        selected: vec![path],
+                        ..OperationSelection::default()
+                    })
+                })
+                .await
+                .map_err(wrap_compio_spawn_error)?
+            }
             Self::PermanentlyDelete { paths } => {
                 let total = paths.len();
                 for (idx, path) in paths.into_iter().enumerate() {

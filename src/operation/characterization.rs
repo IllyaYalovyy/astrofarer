@@ -882,6 +882,150 @@ async fn new_folder_in_read_only_parent_fails() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// NewFromTemplate
+// ---------------------------------------------------------------------------------------------
+
+/// A Templates folder and an empty folder to create in, both inside `tmp`.
+fn template_dirs(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let templates = tmp.path().join("Templates");
+    let to = tmp.path().join("to");
+    fs::create_dir(&templates).unwrap();
+    fs::create_dir(&to).unwrap();
+    (templates, to)
+}
+
+fn from_template(template: &Path, to: &Path) -> Operation {
+    Operation::NewFromTemplate {
+        template: template.to_path_buf(),
+        to: to.to_path_buf(),
+    }
+}
+
+#[test(compio::test)]
+async fn new_from_template_copies_contents_without_running_it() {
+    let tmp = tempdir().unwrap();
+    let (templates, to) = template_dirs(&tmp);
+    let ran = tmp.path().join("ran");
+    let script = format!("#!/bin/sh\ntouch '{}'\n", ran.display());
+    let template = templates.join("Script.sh");
+    write(&template, &script, 0o755);
+    let before = snapshot(&templates);
+
+    let sel = perform(from_template(&template, &to)).await.ok();
+
+    let created = to.join("Script.sh");
+    assert_eq!(sel.selected, vec![created.clone()]);
+    assert!(sel.ignored.is_empty());
+    // Same contents, but the permissions of any new file: nothing becomes executable
+    let umask_mode = {
+        let probe = tmp.path().join("probe");
+        fs::File::create(&probe).unwrap();
+        mode(&probe)
+    };
+    assert_eq!(
+        snapshot(&to),
+        BTreeMap::from([("Script.sh".into(), file(&script, umask_mode))])
+    );
+    assert_eq!(mode(&created) & 0o111, 0);
+    assert!(!ran.exists(), "the template was run");
+    assert_eq!(snapshot(&templates), before);
+}
+
+#[test(compio::test)]
+async fn new_from_template_numbers_a_taken_name_and_replaces_nothing() {
+    let tmp = tempdir().unwrap();
+    let (templates, to) = template_dirs(&tmp);
+    let template = templates.join("Notes.txt");
+    write(&template, "template", 0o644);
+    let copy = |n: u32| to.join(format!("Notes ({} {n}).txt", fl!("copy_noun")));
+    write(&to.join("Notes.txt"), "precious", 0o600);
+    // A dangling link: writing through it would create a file outside
+    let outside = tmp.path().join("outside.txt");
+    symlink(&outside, copy(1)).unwrap();
+    fs::create_dir(copy(2)).unwrap();
+    let before = snapshot(tmp.path());
+
+    for n in [3, 4] {
+        let sel = perform(from_template(&template, &to)).await.ok();
+        assert_eq!(sel.selected, vec![copy(n)]);
+        assert_eq!(fs::read(copy(n)).unwrap(), b"template");
+    }
+
+    let mut after = snapshot(tmp.path());
+    for n in [3, 4] {
+        after.remove(copy(n).strip_prefix(tmp.path()).unwrap());
+    }
+    assert_eq!(after, before);
+    assert!(!outside.exists());
+}
+
+#[test(compio::test)]
+async fn new_from_template_refuses_what_is_not_a_regular_file() {
+    let tmp = tempdir().unwrap();
+    let (templates, to) = template_dirs(&tmp);
+    // Opening a FIFO to read would wait for a writer
+    let fifo = templates.join("Pipe");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let folder = templates.join("Folder");
+    fs::create_dir(&folder).unwrap();
+
+    let msg = perform(from_template(&fifo, &to)).await.err();
+    assert!(msg.contains("not a regular file"), "{msg}");
+    let msg = perform(from_template(&folder, &to)).await.err();
+    assert!(msg.contains("not a regular file"), "{msg}");
+    let msg = perform(from_template(&templates.join("missing"), &to))
+        .await
+        .err();
+    assert!(msg.contains("No such file or directory"), "{msg}");
+
+    // Not compared by `snapshot`, which would wait reading the FIFO
+    assert!(snapshot(&to).is_empty());
+    assert!(std::os::unix::fs::FileTypeExt::is_fifo(
+        &fs::symlink_metadata(&fifo).unwrap().file_type()
+    ));
+    assert!(fs::read_dir(&folder).unwrap().next().is_none());
+}
+
+#[test(compio::test)]
+async fn new_from_template_in_read_only_folder_fails() {
+    let tmp = tempdir().unwrap();
+    let (templates, to) = template_dirs(&tmp);
+    let template = templates.join("Notes.txt");
+    write(&template, "template", 0o644);
+    read_only!(&to);
+
+    let msg = perform(from_template(&template, &to)).await.err();
+
+    assert!(msg.contains("Permission denied"), "{msg}");
+    assert!(snapshot(&to).is_empty());
+}
+
+#[test(compio::test)]
+async fn new_from_template_cancelled_leaves_no_partial_file() {
+    let tmp = tempdir().unwrap();
+    let (templates, to) = template_dirs(&tmp);
+    let template = templates.join("Large.bin");
+    fs::write(&template, vec![7u8; 1024 * 1024]).unwrap();
+    let before = snapshot(&templates);
+    let created = to.join("Large.bin");
+
+    cancel_when(
+        tmp.path(),
+        from_template(&template, &to),
+        {
+            let created = created.clone();
+            move || created.exists()
+        },
+        "copying the template",
+    )
+    .await;
+
+    assert!(snapshot(&to).is_empty(), "{:?}", snapshot(&to));
+    assert_eq!(snapshot(&templates), before);
+}
+
+// ---------------------------------------------------------------------------------------------
 // SetPermissions
 // ---------------------------------------------------------------------------------------------
 

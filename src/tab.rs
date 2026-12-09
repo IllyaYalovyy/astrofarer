@@ -63,6 +63,7 @@ use crate::large_image::{
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
 use crate::scan::scan_search;
+use crate::templates::Templates;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
 
@@ -4614,6 +4615,7 @@ impl Tab {
         size: Size,
         clipboard_paste_available: bool,
         context_actions: &'a [ContextActionPreset],
+        templates: &'a Templates,
     ) -> Element<'a, Message> {
         // Update cached size, which the item views fill: the status bar is not theirs
         let status_bar = matches!(self.mode, Mode::App);
@@ -4722,6 +4724,7 @@ impl Tab {
                 modifiers,
                 clipboard_paste_available,
                 context_actions,
+                templates,
             )),
         )
         .item_width(cosmic::widget::menu::ItemWidth::Uniform(360))
@@ -5131,6 +5134,7 @@ impl Tab {
         modifiers: &'a Modifiers,
         clipboard_paste_available: bool,
         context_actions: &'a [ContextActionPreset],
+        templates: &'a Templates,
     ) -> Element<'a, Message> {
         widget::responsive(move |size| {
             widget::id_container(
@@ -5140,6 +5144,7 @@ impl Tab {
                     size,
                     clipboard_paste_available,
                     context_actions,
+                    templates,
                 ),
                 Id::new(format!(
                     "tab-{}-{}",
@@ -5656,7 +5661,7 @@ pub fn text_editor_class(
 mod tests {
     use std::collections::HashMap;
     use std::hash::Hasher as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::{fs, io};
 
@@ -5686,6 +5691,7 @@ mod tests {
     use crate::config::{IconSizes, TabConfig, ThumbCfg};
     use crate::folder_size::{FolderSize, MAX_JOBS, SizeCell};
     use crate::scan::scan_path;
+    use crate::templates::Templates;
 
     // Boilerplate for tab tests. Checks if simulated clicks selected items.
     fn tab_selects_item(
@@ -6214,7 +6220,13 @@ mod tests {
 
         let key_binds = HashMap::new();
         let modifiers = Modifiers::empty();
-        let mut ui = iced_test::Simulator::new(tab.view(&key_binds, &modifiers, false, &[]));
+        let mut ui = iced_test::Simulator::new(tab.view(
+            &key_binds,
+            &modifiers,
+            false,
+            &[],
+            &crate::templates::NO_TEMPLATES,
+        ));
         // The view inserts a zero-width space after dots so long names can wrap.
         ui.click("bravo.\u{200b}txt")
             .expect("item text should be found");
@@ -6300,7 +6312,13 @@ mod tests {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             COLUMNS_FRAME,
-            tab.view(&key_binds, &modifiers, false, &[]),
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
 
         assert_eq!(text_bounds(&mut ui, "Name").x, inset);
@@ -6536,7 +6554,13 @@ mod tests {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             COLUMNS_FRAME,
-            tab.view(&key_binds, &modifiers, false, &[]),
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
         // Row cells start one gap left of their header, as in the default layout
         let gap = f32::from(cosmic::theme::spacing().space_xxs);
@@ -6734,7 +6758,13 @@ mod tests {
             let modifiers = Modifiers::empty();
             let mut messages = Vec::new();
             let mut ui = cosmic::iced::runtime::UserInterface::build(
-                self.tab.view(&key_binds, &modifiers, false, &[]),
+                self.tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
                 COLUMNS_FRAME,
                 self.cache.take().unwrap(),
                 &mut self.renderer,
@@ -6784,7 +6814,13 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 COLUMNS_FRAME,
-                self.tab.view(&key_binds, &modifiers, false, &[]),
+                self.tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             let bounds = text_bounds(&mut ui, heading);
             cosmic::iced::Point::new(bounds.x, bounds.center_y())
@@ -6869,7 +6905,13 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 COLUMNS_FRAME,
-                tab.view(&key_binds, &modifiers, false, &[]),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             let header = text_bounds(&mut ui, "Name").center();
             ui.point_at(header);
@@ -6928,7 +6970,13 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 size,
-                tab.view(&key_binds, &modifiers, false, &[]),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             let open = if selected {
                 text_bounds(&mut ui, "projects").center()
@@ -6965,6 +7013,63 @@ mod tests {
         Ok(())
     }
 
+    // Clicked by position as above; the saved render shows the submenu.
+    #[test]
+    fn context_menu_offers_the_templates() -> io::Result<()> {
+        use cosmic::iced::Point;
+        use cosmic::iced::mouse::{Button, Event as MouseEvent};
+
+        let (_dir, tab) = columns_tab(TabConfig::default())?;
+        let templates_dir = tempfile::tempdir()?;
+        let names = ["Letter.odt", "Notes.txt"];
+        for name in names {
+            fs::write(templates_dir.path().join(name), name)?;
+        }
+        let templates = Templates::from_dir(templates_dir.path());
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
+        for (row, name) in (0u8..).zip(names) {
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(900.0, 900.0),
+                tab.view(&key_binds, &modifiers, false, &[], &templates),
+            );
+            let open = Point::new(200.0, 300.0);
+            ui.point_at(open);
+            let _ = ui.simulate([
+                cosmic::iced::Event::Mouse(MouseEvent::ButtonPressed(Button::Right)),
+                cosmic::iced::Event::Mouse(MouseEvent::ButtonReleased(Button::Right)),
+            ]);
+            let _ = ui.simulate([moved(open)]);
+            // The third entry, below "New file"
+            let parent = Point::new(open.x + 60.0, open.y + 91.0);
+            ui.point_at(parent);
+            let _ = ui.simulate([moved(parent)]);
+            let _ = ui.simulate([moved(parent)]);
+            if row == 0 {
+                save_render(&mut ui, "context-menu-new-document");
+            }
+            // The submenu opens beside the 360 px wide menu
+            let entry = Point::new(open.x + 420.0, parent.y + 36.0 * f32::from(row));
+            ui.point_at(entry);
+            let _ = ui.simulate([moved(Point::new(entry.x, parent.y))]);
+            let _ = ui.simulate([moved(entry)]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            let chosen: Vec<_> = ui
+                .into_messages()
+                .filter_map(|message| match message {
+                    Message::ContextAction(Action::NewFromTemplate(generation, index)) => {
+                        templates.get(generation, index).map(Path::to_path_buf)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(chosen, [templates_dir.path().join(name)], "row {row}");
+        }
+        Ok(())
+    }
+
     /// Every row cell starts under its heading: a gap left of it, except in the last column.
     fn assert_columns_aligned(tab: &Tab, size: cosmic::iced::Size) -> io::Result<()> {
         let gap = f32::from(cosmic::theme::spacing().space_xxs);
@@ -6989,7 +7094,13 @@ mod tests {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             size,
-            tab.view(&key_binds, &modifiers, false, &[]),
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
         for (i, ((heading, value), width)) in cells.iter().zip(widths).enumerate() {
             let heading_x = text_bounds(&mut ui, heading).x;
@@ -7033,7 +7144,13 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 size,
-                tab.view(&key_binds, &modifiers, false, &[]),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             assert!(ui.find("Folder").is_ok(), "folders are labelled Folder");
             save_render(&mut ui, name);
@@ -7044,7 +7161,13 @@ mod tests {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             narrow,
-            tab.view(&key_binds, &modifiers, false, &[]),
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
         for heading in ["Name", "Modified", "Created", "Type", "Size"] {
             assert!(ui.find(heading).is_err(), "{heading} in condensed layout");
@@ -7062,7 +7185,13 @@ mod tests {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             COLUMNS_FRAME,
-            tab.view(&key_binds, &modifiers, false, &[]),
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
         assert_eq!(text_bounds(&mut ui, "Modified").x, divider.x + 90.0);
         save_render(&mut ui, "resized-name-column");
@@ -7550,7 +7679,13 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 COLUMNS_FRAME,
-                tab.view(&key_binds, &modifiers, false, &[]),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             for text in texts {
                 let bounds = text_bounds(&mut ui, &text);
@@ -7890,7 +8025,13 @@ mod tests {
                 let mut ui = iced_test::Simulator::with_size(
                     iced_test::core::Settings::default(),
                     COLUMNS_FRAME,
-                    tab.view(&key_binds, &modifiers, false, &[]),
+                    tab.view(
+                        &key_binds,
+                        &modifiers,
+                        false,
+                        &[],
+                        &crate::templates::NO_TEMPLATES,
+                    ),
                 );
                 ui.point_at(cosmic::iced::Point::new(400.0, 250.0));
                 ui.simulate([cosmic::iced::Event::Mouse(
@@ -7973,7 +8114,13 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 COLUMNS_FRAME,
-                tab.view(&key_binds, &modifiers, false, &[]),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             assert!(ui.find("1 item").is_ok());
             assert!(ui.find("3 items").is_ok());
@@ -8407,7 +8554,13 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 size,
-                tab.view(&key_binds, &modifiers, false, &[]),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             for text in texts {
                 assert!(ui.find(text.as_str()).is_ok(), "{render}: {text}");
@@ -8625,7 +8778,13 @@ mod tests {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             COLUMNS_FRAME,
-            tab.view(&key_binds, &modifiers, false, &[]),
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
         for label in &labels {
             assert!(ui.find(label.as_str()).is_ok(), "{label}");

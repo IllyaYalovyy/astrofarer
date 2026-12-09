@@ -22,6 +22,7 @@ use crate::grouping::GroupBy;
 use crate::item::{FsKind, ItemMetadata};
 use crate::location::{Location, SearchLocation};
 use crate::tab::{self, HeadingOptions, LocationMenuAction, Tab};
+use crate::templates::Templates;
 use crate::trash::{Trash, TrashExt};
 
 static MENU_ID: LazyLock<cosmic::widget::Id> =
@@ -147,6 +148,7 @@ pub fn context_menu(
     modifiers: &Modifiers,
     clipboard_paste_available: bool,
     context_actions: &[ContextActionPreset],
+    templates: &Templates,
 ) -> Vec<menu::Tree<tab::Message>> {
     let menu_item =
         |label: String, action: Action| menu::Item::Button(label, None, TabAction(action));
@@ -405,6 +407,7 @@ pub fn context_menu(
                 if tab.location != Location::Recents {
                     children.push(menu_item(fl!("new-folder"), Action::NewFolder));
                     children.push(menu_item(fl!("new-file"), Action::NewFile));
+                    children.extend(templates.menu_item(TabAction));
                     children.push(menu_item(fl!("open-in-terminal"), Action::OpenTerminal));
                     children.push(menu::Item::Divider);
                 }
@@ -658,6 +661,7 @@ pub fn menu_bar<'a>(
     modifiers: &Modifiers,
     key_binds: &HashMap<KeyBind, Action>,
     clipboard_paste_available: bool,
+    templates: &Templates,
 ) -> Element<'a, Message> {
     let sort_options = tab_opt.map(Tab::sort_options);
     let sort_items = sort_menu_entries(tab_opt)
@@ -813,11 +817,15 @@ pub fn menu_bar<'a>(
             vec![
                 (
                     fl!("file"),
-                    vec![
+                    [
                         menu::Item::Button(fl!("new-tab"), None, Action::TabNew),
                         menu::Item::Button(fl!("new-window"), None, Action::WindowNew),
                         menu::Item::Button(fl!("new-folder"), None, Action::NewFolder),
                         menu::Item::Button(fl!("new-file"), None, Action::NewFile),
+                    ]
+                    .into_iter()
+                    .chain(templates.menu_item(|action| action))
+                    .chain([
                         menu_button_optional(
                             fl!("open"),
                             Action::Open,
@@ -849,7 +857,8 @@ pub fn menu_bar<'a>(
                         menu::Item::Divider,
                         menu::Item::Button(fl!("close-tab"), None, Action::TabClose),
                         menu::Item::Button(fl!("quit"), None, Action::WindowClose),
-                    ],
+                    ])
+                    .collect(),
                 ),
                 (
                     (fl!("edit")),
@@ -983,7 +992,15 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 cosmic::iced::Size::new(900.0, 700.0),
-                menu_bar(&core, Some(&tab), &config, &modifiers, &key_binds, false),
+                menu_bar(
+                    &core,
+                    Some(&tab),
+                    &config,
+                    &modifiers,
+                    &key_binds,
+                    false,
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             let view = Point::new(130.0, 14.0);
             ui.point_at(view);
@@ -1119,7 +1136,15 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 cosmic::iced::Size::new(900.0, 700.0),
-                menu_bar(&core, Some(&tab), &config, &modifiers, &key_binds, false),
+                menu_bar(
+                    &core,
+                    Some(&tab),
+                    &config,
+                    &modifiers,
+                    &key_binds,
+                    false,
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             let view = Point::new(130.0, 14.0);
             ui.point_at(view);
@@ -1175,7 +1200,15 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 cosmic::iced::Size::new(900.0, 700.0),
-                menu_bar(&core, Some(&tab), &config, &modifiers, &key_binds, false),
+                menu_bar(
+                    &core,
+                    Some(&tab),
+                    &config,
+                    &modifiers,
+                    &key_binds,
+                    false,
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             let view = Point::new(130.0, 14.0);
             ui.point_at(view);
@@ -1218,7 +1251,15 @@ mod tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 cosmic::iced::Size::new(900.0, 800.0),
-                menu_bar(&core, Some(&tab), &config, &modifiers, &key_binds, false),
+                menu_bar(
+                    &core,
+                    Some(&tab),
+                    &config,
+                    &modifiers,
+                    &key_binds,
+                    false,
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             let view = Point::new(130.0, 14.0);
             ui.point_at(view);

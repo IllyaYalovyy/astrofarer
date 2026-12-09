@@ -746,7 +746,13 @@ impl Pointer {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             FRAME,
-            self.tab.view(&key_binds, &modifiers, false, &[]),
+            self.tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
         ui.find(text)
             .unwrap_or_else(|err| panic!("{text:?} should be shown: {err:?}"))
@@ -759,7 +765,13 @@ impl Pointer {
         let modifiers = Modifiers::empty();
         let mut messages = Vec::new();
         let mut ui = cosmic::iced::runtime::UserInterface::build(
-            self.tab.view(&key_binds, &modifiers, false, &[]),
+            self.tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
             FRAME,
             self.cache.take().unwrap(),
             &mut self.renderer,
@@ -1163,7 +1175,13 @@ fn save_render(tab: &Tab, name: &str) {
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
         FRAME,
-        tab.view(&key_binds, &modifiers, false, &[]),
+        tab.view(
+            &key_binds,
+            &modifiers,
+            false,
+            &[],
+            &crate::templates::NO_TEMPLATES,
+        ),
     );
     // What the picture should show is checked even when it is not saved
     for entry in &tab.arrange_list().unwrap().entries {
@@ -1219,7 +1237,13 @@ fn the_list_context_menu_offers_group_by() -> io::Result<()> {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             Size::new(900.0, 900.0),
-            tab.view(&key_binds, &modifiers, false, &[]),
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
         );
         // Below the last row
         let opened = Point::new(200.0, 450.0);

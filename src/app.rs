@@ -87,6 +87,7 @@ use crate::operation::{
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
 use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, Tab};
+use crate::templates::Templates;
 use crate::trash::{Trash, TrashExt};
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
 use crate::{FxOrderMap, context_action, fl, home_dir, menu, mime_icon};
@@ -175,6 +176,8 @@ pub enum Action {
     MoveTo,
     NewFile,
     NewFolder,
+    /// The template of this generation and index in [`Templates`]
+    NewFromTemplate(u32, usize),
     Open,
     OpenInNewTab,
     OpenInNewWindow,
@@ -262,6 +265,9 @@ impl Action {
             Self::MoveTo => Message::MoveTo(entity_opt),
             Self::NewFile => Message::NewItem(entity_opt, false),
             Self::NewFolder => Message::NewItem(entity_opt, true),
+            Self::NewFromTemplate(generation, index) => {
+                Message::NewFromTemplate(entity_opt, *generation, *index)
+            }
             Self::Open => Message::TabMessage(entity_opt, tab::Message::Open(None)),
             Self::OpenInNewTab => Message::OpenInNewTab(entity_opt),
             Self::OpenInNewWindow => Message::OpenInNewWindow(entity_opt),
@@ -421,6 +427,7 @@ pub enum Message {
     NetworkDriveSubmit,
     NetworkResult(MounterKey, String, Result<bool, String>),
     NewItem(Option<Entity>, bool),
+    NewFromTemplate(Option<Entity>, u32, usize),
     #[cfg(feature = "notify")]
     Notification(Arc<std::sync::Mutex<notify_rust::NotificationHandle>>),
     NotifyEvents(Vec<DebouncedEvent>),
@@ -944,6 +951,7 @@ pub struct App {
     surface_ids: FxHashMap<WlOutput, WindowId>,
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     surface_names: FxHashMap<WindowId, String>,
+    templates: Templates,
     toasts: widget::toaster::Toasts<Message>,
     watcher_opt: Option<(
         Debouncer<RecommendedWatcher, RecommendedCache>,
@@ -3171,6 +3179,7 @@ impl Application for App {
             surface_ids: FxHashMap::default(),
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             surface_names: FxHashMap::default(),
+            templates: Templates::default(),
             toasts: widget::toaster::Toasts::new(Message::CloseToast),
             watcher_opt: None,
             windows: FxHashMap::default(),
@@ -4475,6 +4484,21 @@ impl Application for App {
                     }
                 }
             }
+            Message::NewFromTemplate(entity_opt, generation, index) => {
+                let Some(template) = self.templates.get(generation, index) else {
+                    log::warn!("the templates changed since the menu was built");
+                    return Task::none();
+                };
+                let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+                if let Some(tab) = self.tab_model.data::<Tab>(entity)
+                    && let Some(to) = tab.location.path_opt()
+                {
+                    return self.operation(Operation::NewFromTemplate {
+                        template: template.to_path_buf(),
+                        to: to.clone(),
+                    });
+                }
+            }
             Message::NewItem(entity_opt, dir) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
@@ -4907,6 +4931,9 @@ impl Application for App {
                 }
             }
             Message::CheckClipboard => {
+                // This runs at start, on focus and on a right click, when a menu may be about to
+                // open, so it is when the "New document" templates are read again
+                self.templates.refresh();
                 // Check if clipboard has any paste-able content and cache it
                 return clipboard::read_data::<ClipboardPaste>().map(|contents_opt| {
                     match contents_opt {
@@ -5363,6 +5390,11 @@ impl Application for App {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 // The context menu opens on right-button release, so refresh paste availability now
                 let right_click = matches!(tab_message, tab::Message::RightClick(..));
+                // A right click on an item checks the clipboard, which reads the templates again;
+                // one on the empty area does not
+                if matches!(tab_message, tab::Message::RightClickBackground) {
+                    self.templates.refresh();
+                }
 
                 let tab_commands = match self.tab_model.data_mut::<Tab>(entity) {
                     Some(tab) => tab.update(tab_message, self.modifiers),
@@ -7317,6 +7349,7 @@ impl Application for App {
             &self.modifiers,
             &self.key_binds,
             self.clipboard_has_content(),
+            &self.templates,
         )]
     }
 
@@ -7409,6 +7442,7 @@ impl Application for App {
                     &self.modifiers,
                     self.clipboard_has_content(),
                     &self.config.context_actions,
+                    &self.templates,
                 )
                 .map(move |message| Message::TabMessage(Some(entity), message));
             tab_column = tab_column.push(tab_view);
@@ -7439,6 +7473,7 @@ impl Application for App {
                                 &window.modifiers,
                                 self.clipboard_has_content(),
                                 &self.config.context_actions,
+                                &self.templates,
                             )
                             .map(move |message| Message::TabMessage(Some(*entity), message)),
                         None => widget::space::vertical().into(),
@@ -9372,6 +9407,48 @@ mod open_package_tests {
 }
 
 #[cfg(test)]
+mod new_from_template_tests {
+    use super::compress_dialog_tests::app_in;
+    use super::*;
+
+    #[test]
+    fn choosing_a_template_creates_from_it_in_the_folder_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (templates, shown) = (tmp.path().join("Templates"), tmp.path().join("shown"));
+        fs::create_dir(&templates).unwrap();
+        fs::create_dir(&shown).unwrap();
+        let template = templates.join("Notes.txt");
+        fs::write(&template, "notes").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(&shown);
+        app.templates = Templates::from_dir(&templates);
+        let chosen = app.templates.action_for(&template).unwrap();
+
+        let _ = app.update(chosen.message(None));
+
+        let queued: Vec<_> = app
+            .pending_operations
+            .values()
+            .map(|(operation, _)| match operation {
+                Operation::NewFromTemplate { template, to } => (template.clone(), to.clone()),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(queued, [(template.clone(), shown.clone())]);
+
+        // A menu built before the templates changed does nothing
+        fs::write(templates.join("Another.txt"), "").unwrap();
+        app.templates.load(Some(&templates));
+        let _ = app.update(chosen.message(None));
+        assert_eq!(app.pending_operations.len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod extract_tests {
     use super::compress_dialog_tests::app_in;
     use super::*;
@@ -10265,7 +10342,13 @@ mod extract_tests {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
                 Size::new(800.0, 900.0),
-                tab.view(&key_binds, &modifiers, false, &[]),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
             );
             ui.point_at(anchor);
             let _ = ui.simulate([

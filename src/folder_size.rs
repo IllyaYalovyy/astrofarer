@@ -259,6 +259,7 @@ pub(crate) fn changed_by(operation: &Operation) -> Vec<PathBuf> {
             None => vec![copy.destination.clone()],
         },
         Operation::Rename { from, to } => vec![from.clone(), to.clone()],
+        Operation::NewFromTemplate { template, to } => inside(std::slice::from_ref(template), to),
         Operation::RemoveFromRecents { .. } | Operation::Verify { .. } => Vec::new(),
     }
 }

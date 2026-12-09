@@ -43,6 +43,7 @@ pub mod scan;
 mod sidebar;
 mod spawn_detached;
 pub mod tab;
+mod templates;
 mod thumbnail_cacher;
 mod thumbnailer;
 pub(crate) mod trash;

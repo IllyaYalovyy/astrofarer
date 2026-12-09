@@ -7,6 +7,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **New document**, in the File menu and the menu of a folder's empty area,
+  lists the files of your Templates folder (`XDG_TEMPLATES_DIR`), with its
+  subfolders as submenus. Choosing one copies its contents into the folder under
+  the template's name, numbered if that name is taken. Nothing is replaced, run
+  or made executable. Without templates the entry is not shown.
 - Open and folder selection dialogs offer **New Folder** (also Ctrl+Shift+N)
   like the Save dialog and enter the new folder. File dialogs offer it only in
   folders you can write to.
