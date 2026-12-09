@@ -119,6 +119,10 @@ extract-to-title = Extract to folder
 extract-invalid-zip = "{$name}" is damaged or is not a valid ZIP archive.
 extract-invalid-gzip-tar = "{$name}" is damaged or is not a gzip-compressed TAR archive.
 extract-invalid-zstd-tar = "{$name}" is damaged or is not a Zstandard-compressed TAR archive.
+extract-invalid-7z = "{$name}" is damaged or is not a valid 7z archive.
+extract-unsupported-7z-method = "{$name}" is compressed with {$method}, which cannot be read.
+extract-unsupported-7z = "{$name}" uses a feature of the 7z format that cannot be read, such as a newer format version.
+extract-7z-too-large = "{$name}" needs more memory to unpack than is allowed.
 extract-unsupported = "{$name}" is not a supported archive.
 
 ## Archive test results

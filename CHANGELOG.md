@@ -34,6 +34,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   every copied file back and compares it with the original. A copy that differs
   fails the operation, is not kept, and replaces nothing; a move then deletes no
   original. Moves within one drive copy nothing and so compare nothing.
+- 7z archives can be extracted and tested, with a password if they are
+  encrypted. A 7z that uses a compression method or a format feature that cannot be read
+  says so, and nothing is extracted from it.
 - **Test archive** in the context menu checks ZIP and gzip-compressed TAR
   files for damage by reading every entry, without extracting anything. Each
   selected archive is reported as Passed, Failed or Incomplete.

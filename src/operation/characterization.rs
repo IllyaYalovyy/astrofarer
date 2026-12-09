@@ -1411,6 +1411,89 @@ async fn compress_stores_symlinks_as_copies_of_their_targets() {
     }
 }
 
+/// A 7z made by 7-Zip itself, with `hello.txt` and `nested/data.txt` in it.
+fn sevenz_fixture(tmp: &Path, name: &str, bytes: &[u8]) -> (PathBuf, PathBuf) {
+    let archive = tmp.join(name);
+    fs::write(&archive, bytes).unwrap();
+    let out = tmp.join("out");
+    fs::create_dir(&out).unwrap();
+    (archive, out)
+}
+
+#[test(compio::test)]
+async fn extract_7z_unpacks_the_fixture_into_its_own_folder() {
+    let tmp = tempdir().unwrap();
+    let (archive, out) = sevenz_fixture(
+        tmp.path(),
+        "fixture.7z",
+        include_bytes!("../../samples/archive/fixture.7z"),
+    );
+
+    let seen = perform_counting(extract_op(&archive, &out, None)).await;
+
+    let extracted = out.join("fixture");
+    assert_eq!(
+        fs::read_to_string(extracted.join("hello.txt")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        fs::read_to_string(extracted.join("nested/data.txt")).unwrap(),
+        "nested data\n"
+    );
+    assert_eq!(snapshot(&out).len(), 4, "{:?}", snapshot(&out));
+    assert_eq!(seen.total_files, Some(2));
+    assert_eq!(seen.files_done, 2);
+    assert_eq!(seen.total_bytes, Some(18));
+    assert_eq!(seen.bytes_done, 18);
+}
+
+#[test(compio::test)]
+async fn extract_7z_that_cannot_be_read_says_why_and_leaves_nothing() {
+    let tmp = tempdir().unwrap();
+    let (archive, out) = sevenz_fixture(
+        tmp.path(),
+        "fixture.7z",
+        include_bytes!("../../samples/archive/fixture-deflate64.7z"),
+    );
+
+    let outcome = perform(extract_op(&archive, &out, None)).await;
+
+    let error = outcome.result.unwrap_err().to_string();
+    assert!(
+        error.contains("DEFLATE64") && error.contains("cannot be read"),
+        "{error}"
+    );
+    assert!(snapshot(&out).is_empty(), "{:?}", snapshot(&out));
+}
+
+#[test(compio::test)]
+async fn encrypted_7z_requires_its_password_to_extract() {
+    let tmp = tempdir().unwrap();
+    let (archive, out) = sevenz_fixture(
+        tmp.path(),
+        "fixture.7z",
+        include_bytes!("../../samples/archive/fixture-encrypted.7z"),
+    );
+
+    for password in [None, Some("wrong")] {
+        let outcome = perform(extract_op(&archive, &out, password)).await;
+        assert!(matches!(
+            outcome.result,
+            Err(OperationError {
+                kind: OperationErrorType::PasswordRequired
+            })
+        ));
+        assert!(snapshot(&out).is_empty());
+    }
+    perform(extract_op(&archive, &out, Some("password")))
+        .await
+        .ok();
+    assert_eq!(
+        fs::read_to_string(out.join("fixture/nested/data.txt")).unwrap(),
+        "nested data\n"
+    );
+}
+
 #[test(compio::test)]
 async fn zip_with_password_requires_that_password_to_extract() {
     let tmp = tempdir().unwrap();

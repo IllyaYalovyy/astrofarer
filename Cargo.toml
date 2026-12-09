@@ -48,6 +48,7 @@ flate2 = "1.1"
 tar = "0.4.46"
 zstd = "0.14"
 lzma-rust2 = { version = "0.25", optional = true }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
 ordermap = { version = "1.2.2", features = ["serde"] }
 # Internationalization
 i18n-embed = { version = "0.16", features = [
@@ -160,6 +161,8 @@ xdgen = "0.1"
 # cap-std = "3"
 # cap-tempfile = "3"
 fastrand = "2"
+# Writes the hostile 7z archives that the tests unpack
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
 iced_test = { git = "https://github.com/pop-os/libcosmic.git" }
 test-log = "0.2"
 tokio = { version = "1", features = ["rt", "macros"] }

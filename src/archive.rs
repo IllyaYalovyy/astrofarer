@@ -11,13 +11,14 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use mime_guess::Mime;
 use rustc_hash::FxHashMap;
+use sevenz_rust2::{ArchiveEntry, ArchiveReader, Error as SevenZError, Password};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use zip::result::ZipError;
 
 pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
@@ -25,6 +26,7 @@ pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
     "application/x-compressed-tar",
     "application/x-tar",
     "application/x-zstd-compressed-tar",
+    "application/x-7z-compressed",
     "application/zip",
     #[cfg(feature = "bzip2")]
     "application/x-bzip",
@@ -41,6 +43,7 @@ pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
 ];
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    ".7z",
     ".tar.bz2",
     ".tar.gz",
     ".tar.lzma",
@@ -57,6 +60,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 enum Content {
     Zip,
     Gzip,
+    SevenZ,
 }
 
 impl Content {
@@ -70,6 +74,7 @@ impl Content {
             // The first entry of a ZIP, or the end record of an empty one
             [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => Some(Self::Zip),
             [0x1f, 0x8b, ..] => Some(Self::Gzip),
+            [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Some(Self::SevenZ),
             _ => None,
         }
     }
@@ -78,6 +83,7 @@ impl Content {
         match self {
             Self::Zip => "application/zip",
             Self::Gzip => "application/gzip",
+            Self::SevenZ => "application/x-7z-compressed",
         }
     }
 }
@@ -110,8 +116,10 @@ fn holds_archive(path: &Path, metadata: &fs::Metadata) -> bool {
     match cache.get(path) {
         Some(&(m, l, archive)) if (m, l) == (modified, len) => archive,
         _ => {
-            let archive = head(path).is_some_and(|head| {
-                Content::from_head(&head).is_some() && head.get(30..38) != Some(b"mimetype")
+            let archive = head(path).is_some_and(|head| match Content::from_head(&head) {
+                // Only a ZIP can name its own type in the first entry
+                Some(Content::Zip) => head.get(30..38) != Some(b"mimetype"),
+                other => other.is_some(),
             });
             cache.insert(path.to_path_buf(), (modified, len, archive));
             archive
@@ -142,7 +150,8 @@ pub fn can_verify(mime: &Mime, file: Option<(&Path, &fs::Metadata)>) -> bool {
         "application/zip"
         | "application/gzip"
         | "application/x-compressed-tar"
-        | "application/x-zstd-compressed-tar" => true,
+        | "application/x-zstd-compressed-tar"
+        | "application/x-7z-compressed" => true,
         // The other supported formats cannot be checked
         other => !SUPPORTED_ARCHIVE_TYPES.contains(&other) && can_extract(mime, file),
     }
@@ -227,6 +236,33 @@ pub fn extract(
                 _ => OperationError::from_err(e, controller),
             })
         }
+        "application/x-7z-compressed" => {
+            let invalid = || fl!("extract-invalid-7z", name = name());
+            let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
+            let file = Recorded::new(Controlled::new(file, controller.clone()), source.clone());
+            let encrypted = Cell::new(false);
+            sevenz_extract(
+                io::BufReader::new(file),
+                password,
+                &encrypted,
+                new_dir,
+                controller,
+            )
+            .map_err(|e| match e {
+                SevenZError::Io(ref cause, _)
+                    if let Some(error) = write_failure(cause, &source, destination, controller) =>
+                {
+                    error
+                }
+                e => sevenz_error(
+                    e,
+                    invalid,
+                    &name(),
+                    password.is_some() && encrypted.get(),
+                    controller,
+                ),
+            })
+        }
         #[cfg(feature = "bzip2")]
         "application/x-bzip"
         | "application/x-bzip-compressed-tar"
@@ -245,7 +281,7 @@ pub fn extract(
     }
 }
 
-/// Reads the ZIP or gzip-compressed TAR at `path` to its end, checking every entry and the
+/// Reads the ZIP, 7z or compressed TAR at `path` to its end, checking every entry and the
 /// checksums the format carries. Nothing is written anywhere, so it can simply be run again after
 /// it was stopped.
 pub fn verify(
@@ -291,6 +327,10 @@ pub fn verify(
         "application/zip" => {
             let invalid = || found_damage(fl!("extract-invalid-zip", name = name()));
             verify_zip(path, password.as_deref(), invalid, controller)
+        }
+        "application/x-7z-compressed" => {
+            let invalid = || found_damage(fl!("extract-invalid-7z", name = name()));
+            verify_7z(path, password.as_deref(), invalid, controller)
         }
         _ => Err(unsupported()),
     };
@@ -680,6 +720,31 @@ fn ensure_symlink_target_inside(link: &Path, target: &[u8]) -> Result<(), ZipErr
     Ok(())
 }
 
+/// Creates `outpath` and its parents, and keeps them writable until everything is unpacked.
+fn make_writable_dir_all<T: AsRef<Path>>(
+    outpath: T,
+    target_dirs: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
+    let path = outpath.as_ref();
+    if !path.exists() {
+        fs::create_dir_all(path)?;
+    }
+    if !target_dirs.contains(path) {
+        target_dirs.insert(path.to_path_buf());
+    }
+
+    #[cfg(unix)]
+    {
+        // Dirs must be writable until all normal files are extracted
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(0o700 | fs::metadata(path)?.permissions().mode()),
+        )?;
+    }
+    Ok(())
+}
+
 // From https://docs.rs/zip/latest/zip/read/struct.ZipArchive.html#method.extract, with cancellation and progress added
 fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     archive: &mut zip::ZipArchive<R>,
@@ -690,30 +755,6 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     use std::ffi::OsString;
     use std::fs;
     use zip::result::ZipError;
-
-    fn make_writable_dir_all<T: AsRef<Path>>(
-        outpath: T,
-        target_dirs: &mut HashSet<PathBuf>,
-    ) -> Result<(), ZipError> {
-        let path = outpath.as_ref();
-        if !path.exists() {
-            fs::create_dir_all(path)?;
-        }
-        if !target_dirs.contains(path) {
-            target_dirs.insert(path.to_path_buf());
-        }
-
-        #[cfg(unix)]
-        {
-            // Dirs must be writable until all normal files are extracted
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(
-                path,
-                fs::Permissions::from_mode(0o700 | fs::metadata(path)?.permissions().mode()),
-            )?;
-        }
-        Ok(())
-    }
 
     let check = || checkpoint(&controller).map_err(io::Error::other);
     let mut buffer = vec![0; ARCHIVE_CHUNK];
@@ -920,6 +961,344 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     }
 
     Ok(())
+}
+
+/// The most memory, in KiB, that reading a 7z archive may ask for to hold a dictionary or a
+/// header. A damaged or hostile archive can name any size.
+const SEVENZ_MEMORY_LIMIT_KB: usize = 1 << 20;
+
+/// Set in the attributes of a 7z entry that carries a Unix mode in their upper half.
+const SEVENZ_UNIX_EXTENSION: u32 = 0x8000;
+
+/// Opens the 7z archive in `source`. `encrypted` is set to whether any entry is encrypted.
+fn open_7z<R: Read + io::Seek>(
+    source: R,
+    password: Option<&str>,
+    encrypted: &Cell<bool>,
+) -> Result<ArchiveReader<R>, SevenZError> {
+    let password = password.map_or_else(Password::empty, Password::new);
+    let reader = ArchiveReader::new_with_memory_limit(source, password, SEVENZ_MEMORY_LIMIT_KB)?;
+    let archive = reader.archive();
+    encrypted.set((0..archive.files.len()).any(|i| archive.is_file_encrypted(i)));
+    Ok(reader)
+}
+
+/// The bytes of the entries that hold data, and the number of entries that are not folders.
+fn sevenz_totals(files: &[ArchiveEntry]) -> (u64, u64) {
+    files
+        .iter()
+        .filter(|e| !e.is_directory)
+        .fold((0, 0), |(bytes, files), entry| {
+            (bytes.saturating_add(entry.size), files + 1)
+        })
+}
+
+/// The Unix mode that a 7z entry carries, if it does.
+fn sevenz_unix_mode(entry: &ArchiveEntry) -> Option<u32> {
+    (entry.has_windows_attributes && entry.windows_attributes & SEVENZ_UNIX_EXTENSION != 0)
+        .then_some(entry.windows_attributes >> 16)
+}
+
+/// The time of a 7z entry. Those out of the range of the system's time are left out.
+fn sevenz_modified(entry: &ArchiveEntry) -> Option<SystemTime> {
+    // 100 ns steps since 1601, against seconds since 1970
+    const STEPS: u64 = 10_000_000;
+    const EPOCH_GAP: u64 = 11_644_473_600;
+    if !entry.has_last_modified_date {
+        return None;
+    }
+    let steps = u64::from(entry.last_modified_date);
+    let since_unix = Duration::new(steps / STEPS, (steps % STEPS) as u32 * 100);
+    if since_unix.as_secs() >= EPOCH_GAP {
+        SystemTime::UNIX_EPOCH.checked_add(since_unix - Duration::from_secs(EPOCH_GAP))
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(EPOCH_GAP) - since_unix)
+    }
+}
+
+/// The path of a 7z entry below the destination, or `None` if it is empty, absolute or leads out.
+fn sevenz_enclosed_name(name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if name.contains('\0') {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for component in Path::new(name).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+/// An error for what an archive holds that cannot be what a sound archive holds.
+fn sevenz_invalid(reason: impl ToString) -> SevenZError {
+    SevenZError::Other(reason.to_string().into())
+}
+
+/// Unpacks the 7z archive in `source` into the empty folder `directory`. Entries that would
+/// reach outside of it are refused, as are links that point out of it.
+fn sevenz_extract<R: Read + io::Seek>(
+    source: R,
+    password: Option<&str>,
+    encrypted: &Cell<bool>,
+    directory: &Path,
+    controller: &Controller,
+) -> Result<(), SevenZError> {
+    let mut archive = open_7z(source, password, encrypted)?;
+    let (total_bytes, total_files) = sevenz_totals(&archive.archive().files);
+    let check = || checkpoint(controller).map_err(io::Error::other);
+    let mut buffer = vec![0; ARCHIVE_CHUNK];
+    let mut bytes_before = 0u64;
+    let mut files_done = 0u64;
+    let mut dirty_fds = Vec::with_capacity(SYNC_BATCH);
+    let mut target_dirs = HashSet::new();
+    // What is set once everything is in place, as it would change or hinder the unpacking
+    let mut modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut times: Vec<(PathBuf, SystemTime, bool)> = Vec::new();
+
+    archive.for_each_entries(|entry, data| {
+        check()?;
+        // Not an entry to unpack, but one that tells another to be removed
+        if entry.is_anti_item {
+            return Ok(true);
+        }
+        let relative = sevenz_enclosed_name(entry.name())
+            .ok_or_else(|| sevenz_invalid("Invalid file path"))?;
+        let outpath = directory.join(&relative);
+        // Never write through a symlink, whether it came from this archive or already existed
+        ensure_no_symlink_components(directory, &relative).map_err(sevenz_invalid)?;
+        let modified = sevenz_modified(entry);
+        let mode = sevenz_unix_mode(entry);
+
+        if entry.is_directory {
+            make_writable_dir_all(&outpath, &mut target_dirs)?;
+            if let Some(modified) = modified {
+                times.push((outpath.clone(), modified, false));
+            }
+            if let Some(mode) = mode {
+                modes.push((outpath, mode));
+            }
+            return Ok(true);
+        }
+
+        let report = |bytes_done: u64| {
+            controller.set_snapshot(ProgressSnapshot {
+                bytes_done,
+                total_bytes: Some(total_bytes),
+                files_done,
+                total_files: Some(total_files),
+                current_path: Some(outpath.clone()),
+            });
+            controller.set_progress(bytes_done as f32 / total_bytes.max(1) as f32);
+        };
+        report(bytes_before);
+        if let Some(parent) = outpath.parent() {
+            make_writable_dir_all(parent, &mut target_dirs)?;
+        }
+
+        if mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
+            // The declared size is untrusted: bound what is read before allocating anything
+            let mut target = Vec::new();
+            data.take(MAX_SYMLINK_TARGET_LEN + 1)
+                .read_to_end(&mut target)?;
+            if target.len() as u64 > MAX_SYMLINK_TARGET_LEN {
+                return Err(sevenz_invalid("Symlink target too long"));
+            }
+            ensure_symlink_target_inside(&relative, &target).map_err(sevenz_invalid)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &outpath)?;
+            }
+            #[cfg(not(unix))]
+            return Err(SevenZError::Unsupported("Symbolic links".into()));
+            if let Some(modified) = modified {
+                times.push((outpath, modified, true));
+            }
+            bytes_before = bytes_before.saturating_add(entry.size);
+            files_done += 1;
+            return Ok(true);
+        }
+
+        let mut outfile = fs::File::create(&outpath)?;
+        let mut current = 0u64;
+        loop {
+            check()?;
+            let count = data.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            destination::reach(Stage::Write, &outpath)?;
+            outfile.write_all(&buffer[..count])?;
+            current += count as u64;
+            report(bytes_before.saturating_add(current.min(entry.size)));
+        }
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            // The bits that grant more than the owner's own access to others are not carried over
+            outfile.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        if let Some(modified) = modified {
+            outfile.set_modified(modified)?;
+        }
+        dirty_fds.push(outfile);
+        if dirty_fds.len() >= SYNC_BATCH {
+            for fd in dirty_fds.drain(..) {
+                save(&fd, directory)?;
+            }
+        }
+        bytes_before = bytes_before.saturating_add(entry.size);
+        files_done += 1;
+        Ok(true)
+    })?;
+
+    report_all_done(controller);
+    #[cfg(unix)]
+    {
+        use std::cmp::Reverse;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Children come before the parent that may stop being writable
+        modes.sort_by_key(|(path, _)| Reverse(path.components().count()));
+        for (path, mode) in modes {
+            check()?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777))?;
+        }
+    }
+    #[cfg(not(unix))]
+    drop(modes);
+    for (path, modified, is_symlink) in times {
+        check()?;
+        let time = filetime::FileTime::from_system_time(modified);
+        if is_symlink {
+            // Do not follow the link when setting its time
+            filetime::set_symlink_file_times(&path, time, time)?;
+        } else {
+            filetime::set_file_mtime(&path, time)?;
+        }
+    }
+    for fd in dirty_fds {
+        check()?;
+        save(&fd, directory)?;
+    }
+    for dir in target_dirs {
+        check()?;
+        save(&fs::File::open(dir)?, directory)?;
+    }
+    Ok(())
+}
+
+/// Reads the 7z archive at `path` to its end, checking the checksum of every entry and of the
+/// headers. Nothing is written anywhere.
+fn verify_7z(
+    path: &Path,
+    password: Option<&str>,
+    invalid: impl FnOnce() -> String,
+    controller: &Controller,
+) -> Result<(), OperationError> {
+    let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
+    let file = io::BufReader::new(Controlled::new(file, controller.clone()));
+    let encrypted = Cell::new(false);
+    check_7z(file, password, &encrypted, controller).map_err(|e| {
+        let ambiguous = password.is_some() && encrypted.get();
+        sevenz_error(e, invalid, &display_name(path), ambiguous, controller)
+    })
+}
+
+fn check_7z<R: Read + io::Seek>(
+    source: R,
+    password: Option<&str>,
+    encrypted: &Cell<bool>,
+    controller: &Controller,
+) -> Result<(), SevenZError> {
+    let mut archive = open_7z(source, password, encrypted)?;
+    let (total_bytes, total_files) = sevenz_totals(&archive.archive().files);
+    let mut buffer = vec![0; ARCHIVE_CHUNK];
+    let mut bytes_before = 0u64;
+    let mut files_done = 0u64;
+    archive.for_each_entries(|entry, mut data| {
+        checkpoint(controller).map_err(io::Error::other)?;
+        if entry.is_directory || entry.is_anti_item {
+            return Ok(true);
+        }
+        // The entry fails at its end if its checksum does not match
+        let read = consume(&mut data, &mut buffer, controller, |read| {
+            let bytes_done = bytes_before.saturating_add(read.min(entry.size));
+            controller.set_progress(bytes_done as f32 / total_bytes.max(1) as f32);
+            controller.update_snapshot(|snapshot| {
+                snapshot.bytes_done = bytes_done;
+                snapshot.total_bytes = Some(total_bytes);
+                snapshot.files_done = files_done;
+                snapshot.total_files = Some(total_files);
+            });
+        })?;
+        if read != entry.size {
+            return Err(sevenz_invalid("Entry is shorter than listed"));
+        }
+        bytes_before = bytes_before.saturating_add(entry.size);
+        files_done += 1;
+        Ok(true)
+    })
+}
+
+/// Explains an error met while reading a 7z archive. `ambiguous` is whether a password was given
+/// for encrypted data, which makes a wrong password look like damage.
+fn sevenz_error(
+    error: SevenZError,
+    invalid: impl FnOnce() -> String,
+    name: &str,
+    ambiguous: bool,
+    controller: &Controller,
+) -> OperationError {
+    let explain = |message: String| OperationError::from_err(message, controller);
+    match error {
+        SevenZError::PasswordRequired | SevenZError::MaybeBadPassword(_) => {
+            OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
+        }
+        SevenZError::UnsupportedCompressionMethod(method) => {
+            log::warn!("unsupported 7z method {method}");
+            explain(fl!(
+                "extract-unsupported-7z-method",
+                name = name,
+                method = method
+            ))
+        }
+        SevenZError::MaxMemLimited { .. } => {
+            log::warn!("7z archive needs too much memory: {error:?}");
+            explain(fl!("extract-7z-too-large", name = name))
+        }
+        SevenZError::UnsupportedVersion { .. }
+        | SevenZError::ExternalUnsupported
+        | SevenZError::Unsupported(_)
+        | SevenZError::EntryLimitExceeded { .. }
+        | SevenZError::TotalSizeLimitExceeded { .. } => {
+            log::warn!("unsupported 7z archive: {error:?}");
+            explain(fl!("extract-unsupported-7z", name = name))
+        }
+        // The system's own errors, and a stopped operation, are not the archive's fault
+        SevenZError::Io(ref cause, _) | SevenZError::FileOpen(ref cause, _)
+            if controller.is_cancelled()
+                || controller.is_failed()
+                || system_cause(cause).is_some() =>
+        {
+            OperationError::from_err(error, controller)
+        }
+        // A wrong password can also look like damage, so then neither is claimed
+        _ if ambiguous && !controller.is_cancelled() => {
+            log::warn!("encrypted 7z failed: {error:?}");
+            explain(fl!("test-password-or-damage"))
+        }
+        _ if controller.is_cancelled() => OperationError::from_err(error, controller),
+        _ => {
+            log::warn!("invalid archive: {error:?}");
+            explain(invalid())
+        }
+    }
 }
 
 fn zip_date_time_to_system_time(date_time: zip::DateTime) -> Option<SystemTime> {
@@ -1155,6 +1534,228 @@ mod tests {
         }
     }
 
+    /// A name, its data (none for a folder) and its Unix mode.
+    type Entry<'a> = (&'a str, Option<&'a [u8]>, Option<u32>);
+
+    fn sevenz_of(entries: &[Entry], method: sevenz_rust2::EncoderConfiguration) -> Vec<u8> {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(io::Cursor::new(Vec::new())).unwrap();
+        writer.set_content_methods(vec![method]);
+        for &(name, data, mode) in entries {
+            let mut entry = match data {
+                Some(_) => sevenz_rust2::ArchiveEntry::new_file(name),
+                None => sevenz_rust2::ArchiveEntry::new_directory(name),
+            };
+            if let Some(mode) = mode {
+                entry.has_windows_attributes = true;
+                entry.windows_attributes = SEVENZ_UNIX_EXTENSION | (mode << 16);
+            }
+            writer.push_archive_entry(entry, data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn sevenz_lzma2(entries: &[Entry]) -> Vec<u8> {
+        sevenz_of(entries, sevenz_rust2::EncoderMethod::LZMA2.into())
+    }
+
+    /// Unpacks `bytes` as a 7z archive into `dest`, as `extract` does for a file. The archive is
+    /// kept outside of `root`, so that nothing but the result is below it.
+    fn extract_7z(root: &Path, bytes: &[u8], dest: &Path) -> Result<(), OperationError> {
+        extract_7z_with(root, bytes, dest, &None)
+    }
+
+    fn extract_7z_with(
+        root: &Path,
+        bytes: &[u8],
+        dest: &Path,
+        password: &Option<String>,
+    ) -> Result<(), OperationError> {
+        let kept = tempfile::tempdir().unwrap();
+        let archive = kept.path().join("archive.7z");
+        fs::write(&archive, bytes).unwrap();
+        extract(&archive, dest, root, password, &Controller::default())
+    }
+
+    #[test]
+    fn fixture_7z_unpacks_to_what_it_holds() {
+        let (root, _outside, dest) = setup();
+        extract_7z(
+            root.path(),
+            include_bytes!("../samples/archive/fixture.7z"),
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("hello.txt")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("nested/data.txt")).unwrap(),
+            "nested data\n"
+        );
+        assert!(dest.join("nested").is_dir());
+        // 2026-01-02 03:04 UTC, as 7-Zip stored it
+        let modified = fs::metadata(dest.join("hello.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_323_040);
+        let off = modified
+            .duration_since(expected)
+            .unwrap_or_else(|e| e.duration());
+        // 7-Zip stores UTC; a day covers any zone the fixture may have been made in
+        assert!(off.as_secs() <= 24 * 3600, "{modified:?}");
+        assert_eq!(
+            walkdir::WalkDir::new(&dest)
+                .min_depth(1)
+                .into_iter()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn unsupported_7z_creates_nothing() {
+        let (root, _outside, dest) = setup();
+        let error = extract_7z(
+            root.path(),
+            include_bytes!("../samples/archive/fixture-deflate64.7z"),
+            &dest,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("DEFLATE64") && error.contains("cannot be read"),
+            "{error}"
+        );
+        assert_eq!(dest.read_dir().unwrap().count(), 0);
+        // The password is asked for, not blamed on the archive
+        let error = extract_7z(
+            root.path(),
+            include_bytes!("../samples/archive/fixture-encrypted.7z"),
+            &dest,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error.kind, OperationErrorType::PasswordRequired),
+            "{error:?}"
+        );
+        let right = Some("password".to_owned());
+        let encrypted = include_bytes!("../samples/archive/fixture-encrypted.7z");
+        extract_7z_with(root.path(), encrypted, &dest, &right).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("hello.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[test]
+    fn damaged_7z_is_reported_when_unpacking() {
+        let (root, _outside, dest) = setup();
+        let bytes = include_bytes!("../samples/archive/fixture.7z");
+        let mut damaged = bytes.to_vec();
+        damaged[33] ^= 0xff;
+        let error = extract_7z(root.path(), &damaged, &dest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is damaged or is not a valid 7z"), "{error}");
+        let error = extract_7z(root.path(), &bytes[..bytes.len() - 10], &dest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is damaged or is not a valid 7z"), "{error}");
+    }
+
+    #[test]
+    fn hostile_7z_does_not_escape() {
+        for names in [
+            vec!["../outside/evil"],
+            vec!["/abs/evil"],
+            vec!["dir/../../outside/evil"],
+        ] {
+            let (root, outside, dest) = setup();
+            let before = snapshot(&outside);
+            let entries: Vec<_> = names
+                .iter()
+                .map(|name| (*name, Some(&b"evil"[..]), None))
+                .collect();
+            let error = extract_7z(root.path(), &sevenz_lzma2(&entries), &dest).unwrap_err();
+            assert!(
+                error.to_string().contains("damaged or is not"),
+                "{names:?}: {error}"
+            );
+            assert_untouched(root.path(), &before, &outside);
+            assert!(!Path::new("/abs/evil").exists());
+        }
+    }
+
+    #[test]
+    fn symlinks_in_7z_stay_inside() {
+        let (root, outside, dest) = setup();
+        let before = snapshot(&outside);
+        let link = |name, target: &'static [u8]| (name, Some(target), Some(0o120777));
+        // A link that leads out, and a file written below it
+        for entries in [
+            vec![link("link", b"../outside")],
+            vec![link("link", b"/etc")],
+            vec![link("link", b"."), ("link/evil", Some(&b"evil"[..]), None)],
+        ] {
+            let _ = extract_7z(root.path(), &sevenz_lzma2(&entries), &dest);
+            assert_eq!(snapshot(&outside), before);
+            assert!(!Path::new("/etc/evil").exists());
+            fs::remove_dir_all(&dest).unwrap();
+            fs::create_dir(&dest).unwrap();
+        }
+        // One that stays is kept
+        let entries = [
+            ("a", None, None),
+            ("a/file", Some(&b"data"[..]), None),
+            ("a/link", Some(&b"file"[..]), Some(0o120777)),
+        ];
+        extract_7z(root.path(), &sevenz_lzma2(&entries), &dest).unwrap();
+        let link = dest.join("a/link");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("file"));
+        let target = "a".repeat(MAX_SYMLINK_TARGET_LEN as usize + 1);
+        let entries = [("long", Some(target.as_bytes()), Some(0o120777))];
+        fs::remove_dir_all(&dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert!(extract_7z(root.path(), &sevenz_lzma2(&entries), &dest).is_err());
+        assert!(dest.join("long").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn modes_of_7z_entries_are_kept_without_setuid() {
+        let (root, _outside, dest) = setup();
+        let entries = [
+            ("tree", None, Some(0o40500)),
+            ("tree/run", Some(&b"#!/bin/sh\n"[..]), Some(0o104755)),
+            ("tree/plain", Some(&b"x"[..]), Some(0o100640)),
+            ("tree/none", Some(&b"x"[..]), None),
+        ];
+        extract_7z(root.path(), &sevenz_lzma2(&entries), &dest).unwrap();
+        let mode = |name: &str| fs::metadata(dest.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode("tree/run") & 0o7777, 0o755);
+        assert_eq!(mode("tree/plain") & 0o7777, 0o640);
+        // The folder became read-only only after what is in it was written
+        assert_eq!(mode("tree") & 0o7777, 0o500);
+        // Let the temporary folder be removed
+        fs::set_permissions(dest.join("tree"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn cancelled_7z_unpack_reports_the_stop() {
+        let (root, _outside, dest) = setup();
+        let archive = root.path().join("archive.7z");
+        fs::write(&archive, include_bytes!("../samples/archive/fixture.7z")).unwrap();
+        let controller = Controller::default();
+        controller.cancel();
+        let error = extract(&archive, &dest, root.path(), &None, &controller)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("damaged"), "{error}");
+        assert!(controller.is_cancelled());
+    }
+
     /// Cancels the operation when the bytes `marker` are read while `armed`.
     struct CancelAt {
         zip: io::Cursor<Vec<u8>>,
@@ -1247,8 +1848,13 @@ mod verify_tests {
     use zip::write::SimpleFileOptions;
     use zip::{AesMode, CompressionMethod, unstable::write::FileOptionsExt};
 
-    // Made by Info-ZIP and by GNU tar with gzip, not by the crates that read them
+    // Made by Info-ZIP, by GNU tar with gzip and by 7-Zip, not by the crates that read them. The
+    // 7z files hold the same two files; one is encrypted, with the password "password", and one
+    // is compressed with Deflate64, which cannot be read.
     const ZIP: &[u8] = include_bytes!("../samples/archive/fixture.zip");
+    const SEVENZ: &[u8] = include_bytes!("../samples/archive/fixture.7z");
+    const SEVENZ_ENCRYPTED: &[u8] = include_bytes!("../samples/archive/fixture-encrypted.7z");
+    const SEVENZ_DEFLATE64: &[u8] = include_bytes!("../samples/archive/fixture-deflate64.7z");
     const TGZ: &[u8] = include_bytes!("../samples/archive/fixture.tar.gz");
 
     /// Verifies `bytes` stored as `name`, and checks that this left the folder as it was.
@@ -1355,6 +1961,9 @@ mod verify_tests {
         passes("fixture.zip", ZIP);
         passes("fixture.tar.gz", TGZ);
         passes("misnamed.txt", ZIP);
+        passes("fixture.7z", SEVENZ);
+        passes("misnamed.txt", SEVENZ);
+        check("encrypted.7z", SEVENZ_ENCRYPTED, Some("password")).unwrap();
 
         let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         writer.add_directory("folder/", stored()).unwrap();
@@ -1526,7 +2135,6 @@ mod verify_tests {
             ("old.tar", &[0; 1024]),
             ("a.tar.xz", b"\xfd7zXZ\0 and more"),
             ("a.tar.bz2", b"BZh9 and more"),
-            ("a.7z", b"7z\xbc\xaf\x27\x1c"),
         ] {
             let error = incomplete(name, bytes, None);
             assert!(error.contains("cannot be tested"), "{name}: {error}");
@@ -1540,6 +2148,70 @@ mod verify_tests {
         unknown[8] = 77;
         unknown[central + 10] = 77;
         incomplete("method.zip", &unknown, None);
+    }
+
+    #[test]
+    fn damaged_7z_fails() {
+        // Cut short anywhere, including inside the signature that tells what it is
+        for len in 6..SEVENZ.len() {
+            fails("cut.7z", &SEVENZ[..len]);
+        }
+        fails("only-signature.7z", &SEVENZ[..6]);
+        // The start header, the packed data and the header that ends the file
+        for at in [
+            8,
+            20,
+            33,
+            SEVENZ.len() / 2,
+            SEVENZ.len() - 40,
+            SEVENZ.len() - 1,
+        ] {
+            fails("flipped.7z", &flipped(SEVENZ, at));
+        }
+        // The signature and a version of the format alone make a file a 7z archive
+        fails(
+            "garbage.7z",
+            b"7z\xbc\xaf\x27\x1c\0\x04 not an archive, but long enough",
+        );
+    }
+
+    #[test]
+    fn unsupported_7z_is_explained_and_not_blamed_on_the_archive() {
+        let error = incomplete("deflate64.7z", SEVENZ_DEFLATE64, None);
+        assert!(error.contains("DEFLATE64"), "{error}");
+        assert!(error.contains("cannot be read"), "{error}");
+        // A version of the format that does not exist yet
+        let mut future = SEVENZ.to_vec();
+        future[6] = 1;
+        let error = incomplete("future.7z", &future, None);
+        assert!(!error.contains("damaged"), "{error}");
+    }
+
+    #[test]
+    fn encrypted_7z_needs_the_password() {
+        for password in [None, Some("wrong")] {
+            let error = check("secret.7z", SEVENZ_ENCRYPTED, password).unwrap_err();
+            assert!(
+                matches!(error.kind, OperationErrorType::PasswordRequired),
+                "{password:?}: {error:?}"
+            );
+        }
+        // A password does not get in the way of an archive without one
+        check("plain.7z", SEVENZ, Some("unused")).unwrap();
+        // Damage to what is encrypted cannot be told from a wrong password
+        let error = check(
+            "secret.7z",
+            &flipped(SEVENZ_ENCRYPTED, 40),
+            Some("password"),
+        );
+        let error = error.unwrap_err();
+        assert!(
+            !matches!(error.kind, OperationErrorType::Damaged(_)),
+            "{error:?}"
+        );
+        // The checksum of the header's position is not encrypted
+        let tail = flipped(SEVENZ_ENCRYPTED, SEVENZ_ENCRYPTED.len() - 20);
+        fails("secret.7z", &tail);
     }
 
     #[test]
