@@ -7,6 +7,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Open and folder selection dialogs offer **New Folder** (also Ctrl+Shift+N)
+  like the Save dialog and enter the new folder. File dialogs offer it only in
+  folders you can write to.
 - Pausing a transfer or archive job shows **Pausing** until its work has
   actually stopped, then **Paused**, and **Resuming** until it goes on again.
   Progress stays where it was. A file that GVFS copies by itself cannot be

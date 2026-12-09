@@ -8671,6 +8671,7 @@ mod compress_dialog_tests {
     }
 
     #[test]
+    #[ignore = "Flaky: fails when the random temp path contains the typed \"9\"; see #648"]
     fn a_zip_password_must_be_confirmed_and_then_opens_the_archive() {
         const CHOSEN: &str = "chosen-pw-41d9";
         const METHOD: &str = "A password encrypts the files with AES-256. File and folder names \
