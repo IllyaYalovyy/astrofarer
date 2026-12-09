@@ -568,6 +568,49 @@ impl ArchiveType {
     pub const fn has_levels(&self) -> bool {
         matches!(self, Self::Tgz | Self::Zip)
     }
+
+    /// Whether the creation dialog offers [`CompressionThreads`]: only the zstd writer of a
+    /// tar.zst archive compresses on several threads.
+    pub const fn has_threads(&self) -> bool {
+        matches!(self, Self::TarZst)
+    }
+}
+
+/// How many threads may compress a tar.zst archive. With one, the operation's own thread does
+/// it, as without a choice; more are zstd worker threads.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CompressionThreads(u32);
+
+impl Default for CompressionThreads {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl CompressionThreads {
+    /// The most zstd takes on every platform
+    pub const MAX: u32 = 64;
+
+    /// `count` threads, kept within 1 and [`Self::MAX`].
+    pub fn new(count: u32) -> Self {
+        Self(count.clamp(1, Self::MAX))
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// The zstd `NbWorkers` parameter: none compresses in the calling thread.
+    pub const fn zstd_workers(self) -> u32 {
+        if self.0 > 1 { self.0 } else { 0 }
+    }
+
+    /// The choices offered: one up to the processors this process may use.
+    fn choices() -> Vec<Self> {
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let most = u32::try_from(available).unwrap_or(Self::MAX);
+        (1..=most.clamp(1, Self::MAX)).map(Self).collect()
+    }
 }
 
 /// How hard a ZIP or tar.gz archive is compressed. Both use Deflate.
@@ -662,6 +705,7 @@ pub enum DialogPage {
         name: String,
         archive_type: ArchiveType,
         level: CompressionLevel,
+        threads: CompressionThreads,
         password: Password,
         /// The password typed again; creation waits until both match
         confirm: Password,
@@ -3680,6 +3724,7 @@ impl Application for App {
                             name,
                             archive_type,
                             level: CompressionLevel::default(),
+                            threads: CompressionThreads::default(),
                             password: Password::default(),
                             confirm: Password::default(),
                         },
@@ -3905,6 +3950,7 @@ impl Application for App {
                             name,
                             archive_type,
                             level,
+                            threads,
                             password: Password(password),
                             confirm: _,
                         } => {
@@ -3919,6 +3965,7 @@ impl Application for App {
                                 to,
                                 archive_type,
                                 level,
+                                threads,
                                 password: encrypt.then_some(password),
                             }));
                         }
@@ -6385,6 +6432,7 @@ impl Application for App {
                 name,
                 archive_type,
                 level,
+                threads,
                 password,
                 confirm,
             } => {
@@ -6451,6 +6499,7 @@ impl Application for App {
                                             name,
                                             archive_type: *archive_type,
                                             level: *level,
+                                            threads: *threads,
                                             password: password.clone(),
                                             confirm: confirm.clone(),
                                         })
@@ -6471,6 +6520,7 @@ impl Application for App {
                                         name: name.clone(),
                                         archive_type: archive_types[index],
                                         level: *level,
+                                        threads: *threads,
                                         password: password.clone(),
                                         confirm: confirm.clone(),
                                     })
@@ -6499,10 +6549,34 @@ impl Application for App {
                                 name: name.clone(),
                                 archive_type: *archive_type,
                                 level: levels[index],
+                                threads: *threads,
                                 password: password.clone(),
                                 confirm: confirm.clone(),
                             })
                         }),
+                    ]));
+                }
+
+                if archive_type.has_threads() {
+                    let choices = CompressionThreads::choices();
+                    let labels: Vec<String> = choices.iter().map(|x| x.get().to_string()).collect();
+                    let selected = choices.iter().position(|x| x == threads);
+                    dialog = dialog.control(widget::column::with_children([
+                        widget::text::body(fl!("compression-threads")).into(),
+                        Element::from(widget::dropdown(labels, selected, move |index| index)).map(
+                            move |index| {
+                                Message::DialogUpdate(DialogPage::Compress {
+                                    paths: paths.clone(),
+                                    to: to.clone(),
+                                    name: name.clone(),
+                                    archive_type: *archive_type,
+                                    level: *level,
+                                    threads: choices[index],
+                                    password: password.clone(),
+                                    confirm: confirm.clone(),
+                                })
+                            },
+                        ),
                     ]));
                 }
 
@@ -6514,6 +6588,7 @@ impl Application for App {
                             name: name.clone(),
                             archive_type: *archive_type,
                             level: *level,
+                            threads: *threads,
                             password,
                             confirm,
                         })
@@ -8379,6 +8454,139 @@ mod compress_dialog_tests {
         }
     }
 
+    /// Threads on Linux whose name is `name`. Threads a thread starts take its name.
+    fn threads_named(name: &str) -> usize {
+        fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| fs::read_to_string(task.ok()?.path().join("comm")).ok())
+            .filter(|comm| comm.trim_end() == name)
+            .count()
+    }
+
+    #[test]
+    fn the_chosen_thread_limit_reaches_the_zstd_writer() {
+        use crate::operation::reader::throttle::Throttle;
+        const LABEL: &str = "Compression threads";
+        const RUNNER: &str = "zst-limit-test";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("data")).unwrap();
+        let text = b"compressible line of text\n".repeat(4096);
+        fs::write(dir.join("data/a.txt"), &text).unwrap();
+        fs::write(dir.join("data/b.txt"), &text).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(dir);
+
+        // Only the zstd writer takes a limit
+        for &archive_type in ArchiveType::all() {
+            compress(&mut app, dir, "data");
+            let mut page = app.dialog_pages.front().unwrap().clone();
+            let DialogPage::Compress {
+                archive_type: chosen,
+                ..
+            } = &mut page
+            else {
+                panic!("no archive dialog");
+            };
+            *chosen = archive_type;
+            let _ = app.update(Message::DialogUpdate(page));
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                ARCHIVE_DIALOG,
+                Application::dialog(&app).expect("the archive dialog is shown"),
+            );
+            let shown = label_bounds(&mut ui, LABEL).is_some();
+            assert_eq!(
+                shown,
+                archive_type == ArchiveType::TarZst,
+                "{archive_type:?}"
+            );
+            if shown && let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+                ui.snapshot(&cosmic::Theme::dark())
+                    .expect("render the dialog")
+                    .matches_image(PathBuf::from(artifacts).join("compress-zstd-threads.png"))
+                    .expect("write the dialog render");
+            }
+            drop(ui);
+            let _ = app.update(Message::DialogCancel);
+        }
+
+        let mut workers = Vec::new();
+        for count in [1, 3] {
+            let archive = dir.join("data.tar.zst");
+            let _ = fs::remove_file(&archive);
+            compress(&mut app, dir, "data");
+            let mut page = app.dialog_pages.front().unwrap().clone();
+            let DialogPage::Compress {
+                archive_type,
+                threads,
+                ..
+            } = &mut page
+            else {
+                panic!("no archive dialog");
+            };
+            assert_eq!(*threads, CompressionThreads::default());
+            *archive_type = ArchiveType::TarZst;
+            *threads = CompressionThreads::new(count);
+            let _ = app.update(Message::DialogUpdate(page));
+            let id = app.pending_operation_id;
+            let _queued = app.update(Message::DialogComplete);
+            let (operation, controller) = app.pending_operations.remove(&id).unwrap();
+            let Operation::Compress { threads, .. } = &operation else {
+                panic!("not a compression: {operation:?}");
+            };
+            assert_eq!(threads.get(), count);
+
+            // Held once the first file is in, while the writer is still open. The threads of
+            // the operation all take the name of the one running it.
+            let held = Throttle::holding(&dir.join("data"), 1);
+            let performed = std::thread::Builder::new()
+                .name(RUNNER.into())
+                .spawn({
+                    let controller = controller.clone();
+                    move || {
+                        let (tx, _rx) = mpsc::channel(1);
+                        compio::runtime::Runtime::new().unwrap().block_on(
+                            operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller),
+                        )
+                    }
+                })
+                .unwrap();
+            let started = Instant::now();
+            while controller.snapshot().bytes_done == 0 {
+                assert!(!performed.is_finished(), "finished without being held");
+                assert!(started.elapsed() < Duration::from_secs(30), "stuck");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            workers.push(threads_named(RUNNER));
+            drop(held);
+            performed.join().unwrap().unwrap();
+
+            crate::archive::verify(&archive, &None, &Controller::default()).unwrap();
+            let decoder = zstd::stream::read::Decoder::new(fs::File::open(&archive).unwrap());
+            let mut tar = tar::Archive::new(decoder.unwrap());
+            let mut names = Vec::new();
+            for entry in tar.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                names.push(entry.path().unwrap().to_string_lossy().into_owned());
+                let mut contents = Vec::new();
+                entry.read_to_end(&mut contents).unwrap();
+                if entry.header().entry_type().is_file() {
+                    assert_eq!(contents, text);
+                }
+            }
+            names.sort();
+            assert_eq!(names, ["data", "data/a.txt", "data/b.txt"]);
+        }
+        // One thread compresses in the operation's own thread; three are zstd workers
+        assert_eq!(workers[1], workers[0] + 3, "{workers:?}");
+    }
+
     const ARCHIVE_DIALOG: Size = Size::new(640.0, 640.0);
 
     /// Where the dialog shows `text` as a label. A plain text selector would ask the libcosmic
@@ -8714,6 +8922,7 @@ mod compress_dialog_tests {
                 name: "photos".into(),
                 archive_type: ArchiveType::Zip,
                 level: CompressionLevel::default(),
+                threads: CompressionThreads::default(),
                 password: Password::default(),
                 confirm: Password::default(),
             },

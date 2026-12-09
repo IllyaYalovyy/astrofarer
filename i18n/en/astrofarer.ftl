@@ -111,6 +111,7 @@ compression-level = Compression
 compression-fast = Fast
 compression-normal = Normal
 compression-high = High
+compression-threads = Compression threads
 confirm-password = Confirm password
 passwords-do-not-match = The passwords do not match.
 zip-encryption = A password encrypts the files with AES-256. File and folder names stay readable without it.

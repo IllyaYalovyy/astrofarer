@@ -13,7 +13,9 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
-use crate::app::{ArchiveType, CompressionLevel, DialogPage, Message, REPLACE_BUTTON_ID};
+use crate::app::{
+    ArchiveType, CompressionLevel, CompressionThreads, DialogPage, Message, REPLACE_BUTTON_ID,
+};
 use crate::config::IconSizes;
 use crate::item::item_from_path;
 use crate::spawn_detached::spawn_detached;
@@ -679,8 +681,12 @@ fn finish_tgz<W: io::Write>(archive: TgzBuilder<W>) -> io::Result<W> {
 type TarZstBuilder<W> =
     tar::Builder<Controlled<zstd::stream::write::Encoder<'static, io::BufWriter<W>>>>;
 
+/// With more than one of `threads`, the first write starts that many zstd workers. They only
+/// compress: the calling thread still writes the archive, and the workers are joined when the
+/// encoder is finished or dropped.
 fn tar_zst_builder<W: io::Write>(
     writer: W,
+    threads: CompressionThreads,
     controller: Controller,
 ) -> io::Result<TarZstBuilder<W>> {
     let mut encoder = zstd::stream::write::Encoder::new(
@@ -688,6 +694,7 @@ fn tar_zst_builder<W: io::Write>(
         zstd::DEFAULT_COMPRESSION_LEVEL,
     )?;
     encoder.include_checksum(true)?;
+    encoder.multithread(threads.zstd_workers())?;
     Ok(tar::Builder::new(Controlled::new(encoder, controller)))
 }
 
@@ -800,6 +807,7 @@ fn write_archive(
     base: &Path,
     archive_type: ArchiveType,
     level: CompressionLevel,
+    threads: CompressionThreads,
     password: &Option<String>,
     controller: &Controller,
 ) -> Result<(), OperationError> {
@@ -822,7 +830,7 @@ fn write_archive(
         }
         ArchiveType::TarZst => {
             let mut archive =
-                tar_zst_builder(output, controller.clone()).map_err(|e| failed(&e))?;
+                tar_zst_builder(output, threads, controller.clone()).map_err(|e| failed(&e))?;
             append_paths(&mut archive, paths, base, controller, &failed)?;
             let file = finish_tar_zst(archive).map_err(|e| failed(&e))?;
             file.get_ref()
@@ -1031,6 +1039,8 @@ pub enum Operation {
         archive_type: ArchiveType,
         /// Ignored by tar.zst, which always uses the zstd default
         level: CompressionLevel,
+        /// Only tar.zst compresses on several threads
+        threads: CompressionThreads,
         password: Option<String>,
     },
     /// Copy items
@@ -1123,6 +1133,7 @@ impl fmt::Debug for Operation {
                 to,
                 archive_type,
                 level,
+                threads,
                 password,
             } => f
                 .debug_struct("Compress")
@@ -1130,6 +1141,7 @@ impl fmt::Debug for Operation {
                 .field("to", to)
                 .field("archive_type", archive_type)
                 .field("level", level)
+                .field("threads", threads)
                 .field("password", &RedactedPassword(password))
                 .finish(),
             Self::Copy { paths, to, verify } => f
@@ -1633,6 +1645,7 @@ impl Operation {
                 to,
                 archive_type,
                 level,
+                threads,
                 password,
             } => {
                 let controller_c = controller.clone();
@@ -1694,6 +1707,7 @@ impl Operation {
                                     &base,
                                     archive_type,
                                     level,
+                                    threads,
                                     &password,
                                     &controller,
                                 )
@@ -2148,11 +2162,11 @@ mod tests {
     use tokio::sync;
 
     use super::{Controller, Operation, OperationError, OperationSelection, ReplaceResult};
-    use crate::app::CompressionLevel;
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
         simple_fs,
     };
+    use crate::app::{CompressionLevel, CompressionThreads};
     use crate::app::{DialogPage, Message};
     use crate::fl;
 
@@ -2225,7 +2239,9 @@ mod tests {
     fn finishing_tar_zst_reports_write_errors() {
         let build = || {
             let (sink, fail) = failing_sink();
-            let mut archive = super::tar_zst_builder(sink, Controller::default()).unwrap();
+            let mut archive =
+                super::tar_zst_builder(sink, CompressionThreads::default(), Controller::default())
+                    .unwrap();
             let mut header = tar::Header::new_gnu();
             header.set_size(5);
             header.set_cksum();

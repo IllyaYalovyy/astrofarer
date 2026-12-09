@@ -24,7 +24,7 @@ use super::reader::throttle::Throttle;
 use super::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
 };
-use crate::app::{ArchiveType, CompressionLevel, DialogPage, Message};
+use crate::app::{ArchiveType, CompressionLevel, CompressionThreads, DialogPage, Message};
 use crate::fl;
 
 type Selection = Result<OperationSelection, OperationError>;
@@ -1002,6 +1002,7 @@ fn compress_op(paths: &[&Path], to: &Path, archive_type: ArchiveType) -> Operati
         to: to.to_path_buf(),
         archive_type,
         level: CompressionLevel::default(),
+        threads: CompressionThreads::default(),
         password: None,
     }
 }
@@ -1132,6 +1133,7 @@ async fn compression_levels_write_readable_archives_at_that_level() {
                 to: archive.clone(),
                 archive_type,
                 level,
+                threads: CompressionThreads::default(),
                 password: None,
             })
             .await
@@ -1631,6 +1633,7 @@ async fn zip_with_password_requires_that_password_to_extract() {
         to: archive.clone(),
         archive_type: ArchiveType::Zip,
         level: CompressionLevel::default(),
+        threads: CompressionThreads::default(),
         password: Some("s3cret".into()),
     })
     .await
@@ -2776,6 +2779,7 @@ async fn failed_encrypted_operations_show_action_item_and_cause_only() {
         to: archive.clone(),
         archive_type: ArchiveType::Zip,
         level: CompressionLevel::default(),
+        threads: CompressionThreads::default(),
         password: Some(PASSWORD.into()),
     };
     assert_eq!(plain(&compress.failed_text()), "Couldn't compress \"proj\"");
