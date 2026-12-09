@@ -639,13 +639,19 @@ impl ArchiveTest {
 }
 
 /// A password being typed into a dialog, which debug output does not reveal.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct Password(String);
 
 impl fmt::Debug for Password {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("*")
     }
+}
+
+/// Whether the ZIP password and its confirmation differ, which blocks creating the archive.
+/// Other types are not encrypted, so what was typed for a ZIP does not matter to them.
+fn passwords_differ(archive_type: ArchiveType, password: &Password, confirm: &Password) -> bool {
+    archive_type == ArchiveType::Zip && password != confirm
 }
 
 #[derive(Clone, Debug)]
@@ -656,7 +662,9 @@ pub enum DialogPage {
         name: String,
         archive_type: ArchiveType,
         level: CompressionLevel,
-        password: Option<String>,
+        password: Password,
+        /// The password typed again; creation waits until both match
+        confirm: Password,
     },
     EmptyTrash,
     FailedOperation(u64),
@@ -3672,7 +3680,8 @@ impl Application for App {
                             name,
                             archive_type,
                             level: CompressionLevel::default(),
-                            password: None,
+                            password: Password::default(),
+                            confirm: Password::default(),
                         },
                         Some(self.dialog_text_input.clone()),
                     );
@@ -3876,6 +3885,17 @@ impl Application for App {
                 }
             }
             Message::DialogComplete => {
+                // Enter in a field can still reach here; the dialog stays open to fix the typo
+                if let Some(DialogPage::Compress {
+                    archive_type,
+                    password,
+                    confirm,
+                    ..
+                }) = self.dialog_pages.front()
+                    && passwords_differ(*archive_type, password, confirm)
+                {
+                    return Task::none();
+                }
                 if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
                     let mut tasks = vec![task];
                     match dialog_page {
@@ -3885,18 +3905,21 @@ impl Application for App {
                             name,
                             archive_type,
                             level,
-                            password,
+                            password: Password(password),
+                            confirm: _,
                         } => {
                             let extension = archive_type.extension();
                             let name = format!("{name}{extension}");
                             let to = to.join(name);
+                            // Only a ZIP is encrypted. A password typed and then erased means
+                            // no password.
+                            let encrypt = archive_type == ArchiveType::Zip && !password.is_empty();
                             tasks.push(self.operation(Operation::Compress {
                                 paths: paths.into_vec(),
                                 to,
                                 archive_type,
                                 level,
-                                // A password typed and then erased means no password
-                                password: password.filter(|password| !password.is_empty()),
+                                password: encrypt.then_some(password),
                             }));
                         }
                         DialogPage::EmptyTrash => {
@@ -6363,6 +6386,7 @@ impl Application for App {
                 archive_type,
                 level,
                 password,
+                confirm,
             } => {
                 let mut dialog = widget::dialog().title(fl!("create-archive"));
 
@@ -6393,6 +6417,16 @@ impl Application for App {
                         Some(Message::DialogComplete)
                     }
                 };
+                // A mistyped password would lock the files away, so it is caught here
+                let complete_maybe = if complete_maybe.is_some()
+                    && passwords_differ(*archive_type, password, confirm)
+                {
+                    dialog =
+                        dialog.tertiary_action(widget::text::body(fl!("passwords-do-not-match")));
+                    None
+                } else {
+                    complete_maybe
+                };
 
                 let archive_types = ArchiveType::all();
                 let selected = archive_types.iter().position(|&x| x == *archive_type);
@@ -6418,6 +6452,7 @@ impl Application for App {
                                             archive_type: *archive_type,
                                             level: *level,
                                             password: password.clone(),
+                                            confirm: confirm.clone(),
                                         })
                                     })
                                     .on_submit_maybe(
@@ -6437,6 +6472,7 @@ impl Application for App {
                                         archive_type: archive_types[index],
                                         level: *level,
                                         password: password.clone(),
+                                        confirm: confirm.clone(),
                                     })
                                 }),
                             ])
@@ -6464,30 +6500,43 @@ impl Application for App {
                                 archive_type: *archive_type,
                                 level: levels[index],
                                 password: password.clone(),
+                                confirm: confirm.clone(),
                             })
                         }),
                     ]));
                 }
 
                 if *archive_type == ArchiveType::Zip {
-                    let password_unwrapped = password.clone().unwrap_or_default();
-                    dialog = dialog.control(widget::column::with_children([
-                        widget::text::body(fl!("password")).into(),
-                        widget::text_input("", password_unwrapped)
-                            .password()
-                            .on_input(move |password_unwrapped| {
-                                Message::DialogUpdate(DialogPage::Compress {
-                                    paths: paths.clone(),
-                                    to: to.clone(),
-                                    name: name.clone(),
-                                    archive_type: *archive_type,
-                                    level: *level,
-                                    password: Some(password_unwrapped),
-                                })
-                            })
-                            .on_submit_maybe(complete_maybe.map(|maybe| move |_| maybe.clone()))
-                            .into(),
-                    ]));
+                    let update = move |password: Password, confirm: Password| {
+                        Message::DialogUpdate(DialogPage::Compress {
+                            paths: paths.clone(),
+                            to: to.clone(),
+                            name: name.clone(),
+                            archive_type: *archive_type,
+                            level: *level,
+                            password,
+                            confirm,
+                        })
+                    };
+                    let submit = complete_maybe.map(|maybe| move |_| maybe.clone());
+                    dialog = dialog.control(
+                        widget::column::with_children([
+                            widget::text::body(fl!("password")).into(),
+                            widget::text_input("", password.0.as_str())
+                                .password()
+                                .on_input(move |typed| update(Password(typed), confirm.clone()))
+                                .on_submit_maybe(submit.clone())
+                                .into(),
+                            widget::text::body(fl!("confirm-password")).into(),
+                            widget::text_input("", confirm.0.as_str())
+                                .password()
+                                .on_input(move |typed| update(password.clone(), Password(typed)))
+                                .on_submit_maybe(submit)
+                                .into(),
+                            widget::text::caption(fl!("zip-encryption")).into(),
+                        ])
+                        .spacing(space_xxs),
+                    );
                 }
 
                 dialog
@@ -8216,6 +8265,8 @@ mod compress_dialog_tests {
     use super::*;
     use crate::config::IconSizes;
     use cosmic::iced::futures::channel::mpsc;
+    use cosmic::iced::mouse::Event as MouseEvent;
+    use cosmic::iced::{Event, Point, Size};
     use std::io::Read;
 
     /// The app showing `dir`, without a settings store. Needs an entered tokio runtime.
@@ -8328,6 +8379,195 @@ mod compress_dialog_tests {
         }
     }
 
+    const ARCHIVE_DIALOG: Size = Size::new(640.0, 640.0);
+
+    /// Where the dialog shows `text` as a label. A plain text selector would ask the libcosmic
+    /// text inputs for their text, which they do not implement.
+    fn label_bounds(
+        ui: &mut iced_test::Simulator<'_, Message, cosmic::Theme, cosmic::Renderer>,
+        text: &str,
+    ) -> Option<cosmic::iced::Rectangle> {
+        ui.find(
+            |candidate: iced_test::selector::Candidate<'_>| match candidate {
+                iced_test::selector::Candidate::Text {
+                    bounds, content, ..
+                } if content == text => Some(bounds),
+                _ => None,
+            },
+        )
+        .ok()
+    }
+
+    /// Presses Backspace `erase` times in the field below the label `label` of the "Create
+    /// archive" dialog, types `typed` and hands what that sends to the app. Nothing sent shows the
+    /// password.
+    fn type_below(app: &mut App, label: &str, erase: usize, typed: &str) {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            ARCHIVE_DIALOG,
+            Application::dialog(app).expect("the archive dialog is shown"),
+        );
+        let label = label_bounds(&mut ui, label)
+            .unwrap_or_else(|| panic!("{label:?} is not in the dialog"));
+        let field = Point::new(label.x + 20.0, label.y + label.height + 16.0);
+        ui.point_at(field);
+        let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: field })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        // The click put the cursor where it landed
+        let _ = ui.tap_key(iced_test::core::keyboard::key::Named::End);
+        for _ in 0..erase {
+            let _ = ui.tap_key(iced_test::core::keyboard::key::Named::Backspace);
+        }
+        let _ = ui.typewrite(typed);
+        let messages: Vec<_> = ui.into_messages().collect();
+        let shown = format!("{messages:?}");
+        assert!(!shown.contains(typed), "{shown}");
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::DialogUpdate(DialogPage::Compress { .. }))),
+            "nothing was typed below {label:?}: {shown}"
+        );
+        for message in messages {
+            let _ = app.update(message);
+        }
+    }
+
+    /// What clicking "Create" in the archive dialog sends, saving the dialog to
+    /// `KTASK_ARTIFACT_DIR` as `render` when set. Fails unless the dialog shows `shown`.
+    fn click_create(app: &App, shown: &[&str], render: &str) -> Vec<Message> {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            ARCHIVE_DIALOG,
+            Application::dialog(app).expect("the archive dialog is shown"),
+        );
+        for text in shown {
+            assert!(
+                label_bounds(&mut ui, text).is_some(),
+                "{text:?} is not shown"
+            );
+        }
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the dialog")
+                .matches_image(PathBuf::from(artifacts).join(render))
+                .expect("write the dialog render");
+        }
+        let create = label_bounds(&mut ui, "Create").expect("the Create button");
+        ui.point_at(create.center());
+        let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved {
+            position: create.center(),
+        })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn a_zip_password_must_be_confirmed_and_then_opens_the_archive() {
+        const CHOSEN: &str = "chosen-pw-41d9";
+        const METHOD: &str = "A password encrypts the files with AES-256. File and folder names \
+                              stay readable without it.";
+        const MISMATCH: &str = "The passwords do not match.";
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("notes.txt"), "private notes").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(dir);
+        compress(&mut app, dir, "notes.txt");
+        let id = app.pending_operation_id;
+
+        // The method is stated before anything is typed
+        let _ = click_create(&app, &[METHOD], "compress-zip-encryption.png");
+
+        type_below(&mut app, "Password", 0, CHOSEN);
+        type_below(&mut app, "Confirm password", 0, "chosen-pw-41d8");
+        let sent = click_create(&app, &[METHOD, MISMATCH], "compress-passwords-differ.png");
+        assert!(
+            !sent.iter().any(|m| matches!(m, Message::DialogComplete)),
+            "{sent:?}"
+        );
+        // Enter in a field, or anything else completing the dialog, creates nothing either
+        let _ = app.update(Message::DialogComplete);
+        assert!(app.pending_operations.is_empty());
+        assert_eq!(app.pending_operation_id, id);
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::Compress { .. })
+        ));
+        assert!(!dir.join("notes.zip").exists());
+
+        // The last character is retyped
+        type_below(&mut app, "Confirm password", 1, "9");
+        let Some(DialogPage::Compress {
+            password, confirm, ..
+        }) = app.dialog_pages.front()
+        else {
+            panic!("no archive dialog");
+        };
+        assert!(password == confirm && password.0 == CHOSEN);
+        let sent = click_create(&app, &[METHOD], "compress-passwords-match.png");
+        assert!(
+            sent.iter().any(|m| matches!(m, Message::DialogComplete)),
+            "{sent:?}"
+        );
+        // The unrun task owns the primary controller: dropping it would cancel the operation
+        let _queued: Vec<_> = sent.into_iter().map(|m| app.update(m)).collect();
+        let (operation, controller) = app.pending_operations[&id].clone();
+        assert!(!format!("{operation:?}").contains(CHOSEN));
+        let (tx, _rx) = mpsc::channel(1);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+            .unwrap();
+
+        let archive = dir.join("notes.zip");
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        // The name is listed without the password, as the dialog says
+        let names: Vec<_> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        assert_eq!(names, ["notes.txt"]);
+        assert!(
+            zip.by_name("notes.txt").is_err(),
+            "readable without a password"
+        );
+        assert!(zip.by_name_decrypt("notes.txt", b"chosen-pw-41d8").is_err());
+        let mut contents = String::new();
+        let mut entry = zip.by_name_decrypt("notes.txt", CHOSEN.as_bytes()).unwrap();
+        assert!(entry.encrypted());
+        entry.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "private notes");
+
+        // The app's own extraction asks for the password, then opens the archive with it
+        let out = tempfile::tempdir().unwrap();
+        let error =
+            crate::archive::extract(&archive, out.path(), out.path(), &None, &Default::default())
+                .unwrap_err();
+        assert!(
+            matches!(error.kind, OperationErrorType::PasswordRequired),
+            "{error:?}"
+        );
+        let unpacked = out.path().join("unpacked");
+        fs::create_dir(&unpacked).unwrap();
+        crate::archive::extract(
+            &archive,
+            &unpacked,
+            out.path(),
+            &Some(CHOSEN.to_owned()),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(unpacked.join("notes.txt")).unwrap(),
+            "private notes"
+        );
+    }
+
     #[test]
     fn a_selected_folder_is_archived_under_its_whole_name() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8359,7 +8599,7 @@ mod compress_dialog_tests {
             {
                 *chosen = archive_type;
                 // What the password field holds after typing and erasing
-                *password = Some(String::new());
+                *password = Password(String::new());
             }
             let _ = app.update(Message::DialogUpdate(page));
             let id = app.pending_operation_id;
@@ -8474,7 +8714,8 @@ mod compress_dialog_tests {
                 name: "photos".into(),
                 archive_type: ArchiveType::Zip,
                 level: CompressionLevel::default(),
-                password: None,
+                password: Password::default(),
+                confirm: Password::default(),
             },
             None,
         ));
