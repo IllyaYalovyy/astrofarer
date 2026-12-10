@@ -12,6 +12,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   scroll position; clicking in a pane, or choosing a tab in the tab bar, uses
   that pane, and the menus and shortcuts act on it. Turning it off closes the
   pane that is not focused and keeps the focused one where it is.
+- In split view the focused pane has a thicker accent outline, and selections
+  in the other pane are drawn muted. **F6** (View -> Switch pane) moves the
+  focus to the other pane, **Ctrl+U** (View -> Swap panes) swaps the sides and
+  **Ctrl+Shift+Enter** (Open in other pane) shows the selected folder, or the
+  current one, in the other pane, splitting the window first if needed. The
+  focus stays where it was, so shortcuts keep acting on the outlined pane.
 - Searches can be saved in the sidebar. While a search is shown, **File ->
   Save search...** (also in the right-click menu of the results) keeps its
   folder, text and filters under a name of your choice. Its sidebar entry,

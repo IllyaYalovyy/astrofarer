@@ -299,6 +299,12 @@ pub fn context_menu(
                 // All selected items are directories
                 if selected == selected_dir && matches!(tab.mode, tab::Mode::App) {
                     children.push(menu_item(fl!("open-in-new-tab"), Action::OpenInNewTab));
+                    if selected_dir == 1 {
+                        children.push(menu_item(
+                            fl!("open-in-other-pane"),
+                            Action::SplitOpenOpposite,
+                        ));
+                    }
                     children.push(menu_item(
                         fl!("open-in-new-window"),
                         Action::OpenInNewWindow,
@@ -800,6 +806,9 @@ pub fn menu_bar<'a>(
             Action::Preview,
         ),
         menu::Item::CheckBox(fl!("split-view"), None, split_view, Action::SplitView),
+        menu_button_optional(fl!("switch-pane"), Action::SplitFocusOther, split_view),
+        menu_button_optional(fl!("swap-panes"), Action::SplitSwap, split_view),
+        menu::Item::Button(fl!("open-in-other-pane"), None, Action::SplitOpenOpposite),
         menu::Item::Divider,
         menu_button_optional(
             fl!("gallery-preview"),

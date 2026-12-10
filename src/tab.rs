@@ -639,6 +639,9 @@ pub struct Tab {
     pub(crate) items_opt: Option<Vec<Item>>,
     pub dnd_hovered: Option<(Location, Instant)>,
     pub(crate) scrollable_id: widget::Id,
+    /// Shown in the pane of a split view without the focus: its selection is
+    /// drawn without the accent color, so only the focused pane's stands out
+    pub(crate) unfocused_pane: bool,
     select_focus: Option<usize>,
     select_range: Option<(usize, usize)>,
     clicked: Option<usize>,
@@ -739,6 +742,7 @@ impl Tab {
             parent_item_opt: None,
             items_opt: None,
             scrollable_id,
+            unfocused_pane: false,
             select_focus: None,
             select_range: None,
             clicked: None,
@@ -4078,7 +4082,7 @@ impl Tab {
                                     item.state.selected,
                                     item.state.highlighted,
                                     item.state.cut,
-                                    true,
+                                    !self.unfocused_pane,
                                     true,
                                     matches!(self.mode, Mode::Desktop),
                                 )),
@@ -4245,7 +4249,7 @@ impl Tab {
                                 item.state.selected,
                                 item.state.highlighted,
                                 item.state.cut,
-                                true,
+                                !self.unfocused_pane,
                                 true,
                                 false,
                             )),
@@ -4565,7 +4569,7 @@ impl Tab {
                                         item.state.selected,
                                         item.state.highlighted,
                                         item.state.cut,
-                                        true,
+                                        !self.unfocused_pane,
                                         true,
                                         false,
                                     )),
@@ -7127,9 +7131,9 @@ mod tests {
         // Where each entry is drawn, from a right-click on the empty area or the folder
         for (selected, busy, entry_y, render) in [
             (false, false, 653.0, "context-menu-calculate-all"),
-            (true, false, 547.0, "context-menu-calculate-selected"),
+            (true, false, 579.0, "context-menu-calculate-selected"),
             (false, true, 685.0, "context-menu-stop"),
-            (true, true, 579.0, "context-menu-stop-selected"),
+            (true, true, 611.0, "context-menu-stop-selected"),
         ] {
             if busy {
                 tab.update(Message::CalculateAllFolderSizes, Modifiers::empty());
