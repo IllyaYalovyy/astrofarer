@@ -658,6 +658,7 @@ pub fn dialog_menu(
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn menu_bar<'a>(
     core: &Core,
     tab_opt: Option<&Tab>,
@@ -666,6 +667,7 @@ pub fn menu_bar<'a>(
     key_binds: &HashMap<KeyBind, Action>,
     clipboard_paste_available: bool,
     templates: &Templates,
+    split_view: bool,
 ) -> Element<'a, Message> {
     let sort_options = tab_opt.map(Tab::sort_options);
     let sort_items = sort_menu_entries(tab_opt)
@@ -797,6 +799,7 @@ pub fn menu_bar<'a>(
             config.show_details,
             Action::Preview,
         ),
+        menu::Item::CheckBox(fl!("split-view"), None, split_view, Action::SplitView),
         menu::Item::Divider,
         menu_button_optional(
             fl!("gallery-preview"),
@@ -1014,6 +1017,7 @@ mod tests {
                     &key_binds,
                     false,
                     &crate::templates::NO_TEMPLATES,
+                    false,
                 ),
             );
             let view = Point::new(130.0, 14.0);
@@ -1158,6 +1162,7 @@ mod tests {
                     &key_binds,
                     false,
                     &crate::templates::NO_TEMPLATES,
+                    false,
                 ),
             );
             let view = Point::new(130.0, 14.0);
@@ -1230,6 +1235,7 @@ mod tests {
                     &key_binds,
                     false,
                     &crate::templates::NO_TEMPLATES,
+                    false,
                 ),
             );
             let file = Point::new(25.0, 14.0);
@@ -1304,6 +1310,7 @@ mod tests {
                     &key_binds,
                     false,
                     &crate::templates::NO_TEMPLATES,
+                    false,
                 ),
             );
             let view = Point::new(130.0, 14.0);
@@ -1355,6 +1362,7 @@ mod tests {
                     &key_binds,
                     false,
                     &crate::templates::NO_TEMPLATES,
+                    false,
                 ),
             );
             let view = Point::new(130.0, 14.0);

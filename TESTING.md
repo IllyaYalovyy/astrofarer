@@ -8,6 +8,9 @@ This document provides a regression testing checklist for Astrofarer.
 
 - [ ] Middle-click opens directory in a new tab (not focused).
 - [ ] Open two scrollable tabs. Scroll one tab, then switch to the other tab; it should not have scrolled.
+- [ ] View -> Split view (F3): a second pane opens at the same folder. Select, scroll and open a folder in one pane;
+      the other keeps its folder, selection and scroll position. A click in the other pane outlines it, and F2,
+      Ctrl+A and Backspace act on it. F3 again closes the pane without the outline; the other stays where it was.
 - [ ] Hover over the top item in the folder, then scroll down until it's out of view (while still hovered).
       On scrolling back up (with the mouse in a different position), the item should not have the hover highlight.
 - [ ] Right-click an item in the sidebar. No visual change should occur with the rest of the items.

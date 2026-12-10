@@ -42,6 +42,7 @@ pub mod operation;
 pub mod scan;
 mod sidebar;
 mod spawn_detached;
+mod split;
 pub mod tab;
 mod templates;
 mod thumbnail_cacher;

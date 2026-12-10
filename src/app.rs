@@ -86,6 +86,7 @@ use crate::operation::{
 };
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
+use crate::split::{PaneFocus, Split};
 use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, Tab};
 use crate::templates::Templates;
 use crate::trash::{Trash, TrashExt};
@@ -199,6 +200,7 @@ pub enum Action {
     SetGroupBy(GroupBy),
     SetSort(HeadingOptions, bool),
     Settings,
+    SplitView,
     TabClose,
     TabNew,
     TabNext,
@@ -297,6 +299,7 @@ impl Action {
                 Message::TabMessage(entity_opt, tab::Message::SetSort(*sort, *dir))
             }
             Self::Settings => Message::ToggleContextPage(ContextPage::Settings),
+            Self::SplitView => Message::SplitToggle,
             Self::TabClose => Message::TabClose(entity_opt),
             Self::TabNew => Message::TabNew,
             Self::TabNext => Message::TabNext,
@@ -499,6 +502,10 @@ pub enum Message {
     SetVerifyCopies(bool),
     SystemThemeModeChange,
     Size(window::Id, Size),
+    /// Focuses the pane of a split view showing this tab
+    SplitFocus(Entity),
+    /// Shows a second pane, or closes the pane without the focus
+    SplitToggle,
     TabActivate(Entity),
     TabNext,
     TabPrev,
@@ -957,6 +964,10 @@ pub struct App {
     /// Archive tests whose verdicts have not been put in a dialog yet
     unshown_tests: BTreeSet<u64>,
     scrollable_id: widget::Id,
+    /// Tabs shown side by side; `None` shows the active tab alone
+    split: Option<Split>,
+    /// The scrollable of the second pane; the first uses `scrollable_id`
+    split_scrollable_id: widget::Id,
     search_id: widget::Id,
     size: Option<Size>,
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
@@ -1427,6 +1438,7 @@ impl App {
 
         let mut tasks = Vec::with_capacity(4);
         if activate {
+            self.split_sync();
             tasks.push(task::widget(unfocus()));
         }
         tasks.push(self.update_title());
@@ -1449,6 +1461,148 @@ impl App {
             None,
         )
         .1
+    }
+
+    /// The split view, while the tabs of both its panes are open.
+    fn split_panes(&self) -> Option<Split> {
+        self.split.filter(|split| {
+            split
+                .panes
+                .iter()
+                .all(|pane| self.tab_model.contains_item(*pane))
+        })
+    }
+
+    /// Follows the active tab into the split view and gives each pane's tab the
+    /// scrollable of that pane. A tab no pane shows gives the second pane's back,
+    /// so it never scrolls the pane of another tab.
+    fn split_sync(&mut self) {
+        let active = self.tab_model.active();
+        if let Some(split) = &mut self.split {
+            split.follow(active);
+        }
+        self.split = self.split_panes();
+        let shown = self.split.map(|split| split.panes);
+        let entities: Vec<Entity> = self.tab_model.iter().collect();
+        for entity in entities {
+            let pane = shown.and_then(|panes| panes.iter().position(|pane| *pane == entity));
+            let id = match pane {
+                Some(0) => self.scrollable_id.clone(),
+                Some(_) => self.split_scrollable_id.clone(),
+                None => self.scrollable_id.clone(),
+            };
+            if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                && (pane.is_some() || tab.scrollable_id == self.split_scrollable_id)
+            {
+                tab.scrollable_id = id;
+            }
+        }
+    }
+
+    /// Both panes of the split view side by side. A press in the pane without
+    /// the focus focuses it before the press is handled; the focused pane is
+    /// outlined.
+    fn split_view(&self, split: Split) -> Element<'_, Message> {
+        let mut row = widget::row::with_capacity(2).spacing(theme::spacing().space_xxxs);
+        for (pane, entity) in split.panes.into_iter().enumerate() {
+            let Some(tab) = self.tab_model.data::<Tab>(entity) else {
+                continue;
+            };
+            let focused = pane == split.focused;
+            let tab_view = tab
+                .view(
+                    &self.key_binds,
+                    &self.modifiers,
+                    self.clipboard_has_content(),
+                    &self.config.context_actions,
+                    &self.templates,
+                )
+                .map(move |message| Message::TabMessage(Some(entity), message));
+            let pane_view = widget::container(PaneFocus::new(
+                tab_view,
+                (!focused).then_some(Message::SplitFocus(entity)),
+            ))
+            .padding(1)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(theme::Container::custom(move |theme| {
+                let cosmic = theme.cosmic();
+                let color = if focused {
+                    cosmic.accent_color()
+                } else {
+                    cosmic.bg_divider()
+                };
+                widget::container::Style {
+                    border: iced::Border {
+                        color: color.into(),
+                        width: 1.0,
+                        radius: cosmic.radius_s().into(),
+                    },
+                    ..Default::default()
+                }
+            }));
+            row = row.push(pane_view);
+        }
+        row.into()
+    }
+
+    /// Scrolls the pane of `entity` to where its tab was left.
+    fn restore_scroll(&self, entity: Entity) -> Task<Message> {
+        match self.tab_model.data::<Tab>(entity) {
+            Some(tab) => {
+                let scroll = tab.scroll_opt.unwrap_or_default();
+                scrollable::scroll_to(
+                    tab.scrollable_id.clone(),
+                    AbsoluteOffset {
+                        x: Some(scroll.x),
+                        y: Some(scroll.y),
+                    },
+                )
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// Opens a second pane at the active tab's location, or closes the pane
+    /// without the focus; the focused pane stays where it is.
+    fn split_toggle(&mut self) -> Task<Message> {
+        if !matches!(self.mode, Mode::App) {
+            return Task::none();
+        }
+        if let Some(split) = self.split_panes() {
+            self.split = None;
+            self.tab_model.remove(split.other());
+            let active = self.tab_model.active();
+            return Task::batch([
+                self.update(Message::TabActivate(active)),
+                self.update_watcher(),
+            ]);
+        }
+        let active = self.tab_model.active();
+        let Some(location) = self
+            .tab_model
+            .data::<Tab>(active)
+            .map(|tab| tab.location.clone())
+        else {
+            return Task::none();
+        };
+        let (other, task) = self.open_tab_entity(
+            location,
+            false,
+            None,
+            self.split_scrollable_id.clone(),
+            None,
+        );
+        if let Some(position) = self.tab_model.position(active) {
+            self.tab_model.position_set(other, position + 1);
+        }
+        self.split = Some(Split::new(active, other));
+        self.split_sync();
+        Task::batch([
+            task,
+            self.restore_scroll(active),
+            self.restore_scroll(other),
+        ])
     }
 
     // This wrapper ensures that local folders use trash and remote folders permanently delete with a dialog
@@ -3276,6 +3430,8 @@ impl Application for App {
             archive_tests: BTreeMap::new(),
             unshown_tests: BTreeSet::new(),
             scrollable_id: widget::Id::new("File Scrollable"),
+            split: None,
+            split_scrollable_id: widget::Id::new("File Scrollable 2"),
             search_id: widget::Id::new("File Search"),
             size: None,
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
@@ -5455,11 +5611,28 @@ impl Application for App {
             Message::SystemThemeModeChange => {
                 return self.update_config();
             }
+            Message::SplitFocus(entity) => {
+                if self
+                    .split_panes()
+                    .is_some_and(|split| split.pane_of(entity).is_some())
+                    && !self.tab_model.is_active(entity)
+                {
+                    self.tab_model.activate(entity);
+                    self.split_sync();
+                    if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                        self.activate_nav_model_location(&tab.location.clone());
+                    }
+                    return self.update_title();
+                }
+            }
+            Message::SplitToggle => return self.split_toggle(),
             Message::TabActivate(entity) => {
                 let mut tasks = vec![];
 
                 // Activate new tab
                 self.tab_model.activate(entity);
+                // A tab outside the split view takes the place of the focused pane's
+                self.split_sync();
                 if let Some(tab) = self.tab_model.data::<Tab>(entity) {
                     {
                         //Restore scroll
@@ -5511,6 +5684,14 @@ impl Application for App {
                 let mut tasks = Vec::with_capacity(2);
 
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+
+                // Closing a pane's tab leaves the other pane alone in the window
+                if let Some(split) = self.split_panes()
+                    && let Some(pane) = split.pane_of(entity)
+                {
+                    self.split = None;
+                    tasks.push(self.update(Message::TabActivate(split.panes[1 - pane])));
+                }
 
                 // If the last tab is closed, close the window
                 // Otherwise, activate closest item
@@ -7591,6 +7772,7 @@ impl Application for App {
             &self.key_binds,
             self.clipboard_has_content(),
             &self.templates,
+            self.split_panes().is_some(),
         )]
     }
 
@@ -7675,20 +7857,24 @@ impl Application for App {
             );
         }
 
-        let entity = self.tab_model.active();
-        if let Some(tab) = self.tab_model.data::<Tab>(entity) {
-            let tab_view = tab
-                .view(
-                    &self.key_binds,
-                    &self.modifiers,
-                    self.clipboard_has_content(),
-                    &self.config.context_actions,
-                    &self.templates,
-                )
-                .map(move |message| Message::TabMessage(Some(entity), message));
-            tab_column = tab_column.push(tab_view);
+        if let Some(split) = self.split_panes() {
+            tab_column = tab_column.push(self.split_view(split));
         } else {
-            //TODO
+            let entity = self.tab_model.active();
+            if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                let tab_view = tab
+                    .view(
+                        &self.key_binds,
+                        &self.modifiers,
+                        self.clipboard_has_content(),
+                        &self.config.context_actions,
+                        &self.templates,
+                    )
+                    .map(move |message| Message::TabMessage(Some(entity), message));
+                tab_column = tab_column.push(tab_view);
+            } else {
+                //TODO
+            }
         }
 
         // The toaster is added on top of an empty element to ensure that it does not override context menus
@@ -13729,5 +13915,309 @@ mod search_activity_tests {
         )
         .find(text.to_owned())
         .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod split_view_tests {
+    use super::compress_dialog_tests::app_in;
+    use super::*;
+    use cosmic::iced::mouse::Event as MouseEvent;
+    use cosmic::iced::{Event, Size};
+
+    const WINDOW: Size = Size::new(1000.0, 600.0);
+
+    /// A folder with `a/apple.txt`, `a/avocado.txt` and `b/banana.txt`.
+    fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        for (dir, file) in [(&a, "apple.txt"), (&a, "avocado.txt"), (&b, "banana.txt")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(file), file).unwrap();
+        }
+        (tmp, a, b)
+    }
+
+    /// Lists the folder a tab shows, as its rescan would.
+    fn scan(app: &mut App, entity: Entity) {
+        let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+        let (_, mut items) = tab.location.scan(IconSizes::default());
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        tab.set_items(items);
+    }
+
+    fn select(app: &mut App, entity: Entity, name: &str) {
+        let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = item.name == name;
+        }
+    }
+
+    /// Location, history, selection and scroll position of a tab.
+    fn state(app: &App, entity: Entity) -> (Location, Vec<Location>, Vec<String>, Option<f32>) {
+        let tab = app.tab_model.data::<Tab>(entity).unwrap();
+        let selected = tab
+            .items_opt
+            .iter()
+            .flatten()
+            .filter(|item| item.state.selected)
+            .map(|item| item.name.clone())
+            .collect();
+        (
+            tab.location.clone(),
+            tab.history.clone(),
+            selected,
+            tab.scroll_opt.map(|scroll| scroll.y),
+        )
+    }
+
+    fn scrollable_id(app: &App, entity: Entity) -> widget::Id {
+        app.tab_model
+            .data::<Tab>(entity)
+            .unwrap()
+            .scrollable_id
+            .clone()
+    }
+
+    fn navigate(app: &mut App, entity: Entity, dir: &Path) {
+        let location = Location::Path(dir.to_path_buf());
+        let _ = app.update(Message::TabMessage(
+            Some(entity),
+            tab::Message::Location(location),
+        ));
+        scan(app, entity);
+    }
+
+    /// An app showing `a`, split, with `apple.txt` selected and scrolled on the left
+    /// and the right pane moved to `b` with `banana.txt` selected and scrolled.
+    fn split_app(a: &Path, b: &Path) -> (App, Entity, Entity) {
+        let mut app = app_in(a);
+        let left = app.tab_model.active();
+        scan(&mut app, left);
+        select(&mut app, left, "apple.txt");
+        app.tab_model.data_mut::<Tab>(left).unwrap().scroll_opt =
+            Some(AbsoluteOffset { x: 0.0, y: 120.0 });
+
+        let _ = app.update(Message::SplitToggle);
+        let split = app.split.expect("split view is on");
+        assert_eq!(split.panes[0], left);
+        let right = split.panes[1];
+        assert!(
+            app.tab_model.is_active(left),
+            "the first pane keeps the focus"
+        );
+        assert_eq!(app.tab_model.position(right), Some(1));
+        assert_eq!(state(&app, right).0, state(&app, left).0);
+
+        let _ = app.update(Message::SplitFocus(right));
+        assert!(app.tab_model.is_active(right));
+        navigate(&mut app, right, b);
+        select(&mut app, right, "banana.txt");
+        app.tab_model.data_mut::<Tab>(right).unwrap().scroll_opt =
+            Some(AbsoluteOffset { x: 0.0, y: 40.0 });
+        (app, left, right)
+    }
+
+    #[test]
+    fn navigating_one_pane_leaves_the_other_unchanged() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        let (mut app, left, right) = split_app(&a, &b);
+        let a_loc = Location::Path(a.clone()).normalize();
+        let b_loc = Location::Path(b.clone()).normalize();
+
+        let left_before = (
+            a_loc.clone(),
+            vec![a_loc.clone()],
+            vec!["apple.txt".to_string()],
+            Some(120.0),
+        );
+        assert_eq!(state(&app, left), left_before);
+        let right_after_b = (
+            b_loc.clone(),
+            vec![a_loc.clone(), b_loc.clone()],
+            vec!["banana.txt".to_string()],
+            Some(40.0),
+        );
+        assert_eq!(state(&app, right), right_after_b);
+        // Each pane scrolls its own scrollable
+        assert_eq!(scrollable_id(&app, left), app.scrollable_id);
+        assert_eq!(scrollable_id(&app, right), app.split_scrollable_id);
+
+        // Actions follow the focus: going back moves only the right pane
+        let _ = app.update(Action::HistoryPrevious.message(None));
+        assert_eq!(state(&app, right).0, a_loc);
+        assert_eq!(state(&app, left), left_before);
+        let _ = app.update(Action::HistoryNext.message(None));
+        scan(&mut app, right);
+        select(&mut app, right, "banana.txt");
+        app.tab_model.data_mut::<Tab>(right).unwrap().scroll_opt =
+            Some(AbsoluteOffset { x: 0.0, y: 40.0 });
+
+        // Navigating the left pane leaves the right one alone
+        let _ = app.update(Message::SplitFocus(left));
+        assert!(app.tab_model.is_active(left));
+        navigate(&mut app, left, &b);
+        select(&mut app, left, "");
+        assert_eq!(state(&app, left).0, b_loc);
+        assert_eq!(state(&app, right).0, b_loc);
+        assert_eq!(state(&app, right).2, ["banana.txt"]);
+        assert_eq!(state(&app, right).3, Some(40.0));
+
+        // A tab chosen in the tab bar is shown in the focused pane only
+        let (third, _) = app.open_tab_entity(
+            Location::Path(a.clone()),
+            false,
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        let _ = app.update(Message::TabActivate(third));
+        let split = app.split.unwrap();
+        assert_eq!((split.panes, split.focused), ([third, right], 0));
+        assert_eq!(scrollable_id(&app, third), app.scrollable_id);
+        assert_eq!(state(&app, right).2, ["banana.txt"]);
+        // The tab that left the pane is still open, and back in it when chosen again
+        let _ = app.update(Message::TabActivate(left));
+        assert_eq!(app.split.unwrap().panes, [left, right]);
+        assert_eq!(app.tab_model.len(), 3);
+    }
+
+    #[test]
+    fn closing_the_split_keeps_the_focused_pane_and_its_location() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        for keep_right in [true, false] {
+            let (mut app, left, right) = split_app(&a, &b);
+            let (kept, closed) = if keep_right {
+                (right, left)
+            } else {
+                let _ = app.update(Message::SplitFocus(left));
+                (left, right)
+            };
+            let kept_state = state(&app, kept);
+
+            let _ = app.update(Action::SplitView.message(None));
+            assert_eq!(app.split, None);
+            assert_eq!(app.tab_model.len(), 1);
+            assert!(!app.tab_model.contains_item(closed));
+            assert!(app.tab_model.is_active(kept));
+            assert_eq!(state(&app, kept), kept_state);
+            // Shown alone, it uses the window's scrollable again
+            assert_eq!(scrollable_id(&app, kept), app.scrollable_id);
+            if keep_right {
+                save_window(&app, "split-closed-kept-right");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_panes_tab_leaves_the_other_pane() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        let (mut app, left, right) = split_app(&a, &b);
+        let left_state = state(&app, left);
+        // Ctrl+W in the focused right pane
+        let _ = app.update(Action::TabClose.message(None));
+        assert_eq!(app.split, None);
+        assert!(app.tab_model.is_active(left));
+        assert!(!app.tab_model.contains_item(right));
+        assert_eq!(state(&app, left), left_state);
+    }
+
+    /// Saves the window to `KTASK_ARTIFACT_DIR` as `name` when it is set; use
+    /// `ICED_TEST_BACKEND=tiny-skia`.
+    fn save_window(app: &App, name: &str) {
+        if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                WINDOW,
+                app.view(),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .expect("render the window")
+            .matches_image(PathBuf::from(dir).join(format!("{name}.png")))
+            .expect("write the window render");
+        }
+    }
+
+    /// Clicks `text` in the window and returns what that sends.
+    fn click_text(app: &App, text: &str) -> Vec<Message> {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            WINDOW,
+            app.view(),
+        );
+        let at = ui
+            .find(text.to_owned())
+            .unwrap_or_else(|err| panic!("{text:?} is not shown: {err}"))
+            .bounds()
+            .center();
+        ui.point_at(at);
+        let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn a_click_in_the_other_pane_focuses_it_before_selecting() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        let (mut app, left, right) = split_app(&a, &b);
+        let _ = app.update(Message::SplitFocus(left));
+        let left_state = state(&app, left);
+        save_window(&app, "split-left-focused");
+
+        // banana.txt is only shown in the right pane; the view lets names wrap after dots
+        let banana = "banana.\u{200b}txt";
+        let messages = click_text(&app, banana);
+        let focus = messages
+            .iter()
+            .position(|message| matches!(message, Message::SplitFocus(entity) if *entity == right));
+        let click = messages.iter().position(|message| {
+            matches!(
+                message,
+                Message::TabMessage(_, tab::Message::Click(Some(_)))
+            )
+        });
+        assert!(
+            focus.is_some() && focus < click,
+            "the pane is focused before the click is handled: {messages:?}"
+        );
+        assert!(
+            messages.iter().all(|message| match message {
+                Message::TabMessage(Some(entity), tab::Message::Click(_)) => *entity == right,
+                Message::SplitFocus(entity) => *entity == right,
+                _ => true,
+            }),
+            "{messages:?}"
+        );
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(app.tab_model.is_active(right));
+        assert_eq!(state(&app, left), left_state);
+        save_window(&app, "split-right-clicked");
+
+        assert_eq!(state(&app, right).2, ["banana.txt"]);
+
+        // In the focused pane a click only selects
+        let messages = click_text(&app, banana);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::TabMessage(Some(entity), tab::Message::Click(Some(_))) if *entity == right)),
+            "{messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, Message::SplitFocus(_))),
+            "{messages:?}"
+        );
     }
 }

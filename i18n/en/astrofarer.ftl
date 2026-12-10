@@ -580,6 +580,7 @@ folder-size-unknown = Unknown
 folder-size-stopped = Stopped
 stop-folder-sizes = Stop calculating folder sizes
 exact-sizes = Show sizes in bytes
+split-view = Split view
 gallery-preview = Gallery preview
 menu-settings = Settings...
 menu-about = About Astrofarer…

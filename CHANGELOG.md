@@ -7,6 +7,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **View -> Split view** (F3) shows a second file pane beside the first, opened
+  at the same folder. Each pane keeps its own folder, history, selection and
+  scroll position; clicking in a pane, or choosing a tab in the tab bar, uses
+  that pane, and the menus and shortcuts act on it. Turning it off closes the
+  pane that is not focused and keeps the focused one where it is.
 - Searches can be saved in the sidebar. While a search is shown, **File ->
   Save search...** (also in the right-click menu of the results) keeps its
   folder, text and filters under a name of your choice. Its sidebar entry,

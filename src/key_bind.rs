@@ -58,6 +58,7 @@ pub fn key_binds(mode: &tab::Mode) -> HashMap<KeyBind, Action> {
     // App-only keys
     if matches!(mode, tab::Mode::App) {
         bind!([Ctrl], Key::Character("d".into()), AddToSidebar);
+        bind!([], Key::Named(Named::F3), SplitView);
         bind!([Ctrl], Key::Named(Named::Enter), OpenInNewTab);
         bind!([Ctrl, Alt], Key::Character("o".into()), OpenItemLocation);
         bind!([Ctrl], Key::Character(",".into()), Settings);
