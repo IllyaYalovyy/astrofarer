@@ -19,6 +19,11 @@ This document provides a regression testing checklist for Astrofarer.
       the target is highlighted and the file is moved. Repeat holding Ctrl (copied) and Shift (moved), and press
       Ctrl only once over the target. Drop a folder onto a folder inside it or onto a link to one: a message says it
       can't be copied or moved into itself and nothing changes.
+- [ ] In split view with the left pane focused, drag files from another app onto a folder and onto the empty area of
+      the right pane, onto each pane's tab and onto a favorite: each goes there and the outline stays. Pass over a
+      third tab on the way: it is not shown. Rest near the bottom, then the top edge of a long folder in the right
+      pane: it scrolls, faster closer to the edge, and stops when the files move to the middle or leave the window.
+      Release without moving while it scrolls: the file goes into the highlighted folder now under the pointer.
 - [ ] Hover over the top item in the folder, then scroll down until it's out of view (while still hovered).
       On scrolling back up (with the mouse in a different position), the item should not have the hover highlight.
 - [ ] Right-click an item in the sidebar. No visual change should occur with the rest of the items.

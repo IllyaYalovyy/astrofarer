@@ -24,6 +24,7 @@ pub mod config;
 mod context_action;
 pub mod dialog;
 mod dir_size;
+mod edge_scroll;
 mod folder_size;
 pub mod format_time;
 pub mod grouping;

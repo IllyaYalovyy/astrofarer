@@ -24,6 +24,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   another drive, also when pressed after reaching the target; without a key
   they are moved (copied to another drive). A folder dropped or pasted into itself or a folder inside it
   is refused with a message, and nothing is copied or moved.
+- Files dragged near the top or bottom edge of a folder's items scroll them,
+  faster closer to the edge, also in the pane without the focus; released
+  there, they go into the folder now under them, which is highlighted. In split view
+  files dropped from other apps, on a sidebar favorite or on a tab reach that
+  pane, folder or tab whichever pane is focused.
 - Searches can be saved in the sidebar. While a search is shown, **File ->
   Save search...** (also in the right-click menu of the results) keeps its
   folder, text and filters under a name of your choice. Its sidebar entry,
@@ -134,6 +139,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Files dragged across the tab bar no longer switch to a tab they only passed
+  over; only resting on a tab shows it. A folder scrolled partly out of view no
+  longer takes drops meant for the location bar or status bar over it.
 - Copying or moving several items that share a name, such as search results
   from different folders, into one folder keeps them all: each later one gets a
   numbered name, while one already in that folder keeps its own. A move used to

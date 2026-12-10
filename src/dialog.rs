@@ -499,7 +499,7 @@ impl From<AppMessage> for Message {
             AppMessage::None => Self::None,
             AppMessage::Preview(_entity_opt) => Self::Preview,
             AppMessage::SearchActivate => Self::SearchActivate,
-            AppMessage::ScrollTab(scroll_speed) => Self::ScrollTab(scroll_speed),
+            AppMessage::ScrollTab(_entity, scroll_speed) => Self::ScrollTab(scroll_speed),
             AppMessage::TabMessage(_entity_opt, tab_message) => Self::TabMessage(tab_message),
             AppMessage::TabView(_entity_opt, view) => Self::TabView(view),
             AppMessage::ToggleFoldersFirst => Self::ToggleFoldersFirst,

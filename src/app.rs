@@ -498,7 +498,8 @@ pub enum Message {
     ReplaceResult(ReplaceResult),
     RestoreFromTrash(Option<Entity>),
     SaveSortNames,
-    ScrollTab(i16),
+    /// Scrolls the tab of this pane by a tenth of the speed, a tick of its auto-scroll
+    ScrollTab(Entity, i16),
     SearchActivate,
     SearchClear,
     SearchInput(String),
@@ -1017,7 +1018,9 @@ pub struct App {
     type_select_last_key: Option<Instant>,
     nav_drag_id: DragId,
     tab_drag_id: DragId,
-    auto_scroll_speed: Option<i16>,
+    /// The tab that scrolls by itself, while a selection or files are dragged near its
+    /// edge, and its speed in tenths
+    auto_scroll: Option<(Entity, i16)>,
     file_dialog_opt: Option<Dialog<Message>>,
     clipboard_cache: ClipboardCache,
 }
@@ -3551,7 +3554,7 @@ impl Application for App {
             type_select_last_key: None,
             nav_drag_id: DragId::new(),
             tab_drag_id: DragId::new(),
-            auto_scroll_speed: None,
+            auto_scroll: None,
             file_dialog_opt: None,
             clipboard_cache: ClipboardCache::Empty,
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
@@ -5661,8 +5664,12 @@ impl Application for App {
                     return self.operation(Operation::Restore { items: trash_items });
                 }
             }
-            Message::ScrollTab(scroll_speed) => {
-                let entity = self.tab_model.active();
+            Message::ScrollTab(entity, scroll_speed) => {
+                // The pane under the pointer scrolls, focused or not; a closed one stops
+                if !self.tab_model.contains_item(entity) {
+                    self.auto_scroll = None;
+                    return Task::none();
+                }
                 return self.update(Message::TabMessage(
                     Some(entity),
                     tab::Message::ScrollTab(f32::from(scroll_speed) / 10.0),
@@ -5894,9 +5901,11 @@ impl Application for App {
                             // converting an f32 to an i16 here by multiplying by 10 and casting to i16
                             // further resolution isn't necessary
                             if let Some(scroll_speed_float) = scroll_speed {
-                                self.auto_scroll_speed = Some((scroll_speed_float * 10.0) as i16);
-                            } else {
-                                self.auto_scroll_speed = None;
+                                self.auto_scroll =
+                                    Some((entity, (scroll_speed_float * 10.0) as i16));
+                            } else if self.auto_scroll.is_some_and(|(e, _)| e == entity) {
+                                // Leaving one pane's edge does not stop the other pane
+                                self.auto_scroll = None;
                             }
                         }
                         tab::Command::ChangeLocation(tab_title, tab_path, selection_paths) => {
@@ -6370,10 +6379,11 @@ impl Application for App {
                 }
             }
             Message::DndExitTab => {
-                self.nav_dnd_hover = None;
+                // Files only passing over a tab must not switch to it once they are elsewhere
+                self.tab_dnd_hover = None;
             }
             Message::DndDropTab(entity, data, action) => {
-                self.nav_dnd_hover = None;
+                self.tab_dnd_hover = None;
                 if let Some((tab, data)) = self.tab_model.data::<Tab>(entity).zip(data) {
                     let kind = match action {
                         DndAction::Move => ClipboardKind::Cut { is_dnd: true },
@@ -8330,11 +8340,11 @@ impl Application for App {
             }),
         ];
 
-        if let Some(scroll_speed) = self.auto_scroll_speed {
+        if let Some(auto_scroll) = self.auto_scroll {
             subscriptions.push(
                 iced::time::every(time::Duration::from_millis(10))
-                    .with(scroll_speed)
-                    .map(|(scroll_speed, _)| Message::ScrollTab(scroll_speed)),
+                    .with(auto_scroll)
+                    .map(|((entity, scroll_speed), _)| Message::ScrollTab(entity, scroll_speed)),
             );
         }
 
@@ -12995,6 +13005,54 @@ mod sidebar_tests {
     }
 
     #[test]
+    fn in_split_view_files_go_into_the_favorite_and_resting_opens_it_in_the_focused_pane() {
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let _runtime = fixture.runtime.enter();
+        let _ = app.update(Message::SplitToggle);
+        let [left, right] = app.split_panes().expect("split view is on").panes;
+        let _ = app.update(Message::TabMessage(
+            Some(right),
+            tab::Message::Location(Location::Path(fixture.path("echo"))),
+        ));
+        let location =
+            |app: &App, pane: Entity| app.tab_model.data::<Tab>(pane).unwrap().location.clone();
+        let note = fixture.path("note.txt");
+        fs::write(&note, "note").unwrap();
+        let on_bravo = bounds(&app, "bravo").center();
+
+        for focus in [left, right] {
+            let _ = app.update(Message::SplitFocus(focus));
+            let messages = drop_files(
+                &app,
+                std::slice::from_ref(&note),
+                &[on_bravo],
+                DndAction::Move,
+            );
+            assert_goes_into(
+                &mut app,
+                messages,
+                &note,
+                ("bravo", fixture.path("bravo")),
+                DndAction::Move,
+            );
+            assert!(app.tab_model.is_active(focus));
+            assert_eq!(location(&app, left), Location::Path(fixture.path("alpha")));
+            assert_eq!(location(&app, right), Location::Path(fixture.path("echo")));
+        }
+
+        // Resting on a favorite opens it in the focused pane; the other keeps its folder
+        let _ = app.update(Message::DndEnterNav(entity(&app, "bravo")));
+        let (hovered, since) = app.nav_dnd_hover.clone().expect("the favorite is hovered");
+        app.nav_dnd_hover = Some((hovered.clone(), since.checked_sub(HOVER_DURATION).unwrap()));
+        let _ = app.update(Message::DndHoverLocTimeout(hovered));
+        assert_eq!(location(&app, right), Location::Path(fixture.path("bravo")));
+        assert_eq!(location(&app, left), Location::Path(fixture.path("alpha")));
+        assert!(app.tab_model.is_active(right));
+        assert!(note.exists(), "the moves were only queued");
+    }
+
+    #[test]
     fn files_dropped_on_an_entry_go_into_it_and_folders_dropped_between_become_favorites() {
         let fixture = Fixture::new();
         let mut app = fixture.start("alpha");
@@ -14031,9 +14089,10 @@ mod search_activity_tests {
 mod split_view_tests {
     use super::compress_dialog_tests::app_in;
     use super::*;
+    use cosmic::iced::clipboard::dnd::{DndEvent, DndSurface, OfferEvent};
     use cosmic::iced::keyboard::key::{Code, Named};
     use cosmic::iced::mouse::Event as MouseEvent;
-    use cosmic::iced::{Event, Point, Size};
+    use cosmic::iced::{Event, Point, Rectangle, Size};
 
     const WINDOW: Size = Size::new(1000.0, 600.0);
 
@@ -14558,6 +14617,58 @@ mod split_view_tests {
             .center()
     }
 
+    const URI_LIST: &str = "text/uri-list";
+
+    type WindowUi<'a> =
+        iced_test::runtime::UserInterface<'a, Message, cosmic::Theme, cosmic::Renderer>;
+
+    /// The window as the runtime builds it, with a renderer for it.
+    fn window_ui(app: &App) -> (WindowUi<'_>, cosmic::Renderer) {
+        use cosmic::iced::core::renderer::Headless;
+        use iced_test::runtime::{UserInterface, user_interface};
+
+        let mut renderer =
+            iced_test::futures::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+                cosmic::iced::Font::DEFAULT,
+                cosmic::iced::Pixels(16.0),
+                std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+            ))
+            .expect("headless renderer");
+        let ui = UserInterface::build(
+            app.view(),
+            WINDOW,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        (ui, renderer)
+    }
+
+    /// The places where the window takes drops, innermost first, as the compositor gets them.
+    fn destinations(
+        ui: &WindowUi<'_>,
+        renderer: &cosmic::Renderer,
+    ) -> Vec<cosmic::iced::clipboard::dnd::DndDestinationRectangle> {
+        ui.dnd_rectangles(0, renderer).into_rectangles()
+    }
+
+    /// The destination the compositor picks at `at` for data of `mime`.
+    fn destination_at(
+        destinations: &[cosmic::iced::clipboard::dnd::DndDestinationRectangle],
+        at: Point,
+        mime: &str,
+    ) -> Option<cosmic::iced::clipboard::dnd::DndDestinationRectangle> {
+        let (x, y) = (f64::from(at.x), f64::from(at.y));
+        destinations
+            .iter()
+            .find(|d| {
+                let r = &d.rectangle;
+                (r.x..r.x + r.width).contains(&x)
+                    && (r.y..r.y + r.height).contains(&y)
+                    && d.mime_types.iter().any(|m| m == mime)
+            })
+            .cloned()
+    }
+
     /// Drags `paths` from a source offering copy and move into the window and drops them
     /// at `at`, as the compositor does: the innermost destination registered there gets
     /// them with the action chosen from what it accepts and prefers (smithay's default
@@ -14568,35 +14679,10 @@ mod split_view_tests {
         paths: &[&Path],
         at: Point,
     ) -> (Vec<Message>, (DndAction, DndAction), DndAction) {
-        use cosmic::iced::clipboard::dnd::{DndEvent, DndSurface, OfferEvent};
-        use cosmic::iced::core::renderer::Headless;
-        use iced_test::runtime::{UserInterface, user_interface};
-
-        let mime = "text/uri-list".to_string();
-        let mut renderer =
-            iced_test::futures::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
-                cosmic::iced::Font::DEFAULT,
-                cosmic::iced::Pixels(16.0),
-                std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
-            ))
-            .expect("headless renderer");
-        let mut ui = UserInterface::build(
-            app.view(),
-            WINDOW,
-            user_interface::Cache::default(),
-            &mut renderer,
-        );
+        let mime = URI_LIST.to_string();
+        let (mut ui, mut renderer) = window_ui(app);
         let (x, y) = (f64::from(at.x), f64::from(at.y));
-        let destination = ui
-            .dnd_rectangles(0, &renderer)
-            .into_rectangles()
-            .into_iter()
-            .find(|d| {
-                let r = &d.rectangle;
-                (r.x..r.x + r.width).contains(&x)
-                    && (r.y..r.y + r.height).contains(&y)
-                    && d.mime_types.iter().any(|m| *m == mime)
-            })
+        let destination = destination_at(&destinations(&ui, &renderer), at, &mime)
             .unwrap_or_else(|| panic!("no drop is delivered at {at:?}"));
         let available = (DndAction::Copy | DndAction::Move).intersection(destination.actions);
         let action = [destination.preferred, DndAction::Copy, DndAction::Move]
@@ -14885,6 +14971,563 @@ mod split_view_tests {
                 expected,
                 "{path:?} into {to:?}"
             );
+        }
+    }
+
+    fn loc(path: &Path) -> Location {
+        Location::Path(path.to_path_buf()).normalize()
+    }
+
+    /// Bounds of the items of the tab of `entity`, inside its scrollable.
+    fn items_bounds(app: &App, entity: Entity) -> Rectangle {
+        use iced_test::selector::Candidate;
+
+        let id = scrollable_id(app, entity);
+        iced_test::Simulator::with_size(iced_test::core::Settings::default(), WINDOW, app.view())
+            .find(move |candidate: Candidate<'_>| match candidate {
+                Candidate::Scrollable {
+                    id: Some(found),
+                    bounds,
+                    ..
+                } if *found == id => Some(bounds),
+                _ => None,
+            })
+            .expect("the pane is shown")
+    }
+
+    /// Centers of the tabs in the tab bar, where files can be dropped, from the left.
+    fn tab_bar_tabs(app: &App) -> Vec<Point> {
+        let (ui, renderer) = window_ui(app);
+        let mut tabs: Vec<Point> = destinations(&ui, &renderer)
+            .into_iter()
+            .filter(|d| d.id == app.tab_drag_id.0 && d.mime_types.iter().any(|m| m == URI_LIST))
+            .map(|d| {
+                let r = &d.rectangle;
+                Point::new((r.x + r.width / 2.0) as f32, (r.y + r.height / 2.0) as f32)
+            })
+            .collect();
+        tabs.sort_by(|a, b| a.x.total_cmp(&b.x));
+        tabs
+    }
+
+    /// Drags data of `mime` from another window along `route`, with the events the
+    /// compositor sends: leaving one destination and entering the next where they
+    /// change, and the pointer's motion. Ends with `end`, a drop or leaving the window.
+    /// Returns what the window reports.
+    fn drag_over(
+        app: &App,
+        mime: &str,
+        route: &[Point],
+        end: OfferEvent<DndSurface>,
+    ) -> Vec<Message> {
+        let (mut ui, mut renderer) = window_ui(app);
+        let destinations = destinations(&ui, &renderer);
+        let mut current: Option<u128> = None;
+        let mut events = Vec::new();
+        for &at in route {
+            let (x, y) = (f64::from(at.x), f64::from(at.y));
+            let destination = destination_at(&destinations, at, mime);
+            let id = destination.as_ref().map(|d| d.id);
+            if id != current {
+                if current.is_some() {
+                    events.push(DndEvent::Offer(current, OfferEvent::LeaveDestination));
+                }
+                if let Some(destination) = destination {
+                    events.push(DndEvent::Offer(
+                        id,
+                        OfferEvent::Enter {
+                            x,
+                            y,
+                            mime_types: destination
+                                .mime_types
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect(),
+                            surface: DndSurface(Arc::new(NoSurface)),
+                        },
+                    ));
+                }
+                current = id;
+            }
+            events.push(DndEvent::Offer(current, OfferEvent::Motion { x, y }));
+        }
+        let end_id = if matches!(end, OfferEvent::Leave) {
+            None
+        } else {
+            current
+        };
+        events.push(DndEvent::Offer(end_id, end));
+        let events: Vec<Event> = events.into_iter().map(Event::Dnd).collect();
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &events,
+            cosmic::iced::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut cosmic::iced::core::clipboard::Null,
+            &mut messages,
+        );
+        messages
+    }
+
+    /// The auto-scroll requests among `messages`: which pane, and how fast.
+    fn auto_scrolls(messages: &[Message]) -> Vec<(Entity, Option<f32>)> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::TabMessage(Some(e), tab::Message::AutoScroll(speed)) => Some((*e, *speed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drops_from_outside_reach_the_pane_tab_or_folder_under_them_whichever_pane_is_focused() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (tmp, a, b) = folders();
+        let (a, b) = (fs::canonicalize(a).unwrap(), fs::canonicalize(b).unwrap());
+        let inbox = b.join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        // Dragged from another app: neither pane shows it
+        let outside = fs::canonicalize(tmp.path()).unwrap().join("outside.txt");
+        fs::write(&outside, "outside").unwrap();
+        let (mut app, left, right) = split_app(&a, &b);
+        unscroll(&mut app, [left, right]);
+        let below = |p: Point| Point::new(p.x, p.y + 200.0);
+        let on_inbox = center_of(&app, "inbox");
+        let on_left = below(center_of(&app, "avocado.\u{200b}txt"));
+        let on_right = below(center_of(&app, "banana.\u{200b}txt"));
+        let tabs = tab_bar_tabs(&app);
+        assert_eq!(tabs.len(), 2, "a tab for each pane");
+        let moved_to = |operation: Option<Operation>| match operation {
+            Some(Operation::Move { paths, to, .. }) if paths == [outside.clone()] => to,
+            other => panic!("unexpected {other:?}"),
+        };
+
+        for focus in [left, right] {
+            let _ = app.update(Message::SplitFocus(focus));
+            assert!(app.tab_model.is_active(focus));
+            // On a folder of a pane, and on the empty area of each pane
+            for (at, pane, to) in [
+                (on_inbox, right, &inbox),
+                (on_left, left, &a),
+                (on_right, right, &b),
+            ] {
+                let (messages, _, _) = drop_at(&app, &[&outside], at);
+                let render = (focus == left && to == &inbox).then_some("split-external-drop-hover");
+                let (operation, _) = deliver_drop(&mut app, messages, pane, to, render);
+                assert_eq!(&moved_to(operation), to, "focus on {focus:?}");
+            }
+            // On the tab of each pane in the tab bar
+            for (at, pane, to) in [(tabs[0], left, &a), (tabs[1], right, &b)] {
+                let (messages, _, _) = drop_at(&app, &[&outside], at);
+                let drops: Vec<_> = messages
+                    .into_iter()
+                    .filter(|m| matches!(m, Message::DndDropTab(..)))
+                    .collect();
+                assert!(
+                    matches!(drops.as_slice(), [Message::DndDropTab(e, Some(_), DndAction::Move)] if *e == pane),
+                    "{drops:?}"
+                );
+                let before = app.pending_operations.len();
+                for message in drops {
+                    let _ = app.update(message);
+                }
+                assert_eq!(app.pending_operations.len(), before + 1);
+                let operation = app.pending_operations.pop_last().map(|(_, (op, _))| op);
+                assert_eq!(&moved_to(operation), to, "focus on {focus:?}");
+            }
+            // The drops changed neither the focus nor the panes
+            assert!(app.tab_model.is_active(focus));
+            assert_eq!(app.split_panes().unwrap().panes, [left, right]);
+            assert_eq!(
+                (
+                    state(&app, left).0.normalize(),
+                    state(&app, right).0.normalize()
+                ),
+                (loc(&a), loc(&b))
+            );
+        }
+        // Only queued here: nothing was moved
+        assert!(outside.exists() && fs::read_dir(&inbox).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn files_resting_on_a_tab_show_it_but_passing_over_one_does_not() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (tmp, a, b) = folders();
+        let (mut app, left, right) = split_app(&a, &b);
+        let _ = app.open_tab(Location::Path(tmp.path().to_path_buf()), false, None);
+        let third = app
+            .tab_model
+            .iter()
+            .find(|e| ![left, right].contains(e))
+            .expect("a third tab");
+        let _ = app.update(Message::SplitFocus(left));
+        let files = vec![URI_LIST.to_string()];
+        // The hover timer runs out while the files are where the test left them
+        let rest = |app: &mut App, entity: Entity| {
+            if let Some((_, since)) = &mut app.tab_dnd_hover {
+                *since = since.checked_sub(tab::HOVER_DURATION).unwrap();
+            }
+            let _ = app.update(Message::DndHoverTabTimeout(entity));
+        };
+        let panes = |app: &App| {
+            let split = app.split_panes().unwrap();
+            (split.panes, split.panes[split.focused])
+        };
+
+        // Passing over the third tab on the way to a pane, or dropping on a tab, keeps the panes
+        let _ = app.update(Message::DndEnterTab(third, files.clone()));
+        let _ = app.update(Message::DndExitTab);
+        rest(&mut app, third);
+        assert_eq!(panes(&app), ([left, right], left));
+        let _ = app.update(Message::DndEnterTab(right, files.clone()));
+        let _ = app.update(Message::DndDropTab(right, None, DndAction::Move));
+        rest(&mut app, right);
+        assert_eq!(panes(&app), ([left, right], left));
+
+        // Resting on the other pane's tab focuses that pane
+        let _ = app.update(Message::DndEnterTab(right, files.clone()));
+        rest(&mut app, right);
+        assert_eq!(panes(&app), ([left, right], right));
+        // Resting on another tab shows it in the focused pane only
+        let _ = app.update(Message::DndEnterTab(third, files));
+        rest(&mut app, third);
+        assert_eq!(panes(&app), ([left, third], third));
+    }
+
+    #[test]
+    fn files_dragged_near_an_edge_scroll_the_pane_under_them_until_they_leave_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        let (a, b) = (fs::canonicalize(a).unwrap(), fs::canonicalize(b).unwrap());
+        let (mut app, left, right) = split_app(&a, &b);
+        unscroll(&mut app, [left, right]);
+        let _ = app.update(Message::SplitFocus(left));
+        let (l, r) = (items_bounds(&app, left), items_bounds(&app, right));
+        assert!(l.x + l.width <= r.x, "{l:?} {r:?}");
+        let near_top = |b: Rectangle| Point::new(b.center_x(), b.y + 2.0);
+        let near_bottom = |b: Rectangle| Point::new(b.center_x(), b.y + b.height - 2.0);
+        // Over the right pane's location bar
+        let above = Point::new(r.center_x(), r.y - 10.0);
+        let route = [
+            r.center(),
+            near_bottom(r),
+            r.center(),
+            near_top(l),
+            near_top(r),
+            above,
+        ];
+        let messages = drag_over(&app, URI_LIST, &route, OfferEvent::Leave);
+        let scrolls = auto_scrolls(&messages);
+        let directions: Vec<_> = scrolls
+            .iter()
+            .map(|(e, speed)| (*e, speed.map(f32::signum)))
+            .collect();
+        assert_eq!(
+            directions,
+            [
+                (right, Some(1.0)),
+                (right, None),
+                (left, Some(-1.0)),
+                (left, None),
+                (right, Some(-1.0)),
+                (right, None),
+            ]
+        );
+        assert!(scrolls.iter().all(|(_, s)| s.is_none_or(|s| s.abs() > 6.0)));
+
+        // The window scrolls the pane under the files, though the other has the focus
+        let mut seen = Vec::new();
+        for message in messages {
+            let scroll = matches!(message, Message::TabMessage(_, tab::Message::AutoScroll(_)));
+            let _ = app.update(message);
+            if scroll {
+                seen.push(app.auto_scroll.map(|(e, speed)| (e, speed.signum())));
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                Some((right, 1)),
+                None,
+                Some((left, -1)),
+                None,
+                Some((right, -1)),
+                None,
+            ]
+        );
+        assert!(app.tab_model.is_active(left));
+
+        // Leaving one pane's edge does not stop the other one scrolling
+        let _ = app.update(Message::TabMessage(
+            Some(right),
+            tab::Message::AutoScroll(Some(5.0)),
+        ));
+        let _ = app.update(Message::TabMessage(
+            Some(left),
+            tab::Message::AutoScroll(None),
+        ));
+        assert_eq!(app.auto_scroll, Some((right, 50)));
+
+        // A drop at the edge stops the scrolling and reaches the pane under it
+        let messages = drag_over(&app, URI_LIST, &[near_bottom(r)], OfferEvent::Drop);
+        assert_eq!(
+            auto_scrolls(&messages)
+                .into_iter()
+                .map(|(e, s)| (e, s.is_some()))
+                .collect::<Vec<_>>(),
+            [(right, true), (right, false)]
+        );
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                Message::TabMessage(Some(e), tab::Message::DndEnter(l))
+                    if *e == right && l.normalize() == loc(&b)
+            )),
+            "{messages:?}"
+        );
+
+        // A dragged tab does not scroll the panes
+        let tab_drag = drag_over(
+            &app,
+            "x-astrofarer/tab-dnd",
+            &[near_bottom(r), near_top(l)],
+            OfferEvent::Leave,
+        );
+        assert_eq!(auto_scrolls(&tab_drag), []);
+
+        // Closing the scrolling pane stops the timer
+        let _ = app.update(Message::TabClose(Some(right)));
+        let _ = app.update(Message::ScrollTab(right, 50));
+        assert_eq!(app.auto_scroll, None);
+    }
+
+    #[test]
+    fn folders_scrolled_partly_out_of_view_take_no_drops_beside_the_items() {
+        use cosmic::iced::core::widget::operation::scrollable::scroll_to;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        // Enough folders for the pane to scroll
+        for i in 0..40 {
+            fs::create_dir(b.join(format!("folder {i:02}"))).unwrap();
+        }
+        let (mut app, left, right) = split_app(&a, &b);
+        unscroll(&mut app, [left, right]);
+        let _ = app.update(Message::SplitFocus(left));
+        let items = items_bounds(&app, right);
+        let id = scrollable_id(&app, right);
+        let (mut clipped_top, mut clipped_bottom) = (false, false);
+        for offset in (0..=60).step_by(5) {
+            let (mut ui, renderer) = window_ui(&app);
+            ui.operate(
+                &renderer,
+                &mut scroll_to(
+                    id.clone(),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(offset as f32),
+                    },
+                ),
+            );
+            let top = f64::from(items.y);
+            let bottom = top + f64::from(items.height);
+            for destination in destinations(&ui, &renderer) {
+                let r = &destination.rectangle;
+                let in_pane = r.x >= f64::from(items.x) - 0.5
+                    && r.x + r.width <= f64::from(items.x + items.width) + 0.5;
+                if !in_pane || r.height >= f64::from(items.height) {
+                    continue;
+                }
+                // Nothing reaches out of the items, over the location bar or the status bar
+                assert!(
+                    !(r.y < top - 0.01 && r.y + r.height > top),
+                    "{offset}: {r:?} crosses the top of {items:?}"
+                );
+                assert!(
+                    !(r.y < bottom && r.y + r.height > bottom + 0.01),
+                    "{offset}: {r:?} crosses the bottom of {items:?}"
+                );
+                clipped_top |= (r.y - top).abs() < 0.01;
+                clipped_bottom |= (r.y + r.height - bottom).abs() < 0.01;
+            }
+        }
+        // Some folders were cut at each edge
+        assert!(clipped_top && clipped_bottom);
+    }
+
+    /// Ends the window's borrow of the app, so the app can take what it reported.
+    fn drop_ui(ui: WindowUi<'_>) {
+        let _ = ui.into_cache();
+    }
+
+    /// Sends `events` to the window as one batch and returns what it reports.
+    fn send(
+        ui: &mut WindowUi<'_>,
+        renderer: &mut cosmic::Renderer,
+        events: Vec<Event>,
+    ) -> Vec<Message> {
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &events,
+            cosmic::iced::mouse::Cursor::Unavailable,
+            renderer,
+            &mut cosmic::iced::core::clipboard::Null,
+            &mut messages,
+        );
+        messages
+    }
+
+    #[test]
+    fn a_drop_after_edge_scrolling_reaches_the_folder_now_under_the_files() {
+        use cosmic::iced::core::widget::operation::scrollable::scroll_to;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        let (a, b) = (fs::canonicalize(a).unwrap(), fs::canonicalize(b).unwrap());
+        for i in 0..40 {
+            fs::create_dir(b.join(format!("folder {i:02}"))).unwrap();
+        }
+        let (mut app, left, right) = split_app(&a, &b);
+        unscroll(&mut app, [left, right]);
+        let _ = app.update(Message::SplitFocus(left));
+        let items = items_bounds(&app, right);
+        // In the bottom edge of the right pane, which scrolls down
+        let at = Point::new(items.x + 60.0, items.y + items.height - 10.0);
+        let (x, y) = (f64::from(at.x), f64::from(at.y));
+        let offer = |id: u128, offer| Event::Dnd(DndEvent::Offer(Some(id), offer));
+        let entered = |messages: &[Message]| -> Vec<Location> {
+            messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::TabMessage(Some(e), tab::Message::DndEnter(l)) if *e == right => {
+                        Some(l.normalize())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let folder = |i: usize| loc(&b.join(format!("folder {i:02}")));
+
+        for redraw in [true, false] {
+            let (mut ui, mut renderer) = window_ui(&app);
+            let registered = destinations(&ui, &renderer);
+            let picked = destination_at(&registered, at, URI_LIST).expect("a destination");
+            // One row: the distance between the tops of two folders in the right pane
+            let mut tops: Vec<f64> = registered
+                .iter()
+                .filter(|d| {
+                    let r = &d.rectangle;
+                    r.x >= f64::from(items.x) && r.height < f64::from(items.height) / 2.0
+                })
+                .map(|d| d.rectangle.y)
+                .collect();
+            tops.sort_by(f64::total_cmp);
+            tops.dedup();
+            let row = (tops[2] - tops[1]) as f32;
+
+            let messages = send(
+                &mut ui,
+                &mut renderer,
+                vec![
+                    offer(
+                        picked.id,
+                        OfferEvent::Enter {
+                            x,
+                            y,
+                            mime_types: vec![URI_LIST.to_string()],
+                            surface: DndSurface(Arc::new(NoSurface)),
+                        },
+                    ),
+                    offer(picked.id, OfferEvent::SelectedAction(DndAction::Copy)),
+                    offer(picked.id, OfferEvent::Motion { x, y }),
+                ],
+            );
+            assert!(
+                matches!(auto_scrolls(&messages).as_slice(), [(e, Some(s))] if *e == right && *s > 0.0),
+                "{messages:?}"
+            );
+            let [before] = <[Location; 1]>::try_from(entered(&messages)).unwrap();
+            let index = (0..40)
+                .find(|&i| folder(i) == before)
+                .expect("over a folder");
+
+            // The auto-scroll moves the items one row up under the files held still
+            ui.operate(
+                &renderer,
+                &mut scroll_to(
+                    scrollable_id(&app, right),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(row),
+                    },
+                ),
+            );
+            if redraw {
+                // The highlight moves to the folder now under the files before the drop
+                let now = std::time::Instant::now();
+                let messages = send(
+                    &mut ui,
+                    &mut renderer,
+                    vec![Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                        now,
+                    ))],
+                );
+                assert!(
+                    messages.iter().any(|m| matches!(m,
+                        Message::TabMessage(Some(e), tab::Message::DndLeave(l))
+                            if *e == right && l.normalize() == before)),
+                    "{messages:?}"
+                );
+                assert_eq!(entered(&messages), [folder(index + 1)]);
+            }
+            // The compositor still delivers to the folder it picked before the scroll
+            let data = format!(
+                "{}\r\n",
+                url::Url::from_file_path(a.join("apple.txt")).unwrap()
+            );
+            let messages = send(
+                &mut ui,
+                &mut renderer,
+                vec![
+                    offer(picked.id, OfferEvent::Drop),
+                    offer(
+                        picked.id,
+                        OfferEvent::Data {
+                            data: data.into_bytes(),
+                            mime_type: URI_LIST.to_string(),
+                        },
+                    ),
+                ],
+            );
+            let drops: Vec<_> = messages
+                .into_iter()
+                .filter(|m| matches!(m, Message::TabMessage(_, tab::Message::Drop(_))))
+                .collect();
+            let [drop] = <[Message; 1]>::try_from(drops).expect("one drop");
+            drop_ui(ui);
+            assert!(
+                matches!(&drop, Message::TabMessage(Some(e), tab::Message::Drop(Some((l, _))))
+                    if *e == right && l.normalize() == folder(index + 1)),
+                "{drop:?} instead of folder {}",
+                index + 1
+            );
+            let _ = app.update(drop);
+            match app.pending_operations.pop_last().map(|(_, (op, _))| op) {
+                Some(Operation::Copy { paths, to, .. }) => {
+                    assert_eq!(
+                        (paths, loc(&to)),
+                        (vec![a.join("apple.txt")], folder(index + 1))
+                    );
+                }
+                other => panic!("unexpected {other:?}"),
+            }
         }
     }
 }

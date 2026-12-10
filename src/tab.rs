@@ -4,6 +4,7 @@ use cosmic::iced::advanced::graphics;
 use cosmic::iced::advanced::text::{self, Paragraph};
 use cosmic::iced::alignment::Vertical;
 use cosmic::iced::clipboard::dnd::DndAction;
+use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use cosmic::iced::core::mouse::ScrollDelta;
 use cosmic::iced::core::widget::tree;
 use cosmic::iced::futures::{self, SinkExt};
@@ -50,6 +51,7 @@ use crate::config::{
     ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
 };
 use crate::dialog::DialogKind;
+use crate::edge_scroll::EdgeScroll;
 use crate::folder_size::{FolderSize, FolderSizes, SizeCell, SizeKey, compare_sizes};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::grouping::{GroupBy, GroupKey};
@@ -3336,20 +3338,8 @@ impl Tab {
         element: impl Into<Element<'a, Message>>,
         modifiers: Modifiers,
     ) -> Element<'a, Message> {
-        let location1 = location.clone();
-        let location2 = location.clone();
-        let location3 = location.clone();
         let is_dnd_hovered = self.dnd_hovered.as_ref().map(|(l, _)| l) == Some(location);
-        let (actions, preferred) = drop_actions(modifiers);
-        let mut container = widget::container(
-            DndDestination::for_data::<ClipboardPaste>(element, move |data, action| {
-                drop_message(&location1, data, action)
-            })
-            .action(actions)
-            .preferred_action(preferred)
-            .on_enter(move |_, _, _| Message::DndEnter(location2.clone()))
-            .on_leave(move || Message::DndLeave(location3.clone())),
-        );
+        let mut container = widget::container(drop_target(location, element, modifiers));
         // Desktop will not show DnD indicator
         if is_dnd_hovered && !matches!(self.mode, Mode::Desktop) {
             container = container.style(|t| {
@@ -4810,15 +4800,18 @@ impl Tab {
             // FIXME: new responsive widget will remove the state from the scrollable
             // id_container with custom id forces the state to be extracted in a diff
             // pre-processing step
-            widget::id_container(
+            let scrollable = widget::id_container(
                 widget::scrollable(mouse_area)
                     .id(self.scrollable_id.clone())
                     .on_scroll(Message::Scroll)
                     .width(Length::Fill)
                     .height(Length::Fill),
                 widget::Id::new(format!("{}-scrollable", self.scrollable_id)),
-            )
-            .into()
+            );
+            // The empty area between the items takes drops for this folder, so the edge
+            // scroll knows every target under the files when the items move under them
+            let items = drop_target(&self.location, scrollable, *modifiers);
+            EdgeScroll::new(items, ClipboardPaste::allowed(), Message::AutoScroll).into()
         } else {
             mouse_area.into()
         };
@@ -4958,18 +4951,7 @@ impl Tab {
             });
         }
 
-        let tab_location_2 = self.location.clone();
-        let tab_location_3 = self.location.clone();
-        let (actions, preferred) = drop_actions(*modifiers);
-        let dnd_dest = DndDestination::for_data(tab_view, move |data, action| {
-            drop_message(&tab_location, data, action)
-        })
-        .action(actions)
-        .preferred_action(preferred)
-        .on_enter(move |_, _, _| Message::DndEnter(tab_location_2.clone()))
-        .on_leave(move || Message::DndLeave(tab_location_3.clone()));
-
-        dnd_dest.into()
+        drop_target(&tab_location, tab_view, *modifiers).into()
     }
     pub fn multi_preview_view<'a>(
         &'a self,
@@ -5781,6 +5763,24 @@ fn drop_kind(action: DndAction, by_key: bool) -> ClipboardKind {
     } else {
         ClipboardKind::Copy
     }
+}
+
+/// Takes files dropped on `element` into the folder at `location`, with the actions
+/// `modifiers` allow, and reports when they enter and leave it.
+fn drop_target<'a>(
+    location: &Location,
+    element: impl Into<Element<'a, Message>>,
+    modifiers: Modifiers,
+) -> DndDestination<'a, Message> {
+    let (enter, leave, drop) = (location.clone(), location.clone(), location.clone());
+    let (actions, preferred) = drop_actions(modifiers);
+    DndDestination::for_data::<ClipboardPaste>(element, move |data, action| {
+        drop_message(&drop, data, action)
+    })
+    .action(actions)
+    .preferred_action(preferred)
+    .on_enter(move |_, _, _| Message::DndEnter(enter.clone()))
+    .on_leave(move || Message::DndLeave(leave.clone()))
 }
 
 /// What a folder at `location` reports for dropped `data`.
