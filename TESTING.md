@@ -116,6 +116,10 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] With poppler-utils installed, `content:"quarterly budget"` also finds a text PDF containing it. Without
       `pdftotext` on `PATH`, the same search still finds the text files and notes under the results that PDFs were
       not searched.
+- [ ] With LocalSearch running and indexing a disposable folder (outside hidden folders), add a `.odt` containing
+      "quarterly budget": `content:"quarterly budget"` in that folder finds it and the text files; the log says
+      `LocalSearch answered`. Edit a text file to add the phrase and search at once: it is found. Stop it with
+      `systemctl --user stop localsearch-3`: the same search still finds the text files and does not start LocalSearch.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size

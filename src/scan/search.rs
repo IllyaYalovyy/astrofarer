@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::item::SearchItem;
 use crate::location::SearchLocation;
+use crate::scan::local_search::{self, IndexedContent};
 use crate::scan::uri_to_path;
 use crate::trash::{Trash, TrashExt};
 
@@ -115,6 +116,8 @@ const CONTENT_CHUNK: usize = 64 * 1024;
 /// A phrase searched in file contents, matched case-insensitively.
 #[derive(Clone, Debug)]
 struct ContentPhrase {
+    /// The phrase as typed.
+    text: String,
     regex: regex::bytes::Regex,
     /// Longest match in bytes; a UTF-8 character has at most 4.
     max_len: usize,
@@ -128,6 +131,7 @@ impl ContentPhrase {
             .build()
         {
             Ok(regex) => Some(Self {
+                text: phrase.to_string(),
                 regex,
                 max_len: phrase.chars().count() * 4,
             }),
@@ -169,6 +173,10 @@ struct ContentReader<'a> {
     pdf_extractor: Option<PathBuf>,
     /// Set once a PDF was skipped because no extractor is installed.
     pdf_skipped: AtomicBool,
+    /// LocalSearch's matches, taken instead of reading those files.
+    indexed: IndexedContent,
+    /// Number of files matched from `indexed`.
+    indexed_answers: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> ContentReader<'a> {
@@ -177,7 +185,32 @@ impl<'a> ContentReader<'a> {
             cancelled,
             pdf_extractor,
             pdf_skipped: AtomicBool::new(false),
+            indexed: IndexedContent::default(),
+            indexed_answers: Default::default(),
         }
+    }
+
+    /// Takes the matches of `indexed` instead of reading those files.
+    fn with_index(mut self, indexed: IndexedContent) -> Self {
+        self.indexed = indexed;
+        self
+    }
+
+    /// Whether the regular file at `path` contains every phrase: yes if the
+    /// index matched the file as it is now, or else as reading it finds.
+    fn entry_contains(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        phrases: &[ContentPhrase],
+    ) -> io::Result<bool> {
+        // Only a match is taken from the index: its text may lack what the
+        // file holds, such as markup.
+        if self.indexed.contains(path, metadata) {
+            self.indexed_answers.fetch_add(1, Ordering::Relaxed);
+            return Ok(true);
+        }
+        self.file_contains(path, phrases)
     }
 
     /// Whether the regular file at `path` contains every phrase. A PDF is
@@ -497,7 +530,7 @@ impl SearchQuery {
         if !metadata.is_file() {
             return false;
         }
-        match reader.file_contains(path, &self.contents) {
+        match reader.entry_contains(path, metadata, &self.contents) {
             Ok(found) => found,
             Err(err) => {
                 log::debug!("failed to search contents of {}: {}", path.display(), err);
@@ -517,7 +550,8 @@ pub struct SearchOutcome {
 
 /// Searches `search_location` for `term`, passing each result to `callback`
 /// until it returns `false`. Setting `cancelled` stops the search promptly,
-/// also while a file's contents are read.
+/// also while a file's contents are read. A content search in a folder takes
+/// the matches of a running LocalSearch and reads the other files.
 pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
@@ -531,24 +565,27 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
         show_hidden,
         cancelled,
         || find_program(PDF_EXTRACTOR),
+        |root, phrases| local_search::query(None, root, phrases, cancelled),
         callback,
     )
 }
 
-/// [`scan_search`] with the PDF extractor found by `pdf_extractor`, which is
-/// only asked for content searches.
+/// [`scan_search`] with the PDF extractor found by `pdf_extractor` and the
+/// matches of `index` for a folder and phrases, both only asked for content
+/// searches.
 fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
     cancelled: &AtomicBool,
     pdf_extractor: impl FnOnce() -> Option<PathBuf>,
+    index: impl FnOnce(&Path, &[&str]) -> IndexedContent,
     callback: F,
 ) -> SearchOutcome {
     let Some(query) = SearchQuery::parse(term) else {
         return SearchOutcome::default();
     };
-    let reader = ContentReader::new(
+    let mut reader = ContentReader::new(
         cancelled,
         if query.searches_contents() {
             pdf_extractor()
@@ -556,6 +593,12 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             None
         },
     );
+    if query.searches_contents()
+        && let SearchLocation::Path(root) = search_location
+    {
+        let phrases: Vec<&str> = query.contents.iter().map(|p| p.text.as_str()).collect();
+        reader = reader.with_index(index(root, &phrases));
+    }
 
     match search_location {
         SearchLocation::Path(tab_path) => {
@@ -666,6 +709,12 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             }
         }
     }
+    if !reader.indexed.is_empty() {
+        log::info!(
+            "LocalSearch matched {} files, which were not read",
+            reader.indexed_answers.load(Ordering::Relaxed)
+        );
+    }
     SearchOutcome {
         pdf_extractor_missing: reader.pdf_skipped.load(Ordering::Relaxed),
     }
@@ -716,8 +765,9 @@ pub(crate) fn text_pdf(lines: &[&str]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::local_search::tests::{Behavior, StubFile, StubIndex, TestBus};
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// Searches `root` for `term` and returns the found paths relative to it.
     fn search(root: &Path, term: &str) -> Vec<String> {
@@ -920,6 +970,7 @@ mod tests {
             false,
             &AtomicBool::new(false),
             || pdf_extractor,
+            |_, _| IndexedContent::default(),
             |item| {
                 let SearchItem::Path(path, ..) = item else {
                     panic!("a folder search found a trash item");
@@ -1046,6 +1097,173 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
         panic!("the stand-in extractor never ran");
+    }
+
+    /// Searches `root` for `term` without a PDF extractor, taking the
+    /// answers of LocalSearch on the bus at `bus`.
+    fn search_indexed(root: &Path, term: &str, bus: &str) -> (Vec<String>, SearchOutcome) {
+        let found = Mutex::new(Vec::<String>::new());
+        let cancelled = AtomicBool::new(false);
+        let outcome = scan_search_with(
+            &SearchLocation::Path(root.to_path_buf()),
+            term,
+            false,
+            &cancelled,
+            || None,
+            |root, phrases| local_search::query(Some(bus), root, phrases, &cancelled),
+            |item| {
+                let SearchItem::Path(path, ..) = item else {
+                    panic!("a folder search found a trash item");
+                };
+                let path = path.strip_prefix(root).unwrap().to_string_lossy();
+                found.lock().unwrap().push(path.into_owned());
+                true
+            },
+        );
+        let mut found = found.into_inner().unwrap();
+        found.sort();
+        (found, outcome)
+    }
+
+    /// A disposable folder `inside` and its sibling `inside-not`, with what a
+    /// stub LocalSearch knows about their files.
+    fn indexed_tree() -> (tempfile::TempDir, PathBuf, Vec<StubFile>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("inside");
+        let put = |name: &str, contents: &[u8]| {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            path
+        };
+        // A document only the index can read.
+        let report = put("inside/report.odt", b"PK\x03\x04\0compressed");
+        let scan = put("inside/deep/scan.pdf", &text_pdf(&["quarterly budget"]));
+        let miss = put("inside/miss.txt", b"Holiday plans");
+        // The phrase is only in markup, which the indexed text leaves out.
+        let page = put(
+            "inside/page.html",
+            b"<meta name=\"quarterly budget\"><p>Welcome</p>",
+        );
+        // Changed after it was indexed: read again.
+        let stale = put("inside/stale.txt", b"the quarterly budget");
+        put("inside/unindexed.txt", b"Quarterly Budget");
+        let hidden = put("inside/.hidden/secret.odt", b"PK\0");
+        let far = put("inside-not/far.odt", b"PK\0");
+        let mut stale = StubFile::current(&stale, "nothing yet");
+        stale.modified = "2001-01-01T00:00:00Z".to_string();
+        let files = vec![
+            StubFile::current(&report, "The QUARTERLY budget, 2027"),
+            StubFile::current(&scan, "quarterly budget"),
+            StubFile::current(&miss, "Holiday plans"),
+            StubFile::current(&page, "Welcome"),
+            stale,
+            StubFile::current(&hidden, "quarterly budget"),
+            StubFile::current(&far, "quarterly budget"),
+        ];
+        (dir, root, files)
+    }
+
+    #[test]
+    fn content_search_takes_scoped_answers_from_a_stub_index() {
+        let (_dir, root, files) = indexed_tree();
+        let bus = TestBus::start();
+        let roots = Arc::new(Mutex::new(Vec::new()));
+        let service = local_search::tests::serve(
+            &bus,
+            StubIndex {
+                files: files.clone(),
+                behavior: Behavior::Scoped,
+                roots: roots.clone(),
+            },
+        );
+        let term = "content:\"quarterly budget\"";
+        let (found, outcome) = search_indexed(&root, term, &bus.address);
+        assert_eq!(
+            found,
+            [
+                "deep/scan.pdf",
+                "page.html",
+                "report.odt",
+                "stale.txt",
+                "unindexed.txt"
+            ]
+        );
+        // The index read the PDF, so no extractor was missed.
+        assert_eq!(outcome, SearchOutcome::default());
+        assert_eq!(
+            *roots.lock().unwrap(),
+            [format!("file://{}/", root.display())]
+        );
+        // Name and type filters still apply to indexed answers.
+        assert_eq!(
+            search_indexed(&root, "rep content:budget type:odt", &bus.address).0,
+            ["report.odt"]
+        );
+        // A search without `content:` does not ask the index.
+        assert_eq!(
+            search_indexed(&root, "report", &bus.address).0,
+            ["report.odt"]
+        );
+        assert_eq!(roots.lock().unwrap().len(), 2);
+
+        // Without LocalSearch, or with one that fails, the same search reads
+        // the files itself.
+        drop(service);
+        let direct = (
+            vec![
+                "page.html".to_string(),
+                "stale.txt".to_string(),
+                "unindexed.txt".to_string(),
+            ],
+            SearchOutcome {
+                pdf_extractor_missing: true,
+            },
+        );
+        assert_eq!(search_indexed(&root, term, &bus.address), direct);
+        let missing = format!("unix:path={}", root.join("no-bus").display());
+        assert_eq!(search_indexed(&root, term, &missing), direct);
+        for behavior in [Behavior::Fails, Behavior::Garbage] {
+            let _service = local_search::tests::serve(
+                &bus,
+                StubIndex {
+                    files: files.clone(),
+                    behavior,
+                    roots: Default::default(),
+                },
+            );
+            assert_eq!(search_indexed(&root, term, &bus.address), direct);
+        }
+    }
+
+    /// The app searches in a blocking task of its Tokio runtime.
+    #[test]
+    fn index_is_asked_from_a_blocking_task() {
+        let (dir, root, files) = indexed_tree();
+        let bus = TestBus::start();
+        let _service = local_search::tests::serve(
+            &bus,
+            StubIndex {
+                files,
+                behavior: Behavior::Scoped,
+                roots: Default::default(),
+            },
+        );
+        let address = bus.address.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let found = runtime
+            .block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    search_indexed(&root, "content:budget type:odt", &address).0
+                })
+                .await
+            })
+            .unwrap();
+        assert_eq!(found, ["report.odt"]);
+        drop(dir);
     }
 
     #[test]

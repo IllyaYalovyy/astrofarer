@@ -24,6 +24,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Content searches also find text in PDF files, using `pdftotext` from
   poppler-utils. Without it, PDFs are left out, other files are still found,
   and the search notes that `pdftotext` is needed.
+- While LocalSearch (the desktop's file indexer) runs, content searches in a
+  folder take its matches among the files it has indexed and has not seen
+  change since, so those files are not read again and indexed documents such as
+  OpenDocument files can be found by their text. Other files are read as before,
+  so nothing found before is missed, and without LocalSearch the search works
+  as it did. It is never started for a search.
 - **New document**, in the File menu and the menu of a folder's empty area,
   lists the files of your Templates folder (`XDG_TEMPLATES_DIR`), with its
   subfolders as submenus. Choosing one copies its contents into the folder under

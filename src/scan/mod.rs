@@ -1,4 +1,5 @@
 mod desktop;
+mod local_search;
 mod network;
 mod path;
 mod recents;

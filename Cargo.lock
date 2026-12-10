@@ -456,6 +456,7 @@ dependencies = [
  "xdg",
  "xdg-mime",
  "xdgen",
+ "zbus 6.2.1",
  "zip",
  "zstd",
 ]

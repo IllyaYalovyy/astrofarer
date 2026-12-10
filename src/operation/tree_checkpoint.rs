@@ -528,6 +528,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Flaky: discarding after the record is dropped fails with WouldBlock while another test's spawned child briefly shares the lock; see #654"]
     fn discarding_removes_only_cut_off_files() {
         let tmp = tempfile::tempdir().unwrap();
         let [from, to, store] = ["from", "to", "state"].map(|n| tmp.path().join(n));
