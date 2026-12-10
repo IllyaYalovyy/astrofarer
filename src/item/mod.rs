@@ -934,8 +934,15 @@ impl Item {
         let mut row = widget::row::with_capacity(2).spacing(space_xxxs);
         row = row.push(self.preview());
 
-        let mut column = widget::column::with_capacity(3).spacing(space_xxxs);
+        let mut column = widget::column::with_capacity(4).spacing(space_xxxs);
         column = column.push(widget::text::heading(heading));
+        // Items of a search can share a name, so say which folder each is in
+        if let Some(folder) = self.path_opt().and_then(|path| path.parent()) {
+            column = column.push(widget::text::body(fl!(
+                "item-folder",
+                path = folder.display().to_string()
+            )));
+        }
 
         //TODO: translate!
         //TODO: correct display of folder size?

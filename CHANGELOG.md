@@ -117,6 +117,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Copying or moving several items that share a name, such as search results
+  from different folders, into one folder keeps them all: each later one gets a
+  numbered name, while one already in that folder keeps its own. A move used to
+  let the last one replace the others without asking, and **Keep both** never
+  takes the name meant for another item of the same copy or move. The replace dialog says which folder each file is in, and in the grid
+  view the tooltip of a search or Recent result shows its full path.
 - When a network share or other mounted destination does not confirm that a move
   reached it, for example because the connection timed out, the move stops
   without deleting any source and asks you to check the destination.

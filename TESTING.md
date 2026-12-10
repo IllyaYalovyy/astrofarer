@@ -127,6 +127,10 @@ take a screenshot or recording of the panel and the footer for each case.
       below the favorites, also in a second window and after a restart. Add a matching file in a subfolder, rename
       one away, then click the entry (also while it is shown): the results list the new file and not the renamed one.
       Rename it and Remove from sidebar: no file in the folder changes, and the favorites stay.
+- [ ] In a disposable folder with `a/report.txt` and `b/report.txt`, search `report` and select both: Copy and
+      Paste into a third folder gives `report.txt` and `report (copy 1).txt` with the two contents; Cut and Paste does
+      the same and empties `a` and `b` of them only; Move to trash removes just those two, and Undo restores each to
+      its folder. In grid view their tooltips show the two paths.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size

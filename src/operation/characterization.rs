@@ -66,6 +66,16 @@ async fn perform_controlled(
     reply: ReplaceResult,
     controller: Controller,
 ) -> Outcome {
+    perform_answering(op, controller, |_| reply).await
+}
+
+/// Perform `op` under `controller`, answering the replace dialog numbered `n` (from 0) with
+/// `reply(n)`.
+async fn perform_answering(
+    op: Operation,
+    controller: Controller,
+    reply: impl Fn(usize) -> ReplaceResult,
+) -> Outcome {
     let (tx, mut rx) = mpsc::channel(1);
     let run = async move { op.perform(&Arc::new(TokioMutex::new(tx)), controller).await };
     let answer = async move {
@@ -73,6 +83,7 @@ async fn perform_controlled(
         while let Some(msg) = rx.next().await {
             match msg {
                 Message::DialogPush(DialogPage::Replace { tx, .. }, _) => {
+                    let reply = reply(replace_requests);
                     replace_requests += 1;
                     tx.send(reply).await.expect("replace reply should be sent");
                 }
@@ -454,6 +465,223 @@ async fn move_directory_onto_existing_directory_skip_fails_at_source_cleanup() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Same-named items, as search results from different folders
+// ---------------------------------------------------------------------------------------------
+
+/// `<tmp>/src/first/report.txt` and `<tmp>/src/second/report.txt` with different contents,
+/// a same-named folder in each, and an empty `<tmp>/dst`.
+fn same_named(src: &Path) -> [PathBuf; 4] {
+    for folder in ["first", "second"] {
+        fs::create_dir_all(src.join(folder).join("photos")).unwrap();
+        write(&src.join(folder).join("report.txt"), folder, 0o644);
+        write(&src.join(folder).join("photos/shot.png"), folder, 0o644);
+    }
+    [
+        src.join("first/report.txt"),
+        src.join("second/report.txt"),
+        src.join("first/photos"),
+        src.join("second/photos"),
+    ]
+}
+
+fn numbered(name: &str, ext: Option<&str>) -> PathBuf {
+    let copy = fl!("copy_noun");
+    PathBuf::from(match ext {
+        Some(ext) => format!("{name} ({copy} 1).{ext}"),
+        None => format!("{name} ({copy} 1)"),
+    })
+}
+
+/// Both report.txt files and both photos folders arrive: the later of each pair is numbered,
+/// in the order of the selection, without asking to replace the earlier one.
+fn assert_both_arrived(dst: &Path) {
+    assert_eq!(
+        snapshot(dst),
+        BTreeMap::from([
+            (PathBuf::from("report.txt"), file("first", 0o644)),
+            (numbered("report", Some("txt")), file("second", 0o644)),
+            (PathBuf::from("photos"), Entry::Dir),
+            (PathBuf::from("photos/shot.png"), file("first", 0o644)),
+            (numbered("photos", None), Entry::Dir),
+            (
+                numbered("photos", None).join("shot.png"),
+                file("second", 0o644)
+            ),
+        ])
+    );
+}
+
+#[test(compio::test)]
+async fn copy_of_same_named_items_keeps_both_and_the_originals() {
+    let (_tmp, src, dst) = src_dst();
+    let items = same_named(&src);
+    let before = snapshot(&src);
+    let paths: Vec<&Path> = items.iter().map(PathBuf::as_path).collect();
+
+    let out = perform(copy_op(&paths, &dst)).await;
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+
+    assert_both_arrived(&dst);
+    assert_eq!(snapshot(&src), before);
+}
+
+#[test(compio::test)]
+async fn move_of_same_named_items_keeps_both() {
+    let (_tmp, src, dst) = src_dst();
+    let items = same_named(&src);
+    let paths: Vec<&Path> = items.iter().map(PathBuf::as_path).collect();
+
+    // Before, both report.txt files were renamed onto the same name: the second replaced the
+    // first, which was lost without a question.
+    let out = perform(move_op(&paths, &dst)).await;
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+
+    assert_both_arrived(&dst);
+    assert_eq!(
+        snapshot(&src),
+        BTreeMap::from([
+            (PathBuf::from("first"), Entry::Dir),
+            (PathBuf::from("second"), Entry::Dir),
+        ])
+    );
+}
+
+#[test(compio::test)]
+async fn move_of_same_named_items_into_the_folder_of_one_keeps_it() {
+    let (_tmp, src, _dst) = src_dst();
+    let [first, second, ..] = same_named(&src);
+    let folder = src.join("first");
+
+    let out = perform(move_op(&[&first, &second], &folder)).await;
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+
+    // The one already there stays; the other arrives beside it.
+    assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+    assert_eq!(
+        fs::read_to_string(folder.join(numbered("report", Some("txt")))).unwrap(),
+        "second"
+    );
+    assert!(!second.exists());
+}
+
+#[test(compio::test)]
+async fn move_of_same_named_items_keeps_the_one_in_place_when_it_comes_last() {
+    let (_tmp, src, _dst) = src_dst();
+    let [first, second, ..] = same_named(&src);
+    let folder = src.join("first");
+
+    let out = perform(move_op(&[&second, &first], &folder)).await;
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+
+    // Not the order of the selection: the file already there keeps its name.
+    assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+    assert_eq!(
+        fs::read_to_string(folder.join(numbered("report", Some("txt")))).unwrap(),
+        "second"
+    );
+    assert!(!second.exists());
+}
+
+#[test(compio::test)]
+async fn keep_both_never_takes_the_name_of_a_later_same_named_item() {
+    let (_tmp, src, dst) = src_dst();
+    let [first, second, ..] = same_named(&src);
+    write(&src.join("x.txt"), "new x", 0o644);
+    write(&dst.join("report.txt"), "old", 0o644);
+    write(&dst.join("x.txt"), "old x", 0o644);
+
+    // Keep both for the first report.txt, then Replace for all for x.txt. The second
+    // report.txt was given "report (copy 1).txt" before the copy started.
+    let answers = [ReplaceResult::KeepBoth, ReplaceResult::Replace(true)];
+    let out = perform_answering(
+        copy_op(&[&first, &src.join("x.txt"), &second], &dst),
+        Controller::default(),
+        |n| answers[n],
+    )
+    .await;
+    assert_eq!(out.replace_requests, 2);
+    out.ok();
+
+    // The kept file got a name of its own, which the later item did not replace.
+    let copy = fl!("copy_noun");
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([
+            (PathBuf::from("report.txt"), file("old", 0o644)),
+            (
+                PathBuf::from(format!("report ({copy} 2).txt")),
+                file("first", 0o644)
+            ),
+            (numbered("report", Some("txt")), file("second", 0o644)),
+            (PathBuf::from("x.txt"), file("new x", 0o644)),
+        ])
+    );
+}
+
+#[test(compio::test)]
+async fn same_named_items_with_names_that_are_not_utf8_keep_both() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_tmp, src, dst) = src_dst();
+    let name = OsStr::from_bytes(b"caf\xe9");
+    let folders = ["first", "second"].map(|folder| {
+        let item = src.join(folder).join(name);
+        fs::create_dir_all(&item).unwrap();
+        write(&item.join("inside.txt"), folder, 0o644);
+        item
+    });
+
+    let out = perform(copy_op(&[&folders[0], &folders[1]], &dst)).await;
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+
+    // The second arrives as its own numbered folder, not merged into the destination.
+    let mut numbered = name.to_owned();
+    numbered.push(format!(" ({} 1)", fl!("copy_noun")));
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([
+            (PathBuf::from(name), Entry::Dir),
+            (Path::new(name).join("inside.txt"), file("first", 0o644)),
+            (PathBuf::from(&numbered), Entry::Dir),
+            (
+                Path::new(&numbered).join("inside.txt"),
+                file("second", 0o644)
+            ),
+        ])
+    );
+}
+
+#[test(compio::test)]
+async fn same_named_items_onto_a_taken_name_ask_only_for_the_first() {
+    let (_tmp, src, dst) = src_dst();
+    let [first, second, ..] = same_named(&src);
+    write(&dst.join("report.txt"), "old", 0o644);
+
+    let out = perform_with(
+        copy_op(&[&first, &second], &dst),
+        ReplaceResult::Skip(false),
+    )
+    .await;
+    // The file already there is asked about; the second is numbered as before.
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([
+            (PathBuf::from("report.txt"), file("old", 0o644)),
+            (numbered("report", Some("txt")), file("second", 0o644)),
+        ])
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
 // Delete (move to trash)
 // ---------------------------------------------------------------------------------------------
 
@@ -603,6 +831,104 @@ mod trash {
         assert_eq!(
             snapshot(&fixture),
             BTreeMap::from([(PathBuf::from("untouched-after-failure"), file("2", 0o644))])
+        );
+    }
+
+    #[test]
+    fn delete_keeps_same_named_items_apart_in_a_private_trash() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("data")).unwrap();
+        fs::create_dir(root.path().join("fixture")).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--test-threads=1",
+                "--nocapture",
+                "private_trash_same_named_child",
+            ])
+            .env(ROOT_VAR, root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("TMPDIR", root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{stderr}"
+        );
+
+        // Each report.txt is in the private trash under a name of its own, with its contents,
+        // and its record names the folder it came from, so each can be restored there.
+        let trash = root.path().join("data/Trash");
+        let mut trashed: Vec<(String, String)> = fs::read_dir(trash.join("files"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                let info =
+                    fs::read_to_string(trash.join(format!("info/{name}.trashinfo"))).unwrap();
+                let from = info
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Path="))
+                    .unwrap()
+                    .to_owned();
+                (from, fs::read_to_string(entry.path()).unwrap())
+            })
+            .collect();
+        trashed.sort();
+        let fixture = root.path().join("fixture");
+        assert_eq!(
+            trashed,
+            [
+                (
+                    fixture.join("first/report.txt").display().to_string(),
+                    "first".to_owned()
+                ),
+                (
+                    fixture.join("second/report.txt").display().to_string(),
+                    "second".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// Only meaningful inside the child process started above; a no-op otherwise.
+    #[test(compio::test)]
+    async fn private_trash_same_named_child() {
+        let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) else {
+            return;
+        };
+        // Refuse to run against anything but the private trash.
+        assert_eq!(
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+            Some(root.join("data"))
+        );
+        let fixture = root.join("fixture");
+        for folder in ["first", "second"] {
+            fs::create_dir(fixture.join(folder)).unwrap();
+            write(&fixture.join(folder).join("report.txt"), folder, 0o644);
+            write(&fixture.join(folder).join("notes.txt"), "notes", 0o644);
+        }
+
+        perform(Operation::Delete {
+            paths: vec![
+                fixture.join("first/report.txt"),
+                fixture.join("second/report.txt"),
+            ],
+        })
+        .await
+        .ok();
+
+        // Only the chosen files went; what is beside them stays.
+        assert_eq!(
+            snapshot(&fixture),
+            BTreeMap::from([
+                (PathBuf::from("first"), Entry::Dir),
+                (PathBuf::from("first/notes.txt"), file("notes", 0o644)),
+                (PathBuf::from("second"), Entry::Dir),
+                (PathBuf::from("second/notes.txt"), file("notes", 0o644)),
+            ])
         );
     }
 }

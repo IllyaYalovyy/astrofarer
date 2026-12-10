@@ -8,7 +8,7 @@ use super::destination::{self, Stage};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::tree_checkpoint::{self, Content, TreeRecord};
 use super::verify::{self, Interrupted};
-use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
+use super::{Controller, OperationSelection, ReplaceResult, unique_path};
 use crate::fl;
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
@@ -368,6 +368,9 @@ pub struct Context {
     renamed: u64,
     /// Whether this is a move, which has to tell when it cannot know about the destination.
     moving: bool,
+    /// Names the items of the operation are to get. "Keep both" gives none of them to another
+    /// item, so a kept item is never replaced by a later one, as when a copy is resumed.
+    reserved: HashSet<PathBuf>,
     /// Whether each copy is read back against its source before it counts.
     verify: bool,
     /// Where the checkpoints of copies are kept, if they are to be recoverable.
@@ -430,6 +433,7 @@ impl Context {
             totals: Totals::default(),
             renamed: 0,
             moving: false,
+            reserved: HashSet::new(),
             verify: false,
             recovery: None,
             tree: None,
@@ -462,6 +466,7 @@ impl Context {
             .filter(|(from, to)| from != to)
             .collect();
         self.moving = matches!(method, Method::Move { .. });
+        self.reserved = items.iter().map(|(_, to)| to.clone()).collect();
         if self.retryable() {
             self.storage = Storage::of(&items);
         }
@@ -1138,7 +1143,9 @@ impl Context {
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
                 Some(to_parent) => Ok(ControlFlow::Continue((
-                    copy_unique_path(&op.from, to_parent),
+                    unique_path(&op.from, to_parent, |path| {
+                        self.reserved.contains(path) || matches!(path.try_exists(), Ok(true))
+                    }),
                     false,
                 ))),
                 None => Err(format!("failed to get parent of {}", op.to.display()).into()),
@@ -2143,6 +2150,72 @@ mod tests {
                 "{name}"
             );
         }
+        assert_eq!(names(&store), [] as [&str; 0]);
+    }
+
+    #[test(compio::test)]
+    async fn resuming_keeps_both_without_taking_a_later_same_named_items_name() {
+        let tmp = tempdir().unwrap();
+        let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
+        for dir in [from.join("a"), from.join("b"), to.clone()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(from.join("big.bin"), "b".repeat(BIG)).unwrap();
+        fs::write(from.join("a/report.txt"), "first").unwrap();
+        fs::write(from.join("b/report.txt"), "second").unwrap();
+        fs::write(from.join("x.txt"), "new x").unwrap();
+        fs::write(to.join("report.txt"), "old").unwrap();
+        fs::write(to.join("x.txt"), "old x").unwrap();
+        // As planned for the job: the second report.txt has a numbered name of its own
+        let numbered = |n| to.join(format!("report ({} {n}).txt", fl!("copy_noun")));
+        let items = vec![
+            (from.join("big.bin"), to.join("big.bin")),
+            (from.join("a/report.txt"), to.join("report.txt")),
+            (from.join("x.txt"), to.join("x.txt")),
+            (from.join("b/report.txt"), numbered(1)),
+        ];
+        drop(TreeRecord::create(&store, &items, false).unwrap());
+
+        // Interrupted while writing big.bin, before any question
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store));
+        context.fail_copy_after = Some(1);
+        assert!(
+            context
+                .recursive_copy_or_move(items.clone(), Method::Copy)
+                .await
+                .is_err()
+        );
+
+        // Resumed: Keep both for the first report.txt, then Replace for all for x.txt
+        let asked = Rc::new(Cell::new(0));
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store))
+            .on_replace({
+                let asked = asked.clone();
+                move |_, _| {
+                    let n = asked.replace(asked.get() + 1);
+                    let answer = [ReplaceResult::KeepBoth, ReplaceResult::Replace(true)][n];
+                    Box::pin(async move { answer })
+                }
+            });
+        context
+            .recursive_copy_or_move(items, Method::Copy)
+            .await
+            .unwrap();
+
+        assert_eq!(asked.get(), 2);
+        for (path, content) in [
+            (to.join("report.txt"), "old"),
+            (numbered(2), "first"),
+            (numbered(1), "second"),
+            (to.join("x.txt"), "new x"),
+        ] {
+            assert_eq!(fs::read_to_string(&path).unwrap(), content, "{path:?}");
+        }
+        assert_eq!(fs::read(to.join("big.bin")).unwrap().len(), BIG);
         assert_eq!(names(&store), [] as [&str; 0]);
     }
 

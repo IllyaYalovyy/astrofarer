@@ -4,6 +4,7 @@ use cosmic::iced::futures::channel::mpsc::Sender;
 use cosmic::iced::futures::{self, SinkExt, StreamExt, stream};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -157,31 +158,10 @@ async fn copy_or_move(
             to.display()
         );
 
-        // Handle duplicate file names by renaming paths
-        let from_to_pairs_iter = paths
-            .into_iter()
-            .zip(std::iter::repeat(to.as_path()))
-            .filter_map(|(from, to)| {
-                if matches!(from.parent(), Some(parent) if parent == to)
-                    && matches!(method, Method::Copy)
-                {
-                    // `from`'s parent is equal to `to` which means we're copying to the same
-                    // directory (duplicating files)
-                    let to = copy_unique_path(&from, to);
-                    Some((from, to))
-                } else if let Some(name) = from.file_name() {
-                    let to = to.join(name);
-                    Some((from, to))
-                } else {
-                    //TODO: how to handle from missing file name?
-                    None
-                }
-            });
-
         // Attempt quick and simple renames
         //TODO: allow rename to be used for directories in recursive context?
 
-        let all_pairs: Vec<(PathBuf, PathBuf)> = from_to_pairs_iter.collect();
+        let all_pairs = destination_pairs(paths, &to, &method);
         let total_items = all_pairs.len() as u64;
         let mut renamed = 0u64;
         let from_to_pairs: Vec<(PathBuf, PathBuf)> = if matches!(method, Method::Move { .. }) {
@@ -564,6 +544,36 @@ impl Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
+/// Where each of `paths` goes inside `to`. A copy into its own folder is numbered. So is an
+/// item whose name another one already takes, as search results from different folders can
+/// share a name: each arrives under its own name instead of taking the place of the other. An
+/// item moved into the folder it is in stays as it is.
+fn destination_pairs(paths: Vec<PathBuf>, to: &Path, method: &Method) -> Vec<(PathBuf, PathBuf)> {
+    let in_folder = |from: &Path| from.parent() == Some(to);
+    let moving = matches!(method, Method::Move { .. });
+    let mut claimed: HashSet<PathBuf> = paths
+        .iter()
+        .filter(|from| moving && in_folder(from))
+        .cloned()
+        .collect();
+    paths
+        .into_iter()
+        .filter_map(|from| {
+            //TODO: how to handle from missing file name?
+            let mut target = to.join(from.file_name()?);
+            let in_place = moving && in_folder(&from);
+            let duplicating = !moving && in_folder(&from);
+            if !in_place && (duplicating || claimed.contains(&target)) {
+                target = unique_path(&from, to, |path| {
+                    claimed.contains(path) || matches!(path.try_exists(), Ok(true))
+                });
+            }
+            claimed.insert(target.clone());
+            Some((from, target))
+        })
+        .collect()
+}
+
 pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
     unique_path(from, to, |path| matches!(path.try_exists(), Ok(true)))
 }
@@ -585,56 +595,39 @@ fn unique_path(from: &Path, to: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf
         ".tar.pz",
     ];
 
-    let mut to = to.to_owned();
-    if let Some(file_name) = from.file_name().and_then(|name| name.to_str()) {
-        let (stem, ext) = if from.is_dir() {
-            (file_name.to_string(), None)
-        } else {
-            let file_name = file_name.to_string();
-            COMPOUND_EXTENSIONS
-                .iter()
-                .copied()
-                .find(|&ext| file_name.ends_with(ext))
-                .map(|ext| {
-                    (
-                        file_name.strip_suffix(ext).unwrap().to_string(),
-                        Some(ext[1..].to_string()),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    from.file_stem()
-                        .and_then(|s| s.to_str())
-                        .map_or((file_name, None), |stem| {
-                            (
-                                stem.to_string(),
-                                from.extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(str::to_string),
-                            )
-                        })
-                })
-        };
-
-        for n in 0.. {
-            let new_name = if n == 0 {
-                file_name.to_string()
-            } else {
-                match ext {
-                    Some(ref ext) => format!("{} ({} {}).{}", stem, fl!("copy_noun"), n, ext),
-                    None => format!("{} ({} {})", stem, fl!("copy_noun"), n),
-                }
-            };
-
-            to.push(&new_name);
-
-            if !taken(&to) {
-                break;
-            }
-            // Continue if a copy with index exists
-            to.pop();
+    let Some(file_name) = from.file_name() else {
+        return to.to_owned();
+    };
+    // Names that are not UTF-8 are numbered too, as bytes
+    let compound = file_name.to_str().and_then(|name| {
+        COMPOUND_EXTENSIONS
+            .iter()
+            .find_map(|ext| Some((name.strip_suffix(ext)?, &ext[1..])))
+    });
+    let (stem, ext): (OsString, Option<&OsStr>) = if from.is_dir() {
+        (file_name.to_owned(), None)
+    } else if let Some((stem, ext)) = compound {
+        (stem.into(), Some(OsStr::new(ext)))
+    } else {
+        match from.file_stem() {
+            Some(stem) => (stem.to_owned(), from.extension()),
+            None => (file_name.to_owned(), None),
         }
+    };
+
+    let mut path = to.join(file_name);
+    let mut n = 0;
+    while taken(&path) {
+        n += 1;
+        let mut name = stem.clone();
+        name.push(format!(" ({} {n})", fl!("copy_noun")));
+        if let Some(ext) = ext {
+            name.push(".");
+            name.push(ext);
+        }
+        path = to.join(name);
     }
-    to
+    path
 }
 
 /// Create a hidden, uniquely named staging file in `dir` (mode `0666` minus the umask, like a

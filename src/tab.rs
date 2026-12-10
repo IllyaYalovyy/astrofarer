@@ -4082,7 +4082,11 @@ impl Tab {
                                     true,
                                     matches!(self.mode, Mode::Desktop),
                                 )),
-                            widget::text::body(&item.name),
+                            // Results from several folders can share a name: say where each is
+                            match item.path_opt().filter(|_| self.offers_item_location()) {
+                                Some(path) => widget::text::body(path.display().to_string()),
+                                None => widget::text::body(&item.name),
+                            },
                             widget::tooltip::Position::Bottom,
                         )
                         .into(),

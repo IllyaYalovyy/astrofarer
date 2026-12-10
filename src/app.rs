@@ -13384,6 +13384,123 @@ mod item_location_tests {
         assert_eq!(app.tab_model.iter().count(), 1);
         assert_eq!(app.tab_model.active(), entity);
     }
+
+    /// Runs the operation `app` queued last, as its operation thread would, and answers no
+    /// replace question: none is expected.
+    fn perform_last(app: &App) {
+        let (operation, controller) = app.pending_operations.values().last().unwrap().clone();
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (tx, mut rx) = cosmic::iced::futures::channel::mpsc::channel(1);
+            let tx = Arc::new(tokio::sync::Mutex::new(tx));
+            let run = async move { operation.perform(&tx, controller).await };
+            let asked = async move { rx.next().await.map(|message| format!("{message:?}")) };
+            let (asked, result) = cosmic::iced::futures::future::join(asked, run).await;
+            assert_eq!(asked, None, "the operation asked something");
+            result.expect("the operation failed");
+        });
+    }
+
+    /// Copies or cuts both same-named results in the search, then pastes them in `to`.
+    fn paste_results(kind: Message, cut: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let [first, second] = same_named_results(root);
+        let to = root.join("collected");
+        fs::create_dir(&to).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(root);
+        show_search(
+            &mut app,
+            root,
+            &[first.clone(), second.clone()],
+            &[&first, &second],
+        );
+
+        let _ = app.update(kind);
+        let ClipboardCache::Files(ClipboardPaste { paths, .. }) = &app.clipboard_cache else {
+            panic!("nothing on the clipboard");
+        };
+        // The originals, not their names
+        assert_eq!(paths, &[first.clone(), second.clone()]);
+
+        let entity = app.tab_model.active();
+        app.tab_model
+            .data_mut::<Tab>(entity)
+            .unwrap()
+            .change_location(&Location::Path(to.clone()), None);
+        // The unrun task owns the primary controller: dropping it would cancel the operation
+        let _paste = app.update(Message::Paste(None));
+        let queued = &app.pending_operations.values().last().unwrap().0;
+        match (queued, cut) {
+            (Operation::Copy { paths, .. }, false) | (Operation::Move { paths, .. }, true) => {
+                assert_eq!(paths, &[first.clone(), second.clone()]);
+            }
+            _ => panic!("unexpected operation {queued:?}"),
+        }
+        perform_last(&app);
+
+        // Each arrives under its own name; the second is numbered instead of replacing the first
+        let numbered = to.join(format!("report ({} 1).txt", fl!("copy_noun")));
+        assert_eq!(fs::read_to_string(to.join("report.txt")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(numbered).unwrap(), "second");
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 2);
+        // Only the chosen files left their folders, and only when cut
+        assert_eq!(first.exists(), !cut);
+        assert_eq!(second.exists(), !cut);
+        for folder in ["first", "second"] {
+            assert!(root.join(folder).join("notes.txt").exists());
+        }
+    }
+
+    #[test]
+    fn copied_same_named_results_are_both_pasted() {
+        paste_results(Message::Copy(None), false);
+    }
+
+    #[test]
+    fn cut_same_named_results_are_both_moved() {
+        paste_results(Message::Cut(None), true);
+    }
+
+    #[test]
+    fn same_named_results_go_to_the_trash_from_their_own_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let [first, second] = same_named_results(root);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let mut app = app_in(root);
+        show_search(&mut app, root, &[first.clone(), second.clone()], &[&second]);
+
+        // The task that would trash them is not run: the real trash is never touched here.
+        // Trashing itself is covered against a private trash in the operation tests.
+        let _ = app.update(Message::Delete(None));
+        let queued = &app.pending_operations.values().last().unwrap().0;
+        let Operation::Delete { paths } = queued else {
+            panic!("unexpected operation {queued:?}");
+        };
+        assert_eq!(paths, std::slice::from_ref(&second));
+
+        show_search(
+            &mut app,
+            root,
+            &[first.clone(), second.clone()],
+            &[&first, &second],
+        );
+        let _ = app.update(Message::Delete(None));
+        let queued = &app.pending_operations.values().last().unwrap().0;
+        let Operation::Delete { paths } = queued else {
+            panic!("unexpected operation {queued:?}");
+        };
+        assert_eq!(paths, &[first, second]);
+    }
 }
 
 #[cfg(test)]
