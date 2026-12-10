@@ -2850,6 +2850,11 @@ impl Tab {
 
     /// Whether the user chooses and resizes the columns here. Trash and Search have their own
     /// columns, and dialogs and the desktop keep the default ones.
+    /// Whether items here live in other folders, so "Open item location" is offered.
+    pub(crate) fn offers_item_location(&self) -> bool {
+        self.location.is_recents() || matches!(self.location, Location::Search(..))
+    }
+
     pub(crate) fn columns_customizable(&self) -> bool {
         matches!(self.mode, Mode::App)
             && !self.location.is_trash()

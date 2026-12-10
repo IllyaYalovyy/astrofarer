@@ -290,7 +290,7 @@ pub fn context_menu(
                         children.push(menu_item(fl!("open-in-terminal"), Action::OpenTerminal));
                     }
                 }
-                if tab.location.is_recents() || matches!(tab.location, Location::Search(..)) {
+                if tab.offers_item_location() {
                     children.push(menu_item(
                         fl!("open-item-location"),
                         Action::OpenItemLocation,
@@ -474,7 +474,7 @@ pub fn context_menu(
                 if selected_dir == 1 && selected == 1 || selected_dir == 0 {
                     children.push(menu_item(fl!("open"), Action::Open));
                 }
-                if matches!(tab.location, Location::Search(..)) || tab.location.is_recents() {
+                if tab.offers_item_location() {
                     children.push(menu_item(
                         fl!("open-item-location"),
                         Action::OpenItemLocation,
@@ -837,6 +837,11 @@ pub fn menu_bar<'a>(
                             Action::OpenWith,
                             selected == 1,
                         ),
+                        menu_button_optional(
+                            fl!("open-item-location"),
+                            Action::OpenItemLocation,
+                            selected > 0 && tab_opt.is_some_and(Tab::offers_item_location),
+                        ),
                         menu::Item::Divider,
                         menu_button_optional(fl!("rename"), Action::Rename, selected > 0),
                         menu::Item::Divider,
@@ -1164,6 +1169,88 @@ mod tests {
                 .collect();
             assert_eq!(chosen, [group_by], "submenu row {row}");
         }
+    }
+
+    // Reached by position like the View menu; the saved render shows the entry and its shortcut.
+    #[test]
+    fn file_menu_offers_open_item_location_for_search_results() -> std::io::Result<()> {
+        use cosmic::iced::Point;
+        use cosmic::iced::mouse::Event as MouseEvent;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("report.txt"), "report")?;
+        let core = Core::default();
+        let config = Config::default();
+        let key_binds = crate::key_bind::key_binds(&tab::Mode::App);
+        let modifiers = Modifiers::empty();
+        let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
+        let search = Location::Search(
+            SearchLocation::Path(dir.path().to_owned()),
+            "report".to_string(),
+            false,
+            std::time::Instant::now(),
+        );
+        for (location, offered) in [
+            (search, true),
+            (Location::Path(dir.path().to_owned()), false),
+        ] {
+            let mut tab = Tab::new(
+                location,
+                TabConfig::default(),
+                ThumbCfg::default(),
+                None,
+                widget::Id::unique(),
+                None,
+            );
+            tab.set_items(vec![
+                crate::item::item_from_path(
+                    dir.path().join("report.txt"),
+                    crate::config::IconSizes::default(),
+                )
+                .map_err(std::io::Error::other)?,
+            ]);
+            tab.select_name("report.txt");
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(900.0, 800.0),
+                menu_bar(
+                    &core,
+                    Some(&tab),
+                    &config,
+                    &modifiers,
+                    &key_binds,
+                    false,
+                    &crate::templates::NO_TEMPLATES,
+                ),
+            );
+            let file = Point::new(25.0, 14.0);
+            ui.point_at(file);
+            let _ = ui.simulate([moved(file)]);
+            let _ = ui.simulate(iced_test::simulator::click());
+            let _ = ui.simulate([moved(file)]);
+
+            // Below New tab, New window, New folder, New file, Open and Open with
+            let entry = Point::new(60.0, 263.0);
+            ui.point_at(entry);
+            let _ = ui.simulate([moved(entry)]);
+            let _ = ui.simulate([moved(entry)]);
+            if offered && let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+                ui.snapshot(&cosmic::Theme::dark())
+                    .expect("render the File menu")
+                    .matches_image(
+                        std::path::PathBuf::from(dir).join("file-menu-open-item-location.png"),
+                    )
+                    .expect("write the File menu render");
+            }
+            let _ = ui.simulate(iced_test::simulator::click());
+
+            let chosen = ui
+                .into_messages()
+                .filter(|message| matches!(message, Message::OpenItemLocation(None)))
+                .count();
+            assert_eq!(chosen, usize::from(offered), "offered: {offered}");
+        }
+        Ok(())
     }
 
     const FIRST_CALCULATE_Y: f32 = 299.0;

@@ -7,6 +7,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Open item location** has the shortcut Ctrl+Alt+O and a File menu entry for
+  search and Recent results. It opens a tab per folder of the selected results,
+  selects exactly those files (even if several share a name) and leaves the
+  search tab as it was.
 - Searches can be filtered by file type and size. Add `type:pdf` (an
   extension), `type:image` (a kind of file), `type:image/png`, `type:folder` or
   `type:file`, several separated by commas, and `size>=10MB` or `size<1GB`
