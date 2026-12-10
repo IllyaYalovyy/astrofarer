@@ -62,7 +62,7 @@ use crate::large_image::{
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::scan::{SearchOutcome, scan_search};
+use crate::scan::{SearchOutcome, SearchProgress, SearchQuery, scan_search};
 use crate::templates::Templates;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
@@ -440,6 +440,8 @@ pub enum Message {
     SearchContext(Location, SearchContextWrapper),
     SearchReady(bool),
     SearchOutcome(Location, SearchOutcome),
+    /// Stops the running search and keeps what it found.
+    SearchStop,
     SelectAll,
     SelectFirst,
     SelectLast,
@@ -568,6 +570,24 @@ struct SearchContext {
     results_rx: mpsc::Receiver<SearchItem>,
     ready: Arc<atomic::AtomicBool>,
     last_modified_opt: Arc<RwLock<Option<SystemTime>>>,
+    progress: Arc<SearchProgress>,
+    /// The search reads file contents.
+    reads_contents: bool,
+}
+
+/// A running search that reads file contents, as the operations panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchActivity {
+    /// Where it searches.
+    pub scope: SearchLocation,
+    /// The search text as typed.
+    pub term: String,
+    /// Files and folders looked at.
+    pub checked: u64,
+    /// Files whose contents were checked.
+    pub read: u64,
+    /// Results found so far.
+    pub found: usize,
 }
 
 pub struct SearchContextWrapper(Option<SearchContext>);
@@ -627,6 +647,9 @@ pub struct Tab {
     search_context: Option<SearchContext>,
     /// What the finished search of this location could not do.
     search_outcome: SearchOutcome,
+    /// The search of this location was stopped before it finished, so its
+    /// results are partial.
+    search_stopped: bool,
     date_time_formatter: DateTimeFormatter<fieldsets::YMDT>,
     time_formatter: DateTimeFormatter<fieldsets::T>,
     window_id: Option<window::Id>,
@@ -724,6 +747,7 @@ impl Tab {
             last_right_click: None,
             search_context: None,
             search_outcome: SearchOutcome::default(),
+            search_stopped: false,
             date_time_formatter: date_time_formatter(config.military_time),
             time_formatter: time_formatter(config.military_time),
             window_id,
@@ -1258,6 +1282,98 @@ impl Tab {
         }
     }
 
+    /// Adds the results the search sent to the items; once `finished`, all
+    /// of them, and the search is no longer running.
+    fn take_search_results(&mut self, finished: bool) {
+        if let Some(context) = &mut self.search_context {
+            if let Some(items) = &mut self.items_opt {
+                if finished || context.ready.swap(false, atomic::Ordering::SeqCst) {
+                    let duration = Instant::now();
+                    while let Ok(search_item) = context.results_rx.try_recv() {
+                        //TODO: combine this with column_sort logic, they must match!
+                        let index = if let SearchItem::Path(_, _, ref metadata) = search_item {
+                            let item_modified = metadata.modified().ok();
+                            match items.binary_search_by(|other| {
+                                item_modified.cmp(&other.metadata.modified())
+                            }) {
+                                Ok(index) => index,
+                                Err(index) => index,
+                            }
+                        } else {
+                            items.len()
+                        };
+
+                        if index < MAX_SEARCH_RESULTS {
+                            //TODO: use correct IconSizes
+                            let item = item_from_search_item(search_item, IconSizes::default());
+                            items.insert(index, item);
+                        }
+                        // Ensure that updates make it to the GUI in a timely manner
+                        if !finished && duration.elapsed() >= MAX_SEARCH_LATENCY {
+                            break;
+                        }
+                    }
+                }
+                if items.len() >= MAX_SEARCH_RESULTS {
+                    items.truncate(MAX_SEARCH_RESULTS);
+                    if let Some(last_modified) =
+                        items.last().and_then(|item| item.metadata.modified())
+                    {
+                        *context.last_modified_opt.write().unwrap() = Some(last_modified);
+                    }
+                }
+            } else {
+                log::warn!("search ready but items array is empty");
+            }
+        }
+        if finished {
+            self.search_context = None;
+        }
+    }
+
+    /// The running search of this tab, if it reads file contents.
+    pub fn search_activity(&self) -> Option<SearchActivity> {
+        let context = self.search_context.as_ref().filter(|c| c.reads_contents)?;
+        let Location::Search(scope, term, ..) = &self.location else {
+            return None;
+        };
+        Some(SearchActivity {
+            scope: scope.clone(),
+            term: term.clone(),
+            checked: context.progress.checked(),
+            read: context.progress.read(),
+            found: self.items_opt.as_ref().map_or(0, Vec::len),
+        })
+    }
+
+    /// Marks the search of this tab as running without starting it, and
+    /// returns its progress to count with.
+    #[cfg(test)]
+    pub(crate) fn begin_search_for_test(&mut self) -> Arc<SearchProgress> {
+        let (_, results_rx) = mpsc::channel(1);
+        let progress = Arc::new(SearchProgress::default());
+        if self.items_opt.is_none() {
+            self.items_opt = Some(Vec::new());
+        }
+        self.search_context = Some(SearchContext {
+            results_rx,
+            ready: Arc::default(),
+            last_modified_opt: Arc::default(),
+            progress: progress.clone(),
+            reads_contents: SearchQuery::parse(match &self.location {
+                Location::Search(_, term, ..) => term,
+                _ => "",
+            })
+            .is_some_and(|query| query.searches_contents()),
+        });
+        progress
+    }
+
+    /// Whether this tab shows the partial results of a stopped search.
+    pub fn search_stopped(&self) -> bool {
+        self.search_stopped && matches!(self.location, Location::Search(..))
+    }
+
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
         // Reloading a folder keeps its grouping and collapsed sections
         if self.location != location.normalize() {
@@ -1274,6 +1390,7 @@ impl Tab {
         self.select_focus = None;
         self.search_context = None;
         self.search_outcome = SearchOutcome::default();
+        self.search_stopped = false;
         self.folder_sizes.get_mut().stop();
         self.dir_sizes.clear();
         if let Some(history_i) = history_i_opt {
@@ -2364,52 +2481,13 @@ impl Tab {
                     self.search_outcome = outcome;
                 }
             }
-            Message::SearchReady(finished) => {
-                if let Some(context) = &mut self.search_context {
-                    if let Some(items) = &mut self.items_opt {
-                        if finished || context.ready.swap(false, atomic::Ordering::SeqCst) {
-                            let duration = Instant::now();
-                            while let Ok(search_item) = context.results_rx.try_recv() {
-                                //TODO: combine this with column_sort logic, they must match!
-                                let index =
-                                    if let SearchItem::Path(_, _, ref metadata) = search_item {
-                                        let item_modified = metadata.modified().ok();
-                                        match items.binary_search_by(|other| {
-                                            item_modified.cmp(&other.metadata.modified())
-                                        }) {
-                                            Ok(index) => index,
-                                            Err(index) => index,
-                                        }
-                                    } else {
-                                        items.len()
-                                    };
-
-                                if index < MAX_SEARCH_RESULTS {
-                                    //TODO: use correct IconSizes
-                                    let item =
-                                        item_from_search_item(search_item, IconSizes::default());
-                                    items.insert(index, item);
-                                }
-                                // Ensure that updates make it to the GUI in a timely manner
-                                if !finished && duration.elapsed() >= MAX_SEARCH_LATENCY {
-                                    break;
-                                }
-                            }
-                        }
-                        if items.len() >= MAX_SEARCH_RESULTS {
-                            items.truncate(MAX_SEARCH_RESULTS);
-                            if let Some(last_modified) =
-                                items.last().and_then(|item| item.metadata.modified())
-                            {
-                                *context.last_modified_opt.write().unwrap() = Some(last_modified);
-                            }
-                        }
-                    } else {
-                        log::warn!("search ready but items array is empty");
-                    }
-                }
-                if finished {
-                    self.search_context = None;
+            Message::SearchReady(finished) => self.take_search_results(finished),
+            Message::SearchStop => {
+                if self.search_context.is_some() {
+                    // Results already sent are shown; dropping the search's
+                    // subscription stops its reading.
+                    self.take_search_results(true);
+                    self.search_stopped = true;
                 }
             }
             Message::SelectAll => {
@@ -4811,9 +4889,20 @@ impl Tab {
             }
             _ => {}
         }
+        // Notes under search results on what the search left out
+        let mut search_notes = Vec::new();
+        if self.search_stopped() {
+            search_notes.push(fl!("search-stopped-partial"));
+        }
         if matches!(self.location, Location::Search(..))
             && self.search_outcome.pdf_extractor_missing
         {
+            search_notes.push(fl!(
+                "search-pdf-extractor-missing",
+                program = crate::scan::PDF_EXTRACTOR
+            ));
+        }
+        for note in search_notes {
             tab_column = tab_column.push(
                 widget::layer_container(
                     widget::row::with_children([
@@ -4821,11 +4910,7 @@ impl Tab {
                             .size(16)
                             .icon()
                             .into(),
-                        widget::text::body(fl!(
-                            "search-pdf-extractor-missing",
-                            program = crate::scan::PDF_EXTRACTOR
-                        ))
-                        .into(),
+                        widget::text::body(note).into(),
                     ])
                     .align_y(Alignment::Center)
                     .spacing(space_xxs),
@@ -5430,8 +5515,10 @@ impl Tab {
             }
         }
 
-        // Load search items incrementally
-        if let Location::Search(search_location, term, show_hidden, start) = &self.location {
+        // Load search items incrementally, until the search is stopped
+        if let Location::Search(search_location, term, show_hidden, start) = &self.location
+            && !self.search_stopped
+        {
             let location = self.location.clone();
             let search_location = search_location.clone();
             let term = term.clone();
@@ -5481,6 +5568,7 @@ impl Tab {
 
                             let ready = Arc::new(atomic::AtomicBool::new(false));
                             let last_modified_opt = Arc::new(RwLock::new(None));
+                            let progress = Arc::new(SearchProgress::default());
                             output
                                 .send(Message::SearchContext(
                                     location.clone(),
@@ -5488,6 +5576,9 @@ impl Tab {
                                         results_rx,
                                         ready: ready.clone(),
                                         last_modified_opt: last_modified_opt.clone(),
+                                        progress: progress.clone(),
+                                        reads_contents: SearchQuery::parse(&term)
+                                            .is_some_and(|query| query.searches_contents()),
                                     })),
                                 ))
                                 .await
@@ -5502,6 +5593,7 @@ impl Tab {
                                         &term,
                                         show_hidden,
                                         &cancelled,
+                                        &progress,
                                         move |search_item| -> bool {
                                             // Don't send if the result is too old
                                             if let Some(last_modified) =
@@ -8493,6 +8585,149 @@ mod tests {
             crate::scan::PDF_EXTRACTOR
         );
         assert!(!tab.search_outcome.pdf_extractor_missing);
+        Ok(())
+    }
+
+    /// Delivers the messages of a search tab until `until` holds after one,
+    /// and returns whether the search finished on the way.
+    async fn pump_search(
+        subscriptions: &mut Subscriptions,
+        tab: &mut Tab,
+        until: impl Fn(&Tab) -> bool,
+    ) -> bool {
+        let mut finished = false;
+        loop {
+            let message = subscriptions.next().await;
+            finished |= matches!(message, Message::SearchReady(true));
+            tab.update(message, Modifiers::empty());
+            if finished || until(tab) {
+                return finished;
+            }
+        }
+    }
+
+    /// Whether the tab's view shows `text`, saved as `render` when given.
+    fn tab_shows(tab: &Tab, text: &str, render: Option<&str>) -> bool {
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            COLUMNS_FRAME,
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
+        );
+        let shown = ui.find(text).is_ok();
+        if let Some(name) = render {
+            save_render(&mut ui, name);
+        }
+        shown
+    }
+
+    #[tokio::test]
+    async fn stopping_one_search_keeps_its_results_labelled_and_the_other_running() -> io::Result<()>
+    {
+        const STOPPED_FILES: usize = 200;
+        const OTHER_FILES: usize = 40;
+        // The stopped search reads a few files and is then held until it is stopped
+        const READ_BEFORE_STOP: u64 = 5;
+        let stopped_dir = TempDir::new()?;
+        let other_dir = TempDir::new()?;
+        let mut text = vec![b'x'; 4096];
+        text.extend_from_slice(b" quarterly budget");
+        for i in 0..STOPPED_FILES {
+            fs::write(stopped_dir.path().join(format!("a{i}.txt")), &text)?;
+        }
+        for i in 0..OTHER_FILES {
+            fs::write(other_dir.path().join(format!("b{i}.txt")), &text)?;
+        }
+        let term = "content:\"quarterly budget\"";
+        let _hold = crate::scan::SearchHold::after(stopped_dir.path(), READ_BEFORE_STOP);
+        let mut stopped = content_search_tab(stopped_dir.path(), term);
+        let mut other = content_search_tab(other_dir.path(), term);
+        let partial = crate::fl!("search-stopped-partial");
+        assert!(stopped.search_activity().is_none(), "not started yet");
+
+        let mut stopped_subscriptions = Subscriptions::new();
+        let mut other_subscriptions = Subscriptions::new();
+        stopped_subscriptions.track(stopped.subscription());
+        other_subscriptions.track(other.subscription());
+
+        // Both run; the one to stop has found something
+        let other_finished = pump_search(&mut other_subscriptions, &mut other, |tab| {
+            tab.search_activity().is_some()
+        })
+        .await;
+        assert!(!other_finished);
+        let stopped_finished = pump_search(&mut stopped_subscriptions, &mut stopped, |tab| {
+            tab.search_activity().is_some_and(|search| search.found > 0)
+        })
+        .await;
+        assert!(!stopped_finished, "the search ended before it was stopped");
+        let activity = stopped.search_activity().expect("running");
+        assert_eq!(
+            activity.scope,
+            SearchLocation::Path(stopped_dir.path().to_owned())
+        );
+        assert_eq!(activity.term, term);
+        assert!(activity.checked > 0 && activity.read > 0, "{activity:?}");
+        let progress = stopped.search_context.as_ref().unwrap().progress.clone();
+        assert!(!tab_shows(&stopped, &partial, None));
+
+        // Stopping it ends its subscription, and only its own
+        stopped.update(Message::SearchStop, Modifiers::empty());
+        let kept = stopped.items_opt().expect("items").len();
+        assert!(
+            (1..=READ_BEFORE_STOP as usize).contains(&kept),
+            "{kept} results"
+        );
+        stopped_subscriptions.track(stopped.subscription());
+        assert_eq!(stopped_subscriptions.cancelled.len(), 1);
+        stopped_subscriptions.ended().await;
+        other_subscriptions.track(other.subscription());
+        assert!(other_subscriptions.cancelled.is_empty());
+        assert!(other.search_activity().is_some());
+
+        // Its reading stops once the files being read are done; what it found stays and is
+        // labelled partial
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let read = progress.read();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(progress.read(), read, "reading went on after Stop");
+        assert!(read < STOPPED_FILES as u64, "{read} files read");
+        while let Ok(message) = stopped_subscriptions.messages.try_recv() {
+            stopped.update(message, Modifiers::empty());
+        }
+        assert!(stopped.search_activity().is_none());
+        assert!(stopped.search_stopped());
+        assert_eq!(stopped.items_opt().expect("items").len(), kept);
+        assert!(tab_shows(
+            &stopped,
+            &partial,
+            Some("search-stopped-partial")
+        ));
+        eprintln!("stopped after reading {read} of {STOPPED_FILES} files, keeping {kept} results");
+
+        // The other search finishes with all its results and no label
+        assert!(pump_search(&mut other_subscriptions, &mut other, |_| false).await);
+        assert_eq!(other.items_opt().expect("items").len(), OTHER_FILES);
+        assert!(other.search_activity().is_none());
+        assert!(!other.search_stopped());
+        assert!(!tab_shows(&other, &partial, None));
+        other_subscriptions.track(cosmic::iced::Subscription::none());
+        other_subscriptions.ended().await;
+
+        // A new search there starts unlabelled
+        stopped.update(
+            Message::Location(content_search_tab(stopped_dir.path(), "content:budget").location),
+            Modifiers::empty(),
+        );
+        assert!(!stopped.search_stopped());
+        assert!(!tab_shows(&stopped, &partial, None));
         Ok(())
     }
 

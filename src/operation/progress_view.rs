@@ -11,7 +11,10 @@ use cosmic::{Element, cosmic_theme, theme};
 use super::progress_text::{Phase, ProgressText, RateText, Rates, progress_text};
 use super::{Controller, ControllerState, InterruptedCopy, Operation};
 use crate::app::{ContextPage, Message};
+use crate::location::SearchLocation;
+use crate::tab::{self, SearchActivity};
 use crate::{fl, format_size};
+use cosmic::widget::segmented_button::Entity;
 
 /// A line of text that stays on one line, cut at its end when it does not fit.
 fn detail_line<'a>(text: String) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
@@ -174,6 +177,43 @@ pub fn interrupted_row<'a>(copy: &InterruptedCopy) -> Element<'a, Message> {
                 )
                 .spacing(space_xxs),
         )
+        .into()
+}
+
+/// A running content search of the tab `entity` as a row of the operations panel: what and
+/// where it searches, how far it got, and Stop, which stops this search only.
+pub fn search_row<'a>(entity: Entity, search: &SearchActivity) -> Element<'a, Message> {
+    let scope = match &search.scope {
+        SearchLocation::Path(path) => path.display().to_string(),
+        SearchLocation::Recents => fl!("recents"),
+        SearchLocation::Trash => fl!("trash"),
+    };
+    widget::column::with_capacity(2)
+        .push(
+            widget::row::with_capacity(2)
+                .push(
+                    widget::container(wrapped(widget::text::body(fl!(
+                        "search-activity",
+                        term = search.term.as_str(),
+                        scope = scope
+                    ))))
+                    .width(Length::Fill),
+                )
+                .push(widget::tooltip(
+                    widget::button::icon(icon::from_name("window-close-symbolic"))
+                        .on_press(Message::TabMessage(Some(entity), tab::Message::SearchStop))
+                        .padding(8),
+                    widget::text::body(fl!("stop-search")),
+                    widget::tooltip::Position::Top,
+                ))
+                .align_y(Alignment::Center),
+        )
+        .push(detail_line(fl!(
+            "search-activity-progress",
+            checked = search.checked,
+            read = search.read,
+            found = search.found
+        )))
         .into()
 }
 

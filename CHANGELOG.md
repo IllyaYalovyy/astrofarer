@@ -30,6 +30,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   OpenDocument files can be found by their text. Other files are read as before,
   so nothing found before is missed, and without LocalSearch the search works
   as it did. It is never started for a search.
+- Running content searches are listed in the operations panel (Edit -> History)
+  under **Searches**, with the folder searched, the search text, how many items
+  were checked and files read, and the results found so far. **Stop** ends one
+  search only: other searches and file operations go on, and the results found
+  are kept and marked as partial.
 - **New document**, in the File menu and the menu of a folder's empty area,
   lists the files of your Templates folder (`XDG_TEMPLATES_DIR`), with its
   subfolders as submenus. Choosing one copies its contents into the folder under

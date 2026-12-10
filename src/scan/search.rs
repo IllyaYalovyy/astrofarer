@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -204,6 +204,8 @@ impl<'a> ContentReader<'a> {
         metadata: &fs::Metadata,
         phrases: &[ContentPhrase],
     ) -> io::Result<bool> {
+        #[cfg(test)]
+        throttle::wait(path, self.cancelled);
         // Only a match is taken from the index: its text may lack what the
         // file holds, such as markup.
         if self.indexed.contains(path, metadata) {
@@ -520,6 +522,7 @@ impl SearchQuery {
         name: &str,
         metadata: &fs::Metadata,
         reader: &ContentReader<'_>,
+        progress: &SearchProgress,
     ) -> bool {
         if !self.matches_filters(name, metadata.is_dir(), metadata.len()) {
             return false;
@@ -530,12 +533,77 @@ impl SearchQuery {
         if !metadata.is_file() {
             return false;
         }
+        progress.read.fetch_add(1, Ordering::Relaxed);
         match reader.entry_contains(path, metadata, &self.contents) {
             Ok(found) => found,
             Err(err) => {
                 log::debug!("failed to search contents of {}: {}", path.display(), err);
                 false
             }
+        }
+    }
+}
+
+/// Holds content searches inside chosen folders, so that a test can stop one
+/// while it is at work on little data.
+#[cfg(test)]
+pub(crate) mod throttle {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct Held {
+        dir: PathBuf,
+        /// Files let through before the rest wait.
+        allowed: u64,
+        passed: Arc<AtomicU64>,
+    }
+
+    static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+    /// Holds searches reading inside a folder, until dropped.
+    pub(crate) struct SearchHold(Held);
+
+    impl SearchHold {
+        /// Lets searches read `allowed` files inside `dir`; reading another
+        /// waits until its search is cancelled. However fast the machine is,
+        /// the search is still at work when the test looks.
+        pub(crate) fn after(dir: &Path, allowed: u64) -> Self {
+            let held = Held {
+                dir: dir.to_path_buf(),
+                allowed,
+                passed: Arc::default(),
+            };
+            lock().push(held.clone());
+            Self(held)
+        }
+    }
+
+    impl Drop for SearchHold {
+        fn drop(&mut self) {
+            lock().retain(|held| held.dir != self.0.dir);
+        }
+    }
+
+    fn lock() -> std::sync::MutexGuard<'static, Vec<Held>> {
+        HELD.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn wait(path: &Path, cancelled: &AtomicBool) {
+        let Some(held) = lock()
+            .iter()
+            .find(|held| path.starts_with(&held.dir))
+            .cloned()
+        else {
+            return;
+        };
+        if held.passed.fetch_add(1, Ordering::SeqCst) < held.allowed {
+            return;
+        }
+        while !cancelled.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -548,15 +616,45 @@ pub struct SearchOutcome {
     pub pdf_extractor_missing: bool,
 }
 
+/// How far a running search got, counted while it runs and read by the
+/// operations panel.
+#[derive(Debug, Default)]
+pub struct SearchProgress {
+    /// Files and folders looked at.
+    checked: AtomicU64,
+    /// Files whose contents were checked, read or answered by the index.
+    read: AtomicU64,
+}
+
+impl SearchProgress {
+    /// Files and folders looked at so far.
+    pub fn checked(&self) -> u64 {
+        self.checked.load(Ordering::Relaxed)
+    }
+
+    /// Files whose contents were checked so far.
+    pub fn read(&self) -> u64 {
+        self.read.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&self, checked: u64, read: u64) {
+        self.checked.store(checked, Ordering::Relaxed);
+        self.read.store(read, Ordering::Relaxed);
+    }
+}
+
 /// Searches `search_location` for `term`, passing each result to `callback`
 /// until it returns `false`. Setting `cancelled` stops the search promptly,
 /// also while a file's contents are read. A content search in a folder takes
-/// the matches of a running LocalSearch and reads the other files.
+/// the matches of a running LocalSearch and reads the other files. What was
+/// looked at and read is counted in `progress`.
 pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
     cancelled: &AtomicBool,
+    progress: &SearchProgress,
     callback: F,
 ) -> SearchOutcome {
     scan_search_with(
@@ -564,6 +662,7 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
         term,
         show_hidden,
         cancelled,
+        progress,
         || find_program(PDF_EXTRACTOR),
         |root, phrases| local_search::query(None, root, phrases, cancelled),
         callback,
@@ -573,11 +672,16 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
 /// [`scan_search`] with the PDF extractor found by `pdf_extractor` and the
 /// matches of `index` for a folder and phrases, both only asked for content
 /// searches.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments of scan_search and two stand-ins"
+)]
 fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
     cancelled: &AtomicBool,
+    progress: &SearchProgress,
     pdf_extractor: impl FnOnce() -> Option<PathBuf>,
     index: impl FnOnce(&Path, &[&str]) -> IndexedContent,
     callback: F,
@@ -618,6 +722,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                             // Skip invalid entries
                             return ignore::WalkState::Skip;
                         };
+                        progress.checked.fetch_add(1, Ordering::Relaxed);
 
                         let Some(file_name) = entry.file_name().to_str() else {
                             // Skip anything with an invalid name
@@ -639,7 +744,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                                 }
                             };
 
-                            if query.matches_entry(path, file_name, &metadata, &reader)
+                            if query.matches_entry(path, file_name, &metadata, &reader, progress)
                                 && !cancelled.load(Ordering::Relaxed)
                                 && !callback(SearchItem::Path(
                                     path.to_path_buf(),
@@ -668,6 +773,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                 if cancelled.load(Ordering::Relaxed) {
                     break;
                 }
+                progress.checked.fetch_add(1, Ordering::Relaxed);
                 let path = uri_to_path(bookmark.href);
                 if let Some(path) = path
                     && path.exists()
@@ -678,8 +784,9 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                         if query.matches_name(&file_name) {
                             match path.metadata() {
                                 Ok(metadata) => {
-                                    if query.matches_entry(&path, &file_name, &metadata, &reader)
-                                        && !cancelled.load(Ordering::Relaxed)
+                                    if query.matches_entry(
+                                        &path, &file_name, &metadata, &reader, progress,
+                                    ) && !cancelled.load(Ordering::Relaxed)
                                         && !callback(SearchItem::Path(
                                             path.to_path_buf(),
                                             file_name.to_string(),
@@ -777,6 +884,7 @@ mod tests {
             term,
             false,
             &AtomicBool::new(false),
+            &SearchProgress::default(),
             |item| {
                 let SearchItem::Path(path, ..) = item else {
                     panic!("a folder search found a trash item");
@@ -932,6 +1040,32 @@ mod tests {
         assert!(search(root, "content:").is_empty());
     }
 
+    #[test]
+    fn content_search_counts_what_it_looked_at_and_read() {
+        let dir = content_tree();
+        let root = dir.path();
+        let count = |term: &str| {
+            let progress = SearchProgress::default();
+            scan_search(
+                &SearchLocation::Path(root.to_path_buf()),
+                term,
+                false,
+                &AtomicBool::new(false),
+                &progress,
+                |_| true,
+            );
+            (progress.checked(), progress.read())
+        };
+
+        // The folder itself and nine visible entries; the six regular files
+        // are read, not the folders or the FIFO.
+        assert_eq!(count("content:budget"), (10, 6));
+        // Only files with a matching name are read.
+        assert_eq!(count("notes content:budget"), (10, 1));
+        // A name search reads nothing.
+        assert_eq!(count("budget"), (10, 0));
+    }
+
     /// A disposable tree of PDFs and text files, some containing the phrase.
     fn pdf_tree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -969,6 +1103,7 @@ mod tests {
             term,
             false,
             &AtomicBool::new(false),
+            &SearchProgress::default(),
             || pdf_extractor,
             |_, _| IndexedContent::default(),
             |item| {
@@ -1109,6 +1244,7 @@ mod tests {
             term,
             false,
             &cancelled,
+            &SearchProgress::default(),
             || None,
             |root, phrases| local_search::query(Some(bus), root, phrases, &cancelled),
             |item| {
@@ -1294,6 +1430,7 @@ mod tests {
             "content:\"quarterly budget\"",
             false,
             &cancelled,
+            &SearchProgress::default(),
             |_| {
                 found.fetch_add(1, Ordering::SeqCst);
                 cancelled.store(true, Ordering::SeqCst);
@@ -1314,6 +1451,7 @@ mod tests {
             "content:budget",
             false,
             &cancelled,
+            &SearchProgress::default(),
             |_| {
                 found.fetch_add(1, Ordering::SeqCst);
                 true

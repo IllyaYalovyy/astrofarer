@@ -120,6 +120,9 @@ take a screenshot or recording of the panel and the footer for each case.
       "quarterly budget": `content:"quarterly budget"` in that folder finds it and the text files; the log says
       `LocalSearch answered`. Edit a text file to add the phrase and search at once: it is found. Stop it with
       `systemctl --user stop localsearch-3`: the same search still finds the text files and does not start LocalSearch.
+- [ ] In two tabs, start `content:"quarterly budget"` searches of two large disposable folders while a copy runs,
+      and open Edit -> History: **Searches** lists both with folder, text and rising counts. Stop one: disk reading for
+      it ends, its tab keeps its results with a note that they are partial, and the other search and the copy go on.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size
