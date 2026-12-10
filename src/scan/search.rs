@@ -1,5 +1,8 @@
 use regex::Regex;
 use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::item::SearchItem;
 use crate::location::SearchLocation;
@@ -101,13 +104,117 @@ fn parse_size(value: &str) -> Option<u64> {
     }
 }
 
+/// Bytes read from a file at a time by a content search.
+const CONTENT_CHUNK: usize = 64 * 1024;
+
+/// A phrase searched in file contents, matched case-insensitively.
+#[derive(Clone, Debug)]
+struct ContentPhrase {
+    regex: regex::bytes::Regex,
+    /// Longest match in bytes; a UTF-8 character has at most 4.
+    max_len: usize,
+}
+
+impl ContentPhrase {
+    fn new(phrase: &str) -> Option<Self> {
+        let pattern = regex::escape(phrase);
+        match regex::bytes::RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()
+        {
+            Ok(regex) => Some(Self {
+                regex,
+                max_len: phrase.chars().count() * 4,
+            }),
+            Err(err) => {
+                log::warn!("failed to parse regex {pattern:?}: {err}");
+                None
+            }
+        }
+    }
+}
+
+/// Whether `path` is a plain text file containing every phrase. The file is read
+/// in chunks, so its size does not matter. Reading stops without a match at the
+/// first chunk holding a NUL byte, which marks binary data. Returns `Ok(false)`
+/// once `cancelled` is set.
+fn file_contains(
+    path: &Path,
+    phrases: &[ContentPhrase],
+    cancelled: &AtomicBool,
+) -> io::Result<bool> {
+    let mut file = fs::File::open(path)?;
+    // Keep enough of the previous chunk to find a phrase split across chunks.
+    let overlap = phrases
+        .iter()
+        .map(|phrase| phrase.max_len)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    let mut found = vec![false; phrases.len()];
+    let mut buf = Vec::with_capacity(CONTENT_CHUNK + overlap);
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let kept = buf.len();
+        buf.resize(kept + CONTENT_CHUNK, 0);
+        let read = match file.read(&mut buf[kept..]) {
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                buf.truncate(kept);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        buf.truncate(kept + read);
+        if read == 0 || buf[kept..].contains(&0) {
+            return Ok(false);
+        }
+        for (phrase, found) in phrases.iter().zip(found.iter_mut()) {
+            if !*found && phrase.regex.is_match(&buf) {
+                *found = true;
+            }
+        }
+        if found.iter().all(|found| *found) {
+            return Ok(true);
+        }
+        buf.drain(..buf.len().saturating_sub(overlap));
+    }
+}
+
+/// Splits a search term into words at whitespace. `content:"…"` is one word up
+/// to the closing quote, or to the end of the term without one.
+fn split_words(term: &str) -> Vec<&str> {
+    const CONTENT_QUOTE: &str = "content:\"";
+    let mut words = Vec::new();
+    let mut rest = term.trim_start();
+    while !rest.is_empty() {
+        let end = if rest
+            .get(..CONTENT_QUOTE.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(CONTENT_QUOTE))
+        {
+            rest[CONTENT_QUOTE.len()..]
+                .find('"')
+                .map_or(rest.len(), |quote| CONTENT_QUOTE.len() + quote + 1)
+        } else {
+            rest.find(char::is_whitespace).unwrap_or(rest.len())
+        };
+        words.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    words
+}
+
 /// A filename search with optional filters, parsed from the search term.
 ///
 /// Words of the form `type:VALUE[,VALUE…]` keep results of any listed type: a
 /// file name extension (`pdf`, `.tar.gz`), a MIME type (`image/png`), a MIME
 /// category (`image`, `audio`, `video`, `text`, …), `file` or `folder`.
 /// Words of the form `size>=N`, `size<=N`, `size>N` or `size<N` keep files
-/// within that size and drop folders. All filters must match. The remaining
+/// within that size and drop folders. `content:WORD` or `content:"a phrase"`
+/// keeps plain text files containing it, ignoring case; only these words read
+/// files. All filters must match. The remaining
 /// words are matched as one case-insensitive part of the name; without them,
 /// every name matches. Words that are not valid filters are part of the name.
 #[derive(Clone, Debug)]
@@ -118,6 +225,8 @@ pub struct SearchQuery {
     min_size: Option<u64>,
     /// Size from which files are dropped, in bytes.
     max_size_exclusive: Option<u64>,
+    /// Phrases that file contents must all contain.
+    contents: Vec<ContentPhrase>,
 }
 
 impl SearchQuery {
@@ -126,12 +235,24 @@ impl SearchQuery {
         let mut types = Vec::new();
         let mut min_size: Option<u64> = None;
         let mut max_size_exclusive: Option<u64> = None;
+        let mut contents = Vec::new();
         let mut name_words = Vec::new();
         let mut has_filter = false;
 
-        for word in term.split_whitespace() {
+        for word in split_words(term) {
             let lower = word.to_ascii_lowercase();
-            if let Some(values) = lower.strip_prefix("type:") {
+            if lower.starts_with("content:") {
+                let value = &word["content:".len()..];
+                let phrase = match value.strip_prefix('"') {
+                    Some(quoted) => quoted.strip_suffix('"').unwrap_or(quoted),
+                    None => value,
+                };
+                if !phrase.is_empty() {
+                    contents.push(ContentPhrase::new(phrase)?);
+                    has_filter = true;
+                    continue;
+                }
+            } else if let Some(values) = lower.strip_prefix("type:") {
                 let parsed: Option<Vec<_>> = values.split(',').map(TypeFilter::parse).collect();
                 if let Some(parsed) = parsed {
                     types.extend(parsed);
@@ -192,7 +313,13 @@ impl SearchQuery {
             types,
             min_size,
             max_size_exclusive,
+            contents,
         })
+    }
+
+    /// Whether the search reads file contents.
+    pub fn searches_contents(&self) -> bool {
+        !self.contents.is_empty()
     }
 
     /// Whether the name part of the search matches `name`.
@@ -219,15 +346,42 @@ impl SearchQuery {
         true
     }
 
-    fn matches_metadata(&self, name: &str, metadata: &fs::Metadata) -> bool {
-        self.matches_filters(name, metadata.is_dir(), metadata.len())
+    /// Whether an entry with a matching name passes all filters, reading the
+    /// file if the search has content phrases. Only regular files are read.
+    fn matches_entry(
+        &self,
+        path: &Path,
+        name: &str,
+        metadata: &fs::Metadata,
+        cancelled: &AtomicBool,
+    ) -> bool {
+        if !self.matches_filters(name, metadata.is_dir(), metadata.len()) {
+            return false;
+        }
+        if self.contents.is_empty() {
+            return true;
+        }
+        if !metadata.is_file() {
+            return false;
+        }
+        match file_contains(path, &self.contents, cancelled) {
+            Ok(found) => found,
+            Err(err) => {
+                log::debug!("failed to search contents of {}: {}", path.display(), err);
+                false
+            }
+        }
     }
 }
 
+/// Searches `search_location` for `term`, passing each result to `callback`
+/// until it returns `false`. Setting `cancelled` stops the search promptly,
+/// also while a file's contents are read.
 pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
+    cancelled: &AtomicBool,
     callback: F,
 ) {
     let Some(query) = SearchQuery::parse(term) else {
@@ -244,6 +398,10 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
                 .build_parallel()
                 .run(|| {
                     Box::new(|entry_res| {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return ignore::WalkState::Quit;
+                        }
+
                         let Ok(entry) = entry_res else {
                             // Skip invalid entries
                             return ignore::WalkState::Skip;
@@ -269,7 +427,8 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
                                 }
                             };
 
-                            if query.matches_metadata(file_name, &metadata)
+                            if query.matches_entry(path, file_name, &metadata, cancelled)
+                                && !cancelled.load(Ordering::Relaxed)
                                 && !callback(SearchItem::Path(
                                     path.to_path_buf(),
                                     file_name.to_string(),
@@ -294,6 +453,9 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
             };
 
             for bookmark in recent_files.bookmarks {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
                 let path = uri_to_path(bookmark.href);
                 if let Some(path) = path
                     && path.exists()
@@ -304,7 +466,8 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
                         if query.matches_name(&file_name) {
                             match path.metadata() {
                                 Ok(metadata) => {
-                                    if query.matches_metadata(&file_name, &metadata)
+                                    if query.matches_entry(&path, &file_name, &metadata, cancelled)
+                                        && !cancelled.load(Ordering::Relaxed)
                                         && !callback(SearchItem::Path(
                                             path.to_path_buf(),
                                             file_name.to_string(),
@@ -328,7 +491,10 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
             }
         }
         SearchLocation::Trash => {
-            Trash::scan_search(callback, &query);
+            // Trashed files are not read; a content search finds nothing there.
+            if !query.searches_contents() {
+                Trash::scan_search(callback, &query);
+            }
         }
     }
 }
@@ -346,6 +512,7 @@ mod tests {
             &SearchLocation::Path(root.to_path_buf()),
             term,
             false,
+            &AtomicBool::new(false),
             |item| {
                 let SearchItem::Path(path, ..) = item else {
                     panic!("a folder search found a trash item");
@@ -444,6 +611,121 @@ mod tests {
         // Invalid filters are part of the name.
         assert!(search(root, "report size>lots").is_empty());
         assert!(search(root, "report type:").is_empty());
+    }
+
+    /// A disposable tree where the searched phrase is only in some contents.
+    fn content_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let put = |name: &str, contents: &[u8]| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        put("notes.txt", b"Agenda:\nthe QUARTERLY Budget review\n");
+        put("deep/minutes.md", "café quarterly budget ✓".as_bytes());
+        put("quarterly budget.txt", b"nothing relevant");
+        put("other.txt", b"quarterly report, budget later");
+        put("image.bin", b"quarterly budget\0\x89PNG");
+        put(".hidden/secret.txt", b"quarterly budget");
+        // The phrase is split across two chunks.
+        let mut split = vec![b'x'; CONTENT_CHUNK - 7];
+        split.extend_from_slice(b"quarterly budget");
+        put("split.log", &split);
+        fs::create_dir_all(root.join("quarterly budget")).unwrap();
+        // Reading a FIFO would wait for a writer forever.
+        let fifo =
+            std::ffi::CString::new(root.join("pipe.txt").into_os_string().into_encoded_bytes())
+                .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        dir
+    }
+
+    #[test]
+    fn content_phrase_finds_files_by_contents_only() {
+        let dir = content_tree();
+        let root = dir.path();
+
+        assert_eq!(
+            search(root, "content:\"Quarterly budget\""),
+            ["deep/minutes.md", "notes.txt", "split.log"]
+        );
+        // A word, combined with a name and type filter, and several phrases.
+        assert_eq!(search(root, "content:budget type:md"), ["deep/minutes.md"]);
+        assert_eq!(search(root, "min content:café"), ["deep/minutes.md"]);
+        assert_eq!(
+            search(root, "content:report content:QUARTERLY"),
+            ["other.txt"]
+        );
+        // Without `content:` contents are not read; a quote may be left open.
+        assert_eq!(
+            search(root, "quarterly budget"),
+            ["quarterly budget", "quarterly budget.txt"]
+        );
+        assert_eq!(search(root, "notes content:\"budget review"), ["notes.txt"]);
+        assert!(search(root, "content:\"absent phrase\"").is_empty());
+        // An empty phrase is part of the name.
+        assert!(search(root, "content:").is_empty());
+    }
+
+    #[test]
+    fn splits_quoted_content_phrases() {
+        assert_eq!(
+            split_words("  a  CONTENT:\"two  words\" type:txt content:x "),
+            ["a", "CONTENT:\"two  words\"", "type:txt", "content:x"]
+        );
+        assert_eq!(split_words("content:\"open end"), ["content:\"open end"]);
+        assert!(split_words("   ").is_empty());
+    }
+
+    #[test]
+    fn cancellation_stops_a_content_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        const FILES: usize = 500;
+        for i in 0..FILES {
+            fs::write(root.join(format!("{i}.txt")), b"the quarterly budget").unwrap();
+        }
+
+        // Cancelled from the first result on, while the callback keeps asking
+        // for more: at most one result per walker thread (12 at most) arrives.
+        let cancelled = AtomicBool::new(false);
+        let found = std::sync::atomic::AtomicUsize::new(0);
+        scan_search(
+            &SearchLocation::Path(root.to_path_buf()),
+            "content:\"quarterly budget\"",
+            false,
+            &cancelled,
+            |_| {
+                found.fetch_add(1, Ordering::SeqCst);
+                cancelled.store(true, Ordering::SeqCst);
+                true
+            },
+        );
+        let found = found.into_inner();
+        assert!(
+            (1..=12).contains(&found),
+            "{found} results after cancelling"
+        );
+
+        // A search cancelled before it starts finds nothing, and reading a
+        // matching file stops.
+        let found = std::sync::atomic::AtomicUsize::new(0);
+        scan_search(
+            &SearchLocation::Path(root.to_path_buf()),
+            "content:budget",
+            false,
+            &cancelled,
+            |_| {
+                found.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        assert_eq!(found.into_inner(), 0);
+        let phrases = [ContentPhrase::new("budget").unwrap()];
+        let path = root.join("0.txt");
+        assert!(file_contains(&path, &phrases, &AtomicBool::new(false)).unwrap());
+        assert!(!file_contains(&path, &phrases, &cancelled).unwrap());
     }
 
     #[test]

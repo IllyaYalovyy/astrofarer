@@ -5432,6 +5432,16 @@ impl Tab {
                                 show_hidden,
                                 start,
                             } = wrapper;
+                            // Dropping this stream (another term, a cleared search,
+                            // a closed tab) stops the scan, even between results.
+                            struct CancelOnDrop(Arc<atomic::AtomicBool>);
+                            impl Drop for CancelOnDrop {
+                                fn drop(&mut self) {
+                                    self.0.store(true, atomic::Ordering::Relaxed);
+                                }
+                            }
+                            let cancelled = Arc::new(atomic::AtomicBool::new(false));
+                            let _cancel_on_drop = CancelOnDrop(cancelled.clone());
                             //TODO: optimal size?
                             let (results_tx, results_rx) = mpsc::channel(65536);
 
@@ -5456,6 +5466,7 @@ impl Tab {
                                         &search_location,
                                         &term,
                                         show_hidden,
+                                        &cancelled,
                                         move |search_item| -> bool {
                                             // Don't send if the result is too old
                                             if let Some(last_modified) =
@@ -5486,10 +5497,15 @@ impl Tab {
                                         },
                                     );
                                     log::info!(
-                                        "searched for {:?} in {} in {:?}",
+                                        "searched for {:?} in {} in {:?}{}",
                                         term,
                                         search_location,
                                         start.elapsed(),
+                                        if cancelled.load(atomic::Ordering::Relaxed) {
+                                            " (cancelled)"
+                                        } else {
+                                            ""
+                                        },
                                     );
                                 });
                             }

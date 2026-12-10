@@ -110,6 +110,9 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Settings -> Type to Search affects behavior as designed.
 - [ ] In a disposable folder, search `report type:pdf size>=1KB size<=10KB`: only PDFs named report of 1 to 10 KB
       appear, including those in subfolders. Without filters, the same name search finds them all again.
+- [ ] In a disposable folder, search `content:"quarterly budget"`: text files (also in subfolders) containing it in
+      any case appear, whatever their names; binary files, folders and Trash do not. Search a large folder for a
+      missing phrase and clear the search: disk reading stops at once.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size

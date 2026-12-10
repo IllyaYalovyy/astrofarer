@@ -17,6 +17,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (also `>`, `<=`, and units B, KB, MB, GB, TB or KiB, MiB, GiB, TiB) to the
   search text. Results must match every filter; size filters leave out folders.
   Filters alone, such as `type:pdf size>1MB`, search every name.
+- Searches can look inside plain text files with `content:word` or
+  `content:"a phrase"`, ignoring case, in the folder and its subfolders or in
+  Recent files. Only such searches read files; binary files are skipped and
+  Trash is not searched. Changing or clearing the search stops the reading.
 - **New document**, in the File menu and the menu of a folder's empty area,
   lists the files of your Templates folder (`XDG_TEMPLATES_DIR`), with its
   subfolders as submenus. Choosing one copies its contents into the folder under
