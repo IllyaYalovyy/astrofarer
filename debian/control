@@ -17,7 +17,7 @@ Homepage: https://github.com/IllyaYalovyy/astrofarer
 Package: astrofarer
 Architecture: amd64 arm64
 Depends: ${misc:Depends}, ${shlibs:Depends}, gvfs, gvfs-fuse, xdg-utils
-Recommends: gvfs-backends, libarchive13t64 | libarchive13
+Recommends: gvfs-backends, libarchive13t64 | libarchive13, poppler-utils
 Description: File manager for the COSMIC desktop
  Independent file manager for the COSMIC desktop. Includes the Astrofarer
  application, desktop applet, and thumbnailer.

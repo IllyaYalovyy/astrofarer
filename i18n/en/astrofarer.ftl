@@ -4,6 +4,7 @@ keywords = Folder;Manager;
 empty-folder = Empty folder
 empty-folder-hidden = Empty folder (has hidden items)
 no-results = No results found
+search-pdf-extractor-missing = PDF files were not searched: install {$program} (poppler-utils) to search their text.
 filesystem = Filesystem
 home = Home
 networks = Networks

@@ -113,6 +113,9 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] In a disposable folder, search `content:"quarterly budget"`: text files (also in subfolders) containing it in
       any case appear, whatever their names; binary files, folders and Trash do not. Search a large folder for a
       missing phrase and clear the search: disk reading stops at once.
+- [ ] With poppler-utils installed, `content:"quarterly budget"` also finds a text PDF containing it. Without
+      `pdftotext` on `PATH`, the same search still finds the text files and notes under the results that PDFs were
+      not searched.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size

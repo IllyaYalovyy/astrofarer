@@ -62,7 +62,7 @@ use crate::large_image::{
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::scan::scan_search;
+use crate::scan::{SearchOutcome, scan_search};
 use crate::templates::Templates;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
@@ -439,6 +439,7 @@ pub enum Message {
     ScrollToFocused,
     SearchContext(Location, SearchContextWrapper),
     SearchReady(bool),
+    SearchOutcome(Location, SearchOutcome),
     SelectAll,
     SelectFirst,
     SelectLast,
@@ -624,6 +625,8 @@ pub struct Tab {
     selected_clicked: bool,
     last_right_click: Option<usize>,
     search_context: Option<SearchContext>,
+    /// What the finished search of this location could not do.
+    search_outcome: SearchOutcome,
     date_time_formatter: DateTimeFormatter<fieldsets::YMDT>,
     time_formatter: DateTimeFormatter<fieldsets::T>,
     window_id: Option<window::Id>,
@@ -720,6 +723,7 @@ impl Tab {
             selected_clicked: false,
             last_right_click: None,
             search_context: None,
+            search_outcome: SearchOutcome::default(),
             date_time_formatter: date_time_formatter(config.military_time),
             time_formatter: time_formatter(config.military_time),
             window_id,
@@ -1269,6 +1273,7 @@ impl Tab {
         self.scroll_opt = None;
         self.select_focus = None;
         self.search_context = None;
+        self.search_outcome = SearchOutcome::default();
         self.folder_sizes.get_mut().stop();
         self.dir_sizes.clear();
         if let Some(history_i) = history_i_opt {
@@ -2352,6 +2357,11 @@ impl Tab {
                         location,
                         self.location
                     );
+                }
+            }
+            Message::SearchOutcome(location, outcome) => {
+                if location == self.location {
+                    self.search_outcome = outcome;
                 }
             }
             Message::SearchReady(finished) => {
@@ -4801,6 +4811,30 @@ impl Tab {
             }
             _ => {}
         }
+        if matches!(self.location, Location::Search(..))
+            && self.search_outcome.pdf_extractor_missing
+        {
+            tab_column = tab_column.push(
+                widget::layer_container(
+                    widget::row::with_children([
+                        widget::icon::from_name("dialog-warning-symbolic")
+                            .size(16)
+                            .icon()
+                            .into(),
+                        widget::text::body(fl!(
+                            "search-pdf-extractor-missing",
+                            program = crate::scan::PDF_EXTRACTOR
+                        ))
+                        .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space_xxs),
+                )
+                .padding([space_xxs, space_xs])
+                .layer(cosmic_theme::Layer::Primary)
+                .width(Length::Fill),
+            );
+        }
         if status_bar {
             tab_column = tab_column.push(self.status_bar());
         }
@@ -5460,9 +5494,10 @@ impl Tab {
                                 .unwrap();
 
                             let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(true);
-                            {
+                            let scan = {
+                                let search_location = search_location.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    scan_search(
+                                    let outcome = scan_search(
                                         &search_location,
                                         &term,
                                         show_hidden,
@@ -5507,12 +5542,23 @@ impl Tab {
                                             ""
                                         },
                                     );
-                                });
-                            }
+                                    outcome
+                                })
+                            };
 
                             while watch_rx.changed().await.is_ok() {
                                 let is_ready = *watch_rx.borrow_and_update();
                                 let _ = output.send(Message::SearchReady(is_ready)).await;
+                            }
+
+                            match scan.await {
+                                Ok(outcome) if outcome != SearchOutcome::default() => {
+                                    let _ = output
+                                        .send(Message::SearchOutcome(location, outcome))
+                                        .await;
+                                }
+                                Ok(_) => {}
+                                Err(err) => log::warn!("search of {search_location} failed: {err}"),
                             }
 
                             // Send final ready
@@ -8383,6 +8429,132 @@ mod tests {
         }
         tab.location = local;
         assert_eq!(counted(&mut tab), ["folder"]);
+        Ok(())
+    }
+
+    /// A content search tab in `root`, as the application opens it.
+    fn content_search_tab(root: &Path, term: &str) -> Tab {
+        let mut tab = Tab::new(
+            Location::Search(
+                SearchLocation::Path(root.to_owned()),
+                term.into(),
+                false,
+                Instant::now(),
+            ),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        rescan(&mut tab);
+        tab
+    }
+
+    #[tokio::test]
+    async fn a_content_search_tab_finds_text_inside_a_pdf() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        fs::write(
+            root.join("minutes.pdf"),
+            crate::scan::text_pdf(&["the quarterly ", "budget review"]),
+        )?;
+        fs::write(root.join("other.pdf"), crate::scan::text_pdf(&["holiday"]))?;
+        fs::write(root.join("notes.txt"), "quarterly budget")?;
+        let mut tab = content_search_tab(root, "content:\"quarterly budget\"");
+
+        let mut subscriptions = Subscriptions::new();
+        subscriptions.track(tab.subscription());
+        let mut outcomes = Vec::new();
+        loop {
+            let message = subscriptions.next().await;
+            if let Message::SearchOutcome(_, outcome) = &message {
+                outcomes.push(*outcome);
+            }
+            let finished = matches!(message, Message::SearchReady(true));
+            tab.update(message, Modifiers::empty());
+            if finished {
+                break;
+            }
+        }
+        subscriptions.track(cosmic::iced::Subscription::none());
+
+        let mut found: Vec<_> = tab
+            .items_opt()
+            .expect("items")
+            .iter()
+            .map(|item| item.name.clone())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["minutes.pdf", "notes.txt"]);
+        assert!(
+            outcomes.is_empty(),
+            "{} should be installed: {outcomes:?}",
+            crate::scan::PDF_EXTRACTOR
+        );
+        assert!(!tab.search_outcome.pdf_extractor_missing);
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_without_a_pdf_extractor_says_so_until_it_is_left() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        fs::write(root.join("notes.txt"), "quarterly budget")?;
+        let mut tab = content_search_tab(root, "content:budget");
+        let notice = crate::fl!(
+            "search-pdf-extractor-missing",
+            program = crate::scan::PDF_EXTRACTOR
+        );
+        let missing = crate::scan::SearchOutcome {
+            pdf_extractor_missing: true,
+        };
+        let shown = |tab: &Tab, render: Option<&str>| {
+            let key_binds = HashMap::new();
+            let modifiers = Modifiers::empty();
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                COLUMNS_FRAME,
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
+            );
+            let shown = ui.find(notice.as_str()).is_ok();
+            if let Some(name) = render {
+                save_render(&mut ui, name);
+            }
+            shown
+        };
+        assert!(!shown(&tab, None));
+
+        // The outcome of an earlier search of the same term is not this one's
+        let earlier = Location::Search(
+            SearchLocation::Path(root.to_owned()),
+            "content:budget".into(),
+            false,
+            Instant::now() - Duration::from_secs(1),
+        );
+        tab.update(Message::SearchOutcome(earlier, missing), Modifiers::empty());
+        assert!(!shown(&tab, None));
+
+        tab.update(
+            Message::SearchOutcome(tab.location.clone(), missing),
+            Modifiers::empty(),
+        );
+        assert!(shown(&tab, Some("search-pdf-extractor-missing")));
+
+        // Another location, and a new search, start without it
+        go_to(&mut tab, root);
+        assert!(!shown(&tab, None));
+        tab.update(
+            Message::Location(content_search_tab(root, "content:budget").location),
+            Modifiers::empty(),
+        );
+        assert!(!shown(&tab, None));
         Ok(())
     }
 

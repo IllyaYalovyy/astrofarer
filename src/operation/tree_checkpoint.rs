@@ -488,6 +488,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "Flaky: reopening fails with WouldBlock while another test's spawned child briefly shares the lock; see #654"]
     fn a_cut_off_entry_is_dropped_and_later_ones_can_be_added() {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("state");

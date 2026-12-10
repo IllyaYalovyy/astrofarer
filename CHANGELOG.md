@@ -21,6 +21,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `content:"a phrase"`, ignoring case, in the folder and its subfolders or in
   Recent files. Only such searches read files; binary files are skipped and
   Trash is not searched. Changing or clearing the search stops the reading.
+- Content searches also find text in PDF files, using `pdftotext` from
+  poppler-utils. Without it, PDFs are left out, other files are still found,
+  and the search notes that `pdftotext` is needed.
 - **New document**, in the File menu and the menu of a folder's empty area,
   lists the files of your Templates folder (`XDG_TEMPLATES_DIR`), with its
   subfolders as submenus. Choosing one copies its contents into the folder under

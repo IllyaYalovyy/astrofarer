@@ -14,6 +14,8 @@ Requires:       gvfs-fuse
 Requires:       xdg-utils
 # Loaded when present, to read RAR archives
 Recommends:     libarchive
+# Runs pdftotext, when present, to search the text of PDFs
+Recommends:     poppler-utils
 
 %description
 Independent file manager for the COSMIC desktop. Includes the Astrofarer

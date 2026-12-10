@@ -1,8 +1,13 @@
 use regex::Regex;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use crate::item::SearchItem;
 use crate::location::SearchLocation;
@@ -134,16 +139,143 @@ impl ContentPhrase {
     }
 }
 
-/// Whether `path` is a plain text file containing every phrase. The file is read
-/// in chunks, so its size does not matter. Reading stops without a match at the
-/// first chunk holding a NUL byte, which marks binary data. Returns `Ok(false)`
-/// once `cancelled` is set.
-fn file_contains(
-    path: &Path,
+/// Program that extracts the text of a PDF, from poppler-utils.
+pub const PDF_EXTRACTOR: &str = "pdftotext";
+
+/// How a PDF file starts.
+const PDF_MAGIC: &[u8] = b"%PDF-";
+
+/// How often a running PDF extraction checks whether the search was cancelled.
+const EXTRACTION_POLL: Duration = Duration::from_millis(20);
+
+/// Finds the executable `name` in the `PATH` folders.
+fn find_program(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            fs::metadata(path).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+}
+
+/// What reading file contents needs besides the phrases, shared by the walker
+/// threads of one search.
+struct ContentReader<'a> {
+    cancelled: &'a AtomicBool,
+    /// The PDF text extractor, if installed.
+    pdf_extractor: Option<PathBuf>,
+    /// Set once a PDF was skipped because no extractor is installed.
+    pdf_skipped: AtomicBool,
+}
+
+impl<'a> ContentReader<'a> {
+    fn new(cancelled: &'a AtomicBool, pdf_extractor: Option<PathBuf>) -> Self {
+        Self {
+            cancelled,
+            pdf_extractor,
+            pdf_skipped: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the regular file at `path` contains every phrase. A PDF is
+    /// searched in the text its extractor prints; any other file only if it is
+    /// plain text. Returns `Ok(false)` once the search is cancelled.
+    fn file_contains(&self, path: &Path, phrases: &[ContentPhrase]) -> io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let mut head = Vec::with_capacity(PDF_MAGIC.len());
+        file.by_ref()
+            .take(PDF_MAGIC.len() as u64)
+            .read_to_end(&mut head)?;
+        if head == PDF_MAGIC {
+            drop(file);
+            return self.pdf_contains(path, phrases);
+        }
+        contains_phrases(
+            io::Cursor::new(head).chain(file),
+            phrases,
+            self.cancelled,
+            true,
+        )
+    }
+
+    /// Whether the text of the PDF at `path` contains every phrase. Without an
+    /// extractor the file is skipped and that is recorded. The extractor is
+    /// stopped as soon as the answer is known or the search is cancelled.
+    fn pdf_contains(&self, path: &Path, phrases: &[ContentPhrase]) -> io::Result<bool> {
+        let Some(extractor) = &self.pdf_extractor else {
+            self.pdf_skipped.store(true, Ordering::Relaxed);
+            return Ok(false);
+        };
+        // A relative path starting with `-` would be read as an option.
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(".").join(path)
+        };
+        let mut child = Command::new(extractor)
+            .args(["-q", "-enc", "UTF-8"])
+            .arg(&path)
+            .arg("-")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("extractor output is not piped"));
+        };
+        let pid = child.id();
+        let found = thread::scope(|scope| {
+            // Reading blocks while the extractor works on a page, so cancelling
+            // is watched apart. The child is not waited for yet: its pid is
+            // still its own.
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    done_rx.recv_timeout(EXTRACTION_POLL)
+                {
+                    if self.cancelled.load(Ordering::Relaxed) {
+                        if let Ok(pid) = libc::pid_t::try_from(pid) {
+                            unsafe { libc::kill(pid, libc::SIGKILL) };
+                        }
+                        break;
+                    }
+                }
+            });
+            let found = contains_phrases(stdout, phrases, self.cancelled, false);
+            drop(done_tx);
+            found
+        });
+        // Stop the extractor if the answer came before its end.
+        let _ = child.kill();
+        let status = child.wait()?;
+        let found = found?;
+        if !found && !status.success() && !self.cancelled.load(Ordering::Relaxed) {
+            log::debug!(
+                "{} failed for {}: {}",
+                extractor.display(),
+                path.display(),
+                status
+            );
+        }
+        Ok(found)
+    }
+}
+
+/// Whether `reader` yields every phrase. It is read in chunks, so its size does
+/// not matter. With `text_only`, reading stops without a match at the first
+/// chunk holding a NUL byte, which marks binary data. Returns `Ok(false)` once
+/// `cancelled` is set.
+fn contains_phrases(
+    mut reader: impl Read,
     phrases: &[ContentPhrase],
     cancelled: &AtomicBool,
+    text_only: bool,
 ) -> io::Result<bool> {
-    let mut file = fs::File::open(path)?;
     // Keep enough of the previous chunk to find a phrase split across chunks.
     let overlap = phrases
         .iter()
@@ -159,7 +291,7 @@ fn file_contains(
         }
         let kept = buf.len();
         buf.resize(kept + CONTENT_CHUNK, 0);
-        let read = match file.read(&mut buf[kept..]) {
+        let read = match reader.read(&mut buf[kept..]) {
             Ok(read) => read,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                 buf.truncate(kept);
@@ -168,7 +300,7 @@ fn file_contains(
             Err(err) => return Err(err),
         };
         buf.truncate(kept + read);
-        if read == 0 || buf[kept..].contains(&0) {
+        if read == 0 || (text_only && buf[kept..].contains(&0)) {
             return Ok(false);
         }
         for (phrase, found) in phrases.iter().zip(found.iter_mut()) {
@@ -213,8 +345,9 @@ fn split_words(term: &str) -> Vec<&str> {
 /// category (`image`, `audio`, `video`, `text`, …), `file` or `folder`.
 /// Words of the form `size>=N`, `size<=N`, `size>N` or `size<N` keep files
 /// within that size and drop folders. `content:WORD` or `content:"a phrase"`
-/// keeps plain text files containing it, ignoring case; only these words read
-/// files. All filters must match. The remaining
+/// keeps plain text files and PDFs containing it, ignoring case; only these
+/// words read files, and PDFs only with [`PDF_EXTRACTOR`] installed. All
+/// filters must match. The remaining
 /// words are matched as one case-insensitive part of the name; without them,
 /// every name matches. Words that are not valid filters are part of the name.
 #[derive(Clone, Debug)]
@@ -353,7 +486,7 @@ impl SearchQuery {
         path: &Path,
         name: &str,
         metadata: &fs::Metadata,
-        cancelled: &AtomicBool,
+        reader: &ContentReader<'_>,
     ) -> bool {
         if !self.matches_filters(name, metadata.is_dir(), metadata.len()) {
             return false;
@@ -364,7 +497,7 @@ impl SearchQuery {
         if !metadata.is_file() {
             return false;
         }
-        match file_contains(path, &self.contents, cancelled) {
+        match reader.file_contains(path, &self.contents) {
             Ok(found) => found,
             Err(err) => {
                 log::debug!("failed to search contents of {}: {}", path.display(), err);
@@ -372,6 +505,14 @@ impl SearchQuery {
             }
         }
     }
+}
+
+/// What a finished search could not do, for the user to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOutcome {
+    /// PDFs were left out of a content search because [`PDF_EXTRACTOR`] is
+    /// not installed.
+    pub pdf_extractor_missing: bool,
 }
 
 /// Searches `search_location` for `term`, passing each result to `callback`
@@ -383,10 +524,38 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
     show_hidden: bool,
     cancelled: &AtomicBool,
     callback: F,
-) {
+) -> SearchOutcome {
+    scan_search_with(
+        search_location,
+        term,
+        show_hidden,
+        cancelled,
+        || find_program(PDF_EXTRACTOR),
+        callback,
+    )
+}
+
+/// [`scan_search`] with the PDF extractor found by `pdf_extractor`, which is
+/// only asked for content searches.
+fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
+    search_location: &SearchLocation,
+    term: &str,
+    show_hidden: bool,
+    cancelled: &AtomicBool,
+    pdf_extractor: impl FnOnce() -> Option<PathBuf>,
+    callback: F,
+) -> SearchOutcome {
     let Some(query) = SearchQuery::parse(term) else {
-        return;
+        return SearchOutcome::default();
     };
+    let reader = ContentReader::new(
+        cancelled,
+        if query.searches_contents() {
+            pdf_extractor()
+        } else {
+            None
+        },
+    );
 
     match search_location {
         SearchLocation::Path(tab_path) => {
@@ -427,7 +596,7 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
                                 }
                             };
 
-                            if query.matches_entry(path, file_name, &metadata, cancelled)
+                            if query.matches_entry(path, file_name, &metadata, &reader)
                                 && !cancelled.load(Ordering::Relaxed)
                                 && !callback(SearchItem::Path(
                                     path.to_path_buf(),
@@ -448,7 +617,7 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
                 Ok(recent_files) => recent_files,
                 Err(err) => {
                     log::warn!("Error reading recent files: {err:?}");
-                    return;
+                    return SearchOutcome::default();
                 }
             };
 
@@ -466,7 +635,7 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
                         if query.matches_name(&file_name) {
                             match path.metadata() {
                                 Ok(metadata) => {
-                                    if query.matches_entry(&path, &file_name, &metadata, cancelled)
+                                    if query.matches_entry(&path, &file_name, &metadata, &reader)
                                         && !cancelled.load(Ordering::Relaxed)
                                         && !callback(SearchItem::Path(
                                             path.to_path_buf(),
@@ -497,6 +666,51 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
             }
         }
     }
+    SearchOutcome {
+        pdf_extractor_missing: reader.pdf_skipped.load(Ordering::Relaxed),
+    }
+}
+
+/// A one-page PDF showing `lines` in order, each a separate text operation
+/// so the raw bytes never hold a phrase spanning two. A NUL in a comment
+/// marks it binary, as real PDFs are.
+#[cfg(test)]
+pub(crate) fn text_pdf(lines: &[&str]) -> Vec<u8> {
+    let mut text = String::from("BT /F1 12 Tf 72 720 Td");
+    for line in lines {
+        text.push_str(&format!(" ({line}) Tj"));
+    }
+    text.push_str(" ET");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()),
+    ];
+    let mut pdf = b"%PDF-1.4\n%\xe2\xe3\x00\xcf\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
 }
 
 #[cfg(test)]
@@ -668,6 +882,172 @@ mod tests {
         assert!(search(root, "content:").is_empty());
     }
 
+    /// A disposable tree of PDFs and text files, some containing the phrase.
+    fn pdf_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let put = |name: &str, contents: &[u8]| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        put(
+            "minutes.pdf",
+            &text_pdf(&["Agenda: the QUARTERLY ", "Budget review"]),
+        );
+        // The content decides, not the name.
+        put(
+            "deep/scan",
+            &text_pdf(&["Notes on the quarterly ", "budget"]),
+        );
+        put("other.pdf", &text_pdf(&["Holiday plans"]));
+        put("broken.pdf", b"%PDF-1.4\nquarterly budget, not a real PDF");
+        put("plain.pdf", b"the quarterly budget, as plain text");
+        put("notes.txt", b"quarterly budget");
+        dir
+    }
+
+    /// Searches `root` for `term` with the given PDF extractor.
+    fn search_with(
+        root: &Path,
+        term: &str,
+        pdf_extractor: Option<PathBuf>,
+    ) -> (Vec<String>, SearchOutcome) {
+        let found = Mutex::new(Vec::<String>::new());
+        let outcome = scan_search_with(
+            &SearchLocation::Path(root.to_path_buf()),
+            term,
+            false,
+            &AtomicBool::new(false),
+            || pdf_extractor,
+            |item| {
+                let SearchItem::Path(path, ..) = item else {
+                    panic!("a folder search found a trash item");
+                };
+                let path = path.strip_prefix(root).unwrap().to_string_lossy();
+                found.lock().unwrap().push(path.into_owned());
+                true
+            },
+        );
+        let mut found = found.into_inner().unwrap();
+        found.sort();
+        (found, outcome)
+    }
+
+    #[test]
+    fn content_phrase_finds_text_in_pdfs() {
+        let extractor = find_program(PDF_EXTRACTOR)
+            .expect("pdftotext (poppler-utils) is needed to test PDF content search");
+        let dir = pdf_tree();
+        let root = dir.path();
+        let raw = fs::read(root.join("minutes.pdf")).unwrap();
+        assert!(raw.contains(&0));
+        assert!(!String::from_utf8_lossy(&raw).contains("QUARTERLY Budget"));
+
+        let find = |term: &str| search_with(root, term, Some(extractor.clone()));
+        assert_eq!(
+            find("content:\"quarterly budget\""),
+            (
+                vec![
+                    "deep/scan".to_string(),
+                    "minutes.pdf".to_string(),
+                    "notes.txt".to_string(),
+                    "plain.pdf".to_string(),
+                ],
+                SearchOutcome::default()
+            )
+        );
+        assert_eq!(find("content:holiday type:pdf").0, ["other.pdf"]);
+        assert_eq!(find("min content:review content:agenda").0, ["minutes.pdf"]);
+        assert!(find("content:\"absent phrase\"").0.is_empty());
+        // The real `scan_search` finds the installed extractor.
+        assert_eq!(search(root, "content:holiday"), ["other.pdf"]);
+    }
+
+    #[test]
+    fn missing_pdf_extractor_is_reported_and_other_files_still_match() {
+        let dir = pdf_tree();
+        let root = dir.path();
+        let missing = SearchOutcome {
+            pdf_extractor_missing: true,
+        };
+
+        assert_eq!(
+            search_with(root, "content:\"quarterly budget\"", None),
+            (
+                vec!["notes.txt".to_string(), "plain.pdf".to_string()],
+                missing
+            )
+        );
+        assert_eq!(
+            search_with(root, "content:holiday", None),
+            (Vec::new(), missing)
+        );
+        // Searches that read no PDF do not report it.
+        assert_eq!(
+            search_with(root, "notes content:budget", None),
+            (vec!["notes.txt".to_string()], SearchOutcome::default())
+        );
+        assert_eq!(
+            search_with(root, "type:pdf", None),
+            (
+                ["broken.pdf", "minutes.pdf", "other.pdf", "plain.pdf"]
+                    .map(String::from)
+                    .to_vec(),
+                SearchOutcome::default()
+            )
+        );
+        // An extractor that cannot run fails only its PDFs.
+        let (found, outcome) =
+            search_with(root, "content:budget", Some(root.join("no-such-extractor")));
+        assert_eq!(found, ["notes.txt", "plain.pdf"]);
+        assert_eq!(outcome, SearchOutcome::default());
+    }
+
+    #[test]
+    fn cancelling_stops_a_running_pdf_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A stand-in extractor that prints nothing for a long time.
+        let extractor = root.join("slow-extractor");
+        let started = root.join("started");
+        fs::write(
+            &extractor,
+            format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", started.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&extractor, fs::Permissions::from_mode(0o755)).unwrap();
+        let pdf = root.join("a.pdf");
+        fs::write(&pdf, text_pdf(&["budget"])).unwrap();
+        let phrases = [ContentPhrase::new("budget").unwrap()];
+
+        // Another test forking while the script was open for writing makes
+        // running it fail with "text file busy" for a moment.
+        for _ in 0..5 {
+            let cancelled = AtomicBool::new(false);
+            let reader = ContentReader::new(&cancelled, Some(extractor.clone()));
+            let start = std::time::Instant::now();
+            let found = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(300));
+                    cancelled.store(true, Ordering::Relaxed);
+                });
+                reader.file_contains(&pdf, &phrases)
+            });
+            if started.exists() {
+                assert!(!found.unwrap());
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "extraction stopped after {:?}",
+                    start.elapsed()
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the stand-in extractor never ran");
+    }
+
     #[test]
     fn splits_quoted_content_phrases() {
         assert_eq!(
@@ -724,8 +1104,11 @@ mod tests {
         assert_eq!(found.into_inner(), 0);
         let phrases = [ContentPhrase::new("budget").unwrap()];
         let path = root.join("0.txt");
-        assert!(file_contains(&path, &phrases, &AtomicBool::new(false)).unwrap());
-        assert!(!file_contains(&path, &phrases, &cancelled).unwrap());
+        let not_cancelled = AtomicBool::new(false);
+        let reader = ContentReader::new(&not_cancelled, None);
+        assert!(reader.file_contains(&path, &phrases).unwrap());
+        let reader = ContentReader::new(&cancelled, None);
+        assert!(!reader.file_contains(&path, &phrases).unwrap());
     }
 
     #[test]
