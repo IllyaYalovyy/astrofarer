@@ -829,6 +829,11 @@ pub fn menu_bar<'a>(
             Action::SplitSelectChanged,
             split_view,
         ),
+        menu_button_optional(
+            fl!("sync-to-other-pane"),
+            Action::SplitSyncPreview,
+            split_view,
+        ),
         menu::Item::Button(fl!("open-in-other-pane"), None, Action::SplitOpenOpposite),
         menu::Item::Divider,
         menu_button_optional(

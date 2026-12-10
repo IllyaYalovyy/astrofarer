@@ -1,9 +1,10 @@
 //! Comparing the folders of the two panes of the split view. Entries are
 //! matched by their path relative to the folder each pane shows; only what the
 //! panes already listed is used, so comparing reads and changes no file.
-//! Files of equal size can also have their bytes compared, on request.
+//! Files of equal size can also have their bytes compared, on request, and
+//! the selected differences of one pane can be copied into the other's folder.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -275,6 +276,131 @@ pub fn compare_contents(
             return;
         }
     }
+}
+
+/// What a one-way synchronization does with a selected entry that differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncAction {
+    /// Copied where nothing has its name
+    New,
+    /// Copied onto the entry of its name, once the copy's question is answered
+    Replace,
+    /// Copied onto a newer file of its name, once the copy's question is answered
+    ReplaceNewer,
+    /// Not copied: the folder it would go in is not in the destination
+    MissingFolder,
+    /// Not copied: it is or holds the destination folder
+    IntoItself,
+}
+
+impl SyncAction {
+    pub const fn copies(self) -> bool {
+        matches!(self, Self::New | Self::Replace | Self::ReplaceNewer)
+    }
+}
+
+/// A selected entry of a synchronization and where it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncEntry {
+    pub source: PathBuf,
+    /// Its path below the destination folder, which is its relative name
+    pub relative: PathBuf,
+    pub action: SyncAction,
+}
+
+/// A one-way copy of the selected differences of one pane into the other's
+/// folder. Nothing is deleted, so entries found in the destination only stay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// The folder of the pane copied from
+    pub from: PathBuf,
+    /// The folder of the pane copied to
+    pub to: PathBuf,
+    /// In the order of their relative names
+    pub entries: Vec<SyncEntry>,
+}
+
+impl SyncPlan {
+    /// The number of entries to copy.
+    pub fn copies(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.action.copies())
+            .count()
+    }
+
+    /// The copies to make: each destination folder with the sources going
+    /// into it, as one copy operation each, in the order of the folders.
+    pub fn batches(&self) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let mut batches: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for entry in self.entries.iter().filter(|entry| entry.action.copies()) {
+            let target = self.to.join(&entry.relative);
+            let folder = target.parent().unwrap_or(&self.to).to_path_buf();
+            batches
+                .entry(folder)
+                .or_default()
+                .push(entry.source.clone());
+        }
+        batches.into_iter().collect()
+    }
+}
+
+/// A copy of the entries of the `from` pane for which `selected` holds and
+/// which differ from the `to` pane's, into the folder of the `to` pane, or
+/// `None` when either pane does not show a folder or its search. Entries are
+/// matched and compared as [`compare`] does; `into_itself` tells whether a
+/// source is or holds a folder. Only the destination is looked up, to tell
+/// whether a target or its folder exists; nothing is changed.
+pub fn sync_plan(
+    (from_location, from): (&Location, &[Item]),
+    (to_location, to): (&Location, &[Item]),
+    verdicts: &Verdicts,
+    selected: impl Fn(&Item) -> bool,
+    into_itself: impl Fn(&Path, &Path) -> bool,
+) -> Option<SyncPlan> {
+    let (from_base, to_base) = (base(from_location)?, base(to_location)?);
+    let to_index = index(to, to_base);
+    let mut entries: Vec<SyncEntry> = from
+        .iter()
+        .filter(|item| selected(item))
+        .filter_map(|item| {
+            let relative = relative_name(item, from_base);
+            let other = to_index.get(relative).copied();
+            if !difference(item, other, verdicts).any() {
+                return None;
+            }
+            let source = item.path_opt()?.clone();
+            let target = to_base.join(relative);
+            let folder = target.parent().unwrap_or(to_base);
+            let action = if into_itself(&source, to_base) {
+                SyncAction::IntoItself
+            } else if folder != to_base && !folder.is_dir() {
+                SyncAction::MissingFolder
+            } else if other.is_none() && fs::symlink_metadata(&target).is_err() {
+                SyncAction::New
+            } else if other.is_some_and(|other| {
+                !other.metadata.is_dir()
+                    && !item.metadata.is_dir()
+                    && difference(other, Some(item), verdicts).newer
+            }) {
+                SyncAction::ReplaceNewer
+            } else {
+                SyncAction::Replace
+            };
+            Some(SyncEntry {
+                source,
+                relative: relative.to_path_buf(),
+                action,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Some(SyncPlan {
+        from: from_base.to_path_buf(),
+        to: to_base.to_path_buf(),
+        entries,
+    })
 }
 
 /// Text of an entry found in one pane only.
@@ -709,5 +835,178 @@ mod tests {
                 ("same.txt".to_owned(), None),
             ]
         );
+    }
+
+    fn plan_entries(plan: &SyncPlan) -> Vec<(PathBuf, SyncAction)> {
+        plan.entries
+            .iter()
+            .map(|entry| (entry.relative.clone(), entry.action))
+            .collect()
+    }
+
+    fn never_into_itself(_: &Path, _: &Path) -> bool {
+        false
+    }
+
+    #[test]
+    fn a_sync_copies_the_selected_differences_one_way_and_reads_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let now = SystemTime::now();
+        for dir in [&a, &b] {
+            file(dir, "same.txt", "same", now, 100);
+        }
+        file(&a, "only-left.txt", "left", now, 100);
+        file(&a, "folder/inner.txt", "inner", now, 100);
+        file(&b, "only-right.txt", "right", now, 100);
+        file(&a, "newer.txt", "new", now, 100);
+        file(&b, "newer.txt", "old", now, 3700);
+        file(&a, "older.txt", "old", now, 3700);
+        file(&b, "older.txt", "newer and longer", now, 100);
+        file(&a, "size.txt", "short", now, 100);
+        file(&b, "size.txt", "much longer", now, 100);
+        file(&a, "kind", "file", now, 100);
+        fs::create_dir_all(b.join("kind")).unwrap();
+        file(&a, "unselected.txt", "left", now, 100);
+
+        let (left_location, right_location) =
+            (Location::Path(a.clone()), Location::Path(b.clone()));
+        let (left, right) = (items(&left_location), items(&right_location));
+        let plan = sync_plan(
+            (&left_location, &left),
+            (&right_location, &right),
+            &Verdicts::default(),
+            |item| item.name != "unselected.txt",
+            never_into_itself,
+        )
+        .unwrap();
+        assert_eq!(
+            (plan.from.as_path(), plan.to.as_path()),
+            (a.as_path(), b.as_path())
+        );
+        // Alike entries and those of the other pane are left out; nothing is deleted
+        assert_eq!(
+            plan_entries(&plan),
+            [
+                ("folder".into(), SyncAction::New),
+                ("kind".into(), SyncAction::Replace),
+                ("newer.txt".into(), SyncAction::Replace),
+                ("older.txt".into(), SyncAction::ReplaceNewer),
+                ("only-left.txt".into(), SyncAction::New),
+                ("size.txt".into(), SyncAction::Replace),
+            ]
+        );
+        assert_eq!(plan.copies(), 6);
+        let mut sources = vec![
+            a.join("folder"),
+            a.join("kind"),
+            a.join("newer.txt"),
+            a.join("older.txt"),
+            a.join("only-left.txt"),
+            a.join("size.txt"),
+        ];
+        sources.sort();
+        assert_eq!(plan.batches(), [(b.clone(), sources)]);
+
+        // The other way round, only the right pane's differences go left: its
+        // newer.txt is older and alike in size, so it is not copied
+        let plan = sync_plan(
+            (&right_location, &right),
+            (&left_location, &left),
+            &Verdicts::default(),
+            |_| true,
+            never_into_itself,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_entries(&plan),
+            [
+                ("kind".into(), SyncAction::Replace),
+                ("older.txt".into(), SyncAction::Replace),
+                ("only-right.txt".into(), SyncAction::New),
+                ("size.txt".into(), SyncAction::Replace),
+            ]
+        );
+
+        // Neither listing nor other locations give a plan
+        assert!(
+            sync_plan(
+                (&left_location, &left),
+                (&Location::Trash, &[]),
+                &Verdicts::default(),
+                |_| true,
+                never_into_itself,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_sync_of_search_results_keeps_their_folders_and_skips_what_cannot_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let now = SystemTime::now();
+        file(&a, "x.txt", "x", now, 100);
+        file(&a, "sub/x.txt", "x", now, 100);
+        file(&b, "sub/x.txt", "longer", now, 100);
+        file(&a, "missing/x.txt", "x", now, 100);
+        let results = |base: &Path, subs: &[&str]| -> Vec<Item> {
+            let mut results = items(&Location::Path(base.to_path_buf()));
+            results.retain(|item| !item.metadata.is_dir());
+            for sub in subs {
+                results.extend(items(&Location::Path(base.join(sub))));
+            }
+            results
+        };
+        let search = |base: &Path| {
+            Location::Search(
+                SearchLocation::Path(base.to_path_buf()),
+                "x".into(),
+                false,
+                std::time::Instant::now(),
+            )
+        };
+        let (left, right) = (results(&a, &["sub", "missing"]), results(&b, &["sub"]));
+        let plan = sync_plan(
+            (&search(&a), &left),
+            (&search(&b), &right),
+            &Verdicts::default(),
+            |_| true,
+            never_into_itself,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_entries(&plan),
+            [
+                ("missing/x.txt".into(), SyncAction::MissingFolder),
+                ("sub/x.txt".into(), SyncAction::Replace),
+                ("x.txt".into(), SyncAction::New),
+            ]
+        );
+        assert_eq!(plan.copies(), 2);
+        assert_eq!(
+            plan.batches(),
+            [
+                (b.clone(), vec![a.join("x.txt")]),
+                (b.join("sub"), vec![a.join("sub/x.txt")]),
+            ]
+        );
+
+        // A folder holding the destination is not copied into it
+        let (outer, inner) = (Location::Path(a.clone()), Location::Path(a.join("sub")));
+        let plan = sync_plan(
+            (&outer, &items(&outer)),
+            (&inner, &items(&inner)),
+            &Verdicts::default(),
+            |item| item.name == "sub",
+            |source, to| to.starts_with(source),
+        )
+        .unwrap();
+        assert_eq!(
+            plan_entries(&plan),
+            [("sub".into(), SyncAction::IntoItself)]
+        );
+        assert_eq!(plan.copies(), 0);
+        assert!(plan.batches().is_empty());
     }
 }

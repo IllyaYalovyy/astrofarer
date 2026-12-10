@@ -208,6 +208,7 @@ pub enum Action {
     SplitOpenOpposite,
     SplitSelectChanged,
     SplitSwap,
+    SplitSyncPreview,
     SplitView,
     TabClose,
     TabNew,
@@ -313,6 +314,7 @@ impl Action {
             Self::SplitFocusOther => Message::SplitFocusOther,
             Self::SplitOpenOpposite => Message::SplitOpenOpposite(entity_opt),
             Self::SplitSwap => Message::SplitSwap,
+            Self::SplitSyncPreview => Message::SplitSyncPreview,
             Self::SplitView => Message::SplitToggle,
             Self::TabClose => Message::TabClose(entity_opt),
             Self::TabNew => Message::TabNew,
@@ -528,6 +530,9 @@ pub enum Message {
     SplitContentsDone(u64),
     /// Selects in both panes the entries that differ from the other pane's
     SplitSelectChanged,
+    /// Previews copying the selected differences of the focused pane into the
+    /// other pane's folder, which its confirmation starts
+    SplitSyncPreview,
     /// Focuses the pane of a split view showing this tab
     SplitFocus(Entity),
     /// Focuses the pane of a split view without the focus
@@ -857,6 +862,8 @@ pub enum DialogPage {
     },
     /// Progress of the byte comparison of the split view, which closing cancels
     CompareContents,
+    /// A one-way copy between the panes of the split view, made once confirmed
+    SyncPreview(compare::SyncPlan),
 }
 
 pub struct DialogPages {
@@ -1700,6 +1707,39 @@ impl App {
                 continue;
             };
             tab.select_where(|i, _| differences.get(i).is_some_and(|d| d.any()));
+        }
+    }
+
+    /// Previews a one-way copy of the selected entries of the focused pane that
+    /// differ from the other pane's into the other pane's folder, or says that
+    /// none differ. Nothing is copied until the preview is confirmed, and
+    /// nothing is ever deleted. The panes are compared from now on.
+    fn split_sync_preview(&mut self) -> Task<Message> {
+        let Some(mut split) = self.split_panes() else {
+            return Task::none();
+        };
+        split.compare = true;
+        self.split = Some(split);
+        let [Some(from), Some(to)] = [split.panes[split.focused], split.other()]
+            .map(|pane| self.tab_model.data::<Tab>(pane))
+        else {
+            return Task::none();
+        };
+        let plan = compare::sync_plan(
+            (&from.location, from.items_opt().map_or(&[], Vec::as_slice)),
+            (&to.location, to.items_opt().map_or(&[], Vec::as_slice)),
+            &self.content_verdicts,
+            |item| item.state.selected,
+            |source, to| into_itself(&[source.to_path_buf()], to),
+        );
+        match plan {
+            Some(plan) if !plan.entries.is_empty() => {
+                self.dialog_pages.push_back(DialogPage::SyncPreview(plan))
+            }
+            _ => self
+                .toasts
+                .push(widget::toaster::Toast::new(fl!("sync-nothing")))
+                .map(cosmic::Action::App),
         }
     }
 
@@ -4690,6 +4730,16 @@ impl Application for App {
                         DialogPage::CompareContents => {
                             tasks.push(self.stop_content_compare());
                         }
+                        DialogPage::SyncPreview(plan) => {
+                            // Each copy asks before replacing, as any other copy does
+                            for (to, paths) in plan.batches() {
+                                tasks.push(self.operation(Operation::Copy {
+                                    paths,
+                                    to,
+                                    verify: self.config.verify_copies,
+                                }));
+                            }
+                        }
                         DialogPage::FavoritePathError { path } => {
                             let mut favorites = self.config.favorites.clone();
                             if let Some(i) = favorites
@@ -5939,6 +5989,7 @@ impl Application for App {
                 }
             }
             Message::SplitSelectChanged => self.split_select_changed(),
+            Message::SplitSyncPreview => return self.split_sync_preview(),
             Message::SplitFocus(entity) => return self.split_focus(entity),
             Message::SplitFocusOther => {
                 if let Some(split) = self.split_panes() {
@@ -8025,6 +8076,59 @@ impl Application for App {
                         .girth(Length::Fixed(4.0)),
                     )
                     .primary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
+            DialogPage::SyncPreview(plan) => {
+                let to = plan.to.display().to_string();
+                let rows = plan.entries.iter().map(|entry| {
+                    let (label, style): (String, fn(&cosmic::Theme) -> _) = match entry.action {
+                        compare::SyncAction::New => (fl!("sync-new"), compare::one_sided_text),
+                        compare::SyncAction::Replace => (fl!("sync-replace"), compare::size_text),
+                        compare::SyncAction::ReplaceNewer => {
+                            (fl!("sync-replace-newer"), compare::newer_text)
+                        }
+                        compare::SyncAction::MissingFolder => {
+                            (fl!("sync-missing-folder"), compare::newer_text)
+                        }
+                        compare::SyncAction::IntoItself => {
+                            (fl!("sync-into-itself"), compare::newer_text)
+                        }
+                    };
+                    widget::row::with_children(vec![
+                        widget::text::body(entry.relative.display().to_string())
+                            .width(Length::Fill)
+                            .into(),
+                        widget::text::body(label)
+                            .class(cosmic::theme::Text::Custom(style))
+                            .into(),
+                    ])
+                    .spacing(space_s)
+                    .into()
+                });
+                let list = widget::column::with_children(rows.collect::<Vec<_>>())
+                    .spacing(space_xxs)
+                    .width(Length::Fill);
+                let copies = plan.copies();
+                let mut copy = widget::button::suggested(fl!("copy"));
+                if copies > 0 {
+                    copy = copy.on_press(Message::DialogComplete);
+                }
+                widget::dialog()
+                    .title(fl!("sync-preview"))
+                    .body(format!(
+                        "{}\n\n{}",
+                        fl!(
+                            "sync-preview-direction",
+                            count = copies,
+                            from = plan.from.display().to_string(),
+                            to = to.clone()
+                        ),
+                        fl!("sync-preview-kept", to = to)
+                    ))
+                    .control(widget::container(widget::scrollable(list)).max_height(240.0))
+                    .primary_action(copy)
+                    .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                     )
             }
@@ -16195,5 +16299,244 @@ mod split_view_tests {
         assert!(app.content_verdicts.is_empty());
 
         assert_eq!(tree(tmp.path()), before, "comparing changed no file");
+    }
+
+    /// Performs the pending operation with this id as the app would, answering
+    /// each question about replacing an entry with what `answer` gives for its
+    /// name, and returns the names asked about.
+    fn perform_answering(
+        app: &mut App,
+        id: u64,
+        answer: impl Fn(&str) -> ReplaceResult,
+    ) -> Vec<String> {
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let (tx, mut asked) = cosmic::iced::futures::channel::mpsc::channel(1);
+        let performed = std::thread::spawn(move || {
+            compio::runtime::Runtime::new().unwrap().block_on(async {
+                let tx = Arc::new(tokio::sync::Mutex::new(tx));
+                operation.perform(&tx, controller).await
+            })
+        });
+        let started = Instant::now();
+        let mut questions = Vec::new();
+        while !performed.is_finished() {
+            if let Ok(Message::DialogPush(DialogPage::Replace { to, tx, .. }, _)) = asked.try_recv()
+            {
+                questions.push(to.name.clone());
+                tx.try_send(answer(&to.name)).unwrap();
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "stuck");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let done = performed.join().unwrap().expect("the copy succeeds");
+        let _ = app.update(Message::PendingComplete(id, done));
+        questions.sort();
+        questions
+    }
+
+    /// Clicks `text` in the dialog and returns what that sends.
+    fn click_dialog(app: &App, text: &str) -> Vec<Message> {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(800.0, 600.0),
+            app.dialog().expect("a dialog"),
+        );
+        let at = ui
+            .find(text.to_owned())
+            .unwrap_or_else(|err| panic!("{text:?} is not shown: {err}"))
+            .bounds()
+            .center();
+        ui.point_at(at);
+        let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn sync_preview_shows_direction_and_targets_and_cancelling_changes_nothing() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("left"), tmp.path().join("right"));
+        let now = time::SystemTime::now();
+        let write = |path: PathBuf, contents: &str, age: u64| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+        };
+        for dir in [&a, &b] {
+            write(dir.join("same.txt"), "same", 100);
+        }
+        write(a.join("only-left.txt"), "left", 100);
+        write(a.join("new-folder/inner.txt"), "inner", 100);
+        write(a.join("unselected.txt"), "left", 100);
+        write(b.join("only-right.txt"), "right", 100);
+        write(a.join("newer.txt"), "new", 100);
+        write(b.join("newer.txt"), "old", 3700);
+        write(a.join("older.txt"), "old", 3700);
+        write(b.join("older.txt"), "newer and longer", 100);
+        write(a.join("size.txt"), "short", 100);
+        write(b.join("size.txt"), "much longer", 100);
+        let (left_before, right_before) = (tree(&a), tree(&b));
+
+        let (mut app, left, right) = split_app(&a, &b);
+        let _ = app.update(Message::SplitFocus(left));
+        // The changed entries of both panes, the left's unselected.txt left
+        // out and its alike same.txt added
+        let _ = app.update(Action::SplitSelectChanged.message(None));
+        let tab = app.tab_model.data_mut::<Tab>(left).unwrap();
+        for item in tab.items_opt.iter_mut().flatten() {
+            match item.name.as_str() {
+                "unselected.txt" => item.state.selected = false,
+                "same.txt" => item.state.selected = true,
+                _ => {}
+            }
+        }
+
+        // The preview goes from the focused pane to the other, with the
+        // selected differences only; the right pane's selection is not copied
+        let _ = app.update(Action::SplitSyncPreview.message(None));
+        let Some(DialogPage::SyncPreview(plan)) = app.dialog_pages.front().cloned() else {
+            panic!("no preview: {:?}", app.dialog_pages.front());
+        };
+        assert_eq!(Location::Path(plan.from.clone()), state(&app, left).0);
+        assert_eq!(Location::Path(plan.to.clone()), state(&app, right).0);
+        let entries: Vec<_> = plan
+            .entries
+            .iter()
+            .map(|entry| (entry.relative.to_str().unwrap(), entry.action))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("new-folder", compare::SyncAction::New),
+                ("newer.txt", compare::SyncAction::Replace),
+                ("older.txt", compare::SyncAction::ReplaceNewer),
+                ("only-left.txt", compare::SyncAction::New),
+                ("size.txt", compare::SyncAction::Replace),
+            ]
+        );
+        assert!(app.split.unwrap().compare, "the panes show why");
+
+        // It says which way and where each entry goes
+        let (from, to) = (
+            plan.from.display().to_string(),
+            plan.to.display().to_string(),
+        );
+        let body = format!(
+            "{}\n\n{}",
+            fl!(
+                "sync-preview-direction",
+                count = 5,
+                from = from.clone(),
+                to = to.clone()
+            ),
+            fl!("sync-preview-kept", to = to.clone())
+        );
+        let plain: String = body
+            .chars()
+            .filter(|c| !matches!(c, '\u{2068}' | '\u{2069}'))
+            .collect();
+        assert!(plain.contains(&format!("from {from} to {to}.")), "{plain}");
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(800.0, 600.0),
+            app.dialog().expect("the preview"),
+        );
+        for text in [
+            body.as_str(),
+            "new-folder",
+            "older.txt",
+            "only-left.txt",
+            &fl!("sync-new"),
+            &fl!("sync-replace"),
+            &fl!("sync-replace-newer"),
+        ] {
+            assert!(ui.find(text.to_owned()).is_ok(), "{text:?} is not shown");
+        }
+        for text in ["same.txt", "unselected.txt", "only-right.txt"] {
+            assert!(ui.find(text.to_owned()).is_err(), "{text:?} is shown");
+        }
+        if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the preview")
+                .matches_image(PathBuf::from(dir).join("sync-preview.png"))
+                .expect("write the preview render");
+        }
+        drop(ui);
+
+        // Cancelling closes it and copies nothing
+        let messages = click_dialog(&app, &fl!("cancel"));
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::DialogCancel)),
+            "{messages:?}"
+        );
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(app.dialog_pages.front().is_none());
+        assert!(app.pending_operations.is_empty());
+        assert_eq!(tree(&a), left_before, "cancelling changed nothing");
+        assert_eq!(tree(&b), right_before, "cancelling changed nothing");
+
+        // Confirmed, it copies into the other pane's folder and asks before
+        // replacing, as any copy does; the newer file there is kept
+        let _ = app.update(Action::SplitSyncPreview.message(None));
+        let id = app.pending_operation_id;
+        // The tasks own the copy's controller; dropping them would cancel it
+        let _queued: Vec<_> = click_dialog(&app, &fl!("copy"))
+            .into_iter()
+            .map(|message| app.update(message))
+            .collect();
+        assert!(app.dialog_pages.front().is_none());
+        let Some((Operation::Copy { paths, to, .. }, _)) = app.pending_operations.get(&id) else {
+            panic!("no copy: {:?}", app.pending_operations.keys());
+        };
+        assert_eq!(to, &plan.to);
+        assert_eq!(paths.len(), 5);
+        assert_eq!(app.pending_operations.len(), 1);
+        let asked = perform_answering(&mut app, id, |name| {
+            if name == "older.txt" {
+                ReplaceResult::Skip(false)
+            } else {
+                ReplaceResult::Replace(false)
+            }
+        });
+        assert_eq!(asked, ["newer.txt", "older.txt", "size.txt"]);
+
+        assert_eq!(tree(&a), left_before, "the source is unchanged");
+        let read = |name: &str| fs::read_to_string(b.join(name)).unwrap();
+        assert_eq!(read("only-left.txt"), "left");
+        assert_eq!(read("new-folder/inner.txt"), "inner");
+        assert_eq!(read("newer.txt"), "new");
+        assert_eq!(read("size.txt"), "short");
+        assert!(!b.join("unselected.txt").exists());
+        // Entries of the destination only, alike or kept by the answer survive
+        let right_after = tree(&b);
+        for kept in ["only-right.txt", "same.txt", "older.txt"] {
+            let entry = |entries: &[(PathBuf, bool, u64, Vec<u8>, time::SystemTime)]| {
+                entries
+                    .iter()
+                    .find(|entry| entry.0 == b.join(kept))
+                    .cloned()
+            };
+            assert!(entry(&right_before).is_some());
+            assert_eq!(entry(&right_after), entry(&right_before), "{kept}");
+        }
+
+        // With no selected difference there is nothing to preview
+        let tab = app.tab_model.data_mut::<Tab>(left).unwrap();
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = item.name == "same.txt";
+        }
+        let _ = app.update(Action::SplitSyncPreview.message(None));
+        assert!(app.dialog_pages.front().is_none());
     }
 }

@@ -592,6 +592,19 @@ compare-content-differs = Contents differ from the other pane
 compare-contents = Compare contents
 compare-contents-progress = Compared {$done} of {$total} pairs of files of the same size
 select-changed = Select changed files
+sync-to-other-pane = Copy differences to other pane...
+sync-preview = Copy differences to other pane
+sync-preview-direction = Copy {$count ->
+    [one] 1 selected entry
+   *[other] {$count} selected entries
+} from {$from} to {$to}.
+sync-preview-kept = Nothing is deleted: entries found only in {$to} are kept. Copying asks before replacing an entry.
+sync-new = New
+sync-replace = Replaces the existing entry
+sync-replace-newer = Replaces a newer file
+sync-missing-folder = Not copied: its folder is not in the destination
+sync-into-itself = Not copied: it holds the destination
+sync-nothing = None of the selected entries differ from the other pane
 open-in-other-pane = Open in other pane
 gallery-preview = Gallery preview
 menu-settings = Settings...

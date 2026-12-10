@@ -32,6 +32,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   already compared. Files compared before are not read again until either is
   listed changed. **View -> Select changed files** selects, in both panes, the
   entries found in one pane only, the newer files and those of other size or bytes.
+- In split view, **View -> Copy differences to other pane...** previews copying
+  the selected entries of the focused pane that differ from the other pane's
+  into the other pane's folder: it names both folders and lists each target as
+  new, replacing an entry or replacing a newer file. Cancel copies nothing; the
+  copy asks before replacing, as any copy does, and never deletes, so entries
+  found only in the other pane are kept.
 - In split view, files dragged from one pane can be dropped on a folder in the
   other pane or on the other pane's empty area; the target is highlighted while
   the files are over it. Holding Ctrl copies them and Shift moves them, even to

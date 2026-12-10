@@ -25,6 +25,10 @@ This document provides a regression testing checklist for Astrofarer.
       tooltips say the contents differ. With a large pair, Cancel closes the dialog at once and marks nothing more.
       View -> Select changed files selects, in both panes, the one-sided, newer and differing entries. No file's
       contents or modification times change (`stat`).
+- [ ] In split view of two disposable folders, select changed files and choose View -> Copy differences to other
+      pane: the preview names the focused pane's folder as the source, the other as the destination, and lists each
+      selected difference as new or replacing. Cancel: no file changes (`stat`). Again and Copy: the replace question
+      appears for each existing entry, and entries found only in the destination are still there.
 - [ ] In split view, drag a file from one pane onto a folder in the other pane, then onto that pane's empty area:
       the target is highlighted and the file is moved. Repeat holding Ctrl (copied) and Shift (moved), and press
       Ctrl only once over the target. Drop a folder onto a folder inside it or onto a link to one: a message says it
