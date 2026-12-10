@@ -86,6 +86,7 @@ discard = Discard
 discarding-copy = Discarding the partial copy of "{$name}"
 discarded-copy = Discarded the partial copy of "{$name}"
 failed-discard-copy = Couldn't discard the partial copy of {$name}
+into-itself = A folder can't be copied or moved into itself
 interrupted-copies-found = {$count ->
         [one] A copy was interrupted
         *[other] {$count} copies were interrupted

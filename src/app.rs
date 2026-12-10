@@ -729,6 +729,22 @@ fn passwords_differ(archive_type: ArchiveType, password: &Password, confirm: &Pa
     archive_type == ArchiveType::Zip && password != confirm
 }
 
+/// Whether `to` is one of the folders `paths` or inside one, where a copy or move would
+/// put a folder into itself. Symbolic links to `to` and on the way to it are followed;
+/// a path that is itself a link stays the link, which can go into its own target.
+fn into_itself(paths: &[PathBuf], to: &Path) -> bool {
+    let to = fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf());
+    paths.iter().any(|path| {
+        let path = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                fs::canonicalize(parent).map_or_else(|_| path.clone(), |parent| parent.join(name))
+            }
+            _ => path.clone(),
+        };
+        to.starts_with(path)
+    })
+}
+
 #[derive(Clone, Debug)]
 pub enum DialogPage {
     Compress {
@@ -5222,6 +5238,13 @@ impl Application for App {
             }
             Message::PasteContents(to, mut contents) => {
                 contents.paths.retain(|p| *p != to);
+                if into_itself(&contents.paths, &to) {
+                    log::warn!("not putting {:?} into itself at {to:?}", contents.paths);
+                    return self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!("into-itself")))
+                        .map(cosmic::Action::App);
+                }
                 if !contents.paths.is_empty() {
                     return match contents.kind {
                         ClipboardKind::Copy => self.operation(Operation::Copy {
@@ -14010,7 +14033,7 @@ mod split_view_tests {
     use super::*;
     use cosmic::iced::keyboard::key::{Code, Named};
     use cosmic::iced::mouse::Event as MouseEvent;
-    use cosmic::iced::{Event, Size};
+    use cosmic::iced::{Event, Point, Size};
 
     const WINDOW: Size = Size::new(1000.0, 600.0);
 
@@ -14501,5 +14524,367 @@ mod split_view_tests {
         press_open_opposite(&mut app);
         assert_eq!(state(&app, left).0, loc(&a));
         assert_eq!(outlined(&app), right);
+    }
+
+    struct NoSurface;
+
+    impl cosmic::iced::runtime::window::raw_window_handle::HasWindowHandle for NoSurface {
+        fn window_handle(
+            &self,
+        ) -> Result<
+            cosmic::iced::runtime::window::raw_window_handle::WindowHandle<'_>,
+            cosmic::iced::runtime::window::raw_window_handle::HandleError,
+        > {
+            Err(cosmic::iced::runtime::window::raw_window_handle::HandleError::Unavailable)
+        }
+    }
+
+    /// Changes the keys held in the main window, the way the window reports them.
+    fn hold(app: &mut App, modifiers: Modifiers) {
+        let window_id = app.core.main_window_id().unwrap_or_else(|| {
+            let id = window::Id::unique();
+            app.core.set_main_window_id(Some(id));
+            id
+        });
+        let _ = app.update(Message::ModifiersChanged(window_id, modifiers));
+        assert_eq!(app.modifiers, modifiers);
+    }
+
+    fn center_of(app: &App, text: &str) -> Point {
+        iced_test::Simulator::with_size(iced_test::core::Settings::default(), WINDOW, app.view())
+            .find(text.to_owned())
+            .unwrap_or_else(|err| panic!("{text:?} is not shown: {err}"))
+            .bounds()
+            .center()
+    }
+
+    /// Drags `paths` from a source offering copy and move into the window and drops them
+    /// at `at`, as the compositor does: the innermost destination registered there gets
+    /// them with the action chosen from what it accepts and prefers (smithay's default
+    /// chooser). Returns what the window reports, the accepted and preferred actions of
+    /// that destination and the chosen action.
+    fn drop_at(
+        app: &App,
+        paths: &[&Path],
+        at: Point,
+    ) -> (Vec<Message>, (DndAction, DndAction), DndAction) {
+        use cosmic::iced::clipboard::dnd::{DndEvent, DndSurface, OfferEvent};
+        use cosmic::iced::core::renderer::Headless;
+        use iced_test::runtime::{UserInterface, user_interface};
+
+        let mime = "text/uri-list".to_string();
+        let mut renderer =
+            iced_test::futures::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+                cosmic::iced::Font::DEFAULT,
+                cosmic::iced::Pixels(16.0),
+                std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+            ))
+            .expect("headless renderer");
+        let mut ui = UserInterface::build(
+            app.view(),
+            WINDOW,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        let (x, y) = (f64::from(at.x), f64::from(at.y));
+        let destination = ui
+            .dnd_rectangles(0, &renderer)
+            .into_rectangles()
+            .into_iter()
+            .find(|d| {
+                let r = &d.rectangle;
+                (r.x..r.x + r.width).contains(&x)
+                    && (r.y..r.y + r.height).contains(&y)
+                    && d.mime_types.iter().any(|m| *m == mime)
+            })
+            .unwrap_or_else(|| panic!("no drop is delivered at {at:?}"));
+        let available = (DndAction::Copy | DndAction::Move).intersection(destination.actions);
+        let action = [destination.preferred, DndAction::Copy, DndAction::Move]
+            .into_iter()
+            .find(|a| !a.is_empty() && available.contains(*a))
+            .unwrap_or(DndAction::empty());
+
+        let data: String = paths
+            .iter()
+            .map(|path| format!("{}\r\n", url::Url::from_file_path(path).unwrap()))
+            .collect();
+        let id = Some(destination.id);
+        let events: Vec<_> = [
+            OfferEvent::Enter {
+                x,
+                y,
+                mime_types: vec![mime.clone()],
+                surface: DndSurface(Arc::new(NoSurface)),
+            },
+            OfferEvent::SelectedAction(action),
+            OfferEvent::Motion { x, y },
+            OfferEvent::Drop,
+            OfferEvent::Data {
+                data: data.into_bytes(),
+                mime_type: mime,
+            },
+        ]
+        .into_iter()
+        .map(|offer| Event::Dnd(DndEvent::Offer(id, offer)))
+        .collect();
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &events,
+            cosmic::iced::mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut cosmic::iced::core::clipboard::Null,
+            &mut messages,
+        );
+        (
+            messages,
+            (destination.actions, destination.preferred),
+            action,
+        )
+    }
+
+    /// Delivers what a drop reported: the target is entered, highlighted, then dropped on.
+    /// Returns the operation it started, if any, and the number of tasks the drop gave the
+    /// window. A refused drop only shows a message, whose closing is its one task: the
+    /// toaster draws it in an overlay, which the widget search of the tests cannot see.
+    fn deliver_drop(
+        app: &mut App,
+        messages: Vec<Message>,
+        pane: Entity,
+        to: &Path,
+        render: Option<&str>,
+    ) -> (Option<Operation>, usize) {
+        let to = Location::Path(to.to_path_buf()).normalize();
+        // Besides the pane noticing its size and the pointer
+        let messages: Vec<_> = messages
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    Message::TabMessage(_, tab::Message::DndEnter(_) | tab::Message::Drop(_))
+                )
+            })
+            .collect();
+        let [enter, drop] = <[Message; 2]>::try_from(messages).expect("an enter and a drop");
+        assert!(
+            matches!(&enter, Message::TabMessage(Some(e), tab::Message::DndEnter(l))
+                if *e == pane && l.normalize() == to),
+            "{enter:?}"
+        );
+        assert!(
+            matches!(&drop, Message::TabMessage(Some(e), tab::Message::Drop(Some((l, _))))
+                if *e == pane && l.normalize() == to),
+            "{drop:?}"
+        );
+        let _ = app.update(enter);
+        let hovered = |app: &App| {
+            app.tab_model
+                .data::<Tab>(pane)
+                .unwrap()
+                .dnd_hovered
+                .as_ref()
+                .map(|(l, _)| l.normalize())
+        };
+        // The target is highlighted while the files are over it
+        assert_eq!(hovered(app), Some(to));
+        if let Some(name) = render {
+            save_window(app, name);
+        }
+        let before = app.pending_operations.len();
+        let tasks = app.update(drop).units();
+        assert_eq!(hovered(app), None);
+        assert!(app.pending_operations.len() <= before + 1);
+        let operation = (app.pending_operations.len() > before)
+            .then(|| app.pending_operations.pop_last().unwrap().1.0);
+        (operation, tasks)
+    }
+
+    #[test]
+    fn drops_on_the_other_pane_copy_or_move_as_the_keys_say() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (_tmp, a, b) = folders();
+        let (a, b) = (fs::canonicalize(a).unwrap(), fs::canonicalize(b).unwrap());
+        let inbox = b.join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        let (mut app, left, right) = split_app(&a, &b);
+        // Dragged from the focused left pane into the right one
+        let _ = app.update(Message::SplitFocus(left));
+        let apple = a.join("apple.txt");
+        let on_inbox = center_of(&app, "inbox");
+        let banana = center_of(&app, "banana.\u{200b}txt");
+        let on_background = Point::new(banana.x, banana.y + 200.0);
+        let both = DndAction::Copy | DndAction::Move;
+
+        for (to, at) in [(&inbox, on_inbox), (&b, on_background)] {
+            for (keys, accepted, expected) in [
+                (Modifiers::empty(), (both, DndAction::Move), DndAction::Move),
+                (
+                    Modifiers::CTRL,
+                    (DndAction::Copy, DndAction::Copy),
+                    DndAction::Copy,
+                ),
+                (
+                    Modifiers::SHIFT,
+                    (DndAction::Move, DndAction::Move),
+                    DndAction::Move,
+                ),
+                // Both keys ask for a link, which is not offered: the default stands
+                (
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                    (both, DndAction::Move),
+                    DndAction::Move,
+                ),
+            ] {
+                let case = format!("{keys:?} over {to:?}");
+                hold(&mut app, keys);
+                let (messages, offered, chosen) = drop_at(&app, &[&apple], at);
+                assert_eq!((offered, chosen), (accepted, expected), "{case}");
+                let render =
+                    (to == &inbox && keys == Modifiers::CTRL).then_some("split-drop-hover-inbox");
+                let (operation, _) = deliver_drop(&mut app, messages, right, to, render);
+                match operation {
+                    Some(Operation::Copy {
+                        paths, to: into, ..
+                    }) if expected == DndAction::Copy => {
+                        assert_eq!((paths, &into), (vec![apple.clone()], to), "{case}");
+                    }
+                    Some(Operation::Move {
+                        paths,
+                        to: into,
+                        cross_device_copy,
+                        ..
+                    }) if expected == DndAction::Move => {
+                        assert_eq!((paths, &into), (vec![apple.clone()], to), "{case}");
+                        // Only a move without a key copies to another file system
+                        assert_eq!(cross_device_copy, keys != Modifiers::SHIFT, "{case}");
+                    }
+                    other => panic!("{case}: unexpected {other:?}"),
+                }
+            }
+        }
+
+        // A key pressed or released over the folder, after the action was chosen, still
+        // decides: the compositor only chooses again on entering another destination.
+        for (entered, dropped, expected) in [
+            (Modifiers::empty(), Modifiers::CTRL, "copy"),
+            (Modifiers::empty(), Modifiers::SHIFT, "move"),
+            (Modifiers::CTRL, Modifiers::SHIFT, "move"),
+            (Modifiers::CTRL, Modifiers::empty(), "copy"),
+            (Modifiers::SHIFT, Modifiers::empty(), "move or copy across"),
+        ] {
+            hold(&mut app, entered);
+            let (messages, _, _) = drop_at(&app, &[&apple], on_inbox);
+            hold(&mut app, dropped);
+            let (operation, _) = deliver_drop(&mut app, messages, right, &inbox, None);
+            let done = match operation {
+                Some(Operation::Copy { .. }) => "copy",
+                Some(Operation::Move {
+                    cross_device_copy: false,
+                    ..
+                }) => "move",
+                Some(Operation::Move {
+                    cross_device_copy: true,
+                    ..
+                }) => "move or copy across",
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(done, expected, "{entered:?} then {dropped:?}");
+        }
+        // Nothing was copied or moved: the operations were only queued here
+        assert!(apple.exists() && fs::read_dir(&inbox).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_folder_dropped_into_itself_is_rejected() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (tmp, a, b) = folders();
+        let (a, b) = (fs::canonicalize(a).unwrap(), fs::canonicalize(b).unwrap());
+        let inner = a.join("inner");
+        fs::create_dir_all(inner.join("deep")).unwrap();
+        // A link to the folder inside, which leads into `a` too
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&inner, &link).unwrap();
+        let (mut app, left, right) = split_app(&a, &b);
+        // The right pane shows the contents of `a`, which is dragged from the left
+        navigate(&mut app, right, &a);
+        let _ = app.update(Message::SplitFocus(left));
+        navigate(&mut app, left, &b);
+        let on_inner = center_of(&app, "inner");
+        let apple = center_of(&app, "apple.\u{200b}txt");
+        let on_background = Point::new(apple.x, apple.y + 200.0);
+
+        for keys in [Modifiers::empty(), Modifiers::CTRL, Modifiers::SHIFT] {
+            hold(&mut app, keys);
+            // Into a folder inside it: refused, and the window says why
+            let (messages, _, _) = drop_at(&app, &[&a], on_inner);
+            let render = (keys == Modifiers::CTRL).then_some("split-drop-into-itself");
+            let refused = (None, 1);
+            assert_eq!(
+                deliver_drop(&mut app, messages, right, &inner, None),
+                refused,
+                "{keys:?}"
+            );
+            if let Some(name) = render {
+                save_window(&app, name);
+            }
+            // With a file beside it, nothing at all is copied or moved
+            let (messages, _, _) = drop_at(&app, &[&b.join("banana.txt"), &a], on_inner);
+            assert_eq!(
+                deliver_drop(&mut app, messages, right, &inner, None),
+                refused
+            );
+            // Into itself, shown in the other pane: nothing happens
+            let (messages, _, _) = drop_at(&app, &[&a], on_background);
+            assert_eq!(deliver_drop(&mut app, messages, right, &a, None), (None, 0));
+        }
+
+        // Into a folder inside it reached through a link
+        hold(&mut app, Modifiers::empty());
+        navigate(&mut app, right, tmp.path());
+        let on_link = center_of(&app, "link");
+        let (messages, _, _) = drop_at(&app, &[&a], on_link);
+        assert_eq!(
+            deliver_drop(&mut app, messages, right, &link, None),
+            (None, 1)
+        );
+
+        // A file of the folder, or the link itself, can still go into the folder inside
+        navigate(&mut app, right, &a);
+        let avocado = a.join("avocado.txt");
+        let (messages, _, _) = drop_at(&app, &[&avocado, &link], on_inner);
+        match deliver_drop(&mut app, messages, right, &inner, None).0 {
+            Some(Operation::Move { paths, to, .. }) => {
+                assert_eq!((paths, to), (vec![avocado, link], inner.clone()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(a.join("apple.txt").exists() && !inner.join("a").exists());
+    }
+
+    #[test]
+    fn into_itself_compares_whole_names_and_resolves_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, ab) = (tmp.path().join("a"), tmp.path().join("ab"));
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir(&ab).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(a.join("sub"), &link).unwrap();
+        let cases = [
+            (&a, a.join("sub"), true),
+            (&a, a.clone(), true),
+            (&a, link.clone(), true),
+            (&a, ab.clone(), false),
+            (&a, tmp.path().to_path_buf(), false),
+            // The link itself, not the folder it leads to, would go into that folder
+            (&link, a.join("sub"), false),
+        ];
+        for (path, to, expected) in cases {
+            assert_eq!(
+                into_itself(std::slice::from_ref(path), &to),
+                expected,
+                "{path:?} into {to:?}"
+            );
+        }
     }
 }

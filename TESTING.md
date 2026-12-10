@@ -15,6 +15,10 @@ This document provides a regression testing checklist for Astrofarer.
       renames the outlined pane's selection. Ctrl+U swaps the sides with the outline staying on its folder.
       Ctrl+Shift+Enter on a selected folder (or with none selected) shows it in the other pane; without a split
       it opens one. The outline does not move.
+- [ ] In split view, drag a file from one pane onto a folder in the other pane, then onto that pane's empty area:
+      the target is highlighted and the file is moved. Repeat holding Ctrl (copied) and Shift (moved), and press
+      Ctrl only once over the target. Drop a folder onto a folder inside it or onto a link to one: a message says it
+      can't be copied or moved into itself and nothing changes.
 - [ ] Hover over the top item in the folder, then scroll down until it's out of view (while still hovered).
       On scrolling back up (with the mouse in a different position), the item should not have the hover highlight.
 - [ ] Right-click an item in the sidebar. No visual change should occur with the rest of the items.

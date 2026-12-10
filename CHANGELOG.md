@@ -18,6 +18,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   **Ctrl+Shift+Enter** (Open in other pane) shows the selected folder, or the
   current one, in the other pane, splitting the window first if needed. The
   focus stays where it was, so shortcuts keep acting on the outlined pane.
+- In split view, files dragged from one pane can be dropped on a folder in the
+  other pane or on the other pane's empty area; the target is highlighted while
+  the files are over it. Holding Ctrl copies them and Shift moves them, even to
+  another drive, also when pressed after reaching the target; without a key
+  they are moved (copied to another drive). A folder dropped or pasted into itself or a folder inside it
+  is refused with a message, and nothing is copied or moved.
 - Searches can be saved in the sidebar. While a search is shown, **File ->
   Save search...** (also in the right-click menu of the results) keeps its
   folder, text and filters under a name of your choice. Its sidebar entry,

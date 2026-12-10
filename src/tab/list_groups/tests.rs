@@ -333,14 +333,14 @@ fn text_bounds(tab: &Tab, text: &str) -> Option<Rectangle> {
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
         FRAME,
-        tab.list_view().1,
+        tab.list_view(Modifiers::empty()).1,
     );
     ui.find(text).ok().map(|found| found.bounds())
 }
 
 /// Vertical extents of the drop targets of the list, those of its folder rows.
 fn drop_targets(tab: &Tab) -> Vec<(f32, f32)> {
-    let mut element = tab.list_view().1;
+    let mut element = tab.list_view(Modifiers::empty()).1;
     let (tree, node, renderer) = lay_out(&mut element, FRAME);
     let mut destinations = clipboard::DndDestinationRectangles::new();
     element
@@ -948,7 +948,7 @@ fn the_drag_image_keeps_dragged_rows_as_far_apart_as_the_list() -> io::Result<()
     let clicked = index(&tab, "banana.png");
     ctrl(&mut tab, Message::Click(Some(clicked)));
 
-    let mut drag = tab.list_view().0.expect("a drag image");
+    let mut drag = tab.list_view(Modifiers::empty()).0.expect("a drag image");
     let (_, node, _) = lay_out(&mut drag, FRAME);
     // The dragged rows are as high as their icons; between apple and banana are the rows
     // of cherry and elder and the beta header, and damson follows
@@ -1088,7 +1088,7 @@ fn without_grouping_the_list_is_laid_out_and_navigated_as_before() -> io::Result
     ];
     assert_eq!(order(&tab), names);
 
-    let (_, node, _) = lay_out(&mut tab.list_view().1, FRAME);
+    let (_, node, _) = lay_out(&mut tab.list_view(Modifiers::empty()).1, FRAME);
     assert_eq!(recorded(&tab), ungrouped_rects(&tab));
     assert!(tab.group_headers.borrow().is_empty());
     assert_eq!(node.size().width, FRAME.width);
@@ -1145,7 +1145,7 @@ fn grid_view_ignores_the_grouping() -> io::Result<()> {
     assert_eq!(selected(&tab).len(), names.len());
 
     {
-        let (_, element, _) = tab.grid_view();
+        let (_, element, _) = tab.grid_view(Modifiers::empty());
         let mut ui =
             iced_test::Simulator::with_size(iced_test::core::Settings::default(), FRAME, element);
         assert!(ui.find(shown(&tab, "apple.txt").as_str()).is_ok());

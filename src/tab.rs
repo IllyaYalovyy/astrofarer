@@ -2719,6 +2719,11 @@ impl Tab {
             }
             Message::Drop(Some((to, mut from))) => {
                 self.dnd_hovered = None;
+                // The compositor ignores the keys, and keeps the action chosen when the
+                // pointer entered the folder: the keys held at the drop decide.
+                if let Some(action) = drop_action(modifiers) {
+                    from.kind = drop_kind(action, true);
+                }
                 match to {
                     Location::Desktop(to, ..)
                     | Location::Path(to)
@@ -3329,27 +3334,19 @@ impl Tab {
         &self,
         location: &Location,
         element: impl Into<Element<'a, Message>>,
+        modifiers: Modifiers,
     ) -> Element<'a, Message> {
         let location1 = location.clone();
         let location2 = location.clone();
         let location3 = location.clone();
         let is_dnd_hovered = self.dnd_hovered.as_ref().map(|(l, _)| l) == Some(location);
+        let (actions, preferred) = drop_actions(modifiers);
         let mut container = widget::container(
             DndDestination::for_data::<ClipboardPaste>(element, move |data, action| {
-                if let Some(mut data) = data {
-                    if action == DndAction::Copy {
-                        Message::Drop(Some((location1.clone(), data)))
-                    } else if action == DndAction::Move {
-                        data.kind = ClipboardKind::Cut { is_dnd: true };
-                        Message::Drop(Some((location1.clone(), data)))
-                    } else {
-                        log::warn!("unsupported action: {action:?}");
-                        Message::Drop(None)
-                    }
-                } else {
-                    Message::Drop(None)
-                }
+                drop_message(&location1, data, action)
             })
+            .action(actions)
+            .preferred_action(preferred)
             .on_enter(move |_, _, _| Message::DndEnter(location2.clone()))
             .on_leave(move || Message::DndLeave(location3.clone())),
         );
@@ -3541,7 +3538,7 @@ impl Tab {
             .into()
     }
 
-    pub fn location_view(&self) -> Element<'_, Message> {
+    pub fn location_view(&self, modifiers: Modifiers) -> Element<'_, Message> {
         //TODO: responsiveness is done in a hacky way, potentially move this to a custom widget?
         fn text_width<'a>(
             content: &'a str,
@@ -3857,7 +3854,7 @@ impl Tab {
                     if let Some(window_id) = self.window_id {
                         context_menu = context_menu.window_id(window_id);
                     }
-                    children.push(self.dnd_dest(&location, context_menu));
+                    children.push(self.dnd_dest(&location, context_menu, modifiers));
 
                     if found_home || overflow {
                         break;
@@ -3943,6 +3940,7 @@ impl Tab {
 
     pub fn grid_view(
         &self,
+        modifiers: Modifiers,
     ) -> (
         Option<Element<'static, Message>>,
         Element<'_, Message>,
@@ -4112,7 +4110,7 @@ impl Tab {
 
                     let column: Element<Message> =
                         if item.metadata.is_dir() && item.location_opt.is_some() {
-                            self.dnd_dest(&item.location_opt.clone().unwrap(), column)
+                            self.dnd_dest(&item.location_opt.clone().unwrap(), column, modifiers)
                         } else {
                             column.into()
                         };
@@ -4287,6 +4285,7 @@ impl Tab {
 
     pub fn list_view(
         &self,
+        modifiers: Modifiers,
     ) -> (
         Option<Element<'static, Message>>,
         Element<'_, Message>,
@@ -4590,7 +4589,7 @@ impl Tab {
                     let button_row: Element<_> = if item.metadata.is_dir()
                         && let Some(location) = item.location_opt.as_ref()
                     {
-                        self.dnd_dest(location, button_row)
+                        self.dnd_dest(location, button_row, modifiers)
                     } else {
                         button_row.into()
                     };
@@ -4742,11 +4741,11 @@ impl Tab {
         let location_view_opt = if matches!(self.mode, Mode::Desktop) {
             None
         } else {
-            Some(self.location_view())
+            Some(self.location_view(*modifiers))
         };
         let (drag_list, mut item_view, can_scroll) = match self.config.view {
-            View::Grid => self.grid_view(),
-            View::List => self.list_view(),
+            View::Grid => self.grid_view(*modifiers),
+            View::List => self.list_view(*modifiers),
         };
         item_view = widget::container(item_view).width(Length::Fill).into();
         let files = self
@@ -4961,21 +4960,12 @@ impl Tab {
 
         let tab_location_2 = self.location.clone();
         let tab_location_3 = self.location.clone();
+        let (actions, preferred) = drop_actions(*modifiers);
         let dnd_dest = DndDestination::for_data(tab_view, move |data, action| {
-            if let Some(mut data) = data {
-                if action == DndAction::Copy {
-                    Message::Drop(Some((tab_location.clone(), data)))
-                } else if action == DndAction::Move {
-                    data.kind = ClipboardKind::Cut { is_dnd: true };
-                    Message::Drop(Some((tab_location.clone(), data)))
-                } else {
-                    log::warn!("unsupported action: {action:?}");
-                    Message::Drop(None)
-                }
-            } else {
-                Message::Drop(None)
-            }
+            drop_message(&tab_location, data, action)
         })
+        .action(actions)
+        .preferred_action(preferred)
         .on_enter(move |_, _, _| Message::DndEnter(tab_location_2.clone()))
         .on_leave(move || Message::DndLeave(tab_location_3.clone()));
 
@@ -5761,6 +5751,50 @@ impl Tab {
             })
         });
         changed.then_some(Message::Drag(Some(rect)))
+    }
+}
+
+/// The action a drop takes while `modifiers` are held: Ctrl copies and Shift moves, as in
+/// other file managers. With neither, or both, the action the source and the folder agreed
+/// on stands.
+fn drop_action(modifiers: Modifiers) -> Option<DndAction> {
+    match (modifiers.control(), modifiers.shift()) {
+        (true, false) => Some(DndAction::Copy),
+        (false, true) => Some(DndAction::Move),
+        _ => None,
+    }
+}
+
+/// The actions a folder accepts for a drop, and the one it prefers, while `modifiers` are
+/// held. Without a key it prefers a move, which copies across file systems.
+fn drop_actions(modifiers: Modifiers) -> (DndAction, DndAction) {
+    drop_action(modifiers).map_or((DndAction::Copy | DndAction::Move, DndAction::Move), |a| {
+        (a, a)
+    })
+}
+
+/// What a drop with `action` does. A move asked for with a key moves to any file system;
+/// otherwise a move copies across file systems, as in other file managers.
+fn drop_kind(action: DndAction, by_key: bool) -> ClipboardKind {
+    if action == DndAction::Move {
+        ClipboardKind::Cut { is_dnd: !by_key }
+    } else {
+        ClipboardKind::Copy
+    }
+}
+
+/// What a folder at `location` reports for dropped `data`.
+fn drop_message(location: &Location, data: Option<ClipboardPaste>, action: DndAction) -> Message {
+    match data {
+        Some(mut data) if action == DndAction::Copy || action == DndAction::Move => {
+            data.kind = drop_kind(action, false);
+            Message::Drop(Some((location.clone(), data)))
+        }
+        Some(_) => {
+            log::warn!("unsupported action: {action:?}");
+            Message::Drop(None)
+        }
+        None => Message::Drop(None),
     }
 }
 
