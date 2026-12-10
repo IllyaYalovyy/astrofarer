@@ -674,6 +674,7 @@ pub fn menu_bar<'a>(
     clipboard_paste_available: bool,
     templates: &Templates,
     split_view: bool,
+    split_compare: bool,
 ) -> Element<'a, Message> {
     let sort_options = tab_opt.map(Tab::sort_options);
     let sort_items = sort_menu_entries(tab_opt)
@@ -808,6 +809,16 @@ pub fn menu_bar<'a>(
         menu::Item::CheckBox(fl!("split-view"), None, split_view, Action::SplitView),
         menu_button_optional(fl!("switch-pane"), Action::SplitFocusOther, split_view),
         menu_button_optional(fl!("swap-panes"), Action::SplitSwap, split_view),
+        if split_view {
+            menu::Item::CheckBox(
+                fl!("compare-folders"),
+                None,
+                split_compare,
+                Action::SplitCompare,
+            )
+        } else {
+            menu::Item::ButtonDisabled(fl!("compare-folders"), None, Action::SplitCompare)
+        },
         menu::Item::Button(fl!("open-in-other-pane"), None, Action::SplitOpenOpposite),
         menu::Item::Divider,
         menu_button_optional(
@@ -1027,6 +1038,7 @@ mod tests {
                     false,
                     &crate::templates::NO_TEMPLATES,
                     false,
+                    false,
                 ),
             );
             let view = Point::new(130.0, 14.0);
@@ -1172,6 +1184,7 @@ mod tests {
                     false,
                     &crate::templates::NO_TEMPLATES,
                     false,
+                    false,
                 ),
             );
             let view = Point::new(130.0, 14.0);
@@ -1244,6 +1257,7 @@ mod tests {
                     &key_binds,
                     false,
                     &crate::templates::NO_TEMPLATES,
+                    false,
                     false,
                 ),
             );
@@ -1320,6 +1334,7 @@ mod tests {
                     false,
                     &crate::templates::NO_TEMPLATES,
                     false,
+                    false,
                 ),
             );
             let view = Point::new(130.0, 14.0);
@@ -1371,6 +1386,7 @@ mod tests {
                     &key_binds,
                     false,
                     &crate::templates::NO_TEMPLATES,
+                    false,
                     false,
                 ),
             );

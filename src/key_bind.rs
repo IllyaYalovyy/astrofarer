@@ -61,6 +61,7 @@ pub fn key_binds(mode: &tab::Mode) -> HashMap<KeyBind, Action> {
         bind!([], Key::Named(Named::F3), SplitView);
         bind!([], Key::Named(Named::F6), SplitFocusOther);
         bind!([Ctrl], Key::Character("u".into()), SplitSwap);
+        bind!([Shift], Key::Named(Named::F2), SplitCompare);
         bind!([Ctrl, Shift], Key::Named(Named::Enter), SplitOpenOpposite);
         bind!([Ctrl], Key::Named(Named::Enter), OpenInNewTab);
         bind!([Ctrl, Alt], Key::Character("o".into()), OpenItemLocation);

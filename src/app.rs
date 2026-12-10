@@ -49,6 +49,7 @@ use std::future::Future;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::{self, Duration, Instant};
 use std::{env, fmt, fs, io, process};
@@ -60,6 +61,7 @@ use crate::clipboard::{
     ClipboardCache, ClipboardCopy, ClipboardKind, ClipboardPaste, ClipboardPasteImage,
     ClipboardPasteText, ClipboardPasteVideo,
 };
+use crate::compare::{self, Difference};
 use crate::config::{
     AppTheme, Config, DesktopConfig, Favorite, IconSizes, SavedSearch, State, TIME_CONFIG_ID,
     TabConfig, TimeConfig, TypeToSearch,
@@ -200,6 +202,7 @@ pub enum Action {
     SetGroupBy(GroupBy),
     SetSort(HeadingOptions, bool),
     Settings,
+    SplitCompare,
     SplitFocusOther,
     SplitOpenOpposite,
     SplitSwap,
@@ -302,6 +305,7 @@ impl Action {
                 Message::TabMessage(entity_opt, tab::Message::SetSort(*sort, *dir))
             }
             Self::Settings => Message::ToggleContextPage(ContextPage::Settings),
+            Self::SplitCompare => Message::SplitCompare,
             Self::SplitFocusOther => Message::SplitFocusOther,
             Self::SplitOpenOpposite => Message::SplitOpenOpposite(entity_opt),
             Self::SplitSwap => Message::SplitSwap,
@@ -509,6 +513,8 @@ pub enum Message {
     SetVerifyCopies(bool),
     SystemThemeModeChange,
     Size(window::Id, Size),
+    /// Turns marking the differences between the panes of a split view on or off
+    SplitCompare,
     /// Focuses the pane of a split view showing this tab
     SplitFocus(Entity),
     /// Focuses the pane of a split view without the focus
@@ -1533,23 +1539,45 @@ impl App {
         }
     }
 
+    /// How the items of each pane differ from the other pane's, while the split
+    /// view compares them. Only the listed items are used; no file is read.
+    fn split_differences(&self, split: Split) -> [Option<Rc<[Difference]>>; 2] {
+        let tabs = split.panes.map(|pane| self.tab_model.data::<Tab>(pane));
+        let differences = match tabs {
+            [Some(left), Some(right)] if split.compare => compare::compare(
+                (&left.location, left.items_opt().map_or(&[], Vec::as_slice)),
+                (
+                    &right.location,
+                    right.items_opt().map_or(&[], Vec::as_slice),
+                ),
+            ),
+            _ => None,
+        };
+        match differences {
+            Some(differences) => differences.map(|side| Some(Rc::from(side))),
+            None => [None, None],
+        }
+    }
+
     /// Both panes of the split view side by side. A press in the pane without
     /// the focus focuses it before the press is handled. The focused pane has a
     /// thick accent outline; the other a thin divider and a muted selection.
     fn split_view(&self, split: Split) -> Element<'_, Message> {
         let mut row = widget::row::with_capacity(2).spacing(theme::spacing().space_xxxs);
-        for (pane, entity) in split.panes.into_iter().enumerate() {
+        let differences = self.split_differences(split);
+        for ((pane, entity), differences) in split.panes.into_iter().enumerate().zip(differences) {
             let Some(tab) = self.tab_model.data::<Tab>(entity) else {
                 continue;
             };
             let focused = pane == split.focused;
             let tab_view = tab
-                .view(
+                .view_compared(
                     &self.key_binds,
                     &self.modifiers,
                     self.clipboard_has_content(),
                     &self.config.context_actions,
                     &self.templates,
+                    differences,
                 )
                 .map(move |message| Message::TabMessage(Some(entity), message));
             let pane_view = widget::container(PaneFocus::new(
@@ -5728,6 +5756,12 @@ impl Application for App {
             Message::SystemThemeModeChange => {
                 return self.update_config();
             }
+            Message::SplitCompare => {
+                if let Some(mut split) = self.split_panes() {
+                    split.compare = !split.compare;
+                    self.split = Some(split);
+                }
+            }
             Message::SplitFocus(entity) => return self.split_focus(entity),
             Message::SplitFocusOther => {
                 if let Some(split) = self.split_panes() {
@@ -7892,6 +7926,7 @@ impl Application for App {
             self.clipboard_has_content(),
             &self.templates,
             self.split_panes().is_some(),
+            self.split_panes().is_some_and(|split| split.compare),
         )]
     }
 
@@ -15529,5 +15564,174 @@ mod split_view_tests {
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+    /// Files of two folders to compare, with times an hour apart: `newer.txt` is
+    /// newer on the left, `size.txt` differs in size, `kind` is a file on the
+    /// left and a folder on the right, and `docs` and `same.txt` are alike.
+    fn compared_folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("left"), tmp.path().join("right"));
+        let now = time::SystemTime::now();
+        let write = |dir: &Path, name: &str, contents: &str, age: u64| {
+            fs::create_dir_all(dir).unwrap();
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+        };
+        for dir in [&a, &b] {
+            write(dir, "same.txt", "same", 100);
+            fs::create_dir_all(dir.join("docs")).unwrap();
+        }
+        write(&a, "only-left.txt", "left", 100);
+        write(&b, "only-right.txt", "right", 100);
+        write(&a, "newer.txt", "new", 100);
+        write(&b, "newer.txt", "old", 3700);
+        write(&a, "size.txt", "short", 100);
+        write(&b, "size.txt", "much longer", 100);
+        write(&a, "kind", "file", 100);
+        fs::create_dir_all(b.join("kind")).unwrap();
+        (tmp, a, b)
+    }
+
+    /// Every entry below `dir` with its kind, size, contents and modification time.
+    fn tree(dir: &Path) -> Vec<(PathBuf, bool, u64, Vec<u8>, time::SystemTime)> {
+        let mut entries = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                let contents = if metadata.is_dir() {
+                    pending.push(path.clone());
+                    Vec::new()
+                } else {
+                    fs::read(&path).unwrap()
+                };
+                let modified = metadata.modified().unwrap();
+                entries.push((path, metadata.is_dir(), metadata.len(), contents, modified));
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    /// The marked entries of the pane showing `entity`, by name, or `None` while
+    /// the panes are not compared.
+    fn marks(app: &App, entity: Entity) -> Option<Vec<(String, Difference)>> {
+        let split = app.split_panes()?;
+        let differences = app.split_differences(split)[split.pane_of(entity)?].clone()?;
+        let tab = app.tab_model.data::<Tab>(entity).unwrap();
+        let mut marks: Vec<_> = tab
+            .items_opt()
+            .unwrap()
+            .iter()
+            .map(|item| item.name.clone())
+            .zip(differences.iter().copied())
+            .filter(|(_, difference)| difference.any())
+            .collect();
+        marks.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(marks)
+    }
+
+    fn press_compare(app: &mut App) {
+        press(app, Modifiers::SHIFT, Key::Named(Named::F2), Code::F2);
+    }
+
+    #[test]
+    fn compare_folders_marks_one_sided_newer_and_resized_files_without_changing_them() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (tmp, a, b) = compared_folders();
+        let before = tree(tmp.path());
+
+        // Without a split view there is nothing to compare with
+        let mut single = app_in(&a);
+        press_compare(&mut single);
+        assert_eq!(single.split, None);
+
+        let (mut app, left, right) = split_app(&a, &b);
+        for entity in [left, right] {
+            let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+            tab.scroll_opt = None;
+            for item in tab.items_opt.iter_mut().flatten() {
+                item.state.selected = false;
+            }
+        }
+        let _ = app.update(Message::SplitFocus(left));
+        assert_eq!((marks(&app, left), marks(&app, right)), (None, None));
+        save_window(&app, "compare-off");
+
+        press_compare(&mut app);
+        assert!(app.split.unwrap().compare);
+        let one_sided = Difference {
+            one_sided: true,
+            ..Difference::default()
+        };
+        let newer = Difference {
+            newer: true,
+            ..Difference::default()
+        };
+        let size = Difference {
+            size_differs: true,
+            ..Difference::default()
+        };
+        let left_marks = vec![
+            ("kind".to_owned(), one_sided),
+            ("newer.txt".to_owned(), newer),
+            ("only-left.txt".to_owned(), one_sided),
+            ("size.txt".to_owned(), size),
+        ];
+        let right_marks = vec![
+            ("kind".to_owned(), one_sided),
+            ("only-right.txt".to_owned(), one_sided),
+            ("size.txt".to_owned(), size),
+        ];
+        assert_eq!(marks(&app, left), Some(left_marks.clone()));
+        assert_eq!(marks(&app, right), Some(right_marks.clone()));
+        save_window(&app, "compare-on-list");
+
+        // A selected file keeps its highlight; the grid view marks names and says why
+        select(&mut app, left, "newer.txt");
+        app.tab_model.data_mut::<Tab>(right).unwrap().config.view = tab::View::Grid;
+        save_window(&app, "compare-on-grid-and-selected");
+        app.tab_model.data_mut::<Tab>(right).unwrap().config.view = tab::View::List;
+
+        assert_eq!(tree(tmp.path()), before, "comparing changed no file");
+
+        // Changes to a pane's listing are compared at once
+        fs::write(b.join("only-left.txt"), "left").unwrap();
+        scan(&mut app, right);
+        assert_eq!(
+            marks(&app, left).unwrap().len(),
+            left_marks.len() - 1,
+            "only-left.txt has a match after the right pane is listed again"
+        );
+        fs::remove_file(b.join("only-left.txt")).unwrap();
+        scan(&mut app, right);
+        let before = tree(tmp.path());
+
+        // The marks go with their pane when the sides are swapped
+        press_swap(&mut app);
+        assert!(app.split.unwrap().compare);
+        assert_eq!(marks(&app, left), Some(left_marks));
+        assert_eq!(marks(&app, right), Some(right_marks));
+
+        press_compare(&mut app);
+        assert!(!app.split.unwrap().compare);
+        assert_eq!((marks(&app, left), marks(&app, right)), (None, None));
+
+        // Closing the split ends the comparison; a new split starts without it
+        press_compare(&mut app);
+        let _ = app.update(Message::SplitToggle);
+        assert_eq!(app.split, None);
+        let _ = app.update(Message::SplitToggle);
+        assert!(!app.split.expect("split view is on").compare);
+
+        assert_eq!(tree(tmp.path()), before, "comparing changed no file");
     }
 }

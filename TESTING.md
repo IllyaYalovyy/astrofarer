@@ -15,6 +15,11 @@ This document provides a regression testing checklist for Astrofarer.
       renames the outlined pane's selection. Ctrl+U swaps the sides with the outline staying on its folder.
       Ctrl+Shift+Enter on a selected folder (or with none selected) shows it in the other pane; without a split
       it opens one. The outline does not move.
+- [ ] In split view, show two disposable folders and press Shift+F2 (View -> Compare folders): names in one pane
+      only are bold and green, a file of the same name and kind is marked by a bold date where it is newer and a bold
+      size where sizes differ, and a file facing a folder of its name counts as one-sided. Selected files keep their
+      highlight, and grid view tooltips say why. Add a file to one folder: it is compared at once. No file's contents
+      or times change (`stat`). Shift+F2 again, or closing the split, removes the marks.
 - [ ] In split view, drag a file from one pane onto a folder in the other pane, then onto that pane's empty area:
       the target is highlighted and the file is moved. Repeat holding Ctrl (copied) and Shift (moved), and press
       Ctrl only once over the target. Drop a folder onto a folder inside it or onto a link to one: a message says it

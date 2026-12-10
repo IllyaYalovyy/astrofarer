@@ -17,6 +17,8 @@ use cosmic::{Element, Renderer, Theme};
 pub struct Split {
     pub panes: [Entity; 2],
     pub focused: usize,
+    /// Entries are marked by how they differ from the other pane's
+    pub compare: bool,
 }
 
 impl Split {
@@ -25,6 +27,7 @@ impl Split {
         Self {
             panes: [focused, other],
             focused: 0,
+            compare: false,
         }
     }
 

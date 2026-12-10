@@ -20,6 +20,7 @@ mod libarchive;
 pub use astrofarer_core::channel;
 pub mod clipboard;
 pub mod columns;
+mod compare;
 pub mod config;
 mod context_action;
 pub mod dialog;

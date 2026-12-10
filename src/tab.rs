@@ -37,6 +37,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, RwLock, atomic};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
@@ -47,6 +48,7 @@ use crate::columns::{
     CONDENSED_WIDTH, ColumnConfig, EXACT_SIZE_WIDTH, ListColumns, MIN_COLUMN_WIDTH,
     OPTIONAL_COLUMNS, ResizableHeader,
 };
+use crate::compare::{self, Difference};
 use crate::config::{
     ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
 };
@@ -226,6 +228,26 @@ fn button_style(
                 desktop,
             )
         }),
+    }
+}
+
+/// Text of an item marked as different from the other pane of a split view:
+/// bold, and in the color of `style` unless the item is selected, whose
+/// highlight sets the color of its text.
+fn mark_difference<'a>(
+    text: widget::Text<'a, cosmic::Theme, cosmic::Renderer>,
+    differs: bool,
+    selected: bool,
+    style: fn(&cosmic::Theme) -> cosmic::iced::widget::text::Style,
+) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    if !differs {
+        return text;
+    }
+    let text = text.font(cosmic::font::bold());
+    if selected {
+        text
+    } else {
+        text.class(theme::Text::Custom(style))
     }
 }
 
@@ -3931,6 +3953,7 @@ impl Tab {
     pub fn grid_view(
         &self,
         modifiers: Modifiers,
+        differences: Option<&[Difference]>,
     ) -> (
         Option<Element<'static, Message>>,
         Element<'_, Message>,
@@ -4045,6 +4068,18 @@ impl Tab {
 
                 // Only build elements if visible (for performance)
                 if item_rect.intersects(&visible_rect) {
+                    let difference = differences
+                        .and_then(|differences| differences.get(i).copied())
+                        .unwrap_or_default();
+                    // Results from several folders can share a name: say where each is
+                    let mut tooltip = match item.path_opt().filter(|_| self.offers_item_location())
+                    {
+                        Some(path) => path.display().to_string(),
+                        None => item.name.clone(),
+                    };
+                    if let Some(description) = difference.description() {
+                        tooltip = format!("{tooltip}\n{description}");
+                    }
                     //TODO: one focus group per grid item (needs custom widget)
                     let buttons: Vec<Element<Message>> = vec![
                         widget::button::custom(
@@ -4063,22 +4098,23 @@ impl Tab {
                         ))
                         .into(),
                         widget::tooltip(
-                            widget::button::custom(Item::grid_display_name(&item.display_name))
-                                .id(item.state.button_id.clone())
-                                .padding([0, space_xxxs])
-                                .class(button_style(
-                                    item.state.selected,
-                                    item.state.highlighted,
-                                    item.state.cut,
-                                    !self.unfocused_pane,
-                                    true,
-                                    matches!(self.mode, Mode::Desktop),
-                                )),
-                            // Results from several folders can share a name: say where each is
-                            match item.path_opt().filter(|_| self.offers_item_location()) {
-                                Some(path) => widget::text::body(path.display().to_string()),
-                                None => widget::text::body(&item.name),
-                            },
+                            widget::button::custom(mark_difference(
+                                Item::grid_display_name(&item.display_name),
+                                difference.any(),
+                                item.state.selected,
+                                difference.name_style(),
+                            ))
+                            .id(item.state.button_id.clone())
+                            .padding([0, space_xxxs])
+                            .class(button_style(
+                                item.state.selected,
+                                item.state.highlighted,
+                                item.state.cut,
+                                !self.unfocused_pane,
+                                true,
+                                matches!(self.mode, Mode::Desktop),
+                            )),
+                            widget::text::body(tooltip),
                             widget::tooltip::Position::Bottom,
                         )
                         .into(),
@@ -4276,6 +4312,7 @@ impl Tab {
     pub fn list_view(
         &self,
         modifiers: Modifiers,
+        differences: Option<&[Difference]>,
     ) -> (
         Option<Element<'static, Message>>,
         Element<'_, Message>,
@@ -4358,6 +4395,13 @@ impl Tab {
 
                 // Only build elements if visible (for performance)
                 let button_row = if item_rect.intersects(&visible_rect) {
+                    let difference = differences
+                        .and_then(|differences| differences.get(i).copied())
+                        .unwrap_or_default();
+                    let selected = item.state.selected;
+                    let name = |text| {
+                        mark_difference(text, difference.any(), selected, difference.name_style())
+                    };
                     let modified_text = match &item.metadata {
                         ItemMetadata::Path { metadata, .. } => match metadata.modified() {
                             Ok(time) => self.format_time(time).to_string(),
@@ -4465,6 +4509,21 @@ impl Tab {
                                     .ellipsize(text::Ellipsize::End(
                                         text::EllipsizeHeightLimit::Lines(1),
                                     ));
+                                let text = match column {
+                                    HeadingOptions::Modified => mark_difference(
+                                        text,
+                                        difference.newer,
+                                        selected,
+                                        compare::newer_text,
+                                    ),
+                                    HeadingOptions::Size => mark_difference(
+                                        text,
+                                        difference.size_differs,
+                                        selected,
+                                        compare::size_text,
+                                    ),
+                                    _ => text,
+                                };
                                 if column == HeadingOptions::Size && counting {
                                     // A still icon: an animated spinner would redraw the whole
                                     // list on every frame for as long as the walk takes
@@ -4493,10 +4552,19 @@ impl Tab {
                                 .size(icon_size)
                                 .into(),
                             widget::column::with_children([
-                                Item::list_display_name(item.display_name.clone()).into(),
+                                name(Item::list_display_name(item.display_name.clone())).into(),
                                 //TODO: translate?
-                                widget::text::caption(format!("{modified_text} - {size_text}"))
-                                    .into(),
+                                mark_difference(
+                                    widget::text::caption(format!("{modified_text} - {size_text}")),
+                                    difference.newer || difference.size_differs,
+                                    selected,
+                                    if difference.newer {
+                                        compare::newer_text
+                                    } else {
+                                        compare::size_text
+                                    },
+                                )
+                                .into(),
                             ])
                             .into(),
                         ])
@@ -4510,11 +4578,14 @@ impl Tab {
                                 .size(icon_size)
                                 .into(),
                             widget::column::with_children([
-                                Item::list_display_name(item.display_name.clone())
-                                    .ellipsize(text::Ellipsize::Middle(
-                                        text::EllipsizeHeightLimit::Lines(1),
-                                    ))
-                                    .into(),
+                                name(
+                                    Item::list_display_name(item.display_name.clone()).ellipsize(
+                                        text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(
+                                            1,
+                                        )),
+                                    ),
+                                )
+                                .into(),
                                 widget::text::caption(match item.path_opt() {
                                     Some(path) => path.display().to_string(),
                                     None => String::new(),
@@ -4537,7 +4608,7 @@ impl Tab {
                                 .content_fit(ContentFit::Contain)
                                 .size(icon_size)
                                 .into(),
-                            Item::list_display_name(item.display_name.clone())
+                            name(Item::list_display_name(item.display_name.clone()))
                                 .width(Length::Fill)
                                 .into(),
                         ])
@@ -4704,6 +4775,7 @@ impl Tab {
         (drag_col, mouse_area.into(), true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn view_responsive<'a>(
         &'a self,
         key_binds: &'a HashMap<KeyBind, Action>,
@@ -4712,6 +4784,7 @@ impl Tab {
         clipboard_paste_available: bool,
         context_actions: &'a [ContextActionPreset],
         templates: &'a Templates,
+        differences: Option<&[Difference]>,
     ) -> Element<'a, Message> {
         // Update cached size, which the item views fill: the status bar is not theirs
         let status_bar = matches!(self.mode, Mode::App);
@@ -4734,8 +4807,8 @@ impl Tab {
             Some(self.location_view(*modifiers))
         };
         let (drag_list, mut item_view, can_scroll) = match self.config.view {
-            View::Grid => self.grid_view(*modifiers),
-            View::List => self.list_view(*modifiers),
+            View::Grid => self.grid_view(*modifiers, differences),
+            View::List => self.list_view(*modifiers, differences),
         };
         item_view = widget::container(item_view).width(Length::Fill).into();
         let files = self
@@ -5248,6 +5321,27 @@ impl Tab {
         context_actions: &'a [ContextActionPreset],
         templates: &'a Templates,
     ) -> Element<'a, Message> {
+        self.view_compared(
+            key_binds,
+            modifiers,
+            clipboard_paste_available,
+            context_actions,
+            templates,
+            None,
+        )
+    }
+
+    /// The view with each item marked by how it differs from the other pane of
+    /// a split view; `differences` follow the order of the items.
+    pub fn view_compared<'a>(
+        &'a self,
+        key_binds: &'a HashMap<KeyBind, Action>,
+        modifiers: &'a Modifiers,
+        clipboard_paste_available: bool,
+        context_actions: &'a [ContextActionPreset],
+        templates: &'a Templates,
+        differences: Option<Rc<[Difference]>>,
+    ) -> Element<'a, Message> {
         widget::responsive(move |size| {
             widget::id_container(
                 self.view_responsive(
@@ -5257,6 +5351,7 @@ impl Tab {
                     clipboard_paste_available,
                     context_actions,
                     templates,
+                    differences.as_deref(),
                 ),
                 Id::new(format!(
                     "tab-{}-{}",

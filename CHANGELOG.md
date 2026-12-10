@@ -18,6 +18,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   **Ctrl+Shift+Enter** (Open in other pane) shows the selected folder, or the
   current one, in the other pane, splitting the window first if needed. The
   focus stays where it was, so shortcuts keep acting on the outlined pane.
+- In split view, **View -> Compare folders** (Shift+F2) marks how the two
+  folders differ, matching entries by name (in search results, by their path
+  from the searched folder). Names found in one pane only are bold and green,
+  the newer of two files has a bold orange date, and files of different sizes
+  a bold accent-colored size; in grid view the tooltip says which. The marks
+  follow changes to either folder and go away with the split view. Only the
+  listed details are compared: no file is opened or changed, folders are not
+  compared by their contents, and times less than 2 seconds apart count as equal.
 - In split view, files dragged from one pane can be dropped on a folder in the
   other pane or on the other pane's empty area; the target is highlighted while
   the files are over it. Holding Ctrl copies them and Shift moves them, even to
