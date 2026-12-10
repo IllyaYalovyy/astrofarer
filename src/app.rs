@@ -203,8 +203,10 @@ pub enum Action {
     SetSort(HeadingOptions, bool),
     Settings,
     SplitCompare,
+    SplitCompareContents,
     SplitFocusOther,
     SplitOpenOpposite,
+    SplitSelectChanged,
     SplitSwap,
     SplitView,
     TabClose,
@@ -306,6 +308,8 @@ impl Action {
             }
             Self::Settings => Message::ToggleContextPage(ContextPage::Settings),
             Self::SplitCompare => Message::SplitCompare,
+            Self::SplitCompareContents => Message::SplitCompareContents,
+            Self::SplitSelectChanged => Message::SplitSelectChanged,
             Self::SplitFocusOther => Message::SplitFocusOther,
             Self::SplitOpenOpposite => Message::SplitOpenOpposite(entity_opt),
             Self::SplitSwap => Message::SplitSwap,
@@ -515,6 +519,15 @@ pub enum Message {
     Size(window::Id, Size),
     /// Turns marking the differences between the panes of a split view on or off
     SplitCompare,
+    /// Compares the bytes of the files of the same name and size in the panes
+    SplitCompareContents,
+    /// Whether the bytes of a pair differ, `None` if they could not be read,
+    /// from the byte comparison with this id
+    SplitContentsCompared(u64, compare::Pair, Option<bool>),
+    /// The byte comparison with this id has compared every pair or was cancelled
+    SplitContentsDone(u64),
+    /// Selects in both panes the entries that differ from the other pane's
+    SplitSelectChanged,
     /// Focuses the pane of a split view showing this tab
     SplitFocus(Entity),
     /// Focuses the pane of a split view without the focus
@@ -842,6 +855,8 @@ pub enum DialogPage {
     FavoritePathError {
         path: PathBuf,
     },
+    /// Progress of the byte comparison of the split view, which closing cancels
+    CompareContents,
 }
 
 pub struct DialogPages {
@@ -905,6 +920,29 @@ impl DialogPages {
             self.pages[0] = page;
         }
     }
+
+    /// Removes the pages that `remove` picks.
+    pub fn remove_where(&mut self, remove: impl Fn(&DialogPage) -> bool) -> Task<Message> {
+        let had_pages = !self.pages.is_empty();
+        self.pages.retain(|page| !remove(page));
+        if had_pages && self.pages.is_empty() {
+            Task::done(cosmic::Action::App(Message::DesktopDialogs(false)))
+        } else {
+            Task::none()
+        }
+    }
+}
+
+/// A running byte comparison of the files of equal size of the split view.
+#[derive(Debug)]
+struct ContentRun {
+    id: u64,
+    /// Set to stop reading; results arriving after it are dropped
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The number of pairs to compare
+    total: usize,
+    /// The number of pairs compared so far
+    done: usize,
 }
 
 pub struct FavoriteIndex(usize);
@@ -1001,6 +1039,12 @@ pub struct App {
     scrollable_id: widget::Id,
     /// Tabs shown side by side; `None` shows the active tab alone
     split: Option<Split>,
+    /// The byte comparison of the split view, while it runs
+    content_run: Option<ContentRun>,
+    /// The id of the next byte comparison
+    content_run_id: u64,
+    /// Whether the bytes of compared pairs of files of equal size differ
+    content_verdicts: compare::Verdicts,
     /// The scrollable of the second pane; the first uses `scrollable_id`
     split_scrollable_id: widget::Id,
     search_id: widget::Id,
@@ -1540,7 +1584,8 @@ impl App {
     }
 
     /// How the items of each pane differ from the other pane's, while the split
-    /// view compares them. Only the listed items are used; no file is read.
+    /// view compares them. Only the listed items and the verdicts of byte
+    /// comparisons already made are used; no file is read.
     fn split_differences(&self, split: Split) -> [Option<Rc<[Difference]>>; 2] {
         let tabs = split.panes.map(|pane| self.tab_model.data::<Tab>(pane));
         let differences = match tabs {
@@ -1550,12 +1595,111 @@ impl App {
                     &right.location,
                     right.items_opt().map_or(&[], Vec::as_slice),
                 ),
+                &self.content_verdicts,
             ),
             _ => None,
         };
         match differences {
             Some(differences) => differences.map(|side| Some(Rc::from(side))),
             None => [None, None],
+        }
+    }
+
+    /// Starts comparing the bytes of the files of the same name and size in the
+    /// panes of the split view whose bytes were not compared yet, showing its
+    /// progress in a dialog that cancels it. The panes are compared from now on.
+    fn split_compare_contents(&mut self) -> Task<Message> {
+        let Some(mut split) = self.split_panes() else {
+            return Task::none();
+        };
+        if self.content_run.is_some() {
+            return Task::none();
+        }
+        split.compare = true;
+        self.split = Some(split);
+        let [Some(left), Some(right)] = split.panes.map(|pane| self.tab_model.data::<Tab>(pane))
+        else {
+            return Task::none();
+        };
+        let Some(mut pairs) = compare::ambiguous_pairs(
+            (&left.location, left.items_opt().map_or(&[], Vec::as_slice)),
+            (
+                &right.location,
+                right.items_opt().map_or(&[], Vec::as_slice),
+            ),
+        ) else {
+            return Task::none();
+        };
+        pairs.retain(|pair| !self.content_verdicts.contains_key(pair));
+        if pairs.is_empty() {
+            return Task::none();
+        }
+        let id = self.content_run_id;
+        self.content_run_id += 1;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.content_run = Some(ContentRun {
+            id,
+            cancel: cancel.clone(),
+            total: pairs.len(),
+            done: 0,
+        });
+        let compare = cosmic::Task::stream(stream::channel(
+            16,
+            move |mut output: futures::channel::mpsc::Sender<Message>| async move {
+                let (tx, mut rx) = mpsc::channel(16);
+                let reading = tokio::task::spawn_blocking(move || {
+                    compare::compare_contents(pairs, &cancel, |pair, verdict| {
+                        tx.blocking_send((pair, verdict)).is_ok()
+                    });
+                });
+                while let Some((pair, verdict)) = rx.recv().await {
+                    if output
+                        .send(Message::SplitContentsCompared(id, pair, verdict))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                drop(rx);
+                let _ = reading.await;
+                let _ = output.send(Message::SplitContentsDone(id)).await;
+            },
+        ))
+        .map(cosmic::Action::App);
+        Task::batch([
+            self.dialog_pages.push_back(DialogPage::CompareContents),
+            compare,
+        ])
+    }
+
+    /// Cancels the byte comparison, if one runs, and closes its dialog. The
+    /// pairs compared so far keep their verdicts; the rest stay unread.
+    fn stop_content_compare(&mut self) -> Task<Message> {
+        if let Some(run) = self.content_run.take() {
+            run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.dialog_pages
+            .remove_where(|page| matches!(page, DialogPage::CompareContents))
+    }
+
+    /// Selects in each pane of the split view the entries that differ from the
+    /// other pane's: found there only, newer, or of other size or bytes. The
+    /// panes are compared from now on, so the selection shows why.
+    fn split_select_changed(&mut self) {
+        let Some(mut split) = self.split_panes() else {
+            return;
+        };
+        split.compare = true;
+        self.split = Some(split);
+        let differences = self.split_differences(split);
+        for (entity, differences) in split.panes.into_iter().zip(differences) {
+            let (Some(tab), Some(differences)) =
+                (self.tab_model.data_mut::<Tab>(entity), differences)
+            else {
+                continue;
+            };
+            tab.select_where(|i, _| differences.get(i).is_some_and(|d| d.any()));
         }
     }
 
@@ -1633,9 +1777,11 @@ impl App {
         }
         if let Some(split) = self.split_panes() {
             self.split = None;
+            self.content_verdicts.clear();
             self.tab_model.remove(split.other());
             let active = self.tab_model.active();
             return Task::batch([
+                self.stop_content_compare(),
                 self.update(Message::TabActivate(active)),
                 self.update_watcher(),
             ]);
@@ -2112,6 +2258,9 @@ impl App {
 
     /// Handles a dialog closed without being confirmed.
     fn dialog_dismissed(&mut self, page: &DialogPage) -> Task<Message> {
+        if matches!(page, DialogPage::CompareContents) {
+            return self.stop_content_compare();
+        }
         if let DialogPage::ExtractPassword { id, .. } = page
             && let Some((Operation::Verify { path, .. }, ..)) = self.failed_operations.get(id)
         {
@@ -3565,6 +3714,9 @@ impl Application for App {
             unshown_tests: BTreeSet::new(),
             scrollable_id: widget::Id::new("File Scrollable"),
             split: None,
+            content_run: None,
+            content_run_id: 0,
+            content_verdicts: compare::Verdicts::default(),
             split_scrollable_id: widget::Id::new("File Scrollable 2"),
             search_id: widget::Id::new("File Search"),
             size: None,
@@ -4534,6 +4686,9 @@ impl Application for App {
                         }
                         DialogPage::SetExecutableAndLaunch { path } => {
                             tasks.push(self.operation(Operation::SetExecutableAndLaunch { path }));
+                        }
+                        DialogPage::CompareContents => {
+                            tasks.push(self.stop_content_compare());
                         }
                         DialogPage::FavoritePathError { path } => {
                             let mut favorites = self.config.favorites.clone();
@@ -5760,8 +5915,30 @@ impl Application for App {
                 if let Some(mut split) = self.split_panes() {
                     split.compare = !split.compare;
                     self.split = Some(split);
+                    if !split.compare {
+                        // Verdicts are only kept for the comparison they were made for
+                        self.content_verdicts.clear();
+                        return self.stop_content_compare();
+                    }
                 }
             }
+            Message::SplitCompareContents => return self.split_compare_contents(),
+            Message::SplitContentsCompared(id, pair, verdict) => {
+                if let Some(run) = &mut self.content_run
+                    && run.id == id
+                {
+                    run.done += 1;
+                    if let Some(differs) = verdict {
+                        self.content_verdicts.insert(pair, differs);
+                    }
+                }
+            }
+            Message::SplitContentsDone(id) => {
+                if self.content_run.as_ref().is_some_and(|run| run.id == id) {
+                    return self.stop_content_compare();
+                }
+            }
+            Message::SplitSelectChanged => self.split_select_changed(),
             Message::SplitFocus(entity) => return self.split_focus(entity),
             Message::SplitFocusOther => {
                 if let Some(split) = self.split_panes() {
@@ -5837,6 +6014,8 @@ impl Application for App {
                     && let Some(pane) = split.pane_of(entity)
                 {
                     self.split = None;
+                    self.content_verdicts.clear();
+                    tasks.push(self.stop_content_compare());
                     tasks.push(self.update(Message::TabActivate(split.panes[1 - pane])));
                 }
 
@@ -7827,6 +8006,27 @@ impl Application for App {
                         "set-executable-and-launch-description",
                         name = name
                     )))
+            }
+            DialogPage::CompareContents => {
+                let (done, total) = self
+                    .content_run
+                    .as_ref()
+                    .map_or((0, 0), |run| (run.done, run.total));
+                widget::dialog()
+                    .title(fl!("compare-contents"))
+                    .body(fl!("compare-contents-progress", done = done, total = total))
+                    .control(
+                        widget::determinate_linear(if total == 0 {
+                            0.0
+                        } else {
+                            done as f32 / total as f32
+                        })
+                        .width(Length::Fill)
+                        .girth(Length::Fixed(4.0)),
+                    )
+                    .primary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
             }
             DialogPage::FavoritePathError { path, .. } => widget::dialog()
                 .title(fl!("favorite-path-error"))
@@ -15731,6 +15931,268 @@ mod split_view_tests {
         assert_eq!(app.split, None);
         let _ = app.update(Message::SplitToggle);
         assert!(!app.split.expect("split view is on").compare);
+
+        assert_eq!(tree(tmp.path()), before, "comparing changed no file");
+    }
+
+    /// Runs `task` to its end and returns the app messages it sent.
+    fn run_task(runtime: &tokio::runtime::Runtime, task: Task<Message>) -> Vec<Message> {
+        use cosmic::iced::futures::StreamExt;
+        let Some(mut actions) = cosmic::iced::runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        let mut messages = Vec::new();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(action) = actions.next().await {
+                    if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) =
+                        action
+                    {
+                        messages.push(message);
+                    }
+                }
+            })
+            .await
+            .expect("the task did not finish");
+        });
+        messages
+    }
+
+    fn selected_names(app: &App, entity: Entity) -> Vec<String> {
+        let mut names = state(app, entity).2;
+        names.sort();
+        names
+    }
+
+    /// Two folders whose `differs.bin` have the same size and time but other
+    /// bytes, `same.bin` alike, `newer.txt` alike but newer on the left,
+    /// `size.txt` of other sizes, and a file found on one side only each.
+    fn equal_size_folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("left"), tmp.path().join("right"));
+        let now = time::SystemTime::now();
+        let write = |dir: &Path, name: &str, contents: &[u8], age: u64| {
+            fs::create_dir_all(dir).unwrap();
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+        };
+        let mut bytes = vec![7u8; 4096];
+        write(&a, "differs.bin", &bytes, 100);
+        write(&a, "same.bin", &bytes, 100);
+        write(&b, "same.bin", &bytes, 100);
+        bytes[4000] = 8;
+        write(&b, "differs.bin", &bytes, 100);
+        write(&a, "newer.txt", b"same", 100);
+        write(&b, "newer.txt", b"same", 3700);
+        write(&a, "size.txt", b"short", 100);
+        write(&b, "size.txt", b"much longer", 100);
+        write(&a, "only-left.txt", b"left", 100);
+        write(&b, "only-right.txt", b"right", 100);
+        (tmp, a, b)
+    }
+
+    fn content_run_cancel(app: &App) -> Arc<std::sync::atomic::AtomicBool> {
+        app.content_run
+            .as_ref()
+            .expect("a byte comparison runs")
+            .cancel
+            .clone()
+    }
+
+    #[test]
+    fn compare_contents_finds_equal_sized_files_with_other_bytes_and_can_be_cancelled() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (tmp, a, b) = equal_size_folders();
+        let before = tree(tmp.path());
+        let (mut app, left, right) = split_app(&a, &b);
+        for entity in [left, right] {
+            let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+            tab.scroll_opt = None;
+            for item in tab.items_opt.iter_mut().flatten() {
+                item.state.selected = false;
+            }
+        }
+        let _ = app.update(Message::SplitFocus(left));
+        let content = Difference {
+            content_differs: true,
+            ..Difference::default()
+        };
+        let one_sided = Difference {
+            one_sided: true,
+            ..Difference::default()
+        };
+        let newer = Difference {
+            newer: true,
+            ..Difference::default()
+        };
+        let size = Difference {
+            size_differs: true,
+            ..Difference::default()
+        };
+
+        // The listing alone cannot tell differs.bin apart
+        press_compare(&mut app);
+        let unread_left = vec![
+            ("newer.txt".to_owned(), newer),
+            ("only-left.txt".to_owned(), one_sided),
+            ("size.txt".to_owned(), size),
+        ];
+        let unread_right = vec![
+            ("only-right.txt".to_owned(), one_sided),
+            ("size.txt".to_owned(), size),
+        ];
+        assert_eq!(marks(&app, left), Some(unread_left.clone()));
+        assert_eq!(marks(&app, right), Some(unread_right.clone()));
+
+        // Comparing the bytes shows its progress in a dialog that cancels it
+        let task = app.update(Action::SplitCompareContents.message(None));
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::CompareContents)
+        ));
+        let run = app.content_run.as_ref().unwrap();
+        assert_eq!(
+            (run.done, run.total),
+            (0, 3),
+            "differs.bin, newer.txt and same.bin"
+        );
+        let cancel = content_run_cancel(&app);
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(640.0, 360.0),
+            app.dialog().expect("the progress dialog"),
+        );
+        if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the dialog")
+                .matches_image(PathBuf::from(dir).join("compare-contents-progress.png"))
+                .expect("write the dialog render");
+        }
+        let at = ui
+            .find("Cancel")
+            .expect("a Cancel button")
+            .bounds()
+            .center();
+        ui.point_at(at);
+        let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        let messages: Vec<Message> = ui.into_messages().collect();
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::DialogCancel)),
+            "{messages:?}"
+        );
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.content_run.is_none());
+        assert!(app.dialog_pages.front().is_none());
+
+        // The cancelled comparison reads no pair, and what it sends after is dropped
+        let messages = run_task(&runtime, task);
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, Message::SplitContentsCompared(..))),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::SplitContentsDone(_))),
+            "{messages:?}"
+        );
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(app.content_verdicts.is_empty());
+        assert_eq!(marks(&app, left), Some(unread_left.clone()));
+
+        // Run again, it compares every pair and closes its dialog when done
+        let task = app.update(Action::SplitCompareContents.message(None));
+        assert_eq!(app.content_run.as_ref().unwrap().total, 3);
+        let messages = run_task(&runtime, task);
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(app.content_run.is_none());
+        assert!(app.dialog_pages.front().is_none());
+        let mut found: Vec<_> = app
+            .content_verdicts
+            .iter()
+            .map(|(pair, differs)| {
+                let name = pair.paths()[0].file_name().unwrap().to_owned();
+                (name.to_string_lossy().into_owned(), *differs)
+            })
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("differs.bin".to_owned(), true),
+                ("newer.txt".to_owned(), false),
+                ("same.bin".to_owned(), false),
+            ]
+        );
+        let mut read_left = unread_left.clone();
+        read_left.insert(0, ("differs.bin".to_owned(), content));
+        let mut read_right = unread_right.clone();
+        read_right.insert(0, ("differs.bin".to_owned(), content));
+        assert_eq!(marks(&app, left), Some(read_left.clone()));
+        assert_eq!(marks(&app, right), Some(read_right.clone()));
+        save_window(&app, "compare-contents-marked");
+
+        // Pairs already compared are not read again
+        let _ = app.update(Action::SplitCompareContents.message(None));
+        assert!(app.content_run.is_none());
+        assert!(app.dialog_pages.front().is_none());
+
+        // Changed entries are selected on either side; the selection replaces the old one
+        select(&mut app, left, "same.bin");
+        let _ = app.update(Action::SplitSelectChanged.message(None));
+        assert_eq!(
+            selected_names(&app, left),
+            ["differs.bin", "newer.txt", "only-left.txt", "size.txt"]
+        );
+        assert_eq!(
+            selected_names(&app, right),
+            ["differs.bin", "only-right.txt", "size.txt"]
+        );
+        save_window(&app, "compare-contents-selected");
+
+        // The sides keep their verdicts when swapped
+        press_swap(&mut app);
+        assert_eq!(marks(&app, left), Some(read_left));
+        assert_eq!(marks(&app, right), Some(read_right));
+        press_swap(&mut app);
+
+        // Ending the comparison forgets the verdicts
+        press_compare(&mut app);
+        assert!(app.content_verdicts.is_empty());
+        press_compare(&mut app);
+        assert_eq!(marks(&app, left), Some(unread_left));
+
+        // Closing the split cancels a running comparison and its dialog
+        let task = app.update(Action::SplitCompareContents.message(None));
+        let cancel = content_run_cancel(&app);
+        let _ = app.update(Message::SplitToggle);
+        assert_eq!(app.split, None);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.content_run.is_none());
+        assert!(app.dialog_pages.front().is_none());
+        for message in run_task(&runtime, task) {
+            let _ = app.update(message);
+        }
+        assert!(app.content_verdicts.is_empty());
 
         assert_eq!(tree(tmp.path()), before, "comparing changed no file");
     }

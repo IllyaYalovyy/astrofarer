@@ -26,6 +26,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   follow changes to either folder and go away with the split view. Only the
   listed details are compared: no file is opened or changed, folders are not
   compared by their contents, and times less than 2 seconds apart count as equal.
+- In split view, **View -> Compare contents** reads the files of the same name
+  and size in both panes and marks those whose bytes differ, with a bold name.
+  A dialog shows its progress; Cancel stops reading at once and keeps what was
+  already compared. Files compared before are not read again until either is
+  listed changed. **View -> Select changed files** selects, in both panes, the
+  entries found in one pane only, the newer files and those of other size or bytes.
 - In split view, files dragged from one pane can be dropped on a folder in the
   other pane or on the other pane's empty area; the target is highlighted while
   the files are over it. Holding Ctrl copies them and Shift moves them, even to

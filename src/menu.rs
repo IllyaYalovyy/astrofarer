@@ -819,6 +819,16 @@ pub fn menu_bar<'a>(
         } else {
             menu::Item::ButtonDisabled(fl!("compare-folders"), None, Action::SplitCompare)
         },
+        menu_button_optional(
+            fl!("compare-contents"),
+            Action::SplitCompareContents,
+            split_view,
+        ),
+        menu_button_optional(
+            fl!("select-changed"),
+            Action::SplitSelectChanged,
+            split_view,
+        ),
         menu::Item::Button(fl!("open-in-other-pane"), None, Action::SplitOpenOpposite),
         menu::Item::Divider,
         menu_button_optional(

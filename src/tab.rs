@@ -878,6 +878,23 @@ impl Tab {
         }
     }
 
+    /// Selects the shown items for which `select` holds, given their index,
+    /// and deselects the others.
+    pub fn select_where(&mut self, select: impl Fn(usize, &Item) -> bool) {
+        let collapsed = self.collapsed_indices();
+        self.select_focus = None;
+        self.focused_group = None;
+        if let Some(ref mut items) = self.items_opt {
+            for (i, item) in items.iter_mut().enumerate() {
+                let shown = (self.config.show_hidden || !item.hidden) && !collapsed.contains(&i);
+                item.state.selected = shown && select(i, item);
+                if item.state.selected && self.select_focus.is_none() {
+                    self.select_focus = Some(i);
+                }
+            }
+        }
+    }
+
     pub fn select_none(&mut self) -> bool {
         self.select_focus = None;
         let mut had_selection = self.focused_group.take().is_some();
