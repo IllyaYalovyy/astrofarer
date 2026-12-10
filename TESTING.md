@@ -123,6 +123,10 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] In two tabs, start `content:"quarterly budget"` searches of two large disposable folders while a copy runs,
       and open Edit -> History: **Searches** lists both with folder, text and rising counts. Stop one: disk reading for
       it ends, its tab keeps its results with a note that they are partial, and the other search and the copy go on.
+- [ ] In a disposable folder, search `report type:txt` and choose File -> Save search...: name it, and it appears
+      below the favorites, also in a second window and after a restart. Add a matching file in a subfolder, rename
+      one away, then click the entry (also while it is shown): the results list the new file and not the renamed one.
+      Rename it and Remove from sidebar: no file in the folder changes, and the favorites stay.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size

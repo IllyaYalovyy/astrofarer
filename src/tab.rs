@@ -1369,6 +1369,12 @@ impl Tab {
         progress
     }
 
+    /// Whether this tab shows a search that can be kept in the sidebar.
+    pub fn can_save_search(&self) -> bool {
+        matches!(self.mode, Mode::App)
+            && matches!(&self.location, Location::Search(_, term, ..) if !term.trim().is_empty())
+    }
+
     /// Whether this tab shows the partial results of a stopped search.
     pub fn search_stopped(&self) -> bool {
         self.search_stopped && matches!(self.location, Location::Search(..))

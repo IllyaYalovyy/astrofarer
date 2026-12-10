@@ -61,8 +61,8 @@ use crate::clipboard::{
     ClipboardPasteText, ClipboardPasteVideo,
 };
 use crate::config::{
-    AppTheme, Config, DesktopConfig, Favorite, IconSizes, State, TIME_CONFIG_ID, TabConfig,
-    TimeConfig, TypeToSearch,
+    AppTheme, Config, DesktopConfig, Favorite, IconSizes, SavedSearch, State, TIME_CONFIG_ID,
+    TabConfig, TimeConfig, TypeToSearch,
 };
 use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
 use crate::folder_size;
@@ -217,6 +217,7 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     Recents,
+    SaveSearch,
 }
 
 impl Action {
@@ -224,6 +225,7 @@ impl Action {
         match self {
             Self::About => Message::ToggleContextPage(ContextPage::About),
             Self::AddToSidebar => Message::AddToSidebar(entity_opt),
+            Self::SaveSearch => Message::SaveSearch(entity_opt),
             Self::CalculateAllFolderSizes => {
                 Message::TabMessage(entity_opt, tab::Message::CalculateAllFolderSizes)
             }
@@ -416,6 +418,8 @@ pub enum Message {
     /// Folders were dropped between favorites, before this favorite row.
     NavFolderDrop(usize, Vec<PathBuf>),
     NavMenuAction(NavMenuAction),
+    /// Keep the search of a tab in the sidebar
+    SaveSearch(Option<Entity>),
     NetworkAuth(MounterKey, String, MounterAuth, mpsc::Sender<MounterAuth>),
     NetworkDriveInput(String),
     NetworkDriveOpenEntityAfterMount {
@@ -771,6 +775,11 @@ pub enum DialogPage {
         favorite: Favorite,
         label: String,
     },
+    /// Names a search to keep in the sidebar, or renames the kept search `replace`
+    SaveSearch {
+        search: SavedSearch,
+        replace: Option<SavedSearch>,
+    },
     RenameItem {
         from: PathBuf,
         parent: PathBuf,
@@ -857,6 +866,9 @@ impl DialogPages {
 }
 
 pub struct FavoriteIndex(usize);
+
+/// Index in [`Config::saved_searches`] of a sidebar row
+pub struct SavedSearchIndex(usize);
 
 pub struct MounterData(MounterKey, MounterItem);
 
@@ -2158,6 +2170,11 @@ impl App {
             self.nav_model
                 .data::<Location>(id)
                 .is_some_and(|l| l == location)
+                || self
+                    .nav_model
+                    .data::<SavedSearchIndex>(id)
+                    .and_then(|SavedSearchIndex(i)| self.config.saved_searches.get(*i))
+                    .is_some_and(|search| search.matches(location))
         });
 
         if let Some(id) = nav_bar_id {
@@ -2248,6 +2265,16 @@ impl App {
                     b
                 });
             }
+        }
+
+        for (search_i, search) in self.config.saved_searches.iter().enumerate() {
+            nav_model = nav_model.insert(|b| {
+                let b = b
+                    .text(search.name.clone())
+                    .icon(icon::from_name("folder-saved-search-symbolic").size(16))
+                    .data(SavedSearchIndex(search_i));
+                if search_i == 0 { b.divider_above() } else { b }
+            });
         }
 
         nav_model = nav_model.insert(|b| {
@@ -2768,6 +2795,51 @@ impl App {
                 .into(),
         ])
         .into()
+    }
+
+    /// The saved search shown by the sidebar row `entity`.
+    fn nav_saved_search(&self, entity: Entity) -> Option<SavedSearch> {
+        let SavedSearchIndex(i) = self.nav_model.data::<SavedSearchIndex>(entity)?;
+        self.config.saved_searches.get(*i).cloned()
+    }
+
+    /// Shows a dialog that asks for a name, with the name selected for typing over.
+    fn push_name_dialog(&mut self, page: DialogPage) -> Task<Message> {
+        Task::batch([
+            self.dialog_pages.push_back(page),
+            widget::text_input::focus(self.dialog_text_input.clone()),
+            widget::text_input::select_all(self.dialog_text_input.clone()),
+        ])
+    }
+
+    /// Keeps `search` in the sidebar, or renames the kept search `replace` to its name. Saving
+    /// a search that is already kept renames it instead of adding it a second time.
+    fn save_search(&mut self, search: SavedSearch, replace: Option<SavedSearch>) -> bool {
+        let mut saved_searches = self.config.saved_searches.clone();
+        let old = replace.as_ref().unwrap_or(&search);
+        let existing = saved_searches
+            .iter_mut()
+            .find(|saved| saved.scope == old.scope && saved.query == old.query);
+        match existing {
+            Some(saved) => *saved = search,
+            None if replace.is_some() => return false,
+            None => saved_searches.push(search),
+        }
+        let Some(config_handler) = &self.config_handler else {
+            log::warn!("failed to save searches: no config handler");
+            self.config.saved_searches = saved_searches;
+            return true;
+        };
+        match self
+            .config
+            .set_saved_searches(config_handler, saved_searches)
+        {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!("failed to save searches: {err}");
+                false
+            }
+        }
     }
 
     /// Favorite rows of the sidebar, top to bottom, with their index in the favorites.
@@ -3365,6 +3437,28 @@ impl Application for App {
 
             let mut items: Vec<widget::menu::Item<NavMenuAction, String>> = Vec::with_capacity(9);
 
+            if self.nav_model.data::<SavedSearchIndex>(entity).is_some() {
+                items.extend([
+                    cosmic::widget::menu::Item::Button(
+                        fl!("open-in-new-tab"),
+                        None,
+                        NavMenuAction::OpenInNewTab(entity),
+                    ),
+                    cosmic::widget::menu::Item::Divider,
+                    cosmic::widget::menu::Item::Button(
+                        fl!("change-sidebar-label"),
+                        None,
+                        NavMenuAction::ChangeSidebarLabel(entity),
+                    ),
+                    cosmic::widget::menu::Item::Button(
+                        fl!("remove-from-sidebar"),
+                        None,
+                        NavMenuAction::RemoveFromSidebar(entity),
+                    ),
+                ]);
+                return items;
+            }
+
             if location_opt
                 .and_then(Location::path_opt)
                 .is_some_and(|x| x.is_file())
@@ -3496,6 +3590,15 @@ impl Application for App {
 
     fn on_nav_select(&mut self, entity: Entity) -> Task<Self::Message> {
         self.nav_model.activate(entity);
+        if let Some(search) = self.nav_saved_search(entity) {
+            // A new run, so that it lists what matches now
+            let show_hidden = self
+                .tab_model
+                .data::<Tab>(self.tab_model.active())
+                .map_or(self.config.tab.show_hidden, |tab| tab.config.show_hidden);
+            let location = search.location(show_hidden);
+            return self.update(Message::TabMessage(None, tab::Message::Location(location)));
+        }
         if let Some(location) = self.nav_model.data::<Location>(entity) {
             let should_open = match location {
                 #[cfg(feature = "gvfs")]
@@ -4112,6 +4215,15 @@ impl Application for App {
                         }
                         DialogPage::DeleteTrash { items } => {
                             tasks.push(self.operation(Operation::DeleteTrash { items }));
+                        }
+                        DialogPage::SaveSearch {
+                            mut search,
+                            replace,
+                        } => {
+                            search.name = search.name.trim().to_string();
+                            if !search.name.is_empty() && self.save_search(search, replace) {
+                                tasks.push(self.update_config());
+                            }
                         }
                         DialogPage::ChangeSidebarLabel { favorite, label } => {
                             let mut favorites = self.config.favorites.clone();
@@ -5304,6 +5416,23 @@ impl Application for App {
             Message::SearchClear => {
                 return self.search_set_active(None);
             }
+            Message::SaveSearch(entity_opt) => {
+                let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+                if let Some(Location::Search(scope, query, ..)) =
+                    self.tab_model.data::<Tab>(entity).map(|tab| &tab.location)
+                    && !query.trim().is_empty()
+                {
+                    let search = SavedSearch {
+                        name: query.trim().to_string(),
+                        scope: scope.clone(),
+                        query: query.clone(),
+                    };
+                    return self.push_name_dialog(DialogPage::SaveSearch {
+                        search,
+                        replace: None,
+                    });
+                }
+            }
             Message::SearchInput(input) => {
                 return self.search_set_active(Some(input));
             }
@@ -6097,6 +6226,10 @@ impl Application for App {
                     }
                 }
                 NavMenuAction::OpenInNewTab(entity) => {
+                    if let Some(search) = self.nav_saved_search(entity) {
+                        let location = search.location(self.config.tab.show_hidden);
+                        return self.open_tab(location, false, None);
+                    }
                     let open_task = match self.nav_model.data::<Location>(entity) {
                         Some(Location::Network(uri, display_name, path)) => self.open_tab(
                             Location::Network(uri.clone(), display_name.clone(), path.clone()),
@@ -6191,6 +6324,17 @@ impl Application for App {
                 }
 
                 NavMenuAction::RemoveFromSidebar(entity) => {
+                    // Only the sidebar entry goes; the files it found are not touched
+                    if let Some(SavedSearchIndex(search_i)) =
+                        self.nav_model.data::<SavedSearchIndex>(entity)
+                    {
+                        let mut saved_searches = self.config.saved_searches.clone();
+                        if *search_i < saved_searches.len() {
+                            saved_searches.remove(*search_i);
+                            config_set!(saved_searches, saved_searches);
+                            return self.update_config();
+                        }
+                    }
                     if let Some(FavoriteIndex(favorite_i)) =
                         self.nav_model.data::<FavoriteIndex>(entity)
                     {
@@ -6202,6 +6346,13 @@ impl Application for App {
                 }
 
                 NavMenuAction::ChangeSidebarLabel(entity) => {
+                    if let Some(search) = self.nav_saved_search(entity) {
+                        let page = DialogPage::SaveSearch {
+                            search: search.clone(),
+                            replace: Some(search),
+                        };
+                        return self.push_name_dialog(page);
+                    }
                     if let Some(favorite) = self.nav_model.data::<FavoriteIndex>(entity).and_then(
                         |FavoriteIndex(favorite_i)| self.config.favorites.get(*favorite_i),
                     ) {
@@ -7132,6 +7283,46 @@ impl Application for App {
                                     Message::DialogUpdate(DialogPage::ChangeSidebarLabel {
                                         favorite: favorite.clone(),
                                         label,
+                                    })
+                                })
+                                .on_submit_maybe(complete_maybe.map(|maybe| move |_| maybe.clone()))
+                                .into(),
+                        ])
+                        .spacing(space_xxs),
+                    )
+            }
+            DialogPage::SaveSearch { search, replace } => {
+                let complete_maybe = if search.name.trim().is_empty() {
+                    None
+                } else {
+                    Some(Message::DialogComplete)
+                };
+
+                widget::dialog()
+                    .title(if replace.is_some() {
+                        fl!("change-sidebar-label")
+                    } else {
+                        fl!("save-search-title")
+                    })
+                    .primary_action(
+                        widget::button::suggested(fl!("save"))
+                            .on_press_maybe(complete_maybe.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text::body(fl!("sidebar-label")).into(),
+                            widget::text_input("", search.name.as_str())
+                                .id(self.dialog_text_input.clone())
+                                .on_input(move |name| {
+                                    Message::DialogUpdate(DialogPage::SaveSearch {
+                                        search: SavedSearch {
+                                            name,
+                                            ..search.clone()
+                                        },
+                                        replace: replace.clone(),
                                     })
                                 })
                                 .on_submit_maybe(complete_maybe.map(|maybe| move |_| maybe.clone()))
@@ -12706,6 +12897,299 @@ mod sidebar_tests {
 
         let _ = second.update(Message::DialogComplete);
         assert_eq!(fixture.saved_names(), ["gone", "alpha", "bravo", "Archive"]);
+    }
+
+    /// Searches the folder shown in `app` for `query` and keeps it in the sidebar as `name`.
+    fn save_search(app: &mut App, query: &str, name: &str) {
+        let _ = app.update(Message::SearchInput(query.to_string()));
+        let tab = app.tab_model.data::<Tab>(app.tab_model.active()).unwrap();
+        assert!(tab.can_save_search(), "{:?}", tab.location);
+        let _ = app.update(Message::SaveSearch(None));
+        let Some(DialogPage::SaveSearch { search, replace }) = app.dialog_pages.front().cloned()
+        else {
+            panic!("no save dialog");
+        };
+        assert_eq!((search.name.as_str(), &replace), (query.trim(), &None));
+        let _ = app.update(Message::DialogUpdate(DialogPage::SaveSearch {
+            search: SavedSearch {
+                name: name.to_string(),
+                ..search
+            },
+            replace,
+        }));
+        let _ = app.update(Message::DialogComplete);
+    }
+
+    /// Clicks the sidebar row `name` and opens what it sends.
+    fn open_row(app: &mut App, name: &str) {
+        let at = bounds(app, name).center();
+        let mut ui = sidebar(app);
+        click(&mut ui, at);
+        let selected: Vec<Entity> = ui
+            .into_messages()
+            .filter_map(|message| match message {
+                cosmic::Action::Cosmic(cosmic::app::Action::NavBar(entity)) => Some(entity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(selected, [entity(app, name)]);
+        let _ = app.on_nav_select(selected[0]);
+    }
+
+    /// The search shown in the active tab, and the start of its run.
+    fn shown_search(app: &App) -> (SearchLocation, String, Instant) {
+        let tab = app.tab_model.data::<Tab>(app.tab_model.active()).unwrap();
+        let Location::Search(scope, term, _, start) = &tab.location else {
+            panic!("no search shown: {:?}", tab.location);
+        };
+        (scope.clone(), term.clone(), *start)
+    }
+
+    /// File names the search shown in the active tab finds when it runs now.
+    fn run_shown_search(app: &App) -> Vec<String> {
+        let tab = app.tab_model.data::<Tab>(app.tab_model.active()).unwrap();
+        let Location::Search(scope, term, show_hidden, _) = &tab.location else {
+            panic!("no search shown: {:?}", tab.location);
+        };
+        let found = std::sync::Mutex::new(Vec::new());
+        crate::scan::scan_search(
+            scope,
+            term,
+            *show_hidden,
+            &std::sync::atomic::AtomicBool::new(false),
+            &crate::scan::SearchProgress::default(),
+            |item| {
+                if let crate::item::SearchItem::Path(path, ..) = item {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    found.lock().unwrap().push(name);
+                }
+                true
+            },
+        );
+        let mut found = found.into_inner().unwrap();
+        found.sort();
+        found
+    }
+
+    /// Every folder and file below `dir` with its contents and modification time.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+        let mut entries = Vec::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                if path.is_dir() {
+                    folders.push(path.clone());
+                    entries.push((path, Vec::new(), modified));
+                } else {
+                    let data = fs::read(&path).unwrap();
+                    entries.push((path, data, modified));
+                }
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn a_saved_search_finds_new_matches_each_time_it_is_opened() {
+        let fixture = Fixture::new();
+        let alpha = fixture.path("alpha");
+        fs::write(alpha.join("report-1.txt"), "first").unwrap();
+        fs::write(alpha.join("report-1.pdf"), "not text").unwrap();
+        fs::write(alpha.join("notes.txt"), "notes").unwrap();
+        let mut app = fixture.start("alpha");
+        let _runtime = fixture.runtime.enter();
+        save_search(&mut app, "report type:txt", "Text reports");
+
+        let saved = fixture.saved().saved_searches;
+        let canonical = fs::canonicalize(&alpha).unwrap();
+        assert_eq!(
+            saved,
+            [SavedSearch {
+                name: "Text reports".into(),
+                scope: SearchLocation::Path(canonical.clone()),
+                query: "report type:txt".into(),
+            }]
+        );
+        // The tab showing the search highlights its new row
+        assert_eq!(app.nav_model.active(), entity(&app, "Text reports"));
+
+        // A new window, as after a restart, lists it below the favorites and above Trash
+        let mut app = fixture.start("bravo");
+        let position = |name: &str| app.nav_model.position(entity(&app, name)).unwrap();
+        assert_eq!(position("Text reports"), position("Delta share") + 1);
+        assert_eq!(position(&fl!("trash")), position("Text reports") + 1);
+        assert_eq!(app.nav_model.active(), entity(&app, "bravo"));
+
+        // With `KTASK_ARTIFACT_DIR` set, the sidebar is saved there as evidence
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            let mut ui = sidebar(&app);
+            render(&mut ui, Path::new(&artifacts), "saved-search-sidebar");
+        }
+        open_row(&mut app, "Text reports");
+        let (scope, term, first_run) = shown_search(&app);
+        assert_eq!(
+            (scope, term.as_str()),
+            (SearchLocation::Path(canonical), "report type:txt")
+        );
+        assert_eq!(app.nav_model.active(), entity(&app, "Text reports"));
+        assert_eq!(run_shown_search(&app), ["report-1.txt"]);
+
+        // New matches, also in a new subfolder, and a file that no longer matches
+        fs::create_dir(alpha.join("sub")).unwrap();
+        fs::write(alpha.join("sub").join("report-2.txt"), "second").unwrap();
+        fs::write(alpha.join("report-3.txt"), "third").unwrap();
+        fs::rename(alpha.join("report-1.txt"), alpha.join("old-1.txt")).unwrap();
+
+        // Opened again from elsewhere and while it is still shown, it runs anew each time:
+        // the tab searches once for every start time
+        for from in [Some("bravo"), None] {
+            let (_, _, previous) = shown_search(&app);
+            if let Some(from) = from {
+                open_row(&mut app, from);
+                assert!(matches!(
+                    app.tab_model
+                        .data::<Tab>(app.tab_model.active())
+                        .unwrap()
+                        .location,
+                    Location::Path(_)
+                ));
+            }
+            open_row(&mut app, "Text reports");
+            let (_, _, run) = shown_search(&app);
+            assert!(run > previous && previous >= first_run, "{from:?}");
+            assert_eq!(run_shown_search(&app), ["report-2.txt", "report-3.txt"]);
+        }
+        // Neither the favorites nor the saved search changed by opening it
+        assert_eq!(fixture.saved_names(), START);
+        assert_eq!(fixture.saved().saved_searches.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_saved_search_forgets_it_and_leaves_its_files() {
+        let fixture = Fixture::new();
+        let alpha = fixture.path("alpha");
+        fs::create_dir(alpha.join("sub")).unwrap();
+        for (name, data) in [
+            ("report-1.txt", "first"),
+            ("sub/report-2.txt", "second"),
+            ("notes.txt", "notes"),
+        ] {
+            fs::write(alpha.join(name), data).unwrap();
+        }
+        let mut app = fixture.start("alpha");
+        let _runtime = fixture.runtime.enter();
+        save_search(&mut app, "report", "Reports");
+        open_row(&mut app, "Reports");
+        assert_eq!(run_shown_search(&app), ["report-1.txt", "report-2.txt"]);
+        let folders = ["alpha", "bravo", "delta", "echo"];
+        let before: Vec<_> = folders.map(|f| tree(&fixture.path(f))).into();
+
+        // Its context menu offers opening, renaming and removing it, and nothing that
+        // would act on files
+        let entries: Vec<NavMenuAction> = menu_entries(&app, "Reports")
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
+        let row = entity(&app, "Reports");
+        assert_eq!(
+            entries,
+            [
+                NavMenuAction::OpenInNewTab(row),
+                NavMenuAction::ChangeSidebarLabel(row),
+                NavMenuAction::RemoveFromSidebar(row),
+            ]
+        );
+        // A second window sees the removal too
+        let mut other = fixture.start("bravo");
+        assert!(row_named(&other, "Reports"));
+
+        let _ = app.update(Message::NavMenuAction(NavMenuAction::RemoveFromSidebar(
+            row,
+        )));
+        assert!(fixture.saved().saved_searches.is_empty());
+        assert!(!row_named(&app, "Reports"));
+        let _ = other.update(Message::Config(fixture.saved()));
+        assert!(!row_named(&other, "Reports"));
+
+        let after: Vec<_> = folders.map(|f| tree(&fixture.path(f))).into();
+        assert_eq!(after, before);
+        assert_eq!(fixture.saved_names(), START);
+        // The tab keeps showing the results it found
+        assert_eq!(shown_search(&app).1, "report");
+    }
+
+    fn row_named(app: &App, name: &str) -> bool {
+        app.nav_model
+            .iter()
+            .any(|e| app.nav_model.text(e) == Some(name))
+    }
+
+    #[test]
+    fn a_saved_search_is_kept_once_and_can_be_renamed() {
+        let fixture = Fixture::new();
+        fs::write(fixture.path("alpha").join("report.txt"), "report").unwrap();
+        let mut app = fixture.start("alpha");
+        let _runtime = fixture.runtime.enter();
+        let can_save = |app: &App| {
+            app.tab_model
+                .data::<Tab>(app.tab_model.active())
+                .unwrap()
+                .can_save_search()
+        };
+        assert!(!can_save(&app));
+        let _ = app.update(Message::SearchInput("  ".into()));
+        assert!(!can_save(&app));
+        let _ = app.update(Message::SaveSearch(None));
+        assert!(app.dialog_pages.front().is_none());
+
+        save_search(&mut app, "report", "Reports");
+        // Saving the same search again renames it instead of adding it twice
+        save_search(&mut app, "report", "Again");
+        let names = |fixture: &Fixture| -> Vec<String> {
+            fixture
+                .saved()
+                .saved_searches
+                .into_iter()
+                .map(|search| search.name)
+                .collect()
+        };
+        assert_eq!(names(&fixture), ["Again"]);
+
+        let row = entity(&app, "Again");
+        let _ = app.update(Message::NavMenuAction(NavMenuAction::ChangeSidebarLabel(
+            row,
+        )));
+        let Some(DialogPage::SaveSearch { search, replace }) = app.dialog_pages.front().cloned()
+        else {
+            panic!("no rename dialog");
+        };
+        assert_eq!(replace.as_ref(), Some(&search));
+        // An empty name is not saved
+        let rename = |name: &str| {
+            Message::DialogUpdate(DialogPage::SaveSearch {
+                search: SavedSearch {
+                    name: name.to_string(),
+                    ..search.clone()
+                },
+                replace: replace.clone(),
+            })
+        };
+        let _ = app.update(rename("  "));
+        let _ = app.update(Message::DialogComplete);
+        assert_eq!(names(&fixture), ["Again"]);
+
+        let _ = app.update(Message::NavMenuAction(NavMenuAction::ChangeSidebarLabel(
+            row,
+        )));
+        let _ = app.update(rename(" Renamed "));
+        let _ = app.update(Message::DialogComplete);
+        assert_eq!(names(&fixture), ["Renamed"]);
+        assert_eq!(fixture.saved().saved_searches[0].query, "report");
+        open_row(&mut app, "Renamed");
+        assert_eq!(run_shown_search(&app), ["report.txt"]);
     }
 }
 

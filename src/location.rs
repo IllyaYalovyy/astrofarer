@@ -2,6 +2,8 @@ use std::path::{self, PathBuf};
 use std::time::Instant;
 use std::{fmt, fs};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{DesktopConfig, IconSizes};
 use crate::fl;
 use crate::item::{Item, folder_name, item_from_path};
@@ -287,7 +289,7 @@ impl Location {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum SearchLocation {
     Path(PathBuf),
     Recents,

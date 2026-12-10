@@ -420,6 +420,10 @@ pub fn context_menu(
                 } else {
                     children.push(menu_item_disabled(fl!("paste"), Action::Paste));
                 }
+                if tab.can_save_search() {
+                    children.push(menu::Item::Divider);
+                    children.push(menu_item(fl!("save-search"), Action::SaveSearch));
+                }
 
                 //TODO: only show if cosmic-settings is found?
                 if matches!(tab.mode, tab::Mode::Desktop) {
@@ -851,6 +855,11 @@ pub fn menu_bar<'a>(
                             fl!("add-to-sidebar"),
                             Action::AddToSidebar,
                             selected > 0,
+                        ),
+                        menu_button_optional(
+                            fl!("save-search"),
+                            Action::SaveSearch,
+                            tab_opt.is_some_and(Tab::can_save_search),
                         ),
                         menu::Item::Divider,
                         menu_button_optional(

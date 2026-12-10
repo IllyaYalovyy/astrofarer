@@ -14,7 +14,7 @@ use crate::FxOrderMap;
 use crate::app::App;
 use crate::columns::ColumnConfig;
 use crate::grouping::GroupBy;
-use crate::location::Location;
+use crate::location::{Location, SearchLocation};
 use crate::tab::{HeadingOptions, View};
 
 pub use crate::context_action::{ContextActionPreset, ContextActionSelection};
@@ -142,6 +142,45 @@ impl Favorite {
     }
 }
 
+/// A search kept in the sidebar. Opening it searches again, so it lists the files that match
+/// at that time; removing it forgets the search and touches no file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedSearch {
+    pub name: String,
+    /// Where it searches: a folder (with its subfolders), Recents or Trash
+    pub scope: SearchLocation,
+    /// The search text with its filters, such as `report type:pdf size>=1KB`
+    pub query: String,
+}
+
+impl SavedSearch {
+    /// A new run of this search, with hidden files as `show_hidden` says.
+    pub fn location(&self, show_hidden: bool) -> Location {
+        Location::Search(
+            self.scope.clone(),
+            self.query.clone(),
+            show_hidden,
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Whether `location` is a run of this search.
+    pub fn matches(&self, location: &Location) -> bool {
+        let Location::Search(scope, query, ..) = location else {
+            return false;
+        };
+        if *query != self.query {
+            return false;
+        }
+        match (&self.scope, scope) {
+            (SearchLocation::Path(saved), SearchLocation::Path(path)) => {
+                saved == path || Location::Path(saved.clone()).normalize().path_opt() == Some(path)
+            }
+            (saved, scope) => saved == scope,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TypeToSearch {
     Recursive,
@@ -246,6 +285,8 @@ pub struct Config {
     pub context_actions: Vec<ContextActionPreset>,
     pub thumb_cfg: ThumbCfg,
     pub favorites: Vec<Favorite>,
+    /// Searches shown in the sidebar below the favorites
+    pub saved_searches: Vec<SavedSearch>,
     pub show_details: bool,
     pub show_recents: bool,
     pub tab: TabConfig,
@@ -333,6 +374,7 @@ impl Default for Config {
                 Favorite::Pictures,
                 Favorite::Videos,
             ],
+            saved_searches: Vec::new(),
             show_details: false,
             show_recents: true,
             tab: TabConfig::default(),

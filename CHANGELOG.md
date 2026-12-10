@@ -7,6 +7,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Searches can be saved in the sidebar. While a search is shown, **File ->
+  Save search...** (also in the right-click menu of the results) keeps its
+  folder, text and filters under a name of your choice. Its sidebar entry,
+  below the favorites, runs the search again each time it is opened, so it
+  lists the files that match then. Right-click it to open it in a new tab,
+  rename it or remove it; removing it changes no file.
 - **Open item location** has the shortcut Ctrl+Alt+O and a File menu entry for
   search and Recent results. It opens a tab per folder of the selected results,
   selects exactly those files (even if several share a name) and leaves the
