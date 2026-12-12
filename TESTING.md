@@ -127,6 +127,8 @@ take a screenshot or recording of the panel and the footer for each case.
 ### Advanced navigation & view settings
 
 - [ ] Image and video thumbnails generate & display in local folders.
+- [ ] With poppler-utils installed, a text PDF shows its first page in icon view and in Details. Without
+      `pdftocairo` on `PATH` (and no PDF thumbnailer registered) it keeps the PDF icon and no fail marker is cached.
 - [ ] Gallery preview shows with Spacebar.
 - [ ] Details pane shows with Ctrl+Spacebar.
 - [ ] Details of folders (one, several, the current folder, a sidebar entry) show `Not calculated`; selecting

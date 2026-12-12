@@ -72,6 +72,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Content searches also find text in PDF files, using `pdftotext` from
   poppler-utils. Without it, PDFs are left out, other files are still found,
   and the search notes that `pdftotext` is needed.
+- PDF files show their first page in icon view, list view and Details. A
+  thumbnailer registered for PDFs is used first; otherwise the page is drawn
+  with `pdftocairo` from poppler-utils. Without either, PDFs keep their icon,
+  and the preview appears once a helper is installed.
 - While LocalSearch (the desktop's file indexer) runs, content searches in a
   folder take its matches among the files it has indexed and has not seen
   change since, so those files are not read again and indexed documents such as

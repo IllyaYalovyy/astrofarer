@@ -9,6 +9,7 @@ pub use self::desktop::scan_desktop;
 pub use self::network::scan_network;
 pub use self::path::{parse_hidden_file, scan_path};
 pub use self::recents::{has_recents, scan_recents, uri_to_path};
+pub(crate) use self::search::find_program;
 pub use self::search::{PDF_EXTRACTOR, SearchOutcome, SearchProgress, SearchQuery, scan_search};
 #[cfg(test)]
 pub(crate) use self::search::{text_pdf, throttle::SearchHold};

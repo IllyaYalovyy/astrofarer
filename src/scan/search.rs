@@ -153,7 +153,7 @@ const PDF_MAGIC: &[u8] = b"%PDF-";
 const EXTRACTION_POLL: Duration = Duration::from_millis(20);
 
 /// Finds the executable `name` in the `PATH` folders.
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
         .filter(|dir| dir.is_absolute())

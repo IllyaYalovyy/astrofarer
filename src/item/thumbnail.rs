@@ -4,6 +4,9 @@ use mime_guess::mime;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::process::{self, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 use crate::format_size;
@@ -11,6 +14,14 @@ use crate::item::ItemMetadata;
 use crate::large_image::{exceeds_memory_limit, should_use_tiling};
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
+
+/// Poppler's renderer, from poppler-utils, which previews the first page of a
+/// PDF that no registered thumbnailer previewed.
+pub const PDF_RENDERER: &str = "pdftocairo";
+/// How long a PDF first page may take to render before the renderer is stopped.
+const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a running renderer is checked for exit.
+const RENDER_POLL: Duration = Duration::from_millis(20);
 
 /// Maximum bytes of text to pass to the editor for preview; caps shaping work to avoid blocking.
 /// Files larger than this get a truncated preview (first N bytes only).
@@ -50,6 +61,7 @@ impl ItemThumbnail {
         jobs: usize,
         max_size_mb: u64,
     ) -> Self {
+        let is_pdf = mime.essence_str() == "application/pdf";
         let thumbnail_cacher =
             ThumbnailCacher::new(path, ThumbnailSize::from_pixel_size(thumbnail_size));
         match thumbnail_cacher.as_ref() {
@@ -68,7 +80,7 @@ impl ItemThumbnail {
                     );
                 }
                 CachedThumbnail::Failed => {
-                    if mime.type_() != mime::IMAGE {
+                    if mime.type_() != mime::IMAGE && !is_pdf {
                         return Self::NotImage;
                     }
                 }
@@ -203,15 +215,34 @@ impl ItemThumbnail {
             .as_ref()
             .ok()
             .map(ThumbnailCacher::thumbnail_dir);
-        if let Some((item_thumbnail, temp_file)) =
-            Self::generate_thumbnail_external(path, &mime, thumbnail_size, thumbnail_dir)
-        {
+        let generated =
+            Self::generate_thumbnail_external(path, &mime, thumbnail_size, thumbnail_dir).or_else(
+                || {
+                    if !is_pdf {
+                        return None;
+                    }
+                    let renderer = crate::scan::find_program(PDF_RENDERER)?;
+                    Self::generate_pdf_thumbnail(
+                        &renderer,
+                        path,
+                        thumbnail_size,
+                        thumbnail_dir,
+                        PDF_RENDER_TIMEOUT,
+                    )
+                },
+            );
+        if let Some((item_thumbnail, temp_file)) = generated {
             if let Ok(cache) = thumbnail_cacher
                 && let Err(err) = cache.update_with_temp_file(temp_file)
             {
                 log::warn!("failed to update cache for {}: {}", path.display(), err);
             }
             return item_thumbnail;
+        }
+
+        // A PDF helper can become available or succeed on a later attempt.
+        if is_pdf {
+            return Self::NotImage;
         }
 
         tried_supported_file = tried_supported_file || !thumbnailer(&mime).is_empty();
@@ -326,30 +357,8 @@ impl ItemThumbnail {
             match command.status() {
                 Ok(status) => {
                     if status.success() {
-                        match image::ImageReader::open(file.path())
-                            .and_then(ImageReader::with_guessed_format)
-                        {
-                            Ok(reader) => match reader.decode().map(DynamicImage::into_rgba8) {
-                                Ok(image) => {
-                                    return Some((
-                                        Self::Image(
-                                            widget::image::Handle::from_rgba(
-                                                image.width(),
-                                                image.height(),
-                                                image.into_raw(),
-                                            ),
-                                            None,
-                                        ),
-                                        file,
-                                    ));
-                                }
-                                Err(err) => {
-                                    log::warn!("failed to decode {}: {}", path.display(), err);
-                                }
-                            },
-                            Err(err) => {
-                                log::warn!("failed to read {}: {}", path.display(), err);
-                            }
+                        if let Some(item_thumbnail) = Self::decode_thumbnail_file(path, &file) {
+                            return Some((item_thumbnail, file));
                         }
                     } else {
                         log::warn!(
@@ -371,5 +380,248 @@ impl ItemThumbnail {
         }
 
         None
+    }
+
+    /// Renders the first page of the PDF at `path` with poppler's `renderer`,
+    /// scaled so its longer side is `thumbnail_size`. The renderer is stopped
+    /// after `timeout`.
+    fn generate_pdf_thumbnail(
+        renderer: &Path,
+        path: &Path,
+        thumbnail_size: u32,
+        thumbnail_dir: Option<&Path>,
+        timeout: Duration,
+    ) -> Option<(Self, NamedTempFile)> {
+        let builder = {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("astrofarer-");
+            builder
+        };
+        let file = match thumbnail_dir {
+            Some(dir) => builder.tempfile_in(dir),
+            None => builder.tempfile(),
+        };
+        let file = match file {
+            Ok(ok) => ok,
+            Err(err) => {
+                log::warn!(
+                    "failed to create temporary file for thumbnail of {}: {}",
+                    path.display(),
+                    err
+                );
+                return None;
+            }
+        };
+        let output = match file.reopen() {
+            Ok(ok) => ok,
+            Err(err) => {
+                log::warn!(
+                    "failed to open temporary file for thumbnail of {}: {}",
+                    path.display(),
+                    err
+                );
+                return None;
+            }
+        };
+        // A relative path starting with `-` would be read as an option.
+        let input = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(".").join(path)
+        };
+        let mut command = process::Command::new(renderer);
+        command
+            .args(["-png", "-singlefile", "-f", "1", "-l", "1", "-scale-to"])
+            .arg(thumbnail_size.to_string())
+            .arg(&input)
+            // With -singlefile, `-` writes the page to standard output.
+            .arg("-")
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(Stdio::null());
+        if !Self::run_with_timeout(&mut command, timeout, path) {
+            return None;
+        }
+        let item_thumbnail = Self::decode_thumbnail_file(path, &file)?;
+        Some((item_thumbnail, file))
+    }
+
+    /// Runs `command` to completion, killing it after `timeout`. Returns
+    /// whether it ran and succeeded.
+    fn run_with_timeout(command: &mut process::Command, timeout: Duration, path: &Path) -> bool {
+        let mut child = match command.spawn() {
+            Ok(ok) => ok,
+            Err(err) => {
+                log::warn!(
+                    "failed to run {:?} for {}: {}",
+                    command.get_program(),
+                    path.display(),
+                    err
+                );
+                return false;
+            }
+        };
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        log::warn!(
+                            "failed to run {:?} for {}: {}",
+                            command.get_program(),
+                            path.display(),
+                            status
+                        );
+                    }
+                    return status.success();
+                }
+                Ok(None) if start.elapsed() < timeout => thread::sleep(RENDER_POLL),
+                Ok(None) => {
+                    log::warn!(
+                        "stopped {:?} for {}: no result after {:?}",
+                        command.get_program(),
+                        path.display(),
+                        timeout
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "failed to wait for {:?} for {}: {}",
+                        command.get_program(),
+                        path.display(),
+                        err
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Decodes the thumbnail a helper wrote to `file` for the file at `path`.
+    fn decode_thumbnail_file(path: &Path, file: &NamedTempFile) -> Option<Self> {
+        match image::ImageReader::open(file.path()).and_then(ImageReader::with_guessed_format) {
+            Ok(reader) => match reader.decode().map(DynamicImage::into_rgba8) {
+                Ok(image) => Some(Self::Image(
+                    widget::image::Handle::from_rgba(
+                        image.width(),
+                        image.height(),
+                        image.into_raw(),
+                    ),
+                    None,
+                )),
+                Err(err) => {
+                    log::warn!("failed to decode {}: {}", path.display(), err);
+                    None
+                }
+            },
+            Err(err) => {
+                log::warn!("failed to read {}: {}", path.display(), err);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{find_program, text_pdf};
+    use std::io;
+
+    fn renderer() -> std::path::PathBuf {
+        find_program(PDF_RENDERER)
+            .expect("pdftocairo (poppler-utils) is needed to test PDF previews")
+    }
+
+    #[test]
+    fn text_pdf_first_page_renders_a_preview() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("report.pdf");
+        fs::write(&path, text_pdf(&["Quarterly budget", "Second line"]))?;
+
+        let (thumbnail, file) = ItemThumbnail::generate_pdf_thumbnail(
+            &renderer(),
+            &path,
+            128,
+            Some(dir.path()),
+            PDF_RENDER_TIMEOUT,
+        )
+        .expect("a text PDF gets a preview");
+        assert!(matches!(thumbnail, ItemThumbnail::Image(_, None)));
+
+        // The cached file is the first page: letter-shaped, scaled to the
+        // thumbnail size, white paper with text on it. Small text is
+        // antialiased to grey at this size; a blank page is all 255.
+        let page = ImageReader::open(file.path())?
+            .with_guessed_format()?
+            .decode()
+            .map_err(io::Error::other)?
+            .into_luma8();
+        assert_eq!(page.dimensions(), (99, 128));
+        let ink = page.pixels().filter(|pixel| pixel.0[0] < 224).count();
+        let light = page.pixels().filter(|pixel| pixel.0[0] > 240).count();
+        assert!(ink > 0, "the page text is drawn");
+        assert!(light > page.pixels().len() * 9 / 10, "the paper is white");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_renderer_gives_no_preview_and_leaves_no_files() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("report.pdf");
+        fs::write(&path, text_pdf(&["Quarterly budget"]))?;
+        let thumbnails = dir.path().join("thumbnails");
+        fs::create_dir(&thumbnails)?;
+
+        let missing = dir.path().join(PDF_RENDERER);
+        assert!(
+            ItemThumbnail::generate_pdf_thumbnail(
+                &missing,
+                &path,
+                128,
+                Some(&thumbnails),
+                PDF_RENDER_TIMEOUT,
+            )
+            .is_none()
+        );
+        assert_eq!(fs::read_dir(&thumbnails)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn broken_pdf_gives_no_preview() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("broken.pdf");
+        fs::write(&path, b"%PDF-1.4\nnot really a PDF\n")?;
+
+        assert!(
+            ItemThumbnail::generate_pdf_thumbnail(
+                &renderer(),
+                &path,
+                128,
+                Some(dir.path()),
+                PDF_RENDER_TIMEOUT,
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stuck_renderer_is_stopped() {
+        let mut command = process::Command::new("sleep");
+        command.arg("30");
+        let start = Instant::now();
+        assert!(!ItemThumbnail::run_with_timeout(
+            &mut command,
+            Duration::from_millis(200),
+            Path::new("stuck.pdf"),
+        ));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }
