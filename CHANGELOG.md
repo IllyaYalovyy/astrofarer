@@ -163,6 +163,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Moves that fall back to GIO save the copied file before removing the source.
 - Interrupted copies can be listed, resumed, or discarded while Astrofarer
   starts helper programs.
 - Files dragged across the tab bar no longer switch to a tab they only passed

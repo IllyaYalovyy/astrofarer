@@ -45,9 +45,9 @@ which stays as durable as it was under `p`.
   keeps these promises. `rename` is atomic. Adding or removing a name of a file
   does not make its data less durable. The destination folder existed before the
   move (only the direct parents of destinations are saved).
-- **A6, GVFS fallback.** When `gio_file_copy` made `d`, GIO had saved the data
-  when it reported success. The move does **not** `fsync` such a file, and
-  nothing in this repository establishes or tests this assumption.
+- **A6, GVFS fallback.** An `fsync` on the reopened destination applies to
+  the data written by `gio_file_copy`. The move requires the open and save to
+  succeed before removing sources.
 - **A7, no interference.** Nobody else removes, replaces or writes `d` before
   `p` is removed. Nobody changes `p` between the last stamp and `remove_file`:
   the two are separate system calls. A listed regular file is not turned into a
@@ -84,7 +84,7 @@ rule gives `e = s`, so `p` is still the entry that was read (A1, A7). A symlink'
 target cannot be edited in place, so `d` has the same target.
 
 **Case 4, `Verified(s, t)`.** Asked for by the user, for the files of case 2. `s`
-was taken before the first read. After the copy, its data was saved (A5, or A6
+was taken before the first read. After the copy, its data was saved (A5, and A6
 for GIO), the cache of it was advised away, and the copy and the source were read
 to their ends. The commit is set only if every byte was equal, the copy kept its
 stamp meanwhile, and the rename if replacing succeeded. A copy that fails this is
@@ -103,8 +103,8 @@ So when `p` is removed, the entry `d` is on storage in every case (A5), and:
 - In case 1 the move never saves the file itself. By A5 its data is as durable
   under `d` as it was under `p`: data not yet on storage before the move can
   still be lost in a crash.
-- In cases 2 and 4 the data of the copy is on storage too, by A5 for a file the
-  move copied itself and by A6 for one GIO copied.
+- In cases 2 and 4 the data of the copy is on storage too, by A5 and, for a
+  GIO copy, A6.
 - In case 3 the target of `d` is on storage with its entry (A5). ∎
 
 **Interruption and retry.** A crash, cancel or error before a removal keeps that
@@ -143,13 +143,14 @@ Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
 | `d` is not `p` itself | R `replace_with_same_file_through_symlinked_directory_is_refused` |
 | A skipped file is not removed | C `move_onto_existing_file_skip_keeps_both` |
 | Nothing is removed unless saving succeeded | R `move_keeps_the_source_when_the_destination_is_not_saved` |
+| A GIO fallback copy is saved before removing the source | R `move_saves_the_gio_copy_before_removing_the_source` (local files) |
 | A lost answer keeps the source | R `lost_ack_*`; `app.rs` `lost_ack_of_a_pasted_move_keeps_the_source_and_asks_to_check` |
 | Case 4: a copy with other content is not committed | R `a_changed_destination_fails_verification_and_keeps_the_move_source`, `one_changed_destination_keeps_every_source_of_the_move`; `verify.rs` `only_identical_content_is_the_same` |
 | Case 4: a copy changed since is not trusted | U `a_verified_source_needs_both_files_unchanged`; R `a_destination_changed_after_verification_keeps_the_move_source` |
 | Case 4: a stopped comparison commits nothing | R `cancelling_while_verifying_keeps_the_source_and_discards_the_copy` |
 
-The "saving succeeded" test injects a failing save. It shows the order, not that data reaches
-a disk, which no test here can show.
+The save tests inject failures and check that the source stays in place.
+They establish ordering. Durability still depends on the storage assumptions.
 
 ## Outside this proof
 

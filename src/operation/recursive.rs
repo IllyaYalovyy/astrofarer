@@ -403,6 +403,9 @@ pub struct Context {
     /// Fail every save of the destination to storage.
     #[cfg(test)]
     fail_sync: bool,
+    /// Bypass hard links and make the first native write fall back to GIO.
+    #[cfg(all(test, feature = "gvfs"))]
+    force_gio_copy: bool,
     /// Runs once a move has made a link, before the link counts as committed.
     #[cfg(test)]
     after_link: Option<Box<dyn Fn()>>,
@@ -451,6 +454,8 @@ impl Context {
             fail_copy_after: None,
             #[cfg(test)]
             fail_sync: false,
+            #[cfg(all(test, feature = "gvfs"))]
+            force_gio_copy: false,
             #[cfg(test)]
             after_link: None,
         }
@@ -900,6 +905,14 @@ impl Context {
         }
     }
 
+    fn save_error(&self, path: &Path, err: io::Error) -> Box<dyn Error> {
+        if self.moving && !destination::unanswered(&err) {
+            Stage::Save.error(path, &err, &self.controller).into()
+        } else {
+            self.commit_error(err)
+        }
+    }
+
     /// Count `renamed` items, moved before the walk, in the files of the whole operation.
     /// The bytes of the operation are unknown then, as a rename tells no sizes.
     pub fn with_renamed(mut self, renamed: u64) -> Self {
@@ -1318,6 +1331,10 @@ impl Op {
                     ControlFlow::Continue(overwrite) => overwrite,
                     ControlFlow::Break(flow) => return Ok(flow),
                 };
+                #[cfg(all(test, feature = "gvfs"))]
+                if ctx.force_gio_copy {
+                    return self.run_inner_copy(ctx, progress, Some(overwrite)).await;
+                }
                 // When overwriting, link to a temporary name and rename it over `to` so the
                 // existing file is kept until the new one is in place.
                 let link = if overwrite {
@@ -1625,8 +1642,8 @@ impl Op {
     /// Save the copy at `self.to` and read it back against the source. Anything but the same
     /// content is an error. Returns the stamp of the copy that was compared.
     ///
-    /// `written` is the file the copy was written through. There is none when GIO made the copy,
-    /// which saves it itself.
+    /// `written` is the file to sync before reading it back. For a GIO fallback during a move,
+    /// this is the reopened destination.
     async fn verify_copy(
         &self,
         ctx: &Context,
@@ -1635,9 +1652,17 @@ impl Op {
     ) -> Result<SourceStamp, Box<dyn Error>> {
         if let Some(file) = written {
             let synced = file.sync_all().await;
+            #[cfg(test)]
+            let synced = if ctx.fail_sync && synced.is_ok() {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            } else {
+                synced
+            };
             destination::acknowledge(Stage::Save, &self.to, synced)
-                .map_err(|err| ctx.commit_error(err))?;
-            file.close().await.map_err(|err| ctx.commit_error(err))?;
+                .map_err(|err| ctx.save_error(final_to, err))?;
+            file.close()
+                .await
+                .map_err(|err| ctx.save_error(final_to, err))?;
         }
 
         let stamp = SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(err))?;
@@ -1711,11 +1736,7 @@ impl Op {
                 // A backend that cannot create files this way has none under the name
                 ctx.created = why.kind() == io::ErrorKind::Unsupported;
                 _ = from_file.close().await;
-                return self
-                    .gio_file_copy(ctx, progress)
-                    .await
-                    .map(|()| OpResult::continue_with(None))
-                    .map_err(Into::into);
+                return self.gio_file_copy(ctx, progress).await;
             }
         };
         ctx.created = true;
@@ -1760,11 +1781,7 @@ impl Op {
                             "read failed on gvfs FUSE path {}, falling back to gio copy",
                             self.from.display()
                         );
-                        return self
-                            .gio_file_copy(ctx, progress)
-                            .await
-                            .map(|()| OpResult::continue_with(None))
-                            .map_err(Into::into);
+                        return self.gio_file_copy(ctx, progress).await;
                     }
 
                     tracing::error!("failed to read: {:?}", why);
@@ -1776,7 +1793,13 @@ impl Op {
                 to_file.write_all_at(buf_out.slice(..count), pos).await;
             let buf_out = buf_out_slice.into_inner();
             #[cfg(test)]
-            let result = result.and_then(|()| destination::reach(Stage::Write, &self.to));
+            let result = result.and_then(|()| {
+                #[cfg(feature = "gvfs")]
+                if ctx.force_gio_copy {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                destination::reach(Stage::Write, &self.to)
+            });
 
             if let Err(why) = result {
                 #[cfg(feature = "gvfs")]
@@ -1791,12 +1814,7 @@ impl Op {
                         // The copy below replaces the file, which therefore has to be ours
                         drop(fs::File::create_new(&self.to)?);
                     }
-                    // XXX: Needs updating for flushing data to disk.
-                    return self
-                        .gio_file_copy(ctx, progress)
-                        .await
-                        .map(|_| OpResult::continue_with(None))
-                        .map_err(Into::into);
+                    return self.gio_file_copy(ctx, progress).await;
                 }
 
                 tracing::error!("failed to write: {:?}", why);
@@ -1891,7 +1909,7 @@ impl Op {
         &self,
         ctx: &mut Context,
         mut progress: Progress,
-    ) -> Result<(), GioCopyError> {
+    ) -> Result<OpResult, Box<dyn Error>> {
         _ = compio::fs::remove_file(&self.to).await;
 
         let from = gio::File::for_path(&self.from);
@@ -1968,19 +1986,31 @@ impl Op {
                                     self.from,
                                     self.to
                                 );
-                                return Err::<(), GioCopyError>(GioCopyError::Controller(
+                                return Err(GioCopyError::Controller(
                                     OperationError::from_state(state, &ctx.controller),
-                                ));
+                                ).into());
                             }
                         }
                     }
                 }
 
-                result = rx => return result.unwrap(),
+                result = rx => {
+                    result.unwrap()?;
+                    break;
+                },
 
                 _ = task => (),
             }
         }
+
+        if !ctx.moving {
+            return Ok(OpResult::continue_with(None));
+        }
+        // Reopen the completed copy so the move saves its data before removal.
+        let file = compio::fs::File::open(&self.to)
+            .await
+            .map_err(|err| ctx.save_error(&self.to, err))?;
+        Ok(OpResult::continue_with(Some(file)))
     }
 }
 
@@ -3363,6 +3393,79 @@ mod tests {
         assert!(result.is_err());
         assert_tree_complete(&from);
         assert_tree_complete(&to);
+    }
+
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn move_saves_the_gio_copy_before_removing_the_source() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        let bytes = b"move through GIO";
+        fs::write(&from, bytes).unwrap();
+
+        let mut ctx = Context::new(Controller::default());
+        ctx.force_gio_copy = true;
+        // Match only the file, so saving its parent directory cannot trigger the failure.
+        let gone = Disconnect::at(Stage::Save, &to);
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+        assert!(
+            result.is_err(),
+            "move ignored the destination file's save failure"
+        );
+        assert!(gone.happened());
+        assert_eq!(fs::read(&from).unwrap(), bytes);
+        assert_eq!(fs::read(&to).unwrap(), bytes);
+        drop(gone);
+
+        let mut retry = replacing_context(Controller::default());
+        retry.force_gio_copy = true;
+        let flow = retry
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .unwrap();
+        assert!(matches!(flow, OpFlow::Continue));
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), bytes);
+    }
+
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn verified_gio_move_reports_a_destination_save_failure() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        let bytes = b"verified move through GIO";
+        fs::write(&from, bytes).unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        let mut ctx = replacing_context(Controller::default()).with_verify(true);
+        ctx.force_gio_copy = true;
+        ctx.fail_sync = true;
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+
+        let message = result
+            .err()
+            .expect("saving the copy should fail")
+            .to_string();
+        let path = to.display().to_string();
+        let error = io::Error::from_raw_os_error(libc::ENOSPC).to_string();
+        let expected = fl!("destination-save-failed", path = path, error = error);
+        assert!(message.contains(&expected), "{message}");
+        assert_eq!(fs::read(&from).unwrap(), bytes);
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+
+        let mut retry = replacing_context(Controller::default()).with_verify(true);
+        retry.force_gio_copy = true;
+        let flow = retry
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .unwrap();
+        assert!(matches!(flow, OpFlow::Continue));
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), bytes);
     }
 
     #[test(compio::test)]
