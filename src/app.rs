@@ -9519,6 +9519,7 @@ mod compress_dialog_tests {
     }
 
     const ARCHIVE_DIALOG: Size = Size::new(640.0, 640.0);
+    const ZIP_PASSWORD: &str = "s3cret-pw";
 
     /// Where the dialog shows `text` as a label. A plain text selector would ask the libcosmic
     /// text inputs for their text, which they do not implement.
@@ -9538,8 +9539,7 @@ mod compress_dialog_tests {
     }
 
     /// Presses Backspace `erase` times in the field below the label `label` of the "Create
-    /// archive" dialog, types `typed` and hands what that sends to the app. Nothing sent shows the
-    /// password.
+    /// archive" dialog, types `typed` and hands what that sends to the app.
     fn type_below(app: &mut App, label: &str, erase: usize, typed: &str) {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
@@ -9557,15 +9557,15 @@ mod compress_dialog_tests {
         for _ in 0..erase {
             let _ = ui.tap_key(iced_test::core::keyboard::key::Named::Backspace);
         }
-        let _ = ui.typewrite(typed);
+        if !typed.is_empty() {
+            let _ = ui.typewrite(typed);
+        }
         let messages: Vec<_> = ui.into_messages().collect();
-        let shown = format!("{messages:?}");
-        assert!(!shown.contains(typed), "{shown}");
         assert!(
             messages
                 .iter()
                 .any(|m| matches!(m, Message::DialogUpdate(DialogPage::Compress { .. }))),
-            "nothing was typed below {label:?}: {shown}"
+            "no update from the field below {label:?}: {messages:?}"
         );
         for message in messages {
             let _ = app.update(message);
@@ -9602,9 +9602,8 @@ mod compress_dialog_tests {
     }
 
     #[test]
-    #[ignore = "Flaky: fails when the random temp path contains the typed \"9\"; see #648"]
     fn a_zip_password_must_be_confirmed_and_then_opens_the_archive() {
-        const CHOSEN: &str = "chosen-pw-41d9";
+        const WRONG: &str = "s3cret-px";
         const METHOD: &str = "A password encrypts the files with AES-256. File and folder names \
                               stay readable without it.";
         const MISMATCH: &str = "The passwords do not match.";
@@ -9623,8 +9622,8 @@ mod compress_dialog_tests {
         // The method is stated before anything is typed
         let _ = click_create(&app, &[METHOD], "compress-zip-encryption.png");
 
-        type_below(&mut app, "Password", 0, CHOSEN);
-        type_below(&mut app, "Confirm password", 0, "chosen-pw-41d8");
+        type_below(&mut app, "Password", 0, ZIP_PASSWORD);
+        type_below(&mut app, "Confirm password", 0, WRONG);
         let sent = click_create(&app, &[METHOD, MISMATCH], "compress-passwords-differ.png");
         assert!(
             !sent.iter().any(|m| matches!(m, Message::DialogComplete)),
@@ -9641,14 +9640,18 @@ mod compress_dialog_tests {
         assert!(!dir.join("notes.zip").exists());
 
         // The last character is retyped
-        type_below(&mut app, "Confirm password", 1, "9");
-        let Some(DialogPage::Compress {
+        type_below(&mut app, "Confirm password", 1, "w");
+        let page = app.dialog_pages.front().unwrap();
+        let DialogPage::Compress {
             password, confirm, ..
-        }) = app.dialog_pages.front()
+        } = page
         else {
             panic!("no archive dialog");
         };
-        assert!(password == confirm && password.0 == CHOSEN);
+        assert!(password == confirm && password.0 == ZIP_PASSWORD);
+        assert!(!format!("{page:?}").contains(ZIP_PASSWORD));
+        let message = Message::DialogUpdate(page.clone());
+        assert!(!format!("{message:?}").contains(ZIP_PASSWORD));
         let sent = click_create(&app, &[METHOD], "compress-passwords-match.png");
         assert!(
             sent.iter().any(|m| matches!(m, Message::DialogComplete)),
@@ -9657,7 +9660,7 @@ mod compress_dialog_tests {
         // The unrun task owns the primary controller: dropping it would cancel the operation
         let _queued: Vec<_> = sent.into_iter().map(|m| app.update(m)).collect();
         let (operation, controller) = app.pending_operations[&id].clone();
-        assert!(!format!("{operation:?}").contains(CHOSEN));
+        assert!(!format!("{operation:?}").contains(ZIP_PASSWORD));
         let (tx, _rx) = mpsc::channel(1);
         compio::runtime::Runtime::new()
             .unwrap()
@@ -9676,9 +9679,11 @@ mod compress_dialog_tests {
             zip.by_name("notes.txt").is_err(),
             "readable without a password"
         );
-        assert!(zip.by_name_decrypt("notes.txt", b"chosen-pw-41d8").is_err());
+        assert!(zip.by_name_decrypt("notes.txt", WRONG.as_bytes()).is_err());
         let mut contents = String::new();
-        let mut entry = zip.by_name_decrypt("notes.txt", CHOSEN.as_bytes()).unwrap();
+        let mut entry = zip
+            .by_name_decrypt("notes.txt", ZIP_PASSWORD.as_bytes())
+            .unwrap();
         assert!(entry.encrypted());
         entry.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "private notes");
@@ -9698,7 +9703,7 @@ mod compress_dialog_tests {
             &archive,
             &unpacked,
             out.path(),
-            &Some(CHOSEN.to_owned()),
+            &Some(ZIP_PASSWORD.to_owned()),
             &Default::default(),
         )
         .unwrap();
@@ -9731,17 +9736,23 @@ mod compress_dialog_tests {
             compress(&mut app, dir, "release-1.2");
             assert_eq!(suggested_name(&app), "release-1.2");
             let mut page = app.dialog_pages.front().unwrap().clone();
-            if let DialogPage::Compress {
+            let DialogPage::Compress {
                 archive_type: chosen,
-                password,
                 ..
             } = &mut page
-            {
-                *chosen = archive_type;
-                // What the password field holds after typing and erasing
-                *password = Password(String::new());
-            }
+            else {
+                panic!("no archive dialog");
+            };
+            *chosen = archive_type;
             let _ = app.update(Message::DialogUpdate(page));
+            if archive_type == ArchiveType::Zip {
+                type_below(&mut app, "Password", 0, ZIP_PASSWORD);
+                assert!(matches!(
+                    app.dialog_pages.front(),
+                    Some(DialogPage::Compress { password, .. }) if password.0 == ZIP_PASSWORD
+                ));
+                type_below(&mut app, "Password", ZIP_PASSWORD.len(), "");
+            }
             let id = app.pending_operation_id;
             // The unrun task owns the primary controller: dropping it would cancel the operation
             let _queued = app.update(Message::DialogComplete);
@@ -9760,11 +9771,9 @@ mod compress_dialog_tests {
                 ArchiveType::Zip => {
                     let mut zip = zip::ZipArchive::new(file).unwrap();
                     names.extend(zip.file_names().map(|name| name.unwrap().into_owned()));
-                    // Fails for an encrypted entry
-                    zip.by_name("release-1.2/docs/readme")
-                        .unwrap()
-                        .read_to_string(&mut contents)
-                        .unwrap();
+                    let mut entry = zip.by_name("release-1.2/docs/readme").unwrap();
+                    assert!(!entry.encrypted());
+                    entry.read_to_string(&mut contents).unwrap();
                 }
                 ArchiveType::Tgz | ArchiveType::TarZst => {
                     let reader: Box<dyn Read> = if archive_type == ArchiveType::Tgz {
