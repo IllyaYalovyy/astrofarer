@@ -21,6 +21,11 @@ same checks for pushes to `main` and for proposed changes.
    using the same types as the branch prefixes. The footer references the
    issue: `Fixes #N` if the commit completes it, `Refs #N` for partial work.
    One logical change per commit; do not rewrite pushed history.
+   Increase the root `astrofarer` package version in `Cargo.toml` and its
+   `Cargo.lock` entry in every commit, including documentation and ktask
+   changes. Use a patch bump for routine changes. ktask checks the candidate
+   against its starting revision, and CI checks each new commit against its
+   first parent. Both version checks use Python 3.11 or newer.
 5. **Record verification** in the linked issue or proposed change. Include the
    tests, evidence, and limitations described below.
 6. **User-visible changes add an entry** to the `Unreleased` section of

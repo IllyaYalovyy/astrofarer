@@ -29,7 +29,14 @@ stage_test() {
 }
 
 case "${1:-all}" in
-    all) stage_fmt; stage_clippy; stage_test ;;
+    all)
+        if [[ -n ${KTASK_BASE_COMMIT:-} ]]; then
+            python3 scripts/check-version.py --worktree "$KTASK_BASE_COMMIT"
+        fi
+        stage_fmt
+        stage_clippy
+        stage_test
+        ;;
     fmt) stage_fmt ;;
     clippy) stage_clippy ;;
     test) stage_test ;;

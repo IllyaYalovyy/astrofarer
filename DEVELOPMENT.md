@@ -1,8 +1,8 @@
 # Development
 
 `scripts/check.sh` is shared by local checks, CI, and ktask. With no argument it
-runs every stage; `fmt`, `clippy` and `test` run one stage, which is how CI
-runs them. It checks formatting,
+runs every stage and checks the version against the base revision when ktask
+supplies one. CI runs `fmt`, `clippy`, and `test` separately. The script checks formatting,
 Clippy, property tests, 5,000 Shuttle schedules, the application's three feature
 configurations, the tests of the thumbnailer and applet crates, and all workspace
 targets. Core Clippy warnings fail the check;
@@ -118,8 +118,8 @@ task-specific; see CONTRIBUTING.md and TESTING.md.
 ## Direct delivery
 
 `.github/workflows/quality.yml` runs on pull requests to `main` and on pushes to
-`main`, with one job per stage of `scripts/check.sh` plus coverage. Together
-`Format`, `Clippy` and `Test` cover everything `scripts/check.sh` runs.
+`main`, with one job per stage of `scripts/check.sh` plus version and coverage
+checks.
 The GitHub ruleset for `main` restricts branch updates to `@IllyaYalovyy`, who
 pushes directly. Check Quality, Core safety, and the package builds on the
 release revision before publishing.
