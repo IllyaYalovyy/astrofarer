@@ -137,6 +137,7 @@ Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
 | `Linked`: same device and same inode | U `a_linked_source_is_kept_only_when_another_file_took_its_place`; R `move_keeps_a_file_that_replaced_the_source` |
 | `Copied`: same device, inode, `len` and `mtime` | U `a_changed_copied_source_is_kept`; R `move_by_copying_removes_only_a_source_not_written_to_since` |
 | A failed copy stays `Incomplete` | R `replace_cross_device_move_fallback_failing_keeps_both_files` |
+| The stamp is taken before the link or target is read | R `move_keeps_a_source_replaced_between_stamp_and_link` |
 | A link's stamp is from before it is committed (cases 1 and 3) | R `move_keeps_a_source_replaced_while_its_link_was_made` |
 | A copy's stamp is from before reading | R `a_source_written_to_while_copied_does_not_match_its_commit` |
 | A symlink commits only the target it was given | R `move_keeps_a_symlink_pointed_elsewhere_since_it_was_listed` |

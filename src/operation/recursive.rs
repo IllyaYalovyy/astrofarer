@@ -406,6 +406,9 @@ pub struct Context {
     /// Bypass hard links and make the first native write fall back to GIO.
     #[cfg(all(test, feature = "gvfs"))]
     force_gio_copy: bool,
+    /// Runs between stamping the source and linking it or reading its target.
+    #[cfg(test)]
+    between_source_stamp_and_link: Option<Box<dyn FnOnce()>>,
     /// Runs once a move has made a link, before the link counts as committed.
     #[cfg(test)]
     after_link: Option<Box<dyn Fn()>>,
@@ -456,6 +459,8 @@ impl Context {
             fail_sync: false,
             #[cfg(all(test, feature = "gvfs"))]
             force_gio_copy: false,
+            #[cfg(test)]
+            between_source_stamp_and_link: None,
             #[cfg(test)]
             after_link: None,
         }
@@ -1343,6 +1348,10 @@ impl Op {
                     self.to.clone()
                 };
                 let source = SourceStamp::of(&self.from)?;
+                #[cfg(test)]
+                if let Some(hook) = ctx.between_source_stamp_and_link.take() {
+                    hook();
+                }
                 // This is atomic and ensures `to` is not created by any other process
                 let linked = compio::fs::hard_link(&self.from, &link).await;
                 match destination::acknowledge(Stage::Publish, &link, linked) {
@@ -1420,6 +1429,10 @@ impl Op {
                     self.to.clone()
                 };
                 let source = SourceStamp::of(&self.from)?;
+                #[cfg(test)]
+                if let Some(hook) = ctx.between_source_stamp_and_link.take() {
+                    hook();
+                }
                 // `target` was read when the source was listed
                 let listed = fs::read_link(&self.from)? == target;
                 #[cfg(unix)]
@@ -3466,6 +3479,43 @@ mod tests {
         assert!(matches!(flow, OpFlow::Continue));
         assert!(!from.exists());
         assert_eq!(fs::read(&to).unwrap(), bytes);
+    }
+
+    #[test(compio::test)]
+    async fn move_keeps_a_source_replaced_between_stamp_and_link() {
+        for (kind, symlinked) in [("file", false), ("symlink", true)] {
+            let tmp = tempdir().unwrap();
+            let [from, to, replacement] =
+                ["from", "to", "replacement"].map(|name| tmp.path().join(name));
+            for (path, content) in [(&from, "original"), (&replacement, "new")] {
+                if symlinked {
+                    symlink(content, path).unwrap();
+                } else {
+                    fs::write(path, content).unwrap();
+                }
+            }
+            let replacement_stamp = SourceStamp::of(&replacement).unwrap();
+            let mut ctx = Context::new(Controller::default());
+            let source = from.clone();
+            ctx.between_source_stamp_and_link =
+                Some(Box::new(move || fs::rename(&replacement, &source).unwrap()));
+
+            let result = ctx.recursive_copy_or_move([(from.clone(), to)], MOVE).await;
+
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("{kind} move succeeded after the source was replaced"));
+            assert!(
+                error.to_string().contains("kept the source"),
+                "{kind} move failed unexpectedly: {error}"
+            );
+            assert_eq!(SourceStamp::of(&from).unwrap(), replacement_stamp);
+            if symlinked {
+                assert_eq!(fs::read_link(&from).unwrap(), Path::new("new"));
+            } else {
+                assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+            }
+        }
     }
 
     #[test(compio::test)]
