@@ -10,6 +10,14 @@ Astrofarer and COSMIC Files can be installed side by side. See the
 [packaging and migration instructions](packaging/README.md) if you used the
 earlier drop-in release.
 
+## Screenshots
+
+![File list grouped by modification date](docs/screenshots/file-list.png)
+
+![File copy progress at the bottom of the window](docs/screenshots/copy-progress.png)
+
+![Folder properties and permissions alongside the file list](docs/screenshots/folder-properties.png)
+
 ## Set Astrofarer as the default file manager
 
 In **COSMIC Settings → Applications → Default Applications → File manager**,
