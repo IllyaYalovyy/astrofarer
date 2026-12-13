@@ -163,6 +163,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Interrupted copies can be listed, resumed, or discarded while Astrofarer
+  starts helper programs.
 - Files dragged across the tab bar no longer switch to a tab they only passed
   over; only resting on a tab shows it. A folder scrolled partly out of view no
   longer takes drops meant for the location bar or status bar over it.

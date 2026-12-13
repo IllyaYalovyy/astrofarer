@@ -3,7 +3,7 @@
 
 #[cfg(feature = "gvfs")]
 use super::ControllerState;
-use super::copy_checkpoint::{self, CONFIRM_EVERY, Checkpoint, FileIdentity};
+use super::copy_checkpoint::{self, CONFIRM_EVERY, Checkpoint, FileIdentity, LockedCopy};
 use super::destination::{self, Stage};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::tree_checkpoint::{self, Content, TreeRecord};
@@ -30,6 +30,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -158,7 +159,7 @@ fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
 struct SavedCopy {
     checkpoint: Checkpoint,
     /// The partial file, whose lock tells that the copy is running
-    file: fs::File,
+    file: Arc<LockedCopy>,
     /// The source as it was before it was read
     source: fs::Metadata,
     /// Bytes of the partial file saved to storage
@@ -169,7 +170,7 @@ impl SavedCopy {
     /// Save the first `offset` bytes of the partial file and record them. A record that cannot
     /// be kept only means that less of the copy can be reused.
     async fn confirm(&mut self, offset: u64) -> io::Result<()> {
-        let file = self.file.try_clone()?;
+        let file = Arc::clone(&self.file);
         let mut checkpoint = self.checkpoint.clone();
         let (checkpoint, synced) = compio::runtime::spawn_blocking(move || {
             let synced = file.sync_all();
@@ -192,7 +193,7 @@ impl SavedCopy {
     async fn publish(&mut self) -> io::Result<()> {
         let len = self.file.metadata()?.len();
         self.confirm(len).await?;
-        let (checkpoint, file) = (self.checkpoint.clone(), self.file.try_clone()?);
+        let (checkpoint, file) = (self.checkpoint.clone(), Arc::clone(&self.file));
         let source = self.source.clone();
         compio::runtime::spawn_blocking(move || {
             checkpoint.publish()?;
@@ -1090,7 +1091,7 @@ impl Context {
         match created {
             Ok((checkpoint, file)) => Some(SavedCopy {
                 checkpoint,
-                file,
+                file: Arc::new(file),
                 source,
                 synced: 0,
             }),
@@ -2283,7 +2284,7 @@ mod tests {
                 .on_progress({
                     let (seen, to, store) = (seen.clone(), to.clone(), store.clone());
                     move |_, progress| {
-                        let records = fs::read_dir(&store).map_or(0, Iterator::count);
+                        let records = copy_checkpoint::saved(&store).len();
                         let held = fs::metadata(&to).map(|there| there.len()).ok();
                         seen.borrow_mut()
                             .push((progress.current_bytes, held, records));
@@ -2349,8 +2350,9 @@ mod tests {
     /// Nothing reports a lost connection here: the folder is just not there any more.
     #[test(compio::test)]
     async fn a_destination_that_goes_away_keeps_the_copy_until_it_is_back() {
-        // A filesystem of its own, so that its mount point is recorded
-        let tmp = tempdir_in("/dev/shm").unwrap();
+        let shm = Path::new("/dev/shm");
+        let _mount = destination::fault::MockMount::at(shm);
+        let tmp = tempdir_in(shm).unwrap();
         let [from, to, away, store] =
             ["from", "to", "away", "store"].map(|name| tmp.path().join(name));
         for dir in [&from, &to] {

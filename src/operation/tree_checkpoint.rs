@@ -26,6 +26,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use super::Controller;
+use super::checkpoint_lock::LockedFile;
 use super::copy_checkpoint::{self, FileIdentity, check_same_start};
 use super::verify;
 
@@ -182,7 +183,7 @@ fn encode<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 pub(crate) struct TreeRecord {
     path: PathBuf,
     /// Locked, which tells that the copy is running
-    file: File,
+    file: LockedFile,
     /// Length of what is written
     len: u64,
     pub(crate) journal: Journal,
@@ -215,12 +216,15 @@ impl TreeRecord {
         );
 
         // Complete and locked before it has the name of a record
-        let staged = tempfile::Builder::new().prefix("job-").tempfile_in(store)?;
-        staged.as_file().try_lock()?;
-        staged.as_file().write_all_at(&bytes, 0)?;
-        staged.as_file().sync_all()?;
-        let path = staged.path().with_extension(EXTENSION);
-        let file = staged.persist_noclobber(&path)?;
+        let (file, staged) = tempfile::Builder::new()
+            .prefix("job-")
+            .tempfile_in(store)?
+            .into_parts();
+        let file = LockedFile::acquire(file, File::try_lock)?;
+        file.write_all_at(&bytes, 0)?;
+        file.sync_all()?;
+        let path = staged.with_extension(EXTENSION);
+        staged.persist_noclobber(&path)?;
         File::open(store)?.sync_all()?;
         Ok(Self {
             path,
@@ -237,19 +241,15 @@ impl TreeRecord {
 
     /// Opens the record of an interrupted copy. Fails with `WouldBlock` while it is running.
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
-        file.try_lock()?;
-        // Whoever held the lock before may have removed it
-        let (there, opened) = (fs::symlink_metadata(path)?, file.metadata()?);
-        if (there.dev(), there.ino()) != (opened.dev(), opened.ino()) {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        let file = LockedFile::acquire(file, File::try_lock)?;
+        check_record_name(path, &file)?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        (&*file).read_to_end(&mut bytes)?;
         let (journal, len) = Journal::decode(&bytes).ok_or_else(damaged)?;
         file.set_len(len as u64)?;
         Ok(Self {
@@ -342,6 +342,15 @@ fn damaged() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "damaged copy record")
 }
 
+fn check_record_name(path: &Path, file: &File) -> io::Result<()> {
+    // Whoever held the lock before may have removed it.
+    let (there, opened) = (fs::symlink_metadata(path)?, file.metadata()?);
+    if (there.dev(), there.ino()) != (opened.dev(), opened.ino()) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(())
+}
+
 /// A record found in the folder of records.
 pub(super) struct Found {
     pub(super) path: PathBuf,
@@ -361,15 +370,19 @@ pub(super) fn all(store: &Path) -> Vec<Found> {
                 return None;
             }
             let load = || -> io::Result<_> {
-                let mut file = OpenOptions::new()
+                let file = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(&path)?;
                 // Looked at first: a copy that ends meanwhile removes its record
-                let running = matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock));
+                let lock = LockedFile::acquire(&file, File::try_lock_shared);
+                if lock.is_ok() {
+                    check_record_name(&path, &file)?;
+                }
                 let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
+                (&file).read_to_end(&mut bytes)?;
                 let (journal, _) = Journal::decode(&bytes).ok_or_else(damaged)?;
+                let running = lock.is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock);
                 Ok((journal, running))
             };
             match load() {
@@ -378,6 +391,7 @@ pub(super) fn all(store: &Path) -> Vec<Found> {
                     journal,
                     running,
                 }),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                 Err(err) => {
                     log::warn!("failed to load {}: {err}", path.display());
                     None
@@ -486,9 +500,282 @@ pub(super) fn discard(record: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use copy_checkpoint::{Checkpoint, interrupted};
+
+    const PRE_EXEC_TIMEOUT_MS: libc::c_int = 3_000;
+
+    /// Run an operation after the child inherits the descriptors, before exec closes them.
+    fn during_spawn<T>(root: &Path, operation: impl FnOnce() -> T) -> T {
+        struct ReleaseChild(UnixStream);
+
+        impl Drop for ReleaseChild {
+            fn drop(&mut self) {
+                // Closing alone could leave a copy of this socket in another child.
+                let _ = self.0.shutdown(Shutdown::Both);
+            }
+        }
+
+        let (parent, child) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let release = ReleaseChild(parent);
+            scope.spawn(move || {
+                let child_fd = child.as_raw_fd();
+                let mut command = Command::new(root.join("missing-executable"));
+                // SAFETY: the pre-exec hook uses only async-signal-safe syscalls.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::write(child_fd, b"x".as_ptr().cast(), 1) != 1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        // The child may itself hold the peer socket if the parent dies.
+                        let mut socket = libc::pollfd {
+                            fd: child_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        match libc::poll(&mut socket, 1, PRE_EXEC_TIMEOUT_MS) {
+                            // The parent's spawn pipe may be gone, so exit without reporting
+                            // an exec error through it.
+                            0 => libc::_exit(124),
+                            -1 => Err(io::Error::last_os_error()),
+                            _ => Ok(()),
+                        }
+                    });
+                }
+                assert_eq!(
+                    command.status().unwrap_err().kind(),
+                    io::ErrorKind::NotFound
+                );
+            });
+            (&release.0).read_exact(&mut [0]).unwrap();
+            operation()
+        })
+    }
 
     #[test]
-    #[ignore = "Flaky: reopening fails with WouldBlock while another test's spawned child briefly shares the lock; see #654"]
+    fn pre_exec_child_exits_after_its_parent_exits() {
+        const CHILD_ROOT: &str = "ASTROFARER_TEST_SPAWN_PARENT_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            during_spawn(Path::new(&root), || {
+                println!("child reached pre-exec");
+                // Exit without running the socket shutdown guard.
+                std::process::exit(0);
+            });
+            unreachable!();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "operation::tree_checkpoint::tests::pre_exec_child_exits_after_its_parent_exits",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, tmp.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(parent.wait().unwrap().success());
+        let mut stdout = parent.stdout.take().unwrap();
+        // The pre-exec child inherits stdout, so a hangup shows that it has closed it.
+        let mut pipe = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: poll gets one initialized descriptor with stdout kept open.
+        let ready = unsafe { libc::poll(&mut pipe, 1, PRE_EXEC_TIMEOUT_MS + 2_000) };
+        assert_eq!(ready, 1, "the pre-exec child kept the output pipe open");
+        assert_ne!(pipe.revents & libc::POLLHUP, 0);
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).unwrap();
+        assert!(output.contains("child reached pre-exec"));
+    }
+
+    #[test]
+    fn stopped_copies_are_reopenable_listed_and_discardable_during_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let [source, destination, store] = ["source", "destination", "state"].map(|n| root.join(n));
+        fs::write(&source, b"source").unwrap();
+        let items = [(source.clone(), destination.clone())];
+        let controller = Controller::default();
+
+        for _ in 0..4 {
+            let tree = TreeRecord::create(&store, &items, false).unwrap();
+            let path = tree.path.clone();
+            let tree = during_spawn(root, || {
+                drop(tree);
+                TreeRecord::open(&path).expect("reopen a stopped tree copy")
+            });
+            during_spawn(root, || {
+                drop(tree);
+                let found = all(&store);
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].path, path);
+                assert!(!found[0].running);
+                let listed = interrupted(&store);
+                assert_eq!(listed.len(), 1, "list a stopped tree copy");
+                assert_eq!(listed[0].record, path);
+            });
+            let tree = TreeRecord::open(&path).unwrap();
+            during_spawn(root, || {
+                drop(tree);
+                assert_eq!(discard(&path).expect("discard a stopped tree copy"), None);
+            });
+            assert!(!path.exists());
+            assert_eq!(discard(&path).unwrap(), None);
+
+            let (copy, partial) = Checkpoint::create(&store, &source, &destination, false).unwrap();
+            let copy = Checkpoint::load(copy.record()).unwrap();
+            let partial = during_spawn(root, || {
+                drop(partial);
+                let (partial, offset) = copy
+                    .resume(&controller)
+                    .expect("reopen a stopped file copy");
+                assert_eq!(offset, 0);
+                partial
+            });
+            during_spawn(root, || {
+                drop(partial);
+                let listed = interrupted(&store);
+                assert_eq!(listed.len(), 1, "list a stopped file copy");
+                assert_eq!(listed[0].record, copy.record());
+            });
+            let (partial, _) = copy.resume(&controller).unwrap();
+            during_spawn(root, || {
+                drop(partial);
+                assert_eq!(
+                    copy.discard_interrupted()
+                        .expect("discard a stopped file copy"),
+                    None
+                );
+            });
+            assert!(!destination.exists());
+            assert!(!copy.record().exists());
+            assert!(!copy.partial().exists());
+            assert_eq!(copy.discard_interrupted().unwrap(), None);
+            assert_eq!(fs::read(&source).unwrap(), b"source");
+            assert!(interrupted(&store).is_empty());
+        }
+    }
+
+    const LOCK_CHILD_ROOT: &str = "ASTROFARER_TEST_CHECKPOINT_LOCK_CHILD_ROOT";
+
+    #[test]
+    fn checkpoint_lock_child() {
+        let Some(root) = std::env::var_os(LOCK_CHILD_ROOT).map(PathBuf::from) else {
+            return;
+        };
+        let tree = all(&root.join("tree-state")).pop().unwrap();
+        let tree = TreeRecord::open(&tree.path).unwrap();
+        let copy = copy_checkpoint::saved(&root.join("file-state"))
+            .pop()
+            .unwrap();
+        let (partial, _) = copy.resume(&Controller::default()).unwrap();
+        fs::write(root.join("locked"), b"").unwrap();
+        // Stay locked until killed, or until the parent closes the pipe.
+        assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
+        drop((tree, partial));
+    }
+
+    #[test]
+    fn live_copies_remain_locked_and_hidden_during_spawn() {
+        struct Holder(Child);
+
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let [source, destination, tree_store, file_store] =
+            ["source", "destination", "tree-state", "file-state"].map(|n| root.join(n));
+        fs::write(&source, b"source").unwrap();
+        let tree = TreeRecord::create(&tree_store, &[(source.clone(), destination.clone())], false)
+            .unwrap();
+        let tree_path = tree.path.clone();
+        let (copy, partial) =
+            Checkpoint::create(&file_store, &source, &destination, false).unwrap();
+        let assert_running = || {
+            let blocked = io::ErrorKind::WouldBlock;
+            assert_eq!(
+                during_spawn(root, || TreeRecord::open(&tree_path))
+                    .unwrap_err()
+                    .kind(),
+                blocked
+            );
+            assert_eq!(
+                during_spawn(root, || discard(&tree_path))
+                    .unwrap_err()
+                    .kind(),
+                blocked
+            );
+            let found = during_spawn(root, || all(&tree_store));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].path, tree_path);
+            assert!(found[0].running);
+            assert!(during_spawn(root, || interrupted(&tree_store)).is_empty());
+            assert_eq!(
+                during_spawn(root, || copy.resume(&Controller::default()))
+                    .unwrap_err()
+                    .kind(),
+                blocked
+            );
+            assert_eq!(
+                during_spawn(root, || copy.discard_interrupted())
+                    .unwrap_err()
+                    .kind(),
+                blocked
+            );
+            assert!(during_spawn(root, || interrupted(&file_store)).is_empty());
+            assert!(copy.record().exists());
+            assert_eq!(fs::read(&destination).unwrap(), b"");
+        };
+        // A background save or publish can still own the partial file.
+        let partial = std::sync::Arc::new(partial);
+        let background = std::sync::Arc::clone(&partial);
+        drop(partial);
+        assert_running();
+        drop((tree, background));
+
+        let mut holder = Holder(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "operation::tree_checkpoint::tests::checkpoint_lock_child",
+                ])
+                .env(LOCK_CHILD_ROOT, root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let start = Instant::now();
+        while !root.join("locked").exists() {
+            assert!(holder.0.try_wait().unwrap().is_none(), "lock holder exited");
+            assert!(start.elapsed() < Duration::from_secs(10), "no locks taken");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_running();
+        drop(holder);
+        assert_eq!(interrupted(&tree_store)[0].record, tree_path);
+        assert_eq!(interrupted(&file_store)[0].record, copy.record());
+        assert_eq!(discard(&tree_path).unwrap(), None);
+        assert_eq!(copy.discard_interrupted().unwrap(), None);
+    }
+
+    #[test]
     fn a_cut_off_entry_is_dropped_and_later_ones_can_be_added() {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("state");
@@ -528,7 +815,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Flaky: discarding after the record is dropped fails with WouldBlock while another test's spawned child briefly shares the lock; see #654"]
     fn discarding_removes_only_cut_off_files() {
         let tmp = tempfile::tempdir().unwrap();
         let [from, to, store] = ["from", "to", "state"].map(|n| tmp.path().join(n));

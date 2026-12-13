@@ -23,10 +23,12 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Write};
+use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use super::checkpoint_lock::LockedFile;
 use super::{
     Controller, OperationError, checkpoint as wait_or_stop, tree_checkpoint, verify as comparison,
 };
@@ -152,8 +154,10 @@ pub(crate) fn interrupted(store: &Path) -> Vec<InterruptedCopy> {
         // Anything else wrong is for resuming to tell
         .filter(|checkpoint| {
             !checkpoint
-                .lock(File::try_lock_shared)
+                .probe_lock()
                 .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
+                // A copy may finish and remove its record while we wait for the lock.
+                && checkpoint.record.try_exists().unwrap_or(true)
         })
         .map(|checkpoint| InterruptedCopy {
             record: checkpoint.record,
@@ -257,10 +261,25 @@ pub(super) async fn continue_copy(
 #[derive(Debug)]
 pub(crate) struct Filled {
     /// The partial file, locked
-    file: File,
+    file: LockedCopy,
     source: Metadata,
     /// Whether it already has the destination's name
     pub(crate) published: bool,
+}
+
+/// Keep ownership in the store even if the open data file loses both of its names.
+#[derive(Debug)]
+pub(crate) struct LockedCopy {
+    file: LockedFile,
+    _record_lock: LockedFile,
+}
+
+impl Deref for LockedCopy {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
 }
 
 /// What tells whether a file is still the one that was recorded: the source that was being copied
@@ -307,7 +326,7 @@ impl From<&Metadata> for FileIdentity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Checkpoint {
     record: PathBuf,
     source: PathBuf,
@@ -335,7 +354,7 @@ impl Checkpoint {
         source: &Path,
         destination: &Path,
         verify: bool,
-    ) -> io::Result<(Self, File)> {
+    ) -> io::Result<(Self, LockedCopy)> {
         let destination = std::path::absolute(destination)?;
         let folder = folder_of(&destination)?;
         let source = std::path::absolute(source)?;
@@ -345,36 +364,50 @@ impl Checkpoint {
             .mode(0o700)
             .create(store)?;
 
-        // All three are removed again if the record cannot be saved
+        // Remove the files again if the record cannot be saved.
         let held = File::create_new(&destination)?;
         let placeholder = tempfile::TempPath::try_from_path(&destination)?;
-        let partial = tempfile::Builder::new()
+        let (file, partial) = tempfile::Builder::new()
             .prefix(".astrofarer-")
             .suffix(".part")
-            .tempfile_in(folder)?;
-        partial.as_file().try_lock()?;
+            .tempfile_in(folder)?
+            .into_parts();
+        let file = LockedFile::acquire(file, File::try_lock)?;
         let record = tempfile::Builder::new()
             .suffix(".checkpoint")
             .tempfile_in(std::path::absolute(store)?)?;
 
-        let metadata = partial.as_file().metadata()?;
+        let metadata = file.metadata()?;
         let checkpoint = Self {
             record: record.path().to_path_buf(),
             source,
             source_identity,
             destination,
             placeholder: FileIdentity::from(&held.metadata()?),
-            partial: partial.path().to_path_buf(),
+            partial: partial.to_path_buf(),
             partial_identity: (metadata.dev(), metadata.ino()),
             confirmed: 0,
             verify,
         };
-        checkpoint.save(0)?;
+        let lock_path = tempfile::TempPath::try_from_path(checkpoint.lock_path())?;
+        let record_lock = checkpoint.lock_record()?;
+        if let Err(err) = checkpoint.save(0) {
+            // A failed directory sync may have left the record visible.
+            drop(record);
+            return Err(err);
+        }
 
         record.into_temp_path().keep()?;
+        lock_path.keep()?;
         placeholder.keep()?;
-        let (file, _) = partial.keep()?;
-        Ok((checkpoint, file))
+        partial.keep()?;
+        Ok((
+            checkpoint,
+            LockedCopy {
+                file,
+                _record_lock: record_lock,
+            },
+        ))
     }
 
     /// Reads the record at `record`. What it claims is only given out by [`Self::resume`].
@@ -436,7 +469,8 @@ impl Checkpoint {
     /// Fails, changing nothing, if the source or the partial file is gone or is not what the
     /// record describes, if the confirmed bytes of the two differ, or if the partial file is
     /// still being written. Blocks while it reads those bytes.
-    pub(crate) fn resume(&self, controller: &Controller) -> io::Result<(File, u64)> {
+    pub(crate) fn resume(&self, controller: &Controller) -> io::Result<(LockedCopy, u64)> {
+        let record_lock = self.lock_record()?;
         let (source, _) = self.open_source()?;
         let file = OpenOptions::new()
             .read(true)
@@ -447,21 +481,40 @@ impl Checkpoint {
                 io::ErrorKind::NotFound => restart(io::ErrorKind::NotFound, String::new()),
                 _ => err,
             })?;
-        file.try_lock()?;
+        let file = LockedFile::acquire(file, File::try_lock)?;
         // Whoever held the lock before may have published the file, which is then not to be
         // written to
         self.check_partial_name()?;
         if fs::symlink_metadata(&self.destination).is_ok_and(|there| self.is_partial(&there)) {
             return Err(invalid("the copy is already in place"));
         }
-        self.check_partial(&file, self.confirmed)?;
-        check_same_start(&source, &file, self.confirmed, controller).map_err(|err| {
+        // The previous holder may have saved more progress while we waited for the lock.
+        let saved = Self::load(&self.record)?;
+        let confirmed = saved.confirmed;
+        if *self
+            != (Self {
+                confirmed: self.confirmed,
+                ..saved
+            })
+        {
+            return Err(io::Error::other(
+                "the copy checkpoint changed while reopening it",
+            ));
+        }
+        self.check_partial(&file, confirmed)?;
+        check_same_start(&source, &file, confirmed, controller).map_err(|err| {
             match err.kind() {
                 io::ErrorKind::InvalidData => partial_changed(),
                 _ => err,
             }
         })?;
-        Ok((file, self.confirmed))
+        Ok((
+            LockedCopy {
+                file,
+                _record_lock: record_lock,
+            },
+            confirmed,
+        ))
     }
 
     /// Continues the copy to its end: [fills](Self::fill) and [finishes](Self::finish) it.
@@ -508,6 +561,7 @@ impl Checkpoint {
             // The name is free or still held for this copy
             _ => {
                 let (file, offset) = self.resume(controller)?;
+                self.confirmed = offset;
                 let source = self.copy_rest(&file, offset, controller, &mut on_progress)?;
                 Ok(Filled {
                     file,
@@ -591,19 +645,28 @@ impl Checkpoint {
 
     /// The file under the destination's name and what the source is like, if that file is still
     /// the finished partial one with the content of the source.
-    fn check_published(&self, controller: &Controller) -> io::Result<(File, Metadata)> {
+    fn check_published(&self, controller: &Controller) -> io::Result<(LockedCopy, Metadata)> {
+        let record_lock = self.lock_record()?;
         let (source, metadata) = self.open_source()?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.destination)?;
-        file.try_lock()?;
+        let file = LockedFile::acquire(file, File::try_lock)?;
+        // The previous holder may have finished publishing and removed this checkpoint.
+        fs::symlink_metadata(&self.record)?;
         self.check_partial(&file, metadata.len())?;
         if file.metadata()?.len() != metadata.len() {
             return Err(partial_changed());
         }
         check_same_start(&source, &file, metadata.len(), controller)?;
-        Ok((file, metadata))
+        Ok((
+            LockedCopy {
+                file,
+                _record_lock: record_lock,
+            },
+            metadata,
+        ))
     }
 
     fn check_source(&self) -> io::Result<()> {
@@ -645,22 +708,26 @@ impl Checkpoint {
     }
 
     /// Removes the partial file, the empty file holding the destination's name and the record. A
-    /// file that took the place of either is left alone. Can be called again if it fails.
+    /// file that took the place of either is left alone. The caller holds the record lock.
+    /// Can be called again if it fails.
     pub(crate) fn discard(&self) -> io::Result<()> {
-        // The record goes last, so that a partial file is never left without one
+        // Remove the record before unlinking the lock that serializes its users.
         remove_if(&self.partial, |there| self.is_partial(there))?;
         remove_if(&self.destination, |there| self.is_placeholder(there))?;
-        match fs::remove_file(&self.record) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
-        }
+        remove_if(&self.record, |_| true)?;
+        remove_if(&self.lock_path(), |_| true)
     }
 
     /// Removes an interrupted copy, unless it is being written. Only what [`Self::discard`]
     /// removes goes. Returns the name of a partial file that may be left, because what is there
     /// cannot be told to be it or its folder cannot be reached.
     pub(crate) fn discard_interrupted(&self) -> io::Result<Option<PathBuf>> {
-        let _lock = self.lock(File::try_lock)?;
+        let _record_lock = match self.lock_record() {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let _data_lock = self.lock_data_file(File::try_lock)?;
         let left = match fs::symlink_metadata(&self.partial) {
             Ok(metadata) => !self.is_partial(&metadata),
             Err(err) => {
@@ -671,21 +738,92 @@ impl Checkpoint {
         Ok(left.then(|| self.partial.clone()))
     }
 
-    /// The file of this copy, under its partial or already its final name, locked. `None` if it
-    /// is under neither. Fails with `WouldBlock` while the copy is being written.
-    fn lock(&self, lock: fn(&File) -> Result<(), fs::TryLockError>) -> io::Result<Option<File>> {
+    fn lock_path(&self) -> PathBuf {
+        self.record.with_extension("lock")
+    }
+
+    /// The lock file stays at the same inode when saving progress replaces the record.
+    fn lock_record(&self) -> io::Result<LockedFile> {
+        fs::symlink_metadata(&self.record)?;
+        #[cfg(test)]
+        tests::before_lock_open();
+        let path = self.lock_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let lock = LockedFile::acquire(file, File::try_lock)?;
+        // Discard or publication can remove the record while we wait. An opener racing that
+        // removal can also have created a new lock file after the old one was removed.
+        if let Err(err) = fs::symlink_metadata(&self.record) {
+            if err.kind() == io::ErrorKind::NotFound {
+                let opened = lock.metadata()?;
+                remove_if(&path, |there| {
+                    (there.dev(), there.ino()) == (opened.dev(), opened.ino())
+                })?;
+            }
+            return Err(err);
+        }
+        Ok(lock)
+    }
+
+    fn probe_lock(&self) -> io::Result<()> {
+        #[cfg(test)]
+        tests::before_lock_open();
+        let _record_lock = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.lock_path())
+        {
+            Ok(file) => Some(LockedFile::acquire(file, File::try_lock_shared)?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        self.lock_data_file(File::try_lock_shared).map(drop)
+    }
+
+    /// Check the data inode as well for writers that predate the store lock.
+    fn lock_data_file(
+        &self,
+        lock: fn(&File) -> Result<(), fs::TryLockError>,
+    ) -> io::Result<Option<LockedFile>> {
+        let mut observed = false;
         for path in [&self.partial, &self.destination] {
-            // Looked at before opening, which would wait on a pipe
+            // Looked at before opening to avoid unrelated files.
             if fs::symlink_metadata(path).is_ok_and(|there| self.is_partial(&there)) {
-                let file = OpenOptions::new()
+                observed = true;
+                #[cfg(test)]
+                if let Some(callback) = tests::BEFORE_DATA_LOCK_OPEN.take() {
+                    callback();
+                }
+                match OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(path)?;
-                lock(&file)?;
-                return Ok(Some(file));
+                    .open(path)
+                {
+                    Ok(file) if self.is_partial(&file.metadata()?) => {
+                        return LockedFile::acquire(file, lock).map(Some);
+                    }
+                    // Publication can move the locked inode to the destination in this window.
+                    Ok(_) => {}
+                    Err(err) => match fs::symlink_metadata(path) {
+                        Ok(there) if !self.is_partial(&there) => {}
+                        Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                        _ => return Err(err),
+                    },
+                }
             }
         }
-        Ok(None)
+        // A renamed folder can hide the inode while a legacy writer still holds its flock.
+        if observed {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(None)
+        }
     }
 
     /// By inode alone, as in [`FileIdentity::same_file`].
@@ -896,6 +1034,19 @@ mod tests {
     use crate::operation::verify::tamper::flip_a_byte;
     use std::os::unix::fs::PermissionsExt;
 
+    thread_local! {
+        static BEFORE_LOCK_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static BEFORE_DATA_LOCK_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_lock_open() {
+        if let Some(publish) = BEFORE_LOCK_OPEN.with(std::cell::Cell::take) {
+            publish();
+        }
+    }
+
     /// Bytes confirmed by [`Fixture::interrupted`].
     const CONFIRMED: u64 = 3 * CHUNK as u64 + 100;
 
@@ -909,13 +1060,17 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_size(7 * CHUNK as u32 + 9)
+    }
+
+    fn fixture_with_size(size: u32) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("destination");
         fs::create_dir(&folder).unwrap();
         // Not valid UTF-8, as names on disk may be
         let name = OsStr::from_bytes(b"source \xff\n.bin");
         let source = root.path().join(name);
-        let data: Vec<u8> = (0..7 * CHUNK as u32 + 9).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
         fs::write(&source, &data).unwrap();
         Fixture {
             store: root.path().join("state/checkpoints"),
@@ -928,7 +1083,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn create(&self) -> (Checkpoint, File) {
+        fn create(&self) -> (Checkpoint, LockedCopy) {
             Checkpoint::create(&self.store, &self.source, &self.destination, false).unwrap()
         }
 
@@ -968,7 +1123,7 @@ mod tests {
         }
     }
 
-    fn reload(checkpoint: &Checkpoint) -> io::Result<(File, u64)> {
+    fn reload(checkpoint: &Checkpoint) -> io::Result<(LockedCopy, u64)> {
         Checkpoint::load(checkpoint.record())?.resume(&Controller::default())
     }
 
@@ -1223,7 +1378,7 @@ mod tests {
         assert!(complete(&checkpoint).is_err());
 
         assert_eq!(fs::read(&fixture.destination).unwrap(), other);
-        assert_eq!(entries(&fixture.store), 1);
+        assert_eq!(entries(&fixture.store), 2);
     }
 
     #[test]
@@ -1253,6 +1408,7 @@ mod tests {
         assert!(name.starts_with(b"."));
         assert_eq!(mode(&checkpoint.partial), 0o600);
         assert_eq!(mode(checkpoint.record()), 0o600);
+        assert_eq!(mode(&checkpoint.lock_path()), 0o600);
         assert_eq!(mode(&fixture.store), 0o700);
         assert_eq!(reload(&checkpoint).unwrap().1, 0);
     }
@@ -1353,7 +1509,219 @@ mod tests {
             tree: None,
         };
         assert_eq!(interrupted(&fixture.store), [listed]);
-        assert_eq!(entries(&fixture.store), 3);
+        assert_eq!(entries(&fixture.store), 4);
+    }
+
+    #[test]
+    fn publishing_keeps_a_live_copy_locked_during_discard_and_listing() {
+        for (list, reuse_name) in [(false, false), (true, false), (false, true), (true, true)] {
+            let fixture = fixture_with_size(6);
+            let (checkpoint, file) = fixture.create();
+            file.write_all_at(&fixture.data, 0).unwrap();
+            let publishing = checkpoint.clone();
+            BEFORE_LOCK_OPEN.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    publishing.publish().unwrap();
+                    if reuse_name {
+                        std::os::unix::fs::symlink(publishing.source(), publishing.partial())
+                            .unwrap();
+                    }
+                })));
+            });
+
+            // Publish after the checkpoint is loaded but before its lock is probed.
+            if list {
+                assert!(interrupted(&fixture.store).is_empty());
+            } else {
+                let err = checkpoint.discard_interrupted().unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            }
+            assert!(checkpoint.record().exists());
+            assert_eq!(fs::read(&fixture.destination).unwrap(), fixture.data);
+
+            drop(file);
+            assert_eq!(interrupted(&fixture.store)[0].record, checkpoint.record());
+            assert_eq!(
+                checkpoint.discard_interrupted().unwrap(),
+                reuse_name.then(|| checkpoint.partial().to_path_buf())
+            );
+            assert!(!checkpoint.record().exists());
+            if reuse_name {
+                assert_eq!(fs::read_link(checkpoint.partial()).unwrap(), fixture.source);
+            } else {
+                assert!(!checkpoint.partial().exists());
+            }
+            assert_eq!(fs::read(&fixture.destination).unwrap(), fixture.data);
+        }
+    }
+
+    #[test]
+    fn renaming_the_destination_folder_keeps_a_live_copy_locked() {
+        for list in [false, true] {
+            let fixture = fixture_with_size(6);
+            let (checkpoint, file) = fixture.create();
+            file.write_all_at(&fixture.data, 0).unwrap();
+            let away = fixture.folder.with_file_name("away");
+            BEFORE_LOCK_OPEN.with(|hook| {
+                let (folder, away) = (fixture.folder.clone(), away.clone());
+                hook.replace(Some(Box::new(move || fs::rename(folder, away).unwrap())));
+            });
+
+            let blocked = io::ErrorKind::WouldBlock;
+            if list {
+                assert!(interrupted(&fixture.store).is_empty());
+            } else {
+                assert_eq!(
+                    checkpoint.discard_interrupted().unwrap_err().kind(),
+                    blocked
+                );
+            }
+            assert!(!fixture.folder.exists());
+            assert!(checkpoint.record().exists());
+            assert_eq!(reload(&checkpoint).unwrap_err().kind(), blocked);
+
+            drop(file);
+            assert_eq!(interrupted(&fixture.store)[0].record, checkpoint.record());
+            assert_eq!(
+                checkpoint.discard_interrupted().unwrap(),
+                Some(checkpoint.partial.clone())
+            );
+            assert_eq!(entries(&fixture.store), 0);
+            assert_eq!(
+                fs::read(away.join(checkpoint.partial.file_name().unwrap())).unwrap(),
+                fixture.data
+            );
+        }
+    }
+
+    #[test]
+    fn a_legacy_probe_that_loses_the_data_inode_refuses_recovery() {
+        for list in [false, true] {
+            let fixture = fixture_with_size(6);
+            let (checkpoint, file) = fixture.create();
+            drop(file);
+            fs::remove_file(checkpoint.lock_path()).unwrap();
+            let file =
+                LockedFile::acquire(open_to_change(checkpoint.partial()), File::try_lock).unwrap();
+            file.write_all_at(&fixture.data, 0).unwrap();
+
+            let away = fixture.folder.with_file_name("away");
+            let (folder, moved) = (fixture.folder.clone(), away.clone());
+            BEFORE_DATA_LOCK_OPEN.set(Some(Box::new(move || fs::rename(folder, moved).unwrap())));
+
+            // The legacy holder keeps its flock when the probe loses the pathname.
+            let blocked = io::ErrorKind::WouldBlock;
+            if list {
+                assert!(interrupted(&fixture.store).is_empty());
+            } else {
+                assert_eq!(
+                    checkpoint.discard_interrupted().unwrap_err().kind(),
+                    blocked
+                );
+            }
+            assert!(!fixture.folder.exists());
+            assert!(checkpoint.record().exists());
+            assert_eq!(
+                fs::read(away.join(checkpoint.partial.file_name().unwrap())).unwrap(),
+                fixture.data
+            );
+
+            fs::rename(away, &fixture.folder).unwrap();
+            assert_eq!(reload(&checkpoint).unwrap_err().kind(), blocked);
+            drop(file);
+
+            assert_eq!(interrupted(&fixture.store)[0].record, checkpoint.record());
+            assert_eq!(checkpoint.discard_interrupted().unwrap(), None);
+            assert_eq!(entries(&fixture.store), 0);
+            assert_eq!(entries(&fixture.folder), 0);
+            assert_eq!(fs::read(&fixture.source).unwrap(), fixture.data);
+        }
+    }
+
+    #[test]
+    fn older_checkpoints_without_a_store_lock_can_be_resumed_or_discarded() {
+        for resume in [false, true] {
+            let fixture = fixture_with_size(6);
+            let (checkpoint, file) = fixture.create();
+            drop(file);
+            fs::remove_file(checkpoint.lock_path()).unwrap();
+            assert_eq!(interrupted(&fixture.store)[0].record, checkpoint.record());
+
+            if resume {
+                complete(&checkpoint).unwrap();
+                fixture.assert_completed();
+            } else {
+                assert_eq!(checkpoint.discard_interrupted().unwrap(), None);
+                assert_eq!(entries(&fixture.store), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_resume_preserves_progress_confirmed_during_lock_retry() {
+        let fixture = fixture_with_size(6);
+        let (mut checkpoint, file) = fixture.create();
+        let mut waiting = Checkpoint::load(checkpoint.record()).unwrap();
+        let prefix = fixture.data[..3].to_vec();
+
+        super::super::checkpoint_lock::on_contention(move || {
+            file.write_all_at(&prefix, 0).unwrap();
+            checkpoint.confirm(&file, prefix.len() as u64).unwrap();
+            drop(file);
+        });
+
+        let controller = Controller::default();
+        let mut progress = Vec::new();
+        let stopped = waiting.complete(&controller, |bytes| {
+            progress.push(bytes);
+            controller.cancel();
+        });
+        assert!(stopped.is_err());
+        assert_eq!(progress, [3]);
+        assert_eq!(fs::read(waiting.partial()).unwrap(), &fixture.data[..3]);
+        fixture.assert_unpublished();
+        assert_eq!(reload(&waiting).unwrap().1, 3);
+        complete(&waiting).unwrap();
+        fixture.assert_completed();
+    }
+
+    #[test]
+    fn resume_with_a_checkpoint_removed_during_lock_retry_is_refused() {
+        let fixture = fixture_with_size(6);
+        fs::set_permissions(&fixture.source, fs::Permissions::from_mode(0o640)).unwrap();
+        let (checkpoint, file) = fixture.create();
+        file.write_all_at(&fixture.data, 0).unwrap();
+        checkpoint.publish().unwrap();
+        fs::set_permissions(&fixture.destination, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut stale = Checkpoint::load(checkpoint.record()).unwrap();
+
+        // Finish the publisher's last step once Resume has found the checkpoint locked.
+        super::super::checkpoint_lock::on_contention(move || {
+            checkpoint.discard().unwrap();
+            drop(file);
+        });
+        let err = stale.complete(&Controller::default(), |_| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!stale.record().exists());
+        assert_eq!(mode(&fixture.destination), 0o600);
+        assert_eq!(fs::read(&fixture.destination).unwrap(), fixture.data);
+    }
+
+    #[test]
+    fn discard_leaves_no_lock_if_the_record_disappears_before_open() {
+        let fixture = fixture_with_size(6);
+        let (checkpoint, file) = fixture.create();
+        let removing = checkpoint.clone();
+        BEFORE_LOCK_OPEN.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                removing.discard().unwrap();
+                drop(file);
+            })));
+        });
+
+        assert_eq!(checkpoint.discard_interrupted().unwrap(), None);
+        assert_eq!(entries(&fixture.store), 0);
+        assert_eq!(entries(&fixture.folder), 0);
     }
 
     #[test]
@@ -1424,7 +1792,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(entries(&fixture.folder), 2);
-        assert_eq!(entries(&fixture.store), 1);
+        assert_eq!(entries(&fixture.store), 2);
 
         // A name freed meanwhile is taken by the finished copy
         fs::remove_file(&fixture.destination).unwrap();

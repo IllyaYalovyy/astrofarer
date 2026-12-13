@@ -123,7 +123,14 @@ pub(crate) fn disconnected(error: &io::Error) -> bool {
 #[cfg(unix)]
 pub(crate) fn is_mount_point(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev()).ok();
+    let device = |path: &Path| {
+        let metadata = fs::metadata(path).ok()?;
+        #[cfg(test)]
+        if let Some(mount) = fault::MOCK_MOUNT.get() {
+            return Some(u64::from(path.starts_with(mount)));
+        }
+        Some(metadata.dev())
+    };
     match (device(path), path.parent().and_then(device)) {
         (Some(here), Some(above)) => here != above,
         _ => false,
@@ -277,11 +284,30 @@ pub(crate) fn acknowledge<T>(_stage: Stage, _path: &Path, answer: io::Result<T>)
 /// Simulates storage that is disconnected while an operation uses it.
 #[cfg(test)]
 pub(crate) mod fault {
+    use std::cell::Cell;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::Stage;
+
+    thread_local! {
+        pub(super) static MOCK_MOUNT: Cell<Option<&'static Path>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct MockMount(Option<&'static Path>);
+
+    impl MockMount {
+        pub(crate) fn at(path: &'static Path) -> Self {
+            Self(MOCK_MOUNT.replace(Some(path)))
+        }
+    }
+
+    impl Drop for MockMount {
+        fn drop(&mut self) {
+            MOCK_MOUNT.set(self.0);
+        }
+    }
 
     /// A folder, the stage that finds it gone, and whether that has happened.
     type Fault = (PathBuf, Stage, bool);
@@ -395,8 +421,8 @@ mod tests {
 
     #[test]
     fn a_mount_root_is_found_and_an_ordinary_folder_is_not_one() {
-        // A filesystem of its own on Linux
         let shm = Path::new("/dev/shm");
+        let _mount = fault::MockMount::at(shm);
         let tmp = tempfile::tempdir_in(shm).unwrap();
 
         assert_eq!(mount_root(tmp.path()).as_deref(), Some(shm));

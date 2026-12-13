@@ -33,6 +33,7 @@ pub use self::reader::OpReader;
 pub(crate) use self::reader::{Controlled, checkpoint};
 pub mod reader;
 
+mod checkpoint_lock;
 pub(crate) mod copy_checkpoint;
 use self::copy_checkpoint::Checkpoint;
 pub use self::copy_checkpoint::{InterruptedCopy, InterruptedTree};
