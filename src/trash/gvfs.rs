@@ -32,6 +32,11 @@ time::modified,\
 trash::orig-path,\
 trash::deletion-date";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORBID_TRASH_COUNT_QUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn percent_decode(s: &str) -> Option<String> {
     let (mut r, mut b) = (String::with_capacity(s.len()), s.bytes());
     while let Some(c) = b.next() {
@@ -183,22 +188,24 @@ pub fn item_from_trash_child(
 }
 
 impl TrashExt for Trash {
-    fn entries() -> usize {
-        let file = trash_file();
-        match file.query_info(
-            gio::FILE_ATTRIBUTE_TRASH_ITEM_COUNT,
-            gio::FileQueryInfoFlags::NONE,
-            gio::Cancellable::NONE,
-        ) {
-            Ok(info) => info
-                .attribute_uint32(gio::FILE_ATTRIBUTE_TRASH_ITEM_COUNT)
-                .try_into()
-                .unwrap(),
-            Err(err) => {
-                log::error!("failed to get trash item count: {}", err);
-                0
-            }
+    fn try_entries() -> Result<usize, String> {
+        #[cfg(test)]
+        assert!(
+            !FORBID_TRASH_COUNT_QUERY.get(),
+            "unexpected trash:/// item count query"
+        );
+        let attribute = gio::FILE_ATTRIBUTE_TRASH_ITEM_COUNT;
+        let info = trash_file()
+            .query_info(
+                attribute,
+                gio::FileQueryInfoFlags::NONE,
+                gio::Cancellable::NONE,
+            )
+            .map_err(err_str)?;
+        if !info.has_attribute(attribute) {
+            return Err("trash item count is unavailable".into());
         }
+        info.attribute_uint32(attribute).try_into().map_err(err_str)
     }
 
     fn list() -> Result<Vec<TrashItem>, String> {

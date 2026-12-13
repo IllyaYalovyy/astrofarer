@@ -53,7 +53,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::{self, Duration, Instant};
 use std::{env, fmt, fs, io, process};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
 use wayland_client::{Proxy, protocol::wl_output::WlOutput};
 
@@ -503,6 +503,10 @@ pub enum Message {
     ReorderTab(ReorderEvent),
     RescanRecents,
     RescanTrash,
+    TrashStateLoaded {
+        request: u64,
+        result: Result<bool, String>,
+    },
     RemoveFromRecents(Option<Entity>),
     Rename(Option<Entity>),
     ReplaceResult(ReplaceResult),
@@ -1010,6 +1014,9 @@ pub struct App {
     about: About,
     nav_bar_context_id: segmented_button::Entity,
     nav_model: segmented_button::SingleSelectModel,
+    trash_is_empty: bool,
+    trash_state_request: u64,
+    trash_state_last_success: u64,
     tab_model: segmented_button::Model<segmented_button::SingleSelect>,
     config_handler: Option<cosmic_config::Config>,
     state_handler: Option<cosmic_config::Config>,
@@ -2466,6 +2473,39 @@ impl App {
         )
     }
 
+    fn refresh_trash_state(&mut self) -> Task<Message> {
+        self.trash_state_request += 1;
+        let request = self.trash_state_request;
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(Trash::try_entries)
+                    .await
+                    .map_err(crate::err_str)?
+                    .map(|entries| entries == 0)
+            },
+            move |result| cosmic::action::app(Message::TrashStateLoaded { request, result }),
+        )
+    }
+
+    fn trash_subscription(key: MounterKey, changes: watch::Receiver<()>) -> Subscription<Message> {
+        struct TrashChanges {
+            key: MounterKey,
+            changes: watch::Receiver<()>,
+        }
+        impl std::hash::Hash for TrashChanges {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.key.hash(state);
+            }
+        }
+
+        Subscription::run_with(TrashChanges { key, changes }, |source| {
+            futures::stream::unfold(source.changes.clone(), |mut changes| async move {
+                changes.changed().await.ok()?;
+                Some((Message::RescanTrash, changes))
+            })
+        })
+    }
+
     fn rescan_trash(&mut self) -> Task<Message> {
         let needs_reload: Box<[_]> = self
             .tab_model
@@ -2697,6 +2737,14 @@ impl App {
         items
     }
 
+    fn trash_icon_name(&self) -> &'static str {
+        if self.trash_is_empty {
+            "user-trash-symbolic"
+        } else {
+            "user-trash-full-symbolic"
+        }
+    }
+
     fn update_nav_model(&mut self) {
         let mut nav_model = segmented_button::ModelBuilder::default();
 
@@ -2756,7 +2804,7 @@ impl App {
 
         nav_model = nav_model.insert(|b| {
             b.text(fl!("trash"))
-                .icon(icon::icon(Trash::icon_symbolic(16)))
+                .icon(icon::from_name(self.trash_icon_name()).size(16))
                 .data(Location::Trash)
                 .divider_above()
         });
@@ -3720,6 +3768,9 @@ impl Application for App {
             about,
             nav_bar_context_id: segmented_button::Entity::null(),
             nav_model: segmented_button::ModelBuilder::default().build(),
+            trash_is_empty: true,
+            trash_state_request: 0,
+            trash_state_last_success: 0,
             tab_model: segmented_button::ModelBuilder::default().build(),
             config_handler: flags.config_handler,
             state_handler: flags.state_handler,
@@ -3781,7 +3832,11 @@ impl Application for App {
             layer_sizes: FxHashMap::default(),
         };
 
-        let mut commands = vec![app.update_config(), app.update(Message::CheckClipboard)];
+        let mut commands = vec![
+            app.update_config(),
+            app.update(Message::CheckClipboard),
+            app.refresh_trash_state(),
+        ];
         if matches!(app.mode, Mode::App) {
             commands.push(app.find_interrupted_copies(true));
         }
@@ -4047,7 +4102,7 @@ impl Application for App {
                 ));
             }
 
-            if matches!(location_opt, Some(Location::Trash)) && !Trash::is_empty() {
+            if matches!(location_opt, Some(Location::Trash)) && !self.trash_is_empty {
                 items.push(cosmic::widget::menu::Item::Button(
                     fl!("empty-trash"),
                     None,
@@ -5803,19 +5858,29 @@ impl Application for App {
                 return self.rescan_recents();
             }
             Message::RescanTrash => {
-                // Update trash icon if empty/full
-                let maybe_entity = self.nav_model.iter().find(|&entity| {
-                    self.nav_model
-                        .data::<Location>(entity)
-                        .is_some_and(|loc| matches!(loc, Location::Trash))
-                });
-                if let Some(entity) = maybe_entity {
-                    self.nav_model
-                        .icon_set(entity, icon::icon(Trash::icon_symbolic(16)));
-                }
-
-                return Task::batch([self.rescan_trash(), self.update_desktop()]);
+                return Task::batch([
+                    self.refresh_trash_state(),
+                    self.rescan_trash(),
+                    self.update_desktop(),
+                ]);
             }
+            Message::TrashStateLoaded { request, result } => match result {
+                Ok(is_empty) if request > self.trash_state_last_success => {
+                    self.trash_state_last_success = request;
+                    self.trash_is_empty = is_empty;
+                    let trash = self.nav_model.iter().find(|&entity| {
+                        self.nav_model.data::<Location>(entity) == Some(&Location::Trash)
+                    });
+                    if let Some(entity) = trash {
+                        self.nav_model.icon_set(
+                            entity,
+                            icon::from_name(self.trash_icon_name()).size(16).icon(),
+                        );
+                    }
+                }
+                Err(err) => log::warn!("failed to refresh trash state: {err}"),
+                Ok(_) => {}
+            },
             Message::Rename(entity_opt) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
@@ -8700,9 +8765,14 @@ impl Application for App {
                     MounterMessage::NetworkResult(uri, res) => {
                         Message::NetworkResult(key, uri, res)
                     }
-                    MounterMessage::TrashChanged => Message::RescanTrash,
                 })
         }));
+        // Keep Trash notifications independent of the chooser's mount subscription.
+        subscriptions.extend(
+            MOUNTERS
+                .iter()
+                .map(|(key, mounter)| Self::trash_subscription(*key, mounter.trash_changes())),
+        );
 
         // Searches count in their own threads; redraw the panel to show how far they got.
         if self.core.window.show_context
@@ -12604,17 +12674,20 @@ mod sidebar_tests {
     use super::*;
     use crate::config::CONFIG_VERSION;
     use cosmic::cosmic_config::CosmicConfigEntry;
+    use cosmic::iced::advanced::subscription::{Hasher as SubscriptionHasher, into_recipes};
     use cosmic::iced::clipboard::dnd::{DndEvent, DndSurface, OfferEvent};
     use cosmic::iced::core::clipboard;
     use cosmic::iced::core::keyboard::{Location as KeyLocation, key};
     use cosmic::iced::core::mouse;
     use cosmic::iced::core::renderer::Headless;
+    use cosmic::iced::futures::{FutureExt, StreamExt};
     use cosmic::iced::runtime::window::raw_window_handle::{
         HandleError, HasWindowHandle, WindowHandle,
     };
     use cosmic::iced::{Point, Rectangle, keyboard};
     use iced_test::Simulator;
     use iced_test::runtime::{UserInterface, user_interface};
+    use std::hash::Hasher;
     use tempfile::TempDir;
 
     type Msg = cosmic::Action<Message>;
@@ -13165,6 +13238,123 @@ mod sidebar_tests {
             .expect("render the sidebar")
             .matches_image(dir.join(format!("{name}.png")))
             .expect("write the render")
+    }
+
+    #[test]
+    fn trash_sidebar_uses_deferred_state() {
+        #[cfg(feature = "gvfs")]
+        crate::trash::FORBID_TRASH_COUNT_QUERY.set(true);
+
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let trash = fl!("trash");
+        let artifacts = std::env::var_os("KTASK_ARTIFACT_DIR").map(PathBuf::from);
+        let render_trash_menu = |app: &App, name: &str| {
+            if let Some(dir) = &artifacts {
+                let mut ui = wide_sidebar(app);
+                right_click(&mut ui, bounds(app, &trash).center());
+                render(&mut ui, dir, name);
+            }
+        };
+        let assert_sidebar = |app: &App, icon_name, offers_empty_trash| {
+            let entity = entity(app, &trash);
+            assert_eq!(app.trash_icon_name(), icon_name);
+            let svg_id = |icon: icon::Icon| icon.into_svg_handle().map(|handle| handle.id());
+            assert_eq!(
+                svg_id(app.nav_model.icon(entity).expect("Trash row icon").clone()),
+                svg_id(icon::from_name(icon_name).size(16).icon())
+            );
+            let entries = menu_entries(app, &trash);
+            assert!(
+                entries
+                    .iter()
+                    .any(|&(_, action)| action == NavMenuAction::OpenInNewTab(entity))
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .any(|&(_, action)| action == NavMenuAction::EmptyTrash),
+                offers_empty_trash
+            );
+        };
+
+        let startup_request = app.trash_state_request;
+        assert_eq!(startup_request, 1);
+        assert_sidebar(&app, "user-trash-symbolic", false);
+
+        // Monitor registration can start a refresh before the startup result arrives.
+        let monitor_refresh = app.update(Message::RescanTrash);
+        let monitor_request = app.trash_state_request;
+        assert_eq!(monitor_refresh.units(), 1);
+        drop(monitor_refresh);
+        let _ = app.update(Message::TrashStateLoaded {
+            request: startup_request,
+            result: Ok(false),
+        });
+        assert_sidebar(&app, "user-trash-full-symbolic", true);
+        let _ = app.update(Message::TrashStateLoaded {
+            request: monitor_request,
+            result: Err("count temporarily unavailable".into()),
+        });
+        app.update_nav_model();
+        assert_sidebar(&app, "user-trash-full-symbolic", true);
+        render_trash_menu(&app, "sidebar-trash-full-menu");
+
+        // Discard a refresh and retry. A late result from the earlier request
+        // must not overwrite the state delivered by the retry.
+        let refresh = app.update(Message::RescanTrash);
+        let earlier_request = app.trash_state_request;
+        assert_eq!(refresh.units(), 1);
+        drop(refresh);
+
+        let key = MounterKey("gvfs");
+        let (changes, pending) = watch::channel(());
+        let recipe = into_recipes(App::trash_subscription(key, pending))
+            .pop()
+            .unwrap();
+        let mut hasher = SubscriptionHasher::default();
+        recipe.hash(&mut hasher);
+        let trash_subscription_id = hasher.finish();
+        let has_trash_subscription = |app: &App| {
+            into_recipes(app.subscription()).into_iter().any(|recipe| {
+                let mut hasher = SubscriptionHasher::default();
+                recipe.hash(&mut hasher);
+                hasher.finish() == trash_subscription_id
+            })
+        };
+        let mut trash_events = recipe.stream(futures::stream::empty().boxed());
+
+        let _ = app.copy_to(&[fixture.path("alpha")]);
+        assert!(app.file_dialog_opt.is_some());
+        assert_eq!(has_trash_subscription(&app), MOUNTERS.contains_key(&key));
+        changes.send_replace(());
+        let _ = app.update(Message::CopyToResult(DialogResult::Cancel));
+        assert!(app.file_dialog_opt.is_none());
+        assert_eq!(has_trash_subscription(&app), MOUNTERS.contains_key(&key));
+
+        let notification = trash_events
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("queued Trash change");
+        let retry = app.update(notification);
+        let retry_request = app.trash_state_request;
+        assert_eq!(retry.units(), 1);
+        assert!(retry_request > earlier_request);
+        drop(retry);
+        let _ = app.update(Message::TrashStateLoaded {
+            request: retry_request,
+            result: Ok(true),
+        });
+        let _ = app.update(Message::TrashStateLoaded {
+            request: earlier_request,
+            result: Ok(false),
+        });
+        assert_sidebar(&app, "user-trash-symbolic", false);
+        render_trash_menu(&app, "sidebar-trash-empty-menu");
+
+        #[cfg(feature = "gvfs")]
+        crate::trash::FORBID_TRASH_COUNT_QUERY.set(false);
     }
 
     #[test]

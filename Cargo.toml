@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.11.4"
+version = "1.11.5"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",

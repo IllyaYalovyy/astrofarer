@@ -30,8 +30,8 @@ pub fn item_from_trash_child(
 }
 
 impl TrashExt for Trash {
-    fn entries() -> usize {
-        0
+    fn try_entries() -> Result<usize, String> {
+        Ok(0)
     }
 
     fn list() -> Result<Vec<TrashItem>, String> {

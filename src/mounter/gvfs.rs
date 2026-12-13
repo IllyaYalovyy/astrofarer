@@ -8,7 +8,7 @@ use std::future::pending;
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{Mounter, MounterAuth, MounterItem, MounterItems, MounterMessage};
 use crate::config::IconSizes;
@@ -331,7 +331,6 @@ enum Event {
     MountResult(MounterItem, Result<bool, String>),
     NetworkAuth(String, MounterAuth, mpsc::Sender<MounterAuth>),
     NetworkResult(String, Result<bool, String>),
-    TrashChanged,
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +387,25 @@ impl GvfsItem {
 pub struct Gvfs {
     command_tx: mpsc::UnboundedSender<Cmd>,
     event_rx: Arc<crate::channel::Receiver<Event>>,
+    trash_changes: watch::Receiver<()>,
+}
+
+fn monitor_trash(
+    file: &gio::File,
+    changes: &watch::Sender<()>,
+) -> Result<gio::FileMonitor, glib::Error> {
+    // The Trash root is a directory. The generic monitor queries its file type first.
+    let monitor = file.monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)?;
+    monitor.connect_changed({
+        let changes = changes.clone();
+        move |_monitor, _file, _other_file, _event_type| {
+            log::info!("trash changed");
+            changes.send_replace(());
+        }
+    });
+    // The app's startup count may have missed changes before the monitor was ready.
+    changes.send_replace(());
+    Ok(monitor)
 }
 
 impl Gvfs {
@@ -395,6 +413,7 @@ impl Gvfs {
         //TODO: switch to using gvfs-zbus which will better integrate with async rust
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = crate::channel::channel();
+        let (trash_tx, trash_changes) = watch::channel(());
         let event_tx = Arc::new(event_tx);
         std::thread::spawn(move || {
             let main_loop = glib::MainLoop::new(None, false);
@@ -458,17 +477,8 @@ impl Gvfs {
                 }
 
                 // For ease of use, trash is monitored here as well
-                let _tm = match crate::trash::trash_file().monitor(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
-                    Ok(tm) => {
-                        let event_tx = event_tx.clone();
-                        tm.connect_changed(move |_tm, _file, _other_file, _event_type| {
-                            log::info!("trash changed");
-                            if let Some(event_tx) = event_tx.upgrade() {
-                                event_tx.send(Event::TrashChanged);
-                            }
-                        });
-                        Some(tm)
-                    },
+                let _tm = match monitor_trash(&crate::trash::trash_file(), &trash_tx) {
+                    Ok(tm) => Some(tm),
                     Err(err) => {
                         log::error!("failed to monitor trash with gio: {}", err);
                         None
@@ -672,6 +682,7 @@ impl Gvfs {
         Self {
             command_tx,
             event_rx: Arc::new(event_rx),
+            trash_changes,
         }
     }
 }
@@ -793,9 +804,6 @@ impl Mounter for Gvfs {
                                     .send(MounterMessage::NetworkResult(uri, res))
                                     .await
                                     .unwrap(),
-                                Event::TrashChanged => {
-                                    output.send(MounterMessage::TrashChanged).await.unwrap()
-                                }
                             }
                         }
                         pending().await
@@ -804,13 +812,35 @@ impl Mounter for Gvfs {
             },
         )
     }
+
+    fn trash_changes(&self) -> watch::Receiver<()> {
+        self.trash_changes.clone()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::network_scan;
+    use super::{monitor_trash, network_scan, watch};
     use crate::config::IconSizes;
+    use gio::prelude::FileMonitorExt;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn trash_monitor_requests_a_refresh_when_connected_and_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = gio::File::for_path(dir.path());
+        let (changes, mut pending) = watch::channel(());
+        let monitor = monitor_trash(&file, &changes).unwrap();
+        assert!(pending.has_changed().unwrap());
+        drop(pending.borrow_and_update());
+
+        monitor.emit_event(
+            &gio::File::for_path(dir.path().join("entry")),
+            gio::File::NONE,
+            gio::FileMonitorEvent::Created,
+        );
+        assert!(pending.has_changed().unwrap());
+    }
 
     // GIO's local backend serves `file://` URIs, so this runs the real listing request.
     #[test]

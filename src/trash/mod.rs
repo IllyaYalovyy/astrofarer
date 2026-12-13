@@ -30,7 +30,14 @@ pub trait TrashExt {
         Self::entries() == 0
     }
 
-    fn entries() -> usize;
+    fn entries() -> usize {
+        Self::try_entries().unwrap_or_else(|err| {
+            log::error!("failed to get trash item count: {err}");
+            0
+        })
+    }
+
+    fn try_entries() -> Result<usize, String>;
 
     fn list() -> Result<Vec<TrashItem>, String>;
 
@@ -49,16 +56,6 @@ pub trait TrashExt {
             "user-trash"
         } else {
             "user-trash-full"
-        })
-        .size(icon_size)
-        .handle()
-    }
-
-    fn icon_symbolic(icon_size: u16) -> widget::icon::Handle {
-        widget::icon::from_name(if Self::is_empty() {
-            "user-trash-symbolic"
-        } else {
-            "user-trash-full-symbolic"
         })
         .size(icon_size)
         .handle()
