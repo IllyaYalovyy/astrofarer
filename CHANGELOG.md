@@ -163,6 +163,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Retrying an interrupted move with **Replace** finishes moving files already
+  linked at the destination. Dragging across mount points keeps the sources.
 - Moves that fall back to GIO save the copied file before removing the source.
 - Interrupted copies can be listed, resumed, or discarded while Astrofarer
   starts helper programs.

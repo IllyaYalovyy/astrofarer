@@ -173,6 +173,7 @@ async fn stage_ancestor_moves(
                 skipped: op.skipped.clone(),
                 is_cleanup: false,
                 bytes: 0,
+                planned_link: None,
             },
         );
         ops.push(publish);
@@ -310,6 +311,528 @@ fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
     {
         Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
     }
+}
+
+/// The Linux mount ID of a path, without following a final symlink.
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(test)]
+    if std::env::var_os("ASTROFARER_TEST_MOVE_NO_MOUNT_ID").is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mount ID unavailable",
+        ));
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the path is nul-terminated and stat points to writable storage of the right size.
+    let result = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            stat.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statx succeeded and filled the zero-initialized result.
+    let stat = unsafe { stat.assume_init() };
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mount ID unavailable",
+        ));
+    }
+    Ok(stat.stx_mnt_id)
+}
+
+fn write_directory(path: &Path, directory: bool) -> &Path {
+    if directory {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("."))
+    }
+}
+
+/// A bind mount can have the same device number as the source.
+fn same_mount(from: &Path, directory: &Path) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let from = mount_id(from).ok()?;
+        for ancestor in directory.ancestors() {
+            match mount_id(&ancestor.join(".")) {
+                Ok(to) => return Some(from == to),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (from, directory);
+    None
+}
+
+type EntryId = (u64, u64);
+
+fn entry_id(metadata: &fs::Metadata) -> Option<EntryId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+fn regular_entry_id(metadata: &fs::Metadata) -> Option<EntryId> {
+    metadata.is_file().then(|| entry_id(metadata)).flatten()
+}
+
+/// If the destination is already another hard link to the source, stamp the inode we compared.
+fn existing_move_link(
+    from: &Path,
+    to: &Path,
+    cleanup: &CleanupEntries,
+    expected: Option<EntryId>,
+    keep_source: bool,
+) -> io::Result<Option<SourceStamp>> {
+    #[cfg(target_os = "linux")]
+    {
+        let (source, destination) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
+        let same_link = source.is_file()
+            && destination.is_file()
+            && entry_id(&source) == entry_id(&destination);
+        if expected.is_some() && (!same_link || entry_id(&source) != expected) {
+            return Err(io::Error::other(
+                "kept the source: the hard-link pair changed before Replace",
+            ));
+        }
+        if !same_link {
+            return Ok(None);
+        }
+
+        // Appending `.` by replacing the name also works for paths in the working directory.
+        let (from_dir, to_dir) = (from.with_file_name("."), to.with_file_name("."));
+        let (from_mount, to_mount) = (mount_id(from)?, mount_id(to)?);
+        // A file bind mount can expose the same inode without adding a directory entry.
+        if from_mount != mount_id(&from_dir)? || to_mount != mount_id(&to_dir)? {
+            return Ok(None);
+        }
+        if cleanup.affects_path(to, false)?
+            || if keep_source {
+                destination_depends_on_source(from, to, false)?
+            } else {
+                !cleanup.parent_matches(from)?
+            }
+        {
+            return Ok(None);
+        }
+        Ok(Some(SourceStamp::from_metadata(&source)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (from, to, cleanup, expected, keep_source);
+        Ok(None)
+    }
+}
+
+fn symlink_has_target(path: &Path, target: &Path) -> bool {
+    fs::read_link(path).is_ok_and(|existing| existing.as_os_str() == target.as_os_str())
+}
+
+enum Replacement {
+    Publish,
+    Reuse(Commit, ReusedDestination),
+    Refuse,
+}
+
+#[derive(Debug)]
+enum ReusedDestination {
+    HardLink,
+    Symlink { target: PathBuf, stamp: SourceStamp },
+}
+
+impl ReusedDestination {
+    fn still_valid(
+        &self,
+        from: &Path,
+        to: &Path,
+        cleanup: &CleanupEntries,
+        commit: Commit,
+    ) -> io::Result<bool> {
+        match self {
+            Self::HardLink => Ok(existing_move_link(from, to, cleanup, None, false)?
+                .is_some_and(|source| may_remove_source(false, commit, source, None))),
+            Self::Symlink { target, stamp } => Ok(SourceStamp::of(to)? == *stamp
+                && symlink_has_target(from, target)
+                && symlink_has_target(to, target)
+                && symlink_survives_cleanup(to, cleanup)?),
+        }
+    }
+}
+
+/// An interrupted move can leave two separate symlinks with the same target text.
+fn move_symlink_replacement(
+    from: &Path,
+    to: &Path,
+    target: &Path,
+    same_file: bool,
+    cleanup: &CleanupEntries,
+    keep_source: bool,
+) -> io::Result<Replacement> {
+    let ordinary = if same_file {
+        Replacement::Refuse
+    } else {
+        Replacement::Publish
+    };
+    if !symlink_has_target(to, target) {
+        if fs::symlink_metadata(to)?.is_symlink() && destination_depends_on_source(from, to, true)?
+        {
+            return Err(io::Error::other(
+                "kept the source: the destination symlink depends on it",
+            ));
+        }
+        return Ok(ordinary);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let (source, destination) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
+        if !source.is_symlink() || !destination.is_symlink() {
+            return Ok(Replacement::Refuse);
+        }
+        if source.dev() != destination.dev() {
+            return Ok(ordinary);
+        }
+        if !symlink_has_target(from, target)
+            || !symlink_survives_cleanup(to, cleanup)?
+            || if keep_source {
+                destination_depends_on_source(from, to, true)?
+            } else {
+                !cleanup.parent_matches(from)?
+            }
+        {
+            return Ok(Replacement::Refuse);
+        }
+        Ok(Replacement::Reuse(
+            Commit::Copied(SourceStamp::from_metadata(&source)),
+            ReusedDestination::Symlink {
+                target: target.to_path_buf(),
+                stamp: SourceStamp::from_metadata(&destination),
+            },
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cleanup, keep_source);
+        Ok(ordinary)
+    }
+}
+
+fn symlink_survives_cleanup(path: &Path, cleanup: &CleanupEntries) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        Ok(!cleanup.affects_path(path, true)?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, cleanup);
+        Ok(false)
+    }
+}
+
+fn destination_depends_on_source(from: &Path, to: &Path, follow_leaf: bool) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        // Following both links may have failed because the source symlink itself is dangling.
+        let mut source_entry = CleanupEntries::default();
+        source_entry.insert(from, entry_id(&fs::symlink_metadata(from)?));
+        source_entry.affects_path(to, follow_leaf)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (from, to, follow_leaf);
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct PlannedNames {
+    by_name: BTreeMap<std::ffi::OsString, EntryId>,
+    by_inode: std::sync::OnceLock<BTreeMap<EntryId, BTreeSet<std::ffi::OsString>>>,
+}
+
+/// The directory entries the planner may remove, keyed by physical parent directory.
+#[derive(Default)]
+struct CleanupEntries {
+    #[cfg(unix)]
+    names: BTreeMap<EntryId, PlannedNames>,
+    #[cfg(unix)]
+    parents: BTreeMap<PathBuf, Option<EntryId>>,
+    #[cfg(unix)]
+    unidentified: bool,
+    #[cfg(all(unix, test))]
+    sibling_probes: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(unix)]
+fn entry_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+impl CleanupEntries {
+    fn insert(&mut self, path: &Path, inode: Option<EntryId>) {
+        #[cfg(unix)]
+        {
+            let parent = self
+                .parents
+                .entry(entry_parent(path).to_path_buf())
+                .or_insert_with_key(|path| fs::metadata(path).ok().as_ref().and_then(entry_id));
+            if let (Some(parent), Some(name), Some(inode)) = (*parent, path.file_name(), inode) {
+                let names = self.names.entry(parent).or_default();
+                names.by_name.insert(name.to_owned(), inode);
+            } else {
+                self.unidentified = true;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, inode);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        #[cfg(unix)]
+        if let Some(parent) = self.parents.get(entry_parent(path)).copied().flatten()
+            && let Some(names) = self.names.get_mut(&parent)
+            && let Some(name) = path.file_name()
+            && let Some(inode) = names.by_name.remove(name)
+            && let Some(index) = names.by_inode.get_mut()
+            && let Some(siblings) = index.get_mut(&inode)
+        {
+            siblings.remove(name);
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    fn entry_matches(&self, path: &Path) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            let parent = self.parents.get(entry_parent(path)).copied().flatten();
+            let expected = parent
+                .and_then(|id| self.names.get(&id))
+                .and_then(|names| names.by_name.get(path.file_name()?));
+            Ok(expected.is_some()
+                && self.parent_matches(path)?
+                && entry_id(&fs::symlink_metadata(path)?).as_ref() == expected)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(false)
+        }
+    }
+
+    fn parent_matches(&self, path: &Path) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let parent = entry_parent(path);
+            let live = fs::metadata(parent)?;
+            Ok(self.parents.get(parent).copied().flatten() == Some((live.dev(), live.ino())))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(false)
+        }
+    }
+
+    #[cfg(unix)]
+    fn contains(&self, path: &Path, entry: &fs::Metadata) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        let Some(name) = path.file_name() else {
+            return Ok(false);
+        };
+        let parent = entry_parent(path);
+        let metadata = fs::metadata(parent)?;
+        let Some(names) = self.names.get(&(metadata.dev(), metadata.ino())) else {
+            return Ok(false);
+        };
+        let inode = (entry.dev(), entry.ino());
+        if names.by_name.get(name) == Some(&inode) {
+            return Ok(true);
+        }
+
+        // Two spellings in the same directory may refer to one entry. Check that the
+        // candidate and the planned names appear as distinct entries in the listing.
+        let by_inode = names.by_inode.get_or_init(|| {
+            let mut index = BTreeMap::<_, BTreeSet<_>>::new();
+            for (name, &id) in &names.by_name {
+                index.entry(id).or_default().insert(name.clone());
+            }
+            index
+        });
+        let Some(candidates) = by_inode.get(&inode) else {
+            return Ok(false);
+        };
+        let mut remaining = BTreeSet::new();
+        for planned in candidates {
+            #[cfg(test)]
+            self.sibling_probes.fetch_add(1, Ordering::Relaxed);
+            match fs::symlink_metadata(parent.join(planned)) {
+                Ok(meta) if (meta.dev(), meta.ino()) == inode => {
+                    remaining.insert(planned);
+                }
+                Ok(_) => (),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err),
+            }
+        }
+        if remaining.is_empty() {
+            return Ok(false);
+        }
+        let mut found = false;
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?.file_name();
+            found |= entry == name;
+            remaining.remove(&entry);
+            if found && remaining.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(unix)]
+    fn affects_path(&self, path: &Path, follow_leaf: bool) -> io::Result<bool> {
+        if self.unidentified {
+            return Ok(true);
+        }
+        let path = std::path::absolute(path)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("destination has no file name"))?;
+        let mut resolved = PathBuf::new();
+        // Linux name lookup permits at most 40 symlink expansions across the entire path.
+        let mut links_left = 40;
+        match path_uses_cleanup(entry_parent(&path), &mut resolved, self, &mut links_left)? {
+            PathCheck::Cleanup => return Ok(true),
+            PathCheck::Unavailable(err) => return Err(err),
+            PathCheck::Resolved => (),
+        }
+        let leaf = resolved.join(name);
+        let metadata = fs::symlink_metadata(&leaf)?;
+        if self.contains(&leaf, &metadata)? {
+            return Ok(true);
+        }
+        if !follow_leaf || !metadata.is_symlink() {
+            return Ok(false);
+        }
+
+        // The leaf itself is safe. Check the reachable target prefix even if a later
+        // component cannot be resolved, since the prefix may name a cleanup entry.
+        let target = fs::read_link(&leaf)?;
+        let Some(mut links_left) = links_left.checked_sub(1) else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            path_uses_cleanup(&target, &mut resolved, self, &mut links_left)?,
+            PathCheck::Cleanup
+        ))
+    }
+}
+
+#[cfg(unix)]
+enum PathCheck {
+    Resolved,
+    Cleanup,
+    Unavailable(io::Error),
+}
+
+/// Follow each path component in order, including links used as directories.
+#[cfg(unix)]
+fn path_uses_cleanup(
+    path: &Path,
+    resolved: &mut PathBuf,
+    cleanup: &CleanupEntries,
+    links_left: &mut u8,
+) -> io::Result<PathCheck> {
+    use std::path::Component;
+
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => resolved.push(component.as_os_str()),
+            Component::CurDir => (),
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                let metadata = match fs::symlink_metadata(resolved.as_path()) {
+                    Ok(metadata) => metadata,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::NotADirectory
+                                | io::ErrorKind::PermissionDenied
+                        ) || matches!(
+                            err.raw_os_error(),
+                            Some(libc::ELOOP | libc::ENAMETOOLONG)
+                        ) =>
+                    {
+                        return Ok(PathCheck::Unavailable(err));
+                    }
+                    Err(err) => return Err(err),
+                };
+                if cleanup.contains(resolved, &metadata)? {
+                    return Ok(PathCheck::Cleanup);
+                }
+                let is_dir = if metadata.is_symlink() {
+                    let Some(left) = links_left.checked_sub(1) else {
+                        return Ok(PathCheck::Unavailable(io::Error::from_raw_os_error(
+                            libc::ELOOP,
+                        )));
+                    };
+                    *links_left = left;
+                    let target = fs::read_link(resolved.as_path())?;
+                    resolved.pop();
+                    match path_uses_cleanup(&target, resolved, cleanup, links_left)? {
+                        PathCheck::Resolved => {
+                            components.peek().is_none()
+                                || fs::symlink_metadata(resolved.as_path())?.is_dir()
+                        }
+                        stop => return Ok(stop),
+                    }
+                } else {
+                    metadata.is_dir()
+                };
+                if !is_dir && components.peek().is_some() {
+                    return Ok(PathCheck::Unavailable(io::Error::from(
+                        io::ErrorKind::NotADirectory,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(PathCheck::Resolved)
 }
 
 /// The checkpoint of a file being copied. The copy removes it however it ends, so it only lasts
@@ -465,11 +988,9 @@ fn device_of(meta: &fs::Metadata) -> Option<u64> {
 
 /// Device that would hold `path` once created: the one of its nearest existing ancestor.
 ///
-/// Devices are compared by `st_dev`, so two mount points of one filesystem (a bind mount)
-/// compare equal. A move between them is caught when the hard link fails with `EXDEV`.
 fn destination_device(path: &Path) -> Option<u64> {
     path.ancestors()
-        .find_map(|ancestor| fs::metadata(ancestor).ok())
+        .find_map(|ancestor| fs::metadata(ancestor.join(".")).ok())
         .and_then(|meta| device_of(&meta))
 }
 
@@ -547,6 +1068,9 @@ pub struct Context {
     renamed: u64,
     /// Whether this is a move, which has to tell when it cannot know about the destination.
     moving: bool,
+    copy_across_mounts: bool,
+    cleanup_entries: Arc<CleanupEntries>,
+    has_reused_destination: bool,
     /// Planned targets of a copy, including when it is resumed. "Keep both" reserves these
     /// names for their original items.
     reserved: HashSet<PathBuf>,
@@ -638,6 +1162,9 @@ impl Context {
             totals: Totals::default(),
             renamed: 0,
             moving: false,
+            copy_across_mounts: false,
+            cleanup_entries: Arc::default(),
+            has_reused_destination: false,
             reserved: HashSet::new(),
             move_destinations: None,
             verify: false,
@@ -684,6 +1211,12 @@ impl Context {
             .filter(|(from, to)| from != to)
             .collect();
         self.moving = matches!(method, Method::Move { .. });
+        self.copy_across_mounts = matches!(
+            method,
+            Method::Move {
+                cross_device_copy: true
+            }
+        );
         if self.moving {
             if self.move_destinations.is_none() {
                 let mut destinations = MoveDestinations::default();
@@ -786,6 +1319,7 @@ impl Context {
         method: Method,
     ) -> Result<OpFlow, OperationError> {
         let mut ops = Vec::new();
+        let mut cleanup_entries = CleanupEntries::default();
         let mut dirty_fds = Vec::new();
         let mut dirty_dirs = HashSet::new();
         let mut total_bytes = Some(0u64);
@@ -795,18 +1329,10 @@ impl Context {
                 .await
                 .map_err(|s| OperationError::from_state(s, &self.controller))?;
 
-            // Devices are checked only when a move may fall back to copying.
-            let check_devices = matches!(
-                method,
-                Method::Move {
-                    cross_device_copy: true
-                }
-            );
-            let destination_device = check_devices
-                .then(|| destination_device(&to_parent))
-                .flatten();
+            let mut destination_device_id = None;
             let mut entries = Vec::new();
             let mut spans_devices = false;
+            let mut spans_mounts = false;
             let walk = WalkDir::new(&from_parent).follow_root_links(false);
             #[cfg(test)]
             let walk = if let Some(reverse) = self.reverse_walk {
@@ -837,12 +1363,40 @@ impl Context {
                     )
                 })?;
                 let metadata = entry.metadata().ok();
-                if let Some(destination_device) = destination_device
+                let (from, file_type) = (entry.path(), entry.file_type());
+                let to = if from == from_parent {
+                    if self.copy_across_mounts {
+                        destination_device_id =
+                            destination_device(write_directory(&to_parent, file_type.is_dir()));
+                    }
+                    to_parent.clone()
+                } else {
+                    let relative = from.strip_prefix(&from_parent).map_err(|err| {
+                        OperationError::from_err(
+                            format!(
+                                "failed to remove prefix {} from {}: {err}",
+                                from_parent.display(),
+                                from.display()
+                            ),
+                            &self.controller,
+                        )
+                    })?;
+                    to_parent.join(relative)
+                };
+                if let Some(destination_device) = destination_device_id
                     && let Some(device) = metadata.as_ref().and_then(device_of)
                 {
                     // Any entry on another device, including a mount inside the source,
                     // makes the whole item a copy that leaves the source untouched.
                     spans_devices |= device != destination_device;
+                }
+                if cfg!(target_os = "linux")
+                    && self.copy_across_mounts
+                    && !spans_devices
+                    && !spans_mounts
+                {
+                    spans_mounts =
+                        same_mount(from, write_directory(&to, file_type.is_dir())) != Some(true);
                 }
                 // A file whose size cannot be read leaves the total unknown.
                 let bytes = if entry.file_type().is_file() {
@@ -855,12 +1409,19 @@ impl Context {
                 } else {
                     0
                 };
-                entries.push((entry.file_type(), entry.into_path(), bytes));
+                entries.push((
+                    file_type,
+                    entry.into_path(),
+                    to,
+                    bytes,
+                    metadata.as_ref().and_then(entry_id),
+                ));
             }
 
             // Shared by the item's operations: its source tree must be left untouched.
-            let keep_source = Rc::new(Cell::new(spans_devices));
-            for (file_type, from, bytes) in entries {
+            let keep_source = Rc::new(Cell::new(spans_devices || spans_mounts));
+            let move_conflicts = self.moving && !spans_devices;
+            for (file_type, from, to, bytes, inode) in entries {
                 let kind = if file_type.is_dir() {
                     OpKind::Mkdir
                 } else if file_type.is_file() {
@@ -876,31 +1437,16 @@ impl Context {
                             &self.controller,
                         )
                     })?;
-                    OpKind::Symlink { target }
+                    OpKind::Symlink {
+                        target,
+                        move_conflicts,
+                    }
                 } else {
                     //TODO: present dialog and allow continue
                     return Err(OperationError::from_err(
                         format!("{} is not a known file type", from.display()),
                         &self.controller,
                     ));
-                };
-                let to = if from == from_parent {
-                    // When copying a file, from matches from_parent, and to_parent must be used
-                    to_parent.clone()
-                } else {
-                    let relative = from.strip_prefix(&from_parent).map_err(|err| {
-                        OperationError::from_err(
-                            format!(
-                                "failed to remove prefix {} from {}: {}",
-                                from_parent.display(),
-                                from.display(),
-                                err
-                            ),
-                            &self.controller,
-                        )
-                    })?;
-                    //TODO: ensure to is inside of to_parent?
-                    to_parent.join(relative)
                 };
                 let op = Op {
                     kind,
@@ -911,11 +1457,14 @@ impl Context {
                         cleanup: Cell::new(false),
                         keep_source: keep_source.clone(),
                         commit: Cell::default(),
+                        source_id: inode,
+                        reused: OnceCell::new(),
                         verified_at: OnceCell::new(),
                         relocated_to: OnceCell::new(),
                     }),
                     is_cleanup: false,
                     bytes,
+                    planned_link: None,
                 };
                 if !self.moving
                     && let Some(parent) = op.to.parent()
@@ -928,6 +1477,7 @@ impl Context {
             self.op_sel.ignored.push(from_parent);
         }
 
+        self.has_reused_destination = false;
         // Cleanup normally follows all destination writes. Reusing a source path
         // requires publishing, saving and removing that source first.
         let mut pending_sources = HashMap::new();
@@ -951,7 +1501,11 @@ impl Context {
                 .iter()
                 .rev()
                 .filter(|(_, op)| !op.skipped.keep_source.get())
-                .filter_map(|(item, op)| Some((*item, op.move_cleanup_op()?)))
+                .filter_map(|(item, op)| {
+                    let cleanup = op.move_cleanup_op()?;
+                    cleanup_entries.insert(&cleanup.from, cleanup.skipped.source_id);
+                    Some((*item, cleanup))
+                })
                 .collect();
             ops.extend(cleanup);
             order_move_dependencies(&mut ops, &pending_sources)
@@ -959,6 +1513,7 @@ impl Context {
         } else {
             HashSet::new()
         };
+        self.cleanup_entries = Arc::new(cleanup_entries);
 
         // A single file has its own checkpoint, if it is large enough to need one
         if let Some(store) = self.recovery.clone()
@@ -972,7 +1527,7 @@ impl Context {
 
         // Count potential conflicts (files that would need replacement)
         self.remaining_conflicts = 0;
-        for (_, op) in &ops {
+        for (_, op) in &mut ops {
             if !matches!(
                 op.kind,
                 OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
@@ -981,7 +1536,14 @@ impl Context {
             }
             let occupied = if self.moving {
                 self.check_move().await?;
-                op.move_conflict().await?.is_some()
+                let metadata = op.move_conflict().await?;
+                if matches!(op.kind, OpKind::Move { .. })
+                    && let Some(id) = metadata.as_ref().and_then(regular_entry_id)
+                    && Some(id) == op.skipped.source_id
+                {
+                    op.planned_link = Some((op.to.clone(), id));
+                }
+                metadata.is_some()
             } else {
                 op.to.is_file()
             };
@@ -1006,7 +1568,31 @@ impl Context {
         let total_ops = ops.len();
         self.total_ops = total_ops;
         let mut redirected = BTreeMap::new();
-        let mut retained_dirs = HashSet::new();
+        let mut directory_cleanups = HashMap::new();
+        let mut merged_dirs = HashMap::<usize, Vec<PathBuf>>::new();
+        // A mkdir before a matching rmdir keeps that directory. Once the item's
+        // destination is settled, even a sibling visited before the mkdir can rely on it.
+        if self.moving {
+            for (item, op) in ops.iter().rev() {
+                match op.kind {
+                    OpKind::Rmdir => {
+                        directory_cleanups.insert(op.from.clone(), Rc::clone(&op.skipped));
+                    }
+                    OpKind::Mkdir if directory_cleanups.contains_key(&op.to) => {
+                        merged_dirs.entry(*item).or_default().push(op.to.clone());
+                    }
+                    _ => (),
+                }
+            }
+        }
+        let mut retain_directory = |dir: &Path, entries: &mut Arc<CleanupEntries>| {
+            if let Some(skipped) = directory_cleanups.remove(dir) {
+                skipped.cleanup.set(true);
+                Arc::get_mut(entries)
+                    .expect("the filesystem checks have completed")
+                    .remove(dir);
+            }
+        };
         let mut remaining_items = items.len();
         for (current_ops, (item, mut op)) in ops.into_iter().enumerate() {
             self.controller
@@ -1017,13 +1603,17 @@ impl Context {
             let (from_root, to_root) = &items[item];
             let is_root = op.from == *from_root;
             if let Some(destinations) = &mut self.move_destinations {
-                if is_root
-                    && !op.is_cleanup
-                    && let Some(to) = destinations
+                if is_root && !op.is_cleanup {
+                    if let Some(to) = destinations
                         .redirect(from_root, to_root, &self.controller)
                         .await?
-                {
-                    redirected.insert(item, to);
+                    {
+                        redirected.insert(item, to);
+                    } else if let Some(dirs) = merged_dirs.remove(&item) {
+                        for dir in dirs {
+                            retain_directory(&dir, &mut self.cleanup_entries);
+                        }
+                    }
                 }
                 if let Some(to) = redirected.get(&item) {
                     if matches!(op.kind, OpKind::PublishStaged) {
@@ -1054,10 +1644,10 @@ impl Context {
             } else {
                 blocking_sources(&pending_sources, &op).last()
             };
-            if matches!(op.kind, OpKind::Rmdir) && retained_dirs.contains(&op.from) {
-                op.skipped.cleanup.set(true);
+            if early_cleanup.contains(&op.to) && !pending_sources.contains_key(&op.to) {
+                // Only a successful scheduled removal clears this name from pending_sources.
+                op.planned_link = None;
             }
-
             let progress = Progress {
                 current_ops,
                 total_ops,
@@ -1095,24 +1685,30 @@ impl Context {
                 )
             })?;
             let OpResult { flow, sync_file } = result;
+            if self.moving && (op.is_cleanup || flow == OpFlow::Skip) {
+                Arc::get_mut(&mut self.cleanup_entries)
+                    .expect("the filesystem checks have completed")
+                    .remove(&op.from);
+            }
             if flow == OpFlow::Skip
                 && !op.is_cleanup
                 && (protected.is_some()
                     || op.from.ancestors().any(|path| early_cleanup.contains(path)))
             {
                 // A skipped entry stays pending, so later writes cannot overwrite it.
-                retained_dirs.extend(
-                    op.from
-                        .ancestors()
-                        .skip(1)
-                        .take_while(|dir| dir.starts_with(from_root))
-                        .map(Path::to_path_buf),
-                );
+                for dir in op
+                    .from
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| dir.starts_with(from_root))
+                {
+                    retain_directory(dir, &mut self.cleanup_entries);
+                }
             }
             if self.moving && flow == OpFlow::Continue {
                 match op.kind {
                     OpKind::Mkdir => {
-                        retained_dirs.insert(op.to.clone());
+                        retain_directory(&op.to, &mut self.cleanup_entries);
                     }
                     OpKind::Remove | OpKind::Rmdir => {
                         pending_sources.remove(&op.from);
@@ -1360,7 +1956,7 @@ impl Context {
         };
         let was_writing = entry.as_ref().is_some_and(|entry| entry.done.is_none());
         let content = match &op.kind {
-            OpKind::Symlink { target } => {
+            OpKind::Symlink { target, .. } => {
                 if there.is_symlink() && fs::read_link(&op.to)? == *target {
                     Content::Same
                 } else {
@@ -1541,20 +2137,65 @@ impl Context {
 
         match replace_result {
             ReplaceResult::Replace(apply_to_all) => {
-                // Replacing a file with itself (e.g. via a symlinked directory) would destroy
-                // the only copy of the data.
-                let same_file = if self.moving {
+                let (replacement, preserve_source) = if self.moving {
                     let (from, to) = (op.from.clone(), op.to.clone());
+                    let cleanup = self.cleanup_entries.clone();
+                    let regular_move = matches!(op.kind, OpKind::Move { .. });
+                    let expected_link = op.planned_link();
+                    let symlink_target = match &op.kind {
+                        OpKind::Symlink {
+                            target,
+                            move_conflicts: true,
+                        } => Some(target.clone()),
+                        _ => None,
+                    };
+                    let copy_across_mounts = self.copy_across_mounts;
+                    let kept_by_plan = op.skipped.keep_source.get();
                     compio::runtime::spawn_blocking(move || {
-                        is_same_file(&from, &to).unwrap_or(false)
+                        let same_file = is_same_file(&from, &to).unwrap_or(false);
+                        let preserve_source = kept_by_plan
+                            || (copy_across_mounts
+                                && same_mount(&from, write_directory(&to, false)) != Some(true));
+                        let replacement = if regular_move && (same_file || expected_link.is_some())
+                        {
+                            match existing_move_link(
+                                &from,
+                                &to,
+                                &cleanup,
+                                expected_link,
+                                preserve_source,
+                            )? {
+                                Some(stamp) => Replacement::Reuse(
+                                    Commit::Linked(stamp),
+                                    ReusedDestination::HardLink,
+                                ),
+                                None => Replacement::Refuse,
+                            }
+                        } else if let Some(target) = symlink_target {
+                            move_symlink_replacement(
+                                &from,
+                                &to,
+                                &target,
+                                same_file,
+                                &cleanup,
+                                preserve_source,
+                            )?
+                        } else if same_file {
+                            Replacement::Refuse
+                        } else {
+                            Replacement::Publish
+                        };
+                        Ok::<_, io::Error>((replacement, preserve_source))
                     })
                     .await
-                    .map_err(super::wrap_compio_spawn_error)?
+                    .map_err(super::wrap_compio_spawn_error)??
+                } else if is_same_file(&op.from, &op.to).unwrap_or(false) {
+                    (Replacement::Refuse, false)
                 } else {
-                    is_same_file(&op.from, &op.to).unwrap_or(false)
+                    (Replacement::Publish, false)
                 };
                 self.check_move().await?;
-                if same_file {
+                if matches!(replacement, Replacement::Refuse) {
                     return Err(format!(
                         "{} and {} are the same file",
                         op.from.display(),
@@ -1564,6 +2205,20 @@ impl Context {
                 }
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
+                }
+                if let Replacement::Reuse(commit, destination) = replacement {
+                    if preserve_source {
+                        op.skipped.keep_source.set(true);
+                    }
+                    if !op.skipped.keep_source.get() {
+                        self.has_reused_destination = true;
+                        op.skipped.commit.set(commit);
+                        _ = op.skipped.reused.set(destination);
+                    } else if matches!(destination, ReusedDestination::HardLink) {
+                        // A cross-mount copy must have independent file contents.
+                        return Ok(ControlFlow::Continue((op.to.clone(), true)));
+                    }
+                    return Ok(ControlFlow::Break(OpResult::continue_with(None)));
                 }
                 Ok(ControlFlow::Continue((op.to.clone(), true)))
             }
@@ -1644,12 +2299,17 @@ struct Totals {
 #[derive(Debug)]
 pub enum OpKind {
     Copy,
-    Move { cross_device_copy: bool },
+    Move {
+        cross_device_copy: bool,
+    },
     PublishStaged,
     Mkdir,
     Remove,
     Rmdir,
-    Symlink { target: PathBuf },
+    Symlink {
+        target: PathBuf,
+        move_conflicts: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -1663,6 +2323,9 @@ pub struct Skip {
     pub keep_source: Rc<Cell<bool>>,
     /// How far the destination has come, which the removal of the source depends on.
     commit: Cell<Commit>,
+    /// Identity observed when the source was listed.
+    source_id: Option<EntryId>,
+    reused: OnceCell<ReusedDestination>,
     /// Where the verified copy is, which can differ from the name first planned for it.
     verified_at: OnceCell<PathBuf>,
     /// Keep Both can change the destination of the write after cleanup was planned.
@@ -1678,9 +2341,18 @@ pub struct Op {
     pub is_cleanup: bool,
     /// Size of the source file at the time it was listed. Zero for anything but a file.
     pub bytes: u64,
+    /// A same-inode destination observed before the Replace dialog.
+    planned_link: Option<(PathBuf, EntryId)>,
 }
 
 impl Op {
+    fn planned_link(&self) -> Option<EntryId> {
+        self.planned_link
+            .as_ref()
+            .filter(|(destination, _)| *destination == self.to)
+            .map(|(_, id)| *id)
+    }
+
     /// Whether finishing this op finishes one of the files counted in the totals.
     fn counts_as_file(&self) -> bool {
         !self.is_cleanup
@@ -1704,6 +2376,7 @@ impl Op {
             skipped: self.skipped.clone(),
             is_cleanup: true,
             bytes: 0,
+            planned_link: None,
         })
     }
 
@@ -1717,6 +2390,12 @@ impl Op {
             || (self.is_cleanup && (self.skipped.cleanup.get() || self.skipped.keep_source.get()))
         {
             return Ok(OpResult::skip());
+        }
+        if self.is_cleanup
+            && ctx.has_reused_destination
+            && !ctx.cleanup_entries.entry_matches(&self.from)?
+        {
+            return Err("kept the source: its directory entry changed during the move".into());
         }
 
         if let Some(protected) = protected {
@@ -1770,6 +2449,9 @@ impl Op {
                     ControlFlow::Continue(overwrite) => overwrite,
                     ControlFlow::Break(flow) => return Ok(flow),
                 };
+                if self.skipped.keep_source.get() {
+                    return self.run_inner_copy(ctx, progress, Some(overwrite)).await;
+                }
                 #[cfg(all(test, feature = "gvfs"))]
                 if ctx.force_gio_copy {
                     return self.run_inner_copy(ctx, progress, Some(overwrite)).await;
@@ -1872,6 +2554,20 @@ impl Op {
                     .map_err(|err| ctx.commit_error(err))?;
             }
             OpKind::Remove => {
+                if let Some(reused) = self.skipped.reused.get()
+                    && ((ctx.copy_across_mounts
+                        && same_mount(&self.from, write_directory(&self.to, false)) != Some(true))
+                        || !reused.still_valid(
+                            &self.from,
+                            &self.to,
+                            &ctx.cleanup_entries,
+                            self.skipped.commit.get(),
+                        )?)
+                {
+                    return Err(
+                        "kept the source: the reused destination no longer matches the move".into(),
+                    );
+                }
                 let source = SourceStamp::of(&self.from)?;
                 let stopped = ctx.controller.is_cancelled() || ctx.controller.is_failed();
                 let copy = self
@@ -1889,7 +2585,7 @@ impl Op {
             OpKind::Rmdir => {
                 compio::fs::remove_dir(&self.from).await?;
             }
-            OpKind::Symlink { ref target } => {
+            OpKind::Symlink { ref target, .. } => {
                 let target = target.clone();
                 let overwrite = match ctx.recheck(self, &progress).await? {
                     Rechecked::Done => return Ok(OpResult::continue_with(None)),
@@ -1947,6 +2643,11 @@ impl Op {
             let metadata = self.move_conflict().await?;
             ctx.check_move().await?;
             let Some(entry) = metadata else {
+                if self.planned_link().is_some() {
+                    return Err(
+                        "kept the source: the hard-link destination changed before Replace".into(),
+                    );
+                }
                 return Ok(ControlFlow::Continue(false));
             };
             Some(entry)
@@ -3084,11 +3785,14 @@ mod tests {
                 cleanup: Cell::new(false),
                 keep_source: Rc::new(Cell::new(false)),
                 commit: Cell::default(),
+                source_id: None,
+                reused: OnceCell::new(),
                 verified_at: OnceCell::new(),
                 relocated_to: OnceCell::new(),
             }),
             is_cleanup: false,
             bytes: BIG as u64,
+            planned_link: None,
         };
         let progress = Progress {
             current_ops: 0,
@@ -3452,6 +4156,308 @@ mod tests {
             assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "precious");
             assert_eq!(names(&dir), ["a.txt"]);
         }
+    }
+
+    #[test(compio::test)]
+    async fn replace_move_with_symlink_to_source_is_refused() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("source"), tmp.path().join("destination"));
+        fs::write(&from, "precious").unwrap();
+        symlink(&from, &to).unwrap();
+
+        let result = move_interrupted(&from, &to, Controller::default(), || {}).await;
+
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("are the same file")
+        );
+        assert_eq!(fs::read_to_string(&from).unwrap(), "precious");
+        assert_eq!(fs::read_link(&to).unwrap(), from);
+    }
+
+    #[test(compio::test)]
+    async fn move_refuses_matching_symlinks_when_destination_points_through_source() {
+        let tmp = tempdir().unwrap();
+        let from = tmp.path().join("a/report");
+        let inner = tmp.path().join("a/b/report");
+        let outer = tmp.path().join("a/b/c/report");
+        fs::create_dir_all(outer.parent().unwrap()).unwrap();
+        fs::write(tmp.path().join("report"), "original").unwrap();
+        for link in [&from, &inner, &outer] {
+            symlink("../report", link).unwrap();
+        }
+
+        for to in [&inner, &outer] {
+            let moved = move_interrupted(&from, to, Controller::default(), || {}).await;
+            assert!(
+                moved
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("are the same file")
+            );
+            assert_eq!(fs::read_to_string(to).unwrap(), "original");
+            assert_eq!(fs::read_link(&from).unwrap(), Path::new("../report"));
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_refuses_a_symlink_alias_with_an_unavailable_referent() {
+        for inaccessible in [false, true] {
+            let tmp = tempdir().unwrap();
+            let from = tmp.path().join("in/tree");
+            let to = tmp.path().join("in/archive/tree");
+            let external = tmp.path().join("tree");
+            fs::create_dir_all(&from).unwrap();
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            let target = Path::new("../../tree/link");
+            symlink(target, from.join("link")).unwrap();
+            if inaccessible {
+                fs::create_dir(&external).unwrap();
+                fs::write(external.join("link"), "external").unwrap();
+                fs::set_permissions(&external, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+
+            let controller = Controller::default();
+            let cancel = controller.clone();
+            let first = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
+            assert!(first.is_err());
+            assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
+            if !inaccessible || unsafe { libc::geteuid() } != 0 {
+                let err = fs::metadata(to.join("link")).unwrap_err();
+                let expected = if inaccessible {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    io::ErrorKind::NotFound
+                };
+                assert_eq!(err.kind(), expected);
+            }
+
+            let retry = move_interrupted(&from, &to, Controller::default(), || {}).await;
+            if inaccessible {
+                fs::set_permissions(&external, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert!(
+                retry
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("are the same file")
+            );
+            assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
+            assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_refuses_matching_symlinks_when_parent_component_uses_source() {
+        for is_dir in [true, false] {
+            let tmp = tempdir().unwrap();
+            let from = tmp.path().join("src/item");
+            let to = tmp.path().join("dst/item");
+            let referent = tmp.path().join("src/via/child/child");
+            fs::create_dir_all(referent.parent().unwrap()).unwrap();
+            fs::create_dir(to.parent().unwrap()).unwrap();
+            if is_dir {
+                fs::create_dir(&referent).unwrap();
+            } else {
+                fs::write(&referent, "original").unwrap();
+            }
+            let target = Path::new("via/child");
+            symlink(target, &from).unwrap();
+            symlink(target, &to).unwrap();
+            symlink("../src/item", tmp.path().join("dst/via")).unwrap();
+            assert!(!is_same_file(&from, &to).unwrap());
+            assert!(is_same_file(&to, &referent).unwrap());
+
+            let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
+
+            assert!(
+                moved
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("are the same file")
+            );
+            assert_eq!(fs::read_link(&from).unwrap(), target);
+            assert_eq!(fs::read_link(&to).unwrap(), target);
+            assert!(is_same_file(&to, &referent).unwrap());
+        }
+    }
+
+    #[test(compio::test)]
+    async fn replace_with_same_inode_under_another_name_only_completes_a_move() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("source"), tmp.path().join("destination"));
+        fs::write(&from, "contents").unwrap();
+        fs::hard_link(&from, &to).unwrap();
+        let inode = fs::metadata(&to).unwrap().ino();
+
+        let copy = replacing_context(Controller::default())
+            .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+            .await;
+        assert!(
+            copy.err()
+                .unwrap()
+                .to_string()
+                .contains("are the same file")
+        );
+        assert_eq!(fs::read_to_string(&from).unwrap(), "contents");
+
+        let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
+        assert!(moved.is_ok_and(|flow| flow == OpFlow::Continue));
+        assert_eq!(fs::metadata(&to).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "contents");
+        assert_eq!(names(tmp.path()), ["destination"]);
+    }
+
+    #[test(compio::test)]
+    async fn move_refuses_reusing_hard_links_scheduled_for_cleanup() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir_all(from.join("a")).unwrap();
+        fs::create_dir_all(from.join("b")).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("a/file"), "original").unwrap();
+        fs::hard_link(from.join("a/file"), from.join("b/file")).unwrap();
+        symlink(from.join("b"), to.join("a")).unwrap();
+        symlink(from.join("a"), to.join("b")).unwrap();
+
+        // Exercise the full folder plan and a plan that removes only the two file entries.
+        for pairs in [
+            vec![(from.clone(), to.clone())],
+            vec![
+                (from.join("a/file"), to.join("a/file")),
+                (from.join("b/file"), to.join("b/file")),
+            ],
+        ] {
+            let moved = replacing_context(Controller::default())
+                .recursive_copy_or_move(
+                    pairs,
+                    Method::Move {
+                        cross_device_copy: false,
+                    },
+                )
+                .await;
+            assert!(moved.is_err());
+            for tree in [&from, &to] {
+                for dir in ["a", "b"] {
+                    assert_eq!(
+                        fs::read_to_string(tree.join(dir).join("file")).unwrap(),
+                        "original"
+                    );
+                    assert_eq!(names(&tree.join(dir)), ["file"]);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn replace_move_refuses_case_alias() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("File"), tmp.path().join("file"));
+        fs::write(&from, "precious").unwrap();
+        if !to.try_exists().unwrap() {
+            assert!(
+                std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none(),
+                "the alias fixture requires a case-insensitive TMPDIR"
+            );
+            return;
+        }
+        fs::hard_link(&from, tmp.path().join("other")).unwrap();
+        assert!(is_same_file(&from, &to).unwrap());
+
+        let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
+
+        assert!(
+            moved
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("are the same file")
+        );
+        assert_eq!(fs::read_to_string(&from).unwrap(), "precious");
+        assert_eq!(names(tmp.path()), ["File", "other"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn replace_move_refuses_file_bind_mount() {
+        // Run this fixture in a private mount namespace via unshare.
+        if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
+            return;
+        }
+        use std::process::Command;
+
+        let (tmp, from, to) = fixture();
+        fs::hard_link(&from, tmp.path().join("other")).unwrap();
+        assert!(
+            Command::new("mount")
+                .arg("--bind")
+                .args([&from, &to])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let same = is_same_file(&from, &to).unwrap();
+        let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
+        assert!(Command::new("umount").arg(&to).status().unwrap().success());
+
+        assert!(same);
+        assert!(
+            moved
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("are the same file")
+        );
+        assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+        assert_untouched(&to);
+    }
+
+    #[test(compio::test)]
+    async fn replace_same_target_symlink_is_refused_when_move_is_planned_as_copy() {
+        let (Ok(src), Ok(dst)) = (tempdir(), tempdir_in("/dev/shm")) else {
+            eprintln!("skipped: no temporary directories on two filesystems");
+            return;
+        };
+        if fs::metadata(src.path()).unwrap().dev() == fs::metadata(dst.path()).unwrap().dev() {
+            eprintln!("skipped: the temporary directory and /dev/shm share one device");
+            return;
+        }
+        let target = src.path().join("file");
+        fs::write(&target, "contents").unwrap();
+        let (from, to) = (src.path().join("tree"), dst.path().join("tree"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        symlink(&target, from.join("link")).unwrap();
+        let dest_link = to.join("link");
+        symlink(&target, &dest_link).unwrap();
+        let inode = fs::symlink_metadata(&dest_link).unwrap().ino();
+
+        let moved = replacing_context(Controller::default())
+            .recursive_copy_or_move(
+                [(from.clone(), to.clone())],
+                Method::Move {
+                    cross_device_copy: true,
+                },
+            )
+            .await;
+
+        assert!(
+            moved
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("are the same file")
+        );
+        assert_eq!(fs::symlink_metadata(&dest_link).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(&dest_link).unwrap(), target);
+        assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
     }
 
     #[test(compio::test)]
@@ -4099,6 +5105,13 @@ mod tests {
     async fn move_cancelled_before_removal_keeps_source_and_can_be_retried() {
         let tmp = tempdir().unwrap();
         let from = make_tree(tmp.path());
+        symlink("../link", from.join("nested/outer")).unwrap();
+        symlink("deeper", from.join("nested/dir-link")).unwrap();
+        symlink("missing", from.join("nested/dangling")).unwrap();
+        symlink("loop", from.join("nested/loop")).unwrap();
+        symlink("loop/leaf", from.join("nested/cyclic")).unwrap();
+        let overlong_target = "x".repeat(256);
+        symlink(&overlong_target, from.join("nested/overlong")).unwrap();
         let to = tmp.path().join("moved");
         let controller = Controller::default();
         let cancel = controller.clone();
@@ -4108,24 +5121,410 @@ mod tests {
 
         assert!(result.is_err());
         assert!(probe.is_cancelled(), "reported as cancelled, not as failed");
-        assert_tree_complete(&from);
-        assert_tree_complete(&to);
+        for tree in [&from, &to] {
+            assert_tree_complete(tree);
+            assert_eq!(
+                fs::read_link(tree.join("nested/outer")).unwrap(),
+                Path::new("../link")
+            );
+            assert_eq!(
+                fs::read_to_string(tree.join("nested/outer")).unwrap(),
+                "leaf"
+            );
+            assert_eq!(
+                fs::metadata(tree.join("nested/cyclic"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+            assert_eq!(
+                fs::metadata(tree.join("nested/overlong"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENAMETOOLONG)
+            );
+        }
 
-        // KNOWN DEFECT: the interrupted move left hard links, which a retry to the same place
-        // refuses to replace. Nothing is lost.
         let retry = move_interrupted(&from, &to, Controller::default(), || {}).await;
-        assert!(retry.is_err());
-        assert_tree_complete(&from);
-        assert_tree_complete(&to);
-
-        let elsewhere = tmp.path().join("elsewhere");
-        move_interrupted(&from, &elsewhere, Controller::default(), || {})
-            .await
-            .ok()
-            .unwrap();
+        assert!(retry.is_ok_and(|flow| flow == OpFlow::Continue));
         assert!(!from.exists());
-        assert_tree_complete(&elsewhere);
         assert_tree_complete(&to);
+        assert_eq!(
+            fs::read_link(to.join("nested/outer")).unwrap(),
+            Path::new("../link")
+        );
+        assert_eq!(fs::read_to_string(to.join("nested/outer")).unwrap(), "leaf");
+        assert_eq!(names(tmp.path()), ["moved"]);
+        assert_eq!(names(&to.join("empty")), Vec::<String>::new());
+        assert_eq!(
+            names(&to.join("nested")),
+            [
+                "cyclic", "dangling", "deeper", "dir-link", "loop", "outer", "overlong"
+            ]
+        );
+        assert_eq!(
+            fs::read_link(to.join("nested/dir-link")).unwrap(),
+            Path::new("deeper")
+        );
+        assert_eq!(
+            fs::read_link(to.join("nested/dangling")).unwrap(),
+            Path::new("missing")
+        );
+        assert_eq!(
+            fs::read_link(to.join("nested/loop")).unwrap(),
+            Path::new("loop")
+        );
+        assert_eq!(
+            fs::read_link(to.join("nested/cyclic")).unwrap(),
+            Path::new("loop/leaf")
+        );
+        assert_eq!(
+            fs::read_link(to.join("nested/overlong")).unwrap(),
+            Path::new(&overlong_target)
+        );
+        assert_eq!(names(&to.join("nested/deeper")), ["leaf.txt"]);
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_checks_whether_the_ancestor_merge_keeps_the_link_target_directory() {
+        for reverse in [false, true] {
+            for keep_dir in [false, true] {
+                let tmp = tempdir().unwrap();
+                let to = tmp.path().join("out/d");
+                let from = to.join("d");
+                fs::create_dir_all(&from).unwrap();
+                if keep_dir {
+                    // Moving this child onto its parent makes the parent part of the output.
+                    fs::create_dir(from.join("d")).unwrap();
+                }
+                let target = Path::new("d/missing");
+                symlink(target, from.join("link")).unwrap();
+                let controller = Controller::default();
+                let cancel = controller.clone();
+                let first =
+                    move_interrupted(&from, &to, controller.clone(), move || cancel.cancel()).await;
+                assert!(first.is_err() && controller.is_cancelled());
+                assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
+                let published = fs::symlink_metadata(to.join("link")).unwrap().ino();
+
+                let mut retry = replacing_context(Controller::default());
+                retry.reverse_walk = Some(reverse);
+                let result = retry
+                    .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+                    .await;
+                if keep_dir {
+                    assert!(result.unwrap() == OpFlow::Continue);
+                    assert!(names(&from).is_empty());
+                } else {
+                    assert!(
+                        result
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains("are the same file")
+                    );
+                    assert_eq!(names(&from), ["link"]);
+                    assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
+                }
+                assert_eq!(names(&to), ["d", "link"]);
+                assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
+                assert_eq!(
+                    fs::symlink_metadata(to.join("link")).unwrap().ino(),
+                    published
+                );
+            }
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_to_a_fresh_destination_preserves_the_first_tree() {
+        let tmp = tempdir().unwrap();
+        let from = make_tree(tmp.path());
+        let first = tmp.path().join("first");
+        let controller = Controller::default();
+        let cancel = controller.clone();
+        let result =
+            move_interrupted(&from, &first, controller.clone(), move || cancel.cancel()).await;
+        assert!(result.is_err() && controller.is_cancelled());
+        assert_tree_complete(&first);
+
+        let second = tmp.path().join("second");
+        let result = move_interrupted(&from, &second, Controller::default(), || {}).await;
+        assert!(result.unwrap() == OpFlow::Continue);
+        assert_eq!(names(tmp.path()), ["first", "second"]);
+        assert_tree_complete(&first);
+        assert_tree_complete(&second);
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_can_resolve_through_a_surviving_hard_link_to_the_source_symlink() {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("src/tree"), tmp.path().join("dst/tree"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir(to.parent().unwrap()).unwrap();
+        fs::write(tmp.path().join("src/x"), "source target").unwrap();
+        fs::write(tmp.path().join("x"), "destination target").unwrap();
+        symlink("../x", from.join("item")).unwrap();
+        let survivor = tmp.path().join("dst/x");
+        fs::hard_link(from.join("item"), &survivor).unwrap();
+        assert_eq!(fs::read_link(&survivor).unwrap(), Path::new("../x"));
+        assert_eq!(
+            fs::symlink_metadata(&survivor).unwrap().ino(),
+            fs::symlink_metadata(from.join("item")).unwrap().ino()
+        );
+
+        let controller = Controller::default();
+        let cancel = controller.clone();
+        let first = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
+        assert!(first.is_err());
+        assert_eq!(
+            fs::read_to_string(from.join("item")).unwrap(),
+            "source target"
+        );
+        assert_eq!(
+            fs::read_to_string(to.join("item")).unwrap(),
+            "destination target"
+        );
+
+        let retry = move_interrupted(&from, &to, Controller::default(), || {}).await;
+
+        assert!(retry.is_ok_and(|flow| flow == OpFlow::Continue));
+        assert!(!from.exists());
+        assert_eq!(fs::read_link(to.join("item")).unwrap(), Path::new("../x"));
+        assert_eq!(
+            fs::read_to_string(to.join("item")).unwrap(),
+            "destination target"
+        );
+        assert_eq!(fs::read_to_string(&survivor).unwrap(), "destination target");
+        assert_eq!(names(&to), ["item"]);
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_keeps_a_file_that_replaced_the_source() {
+        let (tmp, from, to) = fixture();
+        let controller = Controller::default();
+        let cancel = controller.clone();
+        let first = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
+        assert!(first.is_err());
+        assert_eq!(
+            fs::metadata(&from).unwrap().ino(),
+            fs::metadata(&to).unwrap().ino()
+        );
+
+        let (source, other) = (from.clone(), tmp.path().join("other"));
+        let retry = move_interrupted(&from, &to, Controller::default(), move || {
+            fs::write(&other, "newer").unwrap();
+            fs::rename(&other, &source).unwrap();
+        })
+        .await;
+
+        assert!(retry.err().unwrap().to_string().contains("kept the source"));
+        assert_eq!(fs::read_to_string(&from).unwrap(), "newer");
+        assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_keeps_source_and_destination_after_a_swap_during_replace() {
+        for apply_to_all in [false, true] {
+            let tmp = tempdir().unwrap();
+            let from = tmp.path().join("source");
+            let to = tmp.path().join("destination");
+            fs::write(&from, "original").unwrap();
+            fs::hard_link(&from, &to).unwrap();
+            let mut pairs = Vec::new();
+            if apply_to_all {
+                let first = tmp.path().join("first");
+                let first_to = tmp.path().join("first-destination");
+                fs::write(&first, "first").unwrap();
+                fs::hard_link(&first, &first_to).unwrap();
+                pairs.push((first, first_to));
+            }
+            pairs.push((from.clone(), to.clone()));
+            let replacement = tmp.path().join("replacement");
+            fs::write(&replacement, "new source").unwrap();
+            let source = from.clone();
+            let mut ctx = Context::new(Controller::default()).on_replace(move |_, _| {
+                fs::rename(&replacement, &source).unwrap();
+                Box::pin(async move { ReplaceResult::Replace(apply_to_all) })
+            });
+
+            let retry = ctx.recursive_copy_or_move(pairs, MOVE).await;
+
+            assert!(
+                retry
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("hard-link pair changed")
+            );
+            assert_eq!(fs::read_to_string(&from).unwrap(), "new source");
+            assert_eq!(fs::read_to_string(&to).unwrap(), "original");
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_retries_many_hard_links_through_a_shared_parent() {
+        let tmp = tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        let mut pairs = Vec::new();
+        for i in 0..1000 {
+            let name = format!("{i:04}");
+            let from = tmp.path().join(&name);
+            let to = archive.join(&name);
+            fs::write(&from, name).unwrap();
+            fs::hard_link(&from, &to).unwrap();
+            pairs.push((from, to));
+        }
+        let prompts = Rc::new(Cell::new(0));
+        let seen = Rc::clone(&prompts);
+        let mut ctx = Context::new(Controller::default()).on_replace(move |_, _| {
+            seen.set(seen.get() + 1);
+            Box::pin(async { ReplaceResult::Replace(true) })
+        });
+
+        let retry = ctx.recursive_copy_or_move(pairs, MOVE).await;
+
+        assert!(retry.is_ok_and(|flow| flow == OpFlow::Continue));
+        assert_eq!(prompts.get(), 1);
+        assert_eq!(
+            ctx.cleanup_entries.sibling_probes.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(names(tmp.path()), ["archive"]);
+        let entries = names(&archive);
+        assert_eq!(entries.len(), 1000);
+        for name in entries {
+            assert_eq!(fs::read_to_string(archive.join(&name)).unwrap(), name);
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_refuses_parent_retargeting_during_replace_or_cleanup() {
+        for during_replace in [true, false] {
+            let tmp = tempdir().unwrap();
+            let inbox = tmp.path().join("inbox");
+            let done = tmp.path().join("done");
+            let alias = tmp.path().join("alias");
+            fs::create_dir(&inbox).unwrap();
+            fs::create_dir(&done).unwrap();
+            symlink(&inbox, &alias).unwrap();
+            let to = done.join("file");
+            fs::write(inbox.join("file"), "original").unwrap();
+            fs::hard_link(inbox.join("file"), &to).unwrap();
+
+            let from = alias.join("file");
+            let retarget = move || {
+                fs::remove_file(&alias).unwrap();
+                symlink(&done, &alias).unwrap();
+            };
+            let mut ctx = replacing_context(Controller::default());
+            if during_replace {
+                ctx = ctx.on_replace(move |_, _| {
+                    retarget();
+                    Box::pin(async { ReplaceResult::Replace(false) })
+                });
+            } else {
+                ctx = ctx.on_progress(move |op, _| {
+                    if op.is_cleanup {
+                        retarget();
+                    }
+                });
+            }
+            let retry = ctx.recursive_copy_or_move([(from, to.clone())], MOVE).await;
+
+            assert!(retry.is_err());
+            assert_eq!(fs::read_to_string(inbox.join("file")).unwrap(), "original");
+            assert_eq!(fs::read_to_string(to).unwrap(), "original");
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_accepts_distinct_ancestor_without_listing() {
+        let tmp = tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let from = shared.join("Incoming");
+        let archive = shared.join("Archive");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir(&archive).unwrap();
+        fs::write(from.join("file"), "original").unwrap();
+        let alternate = shared.join("archive");
+        let to = if alternate.is_dir() {
+            alternate.join("Incoming")
+        } else {
+            assert!(
+                std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none(),
+                "expected a case-folded ancestor"
+            );
+            archive.join("Incoming")
+        };
+        let controller = Controller::default();
+        let cancel = controller.clone();
+        let first = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
+        assert!(first.is_err());
+        assert!(is_same_file(&from.join("file"), &to.join("file")).unwrap());
+
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o300)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                fs::read_dir(&shared).err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        let retry = move_interrupted(&from, &to, Controller::default(), || {}).await;
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(retry.is_ok_and(|flow| flow == OpFlow::Continue));
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(to.join("file")).unwrap(), "original");
+        assert_eq!(names(&to), ["file"]);
+    }
+
+    #[test(compio::test)]
+    async fn move_retry_reuses_a_symlink_with_an_inaccessible_target() {
+        let tmp = tempdir().unwrap();
+        let from = tmp.path().join("src");
+        let to = tmp.path().join("dst");
+        let external = tmp.path().join("external");
+        let target = external.join("file");
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(&target, "external contents").unwrap();
+        symlink(&target, from.join("link")).unwrap();
+
+        let controller = Controller::default();
+        let cancel = controller.clone();
+        let first = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
+        assert!(first.is_err());
+        let inode = fs::symlink_metadata(to.join("link")).unwrap().ino();
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o000)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                fs::metadata(to.join("link")).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+
+        // The inode-limited tmpfs fixture opts in. Keep even a misconfigured run small.
+        if std::env::var_os("ASTROFARER_TEST_MOVE_NO_INODES").is_some() {
+            for i in 0..64 {
+                if let Err(err) = fs::File::create(tmp.path().join(format!("filler-{i}"))) {
+                    assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+                    break;
+                }
+            }
+            let err = symlink(&target, tmp.path().join("probe")).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        }
+
+        let retry = move_interrupted(&from, &to, Controller::default(), || {}).await;
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(retry.is_ok_and(|flow| flow == OpFlow::Continue));
+        assert!(!from.exists());
+        assert_eq!(fs::symlink_metadata(to.join("link")).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
+        assert_eq!(names(&to), ["link"]);
     }
 
     #[test(compio::test)]

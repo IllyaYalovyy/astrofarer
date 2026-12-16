@@ -480,6 +480,370 @@ async fn move_directory_onto_existing_directory_merges_with_replace() {
 }
 
 #[test(compio::test)]
+async fn move_replaces_destination_symlinks_to_a_sibling_in_the_source_tree() {
+    let (_tmp, src, dst) = src_dst();
+    let from = src.join("tree");
+    let to = dst.join("tree");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    write(&from.join("a"), "first", 0o644);
+    write(&from.join("b"), "second", 0o644);
+    symlink("a", from.join("link")).unwrap();
+    for name in ["a", "link"] {
+        symlink("../../src/tree/b", to.join(name)).unwrap();
+        assert_eq!(fs::read_to_string(to.join(name)).unwrap(), "second");
+    }
+    let expected = snapshot(&from);
+
+    let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
+
+    assert_eq!(out.replace_requests, 2);
+    out.ok();
+    assert!(!from.exists());
+    assert_eq!(snapshot(&to), expected);
+}
+
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn move_drag_keeps_source_files_and_symlinks_across_a_bind_mount() {
+    // Run this fixture in a private mount namespace via unshare.
+    if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    let (tmp, src, dst) = src_dst();
+    let backing = tmp.path().join("backing");
+    let from = src.join("item");
+    fs::create_dir(&backing).unwrap();
+    write(&from, "original", 0o644);
+    let inode = fs::metadata(&from).unwrap().ino();
+    fs::hard_link(&from, backing.join("item")).unwrap();
+    let target = tmp.path().join("referent");
+    write(&target, "external", 0o644);
+    let source_link = src.join("link");
+    let fresh_link = src.join("fresh");
+    symlink(&target, &source_link).unwrap();
+    symlink(&target, &fresh_link).unwrap();
+    symlink(&target, backing.join("link")).unwrap();
+    let link_inode = fs::symlink_metadata(backing.join("link")).unwrap().ino();
+    assert!(
+        Command::new("mount")
+            .arg("--bind")
+            .args([&backing, &dst])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let prior_destination = fs::metadata(dst.join("item"));
+    let out = perform_with(
+        Operation::Move {
+            paths: vec![from.clone(), source_link.clone(), fresh_link.clone()],
+            to: dst.clone(),
+            cross_device_copy: true,
+            verify: false,
+        },
+        ReplaceResult::Replace(false),
+    )
+    .await;
+    assert!(Command::new("umount").arg(&dst).status().unwrap().success());
+
+    assert_eq!(prior_destination.unwrap().ino(), inode);
+    assert_eq!(out.replace_requests, 2);
+    out.ok();
+    assert_eq!(fs::metadata(&from).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&from).unwrap(), "original");
+    assert_ne!(fs::metadata(backing.join("item")).unwrap().ino(), inode);
+    assert_eq!(fs::read_link(&source_link).unwrap(), target);
+    assert_eq!(fs::read_link(&fresh_link).unwrap(), target);
+    assert_eq!(
+        fs::symlink_metadata(backing.join("link")).unwrap().ino(),
+        link_inode
+    );
+    assert_eq!(
+        snapshot(&backing),
+        BTreeMap::from([
+            (PathBuf::from("item"), file("original", 0o644)),
+            (PathBuf::from("link"), Entry::Link(target.clone())),
+            (PathBuf::from("fresh"), Entry::Link(target.clone())),
+        ])
+    );
+}
+
+#[test(compio::test)]
+async fn move_uses_a_hard_link_destination_vacated_by_its_own_cleanup() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempdir().unwrap();
+    let dst = tmp.path().join("out");
+    let from = dst.join("d/d");
+    fs::create_dir_all(from.join("d")).unwrap();
+    write(&from.join("f"), "original", 0o644);
+    fs::hard_link(from.join("f"), from.join("d/f")).unwrap();
+    let inode = fs::metadata(from.join("f")).unwrap().ino();
+
+    let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
+
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+    for path in [dst.join("d/f"), from.join("f")] {
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(fs::metadata(path).unwrap().ino(), inode);
+    }
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([
+            (PathBuf::from("d"), Entry::Dir),
+            (PathBuf::from("d/f"), file("original", 0o644)),
+            (PathBuf::from("d/d"), Entry::Dir),
+            (PathBuf::from("d/d/f"), file("original", 0o644)),
+        ])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn move_drag_keeps_a_folder_with_a_link_into_its_source_across_a_bind_mount() {
+    if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    let (tmp, src, dst) = src_dst();
+    let backing = tmp.path().join("backing");
+    let from = src.join("tree");
+    let to = backing.join("tree");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir_all(&to).unwrap();
+    let target = from.join("missing");
+    symlink(&target, from.join("link")).unwrap();
+    symlink(&target, to.join("link")).unwrap();
+    let from_inode = fs::symlink_metadata(from.join("link")).unwrap().ino();
+    let to_inode = fs::symlink_metadata(to.join("link")).unwrap().ino();
+    assert_ne!(from_inode, to_inode);
+    assert!(
+        Command::new("mount")
+            .arg("--bind")
+            .args([&backing, &dst])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = perform_with(
+        Operation::Move {
+            paths: vec![from.clone()],
+            to: dst.clone(),
+            cross_device_copy: true,
+            verify: false,
+        },
+        ReplaceResult::Replace(false),
+    )
+    .await;
+    assert!(Command::new("umount").arg(&dst).status().unwrap().success());
+
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+    let expected = BTreeMap::from([(PathBuf::from("link"), Entry::Link(target))]);
+    assert_eq!(snapshot(&from), expected);
+    assert_eq!(snapshot(&to), expected);
+    assert_eq!(
+        fs::symlink_metadata(from.join("link")).unwrap().ino(),
+        from_inode
+    );
+    assert_eq!(
+        fs::symlink_metadata(to.join("link")).unwrap().ino(),
+        to_inode
+    );
+}
+
+#[test(compio::test)]
+async fn move_retry_offers_replace_for_directory_and_dangling_symlinks() {
+    let (_tmp, src, dst) = src_dst();
+    let from = src.join("tree");
+    let to = dst.join("tree");
+    for tree in [&from, &to] {
+        fs::create_dir_all(tree.join("folder")).unwrap();
+        symlink("folder", tree.join("directory-link")).unwrap();
+        symlink("missing", tree.join("dangling-link")).unwrap();
+    }
+    let expected = snapshot(&from);
+
+    let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
+    assert_eq!(out.replace_requests, 2);
+    out.ok();
+    assert!(!from.exists());
+    assert_eq!(snapshot(&to), expected);
+}
+
+#[test(compio::test)]
+async fn move_retry_shows_replace_for_a_symlink_to_an_unopened_fifo() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    // A regression can block the executor in open(2). Bound the fixture from another process.
+    const CHILD: &str = "ASTROFARER_TEST_FIFO_MOVE_RETRY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "operation::characterization::move_retry_shows_replace_for_a_symlink_to_an_unopened_fifo",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TMPDIR", root.path())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(None) if start.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => break result,
+            }
+        };
+        if !matches!(status, Ok(Some(_))) {
+            _ = child.kill();
+            _ = child.wait();
+        }
+        assert!(
+            status
+                .unwrap()
+                .expect("move retry blocked on the FIFO")
+                .success()
+        );
+        return;
+    }
+
+    let (tmp, src, dst) = src_dst();
+    let from = src.join("tree");
+    let to = dst.join("tree");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    let fifo = tmp.path().join("external-fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the path is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let source = from.join("launcher.desktop");
+    let target = to.join("launcher.desktop");
+    symlink(&fifo, &source).unwrap();
+
+    let interrupted = Disconnect::at(Stage::Save, &dst);
+    assert!(perform(move_op(&[&from], &dst)).await.result.is_err());
+    assert!(interrupted.happened());
+    drop(interrupted);
+    assert_eq!(fs::read_link(&source).unwrap(), fifo);
+    assert_eq!(fs::read_link(&target).unwrap(), fifo);
+    let inode = fs::symlink_metadata(&target).unwrap().ino();
+
+    let (tx, mut rx) = mpsc::channel(1);
+    let op = move_op(&[&from], &dst);
+    let run = async move {
+        op.perform(&Arc::new(TokioMutex::new(tx)), Controller::default())
+            .await
+    };
+    let answer = async {
+        let Some(Message::DialogPush(
+            DialogPage::Replace {
+                from,
+                to,
+                from_link_target,
+                to_link_target,
+                tx,
+                ..
+            },
+            _,
+        )) = rx.next().await
+        else {
+            panic!("retry did not offer Replace");
+        };
+        assert_eq!(from_link_target.as_deref(), Some(fifo.as_path()));
+        assert_eq!(to_link_target.as_deref(), Some(fifo.as_path()));
+        for (item, path) in [(&from, &source), (&to, &target)] {
+            assert_eq!(item.path_opt(), Some(path));
+            assert!(item.file_metadata().unwrap().is_symlink());
+            assert_eq!(item.mime, "inode/symlink");
+        }
+        tx.send(ReplaceResult::Replace(false)).await.unwrap();
+        assert!(rx.next().await.is_none());
+    };
+    let (result, _) = future::join(run, answer).await;
+    result.unwrap();
+    assert!(!from.exists());
+    assert_eq!(fs::symlink_metadata(target).unwrap().ino(), inode);
+    assert_eq!(
+        snapshot(&to),
+        BTreeMap::from([(PathBuf::from("launcher.desktop"), Entry::Link(fifo.clone()))])
+    );
+    assert!(fs::symlink_metadata(fifo).unwrap().file_type().is_fifo());
+}
+
+#[test(compio::test)]
+async fn move_refuses_a_top_level_symlink_alias_to_a_dangling_source() {
+    let (_tmp, src, dst) = src_dst();
+    let from = src.join("item");
+    let to = dst.join("item");
+    symlink("missing", &from).unwrap();
+    symlink(&from, &to).unwrap();
+
+    let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
+
+    assert_eq!(out.replace_requests, 1);
+    assert!(out.err().contains("destination symlink depends on it"));
+    assert_eq!(fs::read_link(&from).unwrap(), Path::new("missing"));
+    assert_eq!(fs::read_link(&to).unwrap(), from);
+}
+
+#[test(compio::test)]
+async fn move_offers_replace_for_an_unrelated_dangling_destination() {
+    for (answer, replaced) in [
+        (ReplaceResult::Cancel, false),
+        (ReplaceResult::Replace(false), true),
+    ] {
+        let (_tmp, src, dst) = src_dst();
+        let from = src.join("item");
+        let to = dst.join("item");
+        write(&from, "original", 0o644);
+        symlink("missing", &to).unwrap();
+
+        let out = perform_with(move_op(&[&from], &dst), answer).await;
+
+        assert_eq!(out.replace_requests, 1);
+        out.ok();
+        if replaced {
+            assert!(!from.exists());
+            assert_eq!(
+                snapshot(&dst),
+                BTreeMap::from([(PathBuf::from("item"), file("original", 0o644))])
+            );
+        } else {
+            assert_eq!(fs::read_to_string(&from).unwrap(), "original");
+            assert_eq!(fs::read_link(&to).unwrap(), Path::new("missing"));
+        }
+    }
+}
+
+#[test(compio::test)]
+async fn copy_dangling_symlink_keeps_the_existing_destination() {
+    let (_tmp, src, dst) = src_dst();
+    let from = src.join("item");
+    let to = dst.join("item");
+    symlink("missing", &from).unwrap();
+    write(&to, "original", 0o644);
+
+    let out = perform_with(copy_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
+    assert_eq!(out.replace_requests, 0);
+    out.ok();
+    assert_eq!(fs::read_link(&from).unwrap(), Path::new("missing"));
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([(PathBuf::from("item"), file("original", 0o644))])
+    );
+}
+
+#[test(compio::test)]
 async fn move_directory_onto_existing_directory_skip_fails_at_source_cleanup() {
     let (_tmp, src, dst) = src_dst();
     let from = src.join("d");

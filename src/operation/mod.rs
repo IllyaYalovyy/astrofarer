@@ -78,9 +78,19 @@ async fn handle_replace(
             let from_metadata = move_destinations::probe(&file_from).map_err(|err| {
                 format!("failed to read metadata for {}: {err}", file_from.display())
             })?;
+            let from_link_target = from_metadata
+                .is_symlink()
+                .then(|| fs::read_link(&file_from).ok())
+                .flatten();
+            let to_link_target = to_metadata
+                .is_symlink()
+                .then(|| fs::read_link(&file_to).ok())
+                .flatten();
             Ok((
                 item_from_entry(file_from, from_name, from_metadata, sizes),
                 item_from_entry(file_to, to_name, to_metadata, sizes),
+                from_link_target,
+                to_link_target,
             ))
         })
         .await;
@@ -94,10 +104,15 @@ async fn handle_replace(
     } else {
         let sizes = IconSizes::default();
         item_from_path(file_from, sizes)
-            .and_then(|from| item_from_path(file_to, sizes).map(|to| (from, to)))
+            .and_then(|from| item_from_path(file_to, sizes).map(|to| (from, to, None, None)))
     };
-    let (item_from, item_to) = match items {
-        Ok((from, to)) => (Box::new(from), Box::new(to)),
+    let (item_from, item_to, from_link_target, to_link_target) = match items {
+        Ok((from, to, from_link_target, to_link_target)) => (
+            Box::new(from),
+            Box::new(to),
+            from_link_target,
+            to_link_target,
+        ),
         Err(err) => {
             log::warn!("{err}");
             return ReplaceResult::Cancel;
@@ -112,6 +127,8 @@ async fn handle_replace(
             DialogPage::Replace {
                 from: item_from,
                 to: item_to,
+                from_link_target,
+                to_link_target,
                 multiple,
                 apply_to_all: false,
                 conflict_count,

@@ -928,7 +928,12 @@ impl Item {
         column.into()
     }
 
-    pub fn replace_view(&self, heading: String, military_time: bool) -> Element<'_, Message> {
+    pub fn replace_view(
+        &self,
+        heading: String,
+        military_time: bool,
+        link_target: Option<&Path>,
+    ) -> Element<'_, Message> {
         let cosmic_theme::Spacing { space_xxxs, .. } = theme::spacing();
 
         let mut row = widget::row::with_capacity(2).spacing(space_xxxs);
@@ -941,6 +946,12 @@ impl Item {
             column = column.push(widget::text::body(fl!(
                 "item-folder",
                 path = folder.display().to_string()
+            )));
+        }
+        if let Some(target) = link_target {
+            column = column.push(widget::text::body(fl!(
+                "replace-link-target",
+                path = target.display().to_string()
             )));
         }
 

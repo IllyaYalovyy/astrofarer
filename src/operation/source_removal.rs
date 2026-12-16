@@ -22,6 +22,10 @@ pub(crate) struct SourceStamp {
 impl SourceStamp {
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -29,11 +33,11 @@ impl SourceStamp {
         };
         #[cfg(not(unix))]
         let identity = (0, 0);
-        Ok(Self {
+        Self {
             identity,
             len: metadata.len(),
             modified: metadata.modified().ok(),
-        })
+        }
     }
 }
 

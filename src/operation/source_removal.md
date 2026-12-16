@@ -97,13 +97,16 @@ in three places, which give all the cases in which removal is allowed. The one f
 a copied file sets `Verified` instead of `Copied` when verification was asked for.
 
 **Case 1, `Linked(s)`.** `s` was taken, then `hard_link` of `p` succeeded, under
-`d` or under a temporary name then renamed to `d`. The rule gives `e.id = s.id`.
+`d` or under a temporary name then renamed to `d`. On retry, `s` comes from the
+source metadata used to verify that `d` is a separate link to that inode. The
+move checks the reused destination again before unlinking the source. The
+rule gives `e.id = s.id`.
 Had `p` been replaced since `s`, the ids would differ (A1, A7). So `d` was linked
 to the file now at `p`, and by A2 and A7 they are still one file. `d` has its
 content, including later writes, which is why `len` and `mtime` are not compared.
 In the scope of this proof, `d` is a different directory entry from `p`. Linking
-never overwrites an entry, and replacement checks for the same file. Removing
-`p` keeps `d`.
+never overwrites an entry, and reuse checks that the destination avoids paths
+scheduled for cleanup. Removing `p` keeps `d`.
 
 **Case 2, `Copied(s)` of a file.** This covers moves that fall back to copying,
 including across devices and on FAT. `s` was taken before the first read, and the
@@ -114,7 +117,10 @@ The rule gives `e = s`, so the content did not change since before the copy
 **Case 3, `Copied(s)` of a symlink.** `s` was taken, then the target of `p` was
 read, and the commit was set only if it equalled the target given to `d`. The
 rule gives `e = s`, so `p` is still the entry that was read (A1, A7). A symlink's
-target cannot be edited in place, so `d` has the same target.
+target cannot be edited in place, so `d` has the same target. A retry can reuse
+a symlink with identical target text when its path and reachable target
+components survive cleanup. For both files and links, a drag configured to
+copy across mounts keeps the source.
 
 **Case 4, `Verified(s, t)`.** Asked for by the user, for the files of case 2. `s`
 was taken before the first read. After the copy, its data was saved (A5, and A6
@@ -146,8 +152,9 @@ So when `p` is removed, the entry `d` is on storage in every case (A5), and:
 **Interruption and retry.** A crash, cancel or error before a removal keeps that
 source. Files already removed satisfied the claim. The removal itself is not
 saved, so a crash can bring a source back beside its destination. Retrying a
-same-device move to the same place can fail on the links left behind; no data is
-lost (`move_cancelled_before_removal_keeps_source_and_can_be_retried`).
+same-device move with Replace reuses the links left behind and continues through
+the normal save and removal steps
+(`move_cancelled_before_removal_keeps_source_and_can_be_retried`).
 If a merge has reused an earlier item's source path, that path now holds the
 merged item. Check the original source paths and their destinations before
 selecting the items that still need to move.

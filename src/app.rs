@@ -853,6 +853,8 @@ pub enum DialogPage {
     Replace {
         from: Box<Item>,
         to: Box<Item>,
+        from_link_target: Option<PathBuf>,
+        to_link_target: Option<PathBuf>,
         multiple: bool,
         apply_to_all: bool,
         conflict_count: usize,
@@ -8039,6 +8041,8 @@ impl Application for App {
             DialogPage::Replace {
                 from,
                 to,
+                from_link_target,
+                to_link_target,
                 multiple,
                 apply_to_all,
                 conflict_count,
@@ -8049,12 +8053,20 @@ impl Application for App {
                     .title(fl!("replace-title", filename = to.name.as_str()))
                     .body(fl!("replace-warning-operation"))
                     .control(
-                        to.replace_view(fl!("original-file"), military_time)
-                            .map(|x| Message::TabMessage(None, x)),
+                        to.replace_view(
+                            fl!("original-file"),
+                            military_time,
+                            to_link_target.as_deref(),
+                        )
+                        .map(|x| Message::TabMessage(None, x)),
                     )
                     .control(
-                        from.replace_view(fl!("replace-with"), military_time)
-                            .map(|x| Message::TabMessage(None, x)),
+                        from.replace_view(
+                            fl!("replace-with"),
+                            military_time,
+                            from_link_target.as_deref(),
+                        )
+                        .map(|x| Message::TabMessage(None, x)),
                     )
                     .primary_action(
                         widget::button::suggested(fl!("replace"))
@@ -8072,6 +8084,8 @@ impl Application for App {
                                     Message::DialogUpdate(DialogPage::Replace {
                                         from: from.clone(),
                                         to: to.clone(),
+                                        from_link_target: from_link_target.clone(),
+                                        to_link_target: to_link_target.clone(),
                                         multiple: *multiple,
                                         apply_to_all,
                                         conflict_count: *conflict_count,
@@ -16810,6 +16824,186 @@ mod split_view_tests {
         let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
         let _ = ui.simulate(iced_test::simulator::click());
         ui.into_messages().collect()
+    }
+
+    #[test]
+    fn move_retry_replace_dialog_shows_targets_and_completes_with_enter() {
+        use crate::operation::destination::{Stage, fault::Disconnect};
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::futures::StreamExt;
+        use iced_test::runtime::{UserInterface, user_interface};
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("src/folder");
+        let dst = tmp.path().join("dst");
+        let to = dst.join("folder");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(tmp.path().join("referent.txt"), "original content").unwrap();
+        let target = Path::new("../../referent.txt");
+        let source = from.join("link.txt");
+        let destination = to.join("link.txt");
+        symlink(target, &source).unwrap();
+        let operation = Operation::Move {
+            paths: vec![from.clone()],
+            to: dst.clone(),
+            cross_device_copy: false,
+            verify: false,
+        };
+        let start = |operation: Operation| {
+            let (tx, rx) = cosmic::iced::futures::channel::mpsc::channel(1);
+            let performed = std::thread::spawn(move || {
+                compio::runtime::Runtime::new().unwrap().block_on(async {
+                    let tx = Arc::new(tokio::sync::Mutex::new(tx));
+                    operation.perform(&tx, Controller::default()).await
+                })
+            });
+            (performed, rx)
+        };
+        let interrupted = Disconnect::at(Stage::Save, &dst);
+        let (first, asked) = start(operation.clone());
+        drop(asked);
+        assert!(first.join().unwrap().is_err() && interrupted.happened());
+        drop(interrupted);
+        assert_eq!(fs::read_link(&source).unwrap(), target);
+        assert_eq!(fs::read_link(&destination).unwrap(), target);
+        let inode = fs::symlink_metadata(&destination).unwrap().ino();
+
+        let (retry, mut asked) = start(operation);
+        let started = Instant::now();
+        let question = loop {
+            if let Ok(question) = asked.try_recv() {
+                break question;
+            }
+            assert!(!retry.is_finished(), "retry ended before offering Replace");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no Replace dialog"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let Message::DialogPush(
+            DialogPage::Replace {
+                ref from, ref to, ..
+            },
+            Some(ref focus),
+        ) = question
+        else {
+            panic!("expected a Replace dialog with keyboard focus: {question:?}");
+        };
+        assert_eq!(from.path_opt(), Some(&source));
+        assert_eq!(to.path_opt(), Some(&destination));
+        assert_eq!(*focus, *REPLACE_BUTTON_ID);
+
+        let frame = Size::new(860.0, 600.0);
+        let artifacts = std::env::var_os("KTASK_ARTIFACT_DIR").map(PathBuf::from);
+        if let Some(dir) = &artifacts {
+            // Reconstruct the former Replace view using the same conflict entries.
+            let mut before = question.clone();
+            let Message::DialogPush(
+                DialogPage::Replace {
+                    from_link_target,
+                    to_link_target,
+                    ..
+                },
+                _,
+            ) = &mut before
+            else {
+                unreachable!();
+            };
+            *from_link_target = None;
+            *to_link_target = None;
+            let mut baseline = app_in(&dst);
+            let _ = baseline.update(before);
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                frame,
+                baseline.dialog().unwrap(),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .unwrap()
+            .matches_image(dir.join("replace-dialog-before.png"))
+            .unwrap();
+        }
+
+        let mut app = app_in(&dst);
+        let focused = app.update(question);
+        let mut preview = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            frame,
+            app.dialog().unwrap(),
+        );
+        assert!(
+            preview
+                .find(fl!(
+                    "replace-link-target",
+                    path = target.display().to_string()
+                ))
+                .is_ok()
+        );
+        if let Some(dir) = &artifacts {
+            preview
+                .snapshot(&cosmic::Theme::dark())
+                .unwrap()
+                .matches_image(dir.join("replace-dialog-after.png"))
+                .unwrap();
+        }
+        drop(preview);
+
+        let mut renderer =
+            iced_test::futures::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+                cosmic::iced::Font::DEFAULT,
+                cosmic::iced::Pixels(16.0),
+                std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+            ))
+            .unwrap();
+        let mut ui = UserInterface::build(
+            app.dialog().unwrap(),
+            frame,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        let mut actions = cosmic::iced::runtime::task::into_stream(focused).unwrap();
+        runtime.block_on(async {
+            while let Some(action) = actions.next().await {
+                if let cosmic::iced::runtime::Action::Widget(mut operation) = action {
+                    ui.operate(&renderer, operation.as_mut());
+                }
+            }
+        });
+        let messages = send(
+            &mut ui,
+            &mut renderer,
+            vec![iced_test::simulator::press_key(Named::Enter, None)],
+        );
+        drop_ui(ui);
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::ReplaceResult(ReplaceResult::Replace(false))
+            )),
+            "{messages:?}"
+        );
+        for message in messages {
+            let task = app.update(message);
+            let _ = run_task(&runtime, task);
+        }
+        assert!(app.dialog_pages.front().is_none());
+        drop(app);
+        retry.join().unwrap().unwrap();
+
+        assert!(!source.exists());
+        assert!(!tmp.path().join("src/folder").exists());
+        assert_eq!(fs::read_link(&destination).unwrap(), target);
+        assert_eq!(fs::symlink_metadata(&destination).unwrap().ino(), inode);
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "original content"
+        );
+        assert_eq!(fs::read_dir(dst.join("folder")).unwrap().count(), 1);
     }
 
     #[test]

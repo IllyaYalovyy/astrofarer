@@ -231,6 +231,7 @@ replace-warning-operation = Do you want to replace it? Replacing it will overwri
 original-file = Original file
 replace-with = Replace with
 item-folder = Folder: {$path}
+replace-link-target = Link target: {$path}
 apply-to-all = Apply to all
 keep-both = Keep both
 skip = Skip
