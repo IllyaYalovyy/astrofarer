@@ -18,7 +18,7 @@ use crate::app::{
     ArchiveType, CompressionLevel, CompressionThreads, DialogPage, Message, REPLACE_BUTTON_ID,
 };
 use crate::config::IconSizes;
-use crate::item::item_from_path;
+use crate::item::{get_filename_from_path, item_from_entry, item_from_path};
 use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
@@ -45,6 +45,9 @@ use self::destination::{FirstError, Recorded, Stage, StagedFile};
 
 pub(crate) mod extraction;
 
+mod move_destinations;
+use self::move_destinations::MoveDestinations;
+
 mod template;
 
 pub mod progress_text;
@@ -64,17 +67,37 @@ async fn handle_replace(
     file_to: PathBuf,
     multiple: bool,
     conflict_count: usize,
+    move_conflict: Option<fs::Metadata>,
+    controller: Controller,
 ) -> ReplaceResult {
-    let item_from = match item_from_path(file_from, IconSizes::default()) {
-        Ok(ok) => Box::new(ok),
-        Err(err) => {
-            log::warn!("{err}");
+    let items = if let Some(to_metadata) = move_conflict {
+        let prepared = compio::runtime::spawn_blocking(move || {
+            let sizes = IconSizes::default();
+            let from_name = get_filename_from_path(&file_from)?;
+            let to_name = get_filename_from_path(&file_to)?;
+            let from_metadata = move_destinations::probe(&file_from).map_err(|err| {
+                format!("failed to read metadata for {}: {err}", file_from.display())
+            })?;
+            Ok((
+                item_from_entry(file_from, from_name, from_metadata, sizes),
+                item_from_entry(file_to, to_name, to_metadata, sizes),
+            ))
+        })
+        .await;
+        if controller.check().await.is_err() {
             return ReplaceResult::Cancel;
         }
+        match prepared {
+            Ok(items) => items,
+            Err(err) => Err(wrap_compio_spawn_error(err).to_string()),
+        }
+    } else {
+        let sizes = IconSizes::default();
+        item_from_path(file_from, sizes)
+            .and_then(|from| item_from_path(file_to, sizes).map(|to| (from, to)))
     };
-
-    let item_to = match item_from_path(file_to, IconSizes::default()) {
-        Ok(ok) => Box::new(ok),
+    let (item_from, item_to) = match items {
+        Ok((from, to)) => (Box::new(from), Box::new(to)),
         Err(err) => {
             log::warn!("{err}");
             return ReplaceResult::Cancel;
@@ -159,79 +182,50 @@ async fn copy_or_move(
             to.display()
         );
 
-        // Attempt quick and simple renames
-        //TODO: allow rename to be used for directories in recursive context?
-
-        let all_pairs = destination_pairs(paths, &to, &method);
-        let total_items = all_pairs.len() as u64;
-        let mut renamed = 0u64;
-        let from_to_pairs: Vec<(PathBuf, PathBuf)> = if matches!(method, Method::Move { .. }) {
-            enum Attempt {
-                Renamed(PathBuf),
-                Pending(PathBuf, PathBuf),
-                Unconfirmed(PathBuf, io::Error),
-            }
-
-            let mut attempts = all_pairs
-                .into_iter()
-                .map(|(from, to)| async move {
-                    //TODO: show replace dialog here?
-                    if to.exists() {
-                        return Attempt::Pending(from, to);
-                    }
-
-                    let renamed = compio::fs::rename(&from, &to).await;
-                    match destination::acknowledge(Stage::Publish, &to, renamed) {
-                        Ok(()) => {
-                            log::info!("renamed {} to {}", from.display(), to.display());
-                            Attempt::Renamed(from)
-                        }
-                        // The item may have moved already, so nothing else is tried with it
-                        Err(err) if destination::unanswered(&err) => Attempt::Unconfirmed(to, err),
-                        Err(err) => {
-                            log::info!(
-                                "failed to rename {} to {}, fallback to recursive move: {}",
-                                from.display(),
-                                to.display(),
-                                err
-                            );
-                            Attempt::Pending(from, to)
-                        }
-                    }
-                })
-                .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>();
-
-            let mut pending = Vec::new();
-            let mut unconfirmed = None;
-            while let Some(attempt) = attempts.next().await {
-                match attempt {
-                    Attempt::Renamed(from) => {
-                        // A rename moves a whole item at once, so only items can be counted,
-                        // not bytes, unless the tree were walked.
-                        renamed += 1;
-                        controller.set_files(renamed, total_items, Some(from));
-                    }
-                    Attempt::Pending(from, to) => pending.push((from, to)),
-                    Attempt::Unconfirmed(to, err) => unconfirmed = Some((to, err)),
+        let context = Context::new(controller.clone()).with_verify(verify);
+        let (context, from_to_pairs) = match method {
+            Method::Move { .. } => {
+                controller
+                    .check()
+                    .await
+                    .map_err(|state| OperationError::from_state(state, &controller))?;
+                // A favorite can stop being a directory. Inspect its type without opening it.
+                let metadata = compio::fs::metadata(&to).await;
+                controller
+                    .check()
+                    .await
+                    .map_err(|state| OperationError::from_state(state, &controller))?;
+                let not_a_directory = match metadata {
+                    Ok(metadata) => !metadata.is_dir(),
+                    Err(err) => err.kind() == io::ErrorKind::NotADirectory,
+                };
+                if not_a_directory {
+                    return Err(OperationError::from_err(
+                        format!("invalid move destination {}: not a directory", to.display()),
+                        &controller,
+                    ));
                 }
+                let mut destinations = MoveDestinations::default();
+                let pairs = destinations.plan(paths, &to, &controller).await?;
+                let (renamed, pending) =
+                    rename_move_items(pairs, &mut destinations, &controller, async |from, to| {
+                        compio::fs::rename(from, to).await
+                    })
+                    .await?;
+                (
+                    context
+                        .with_renamed(renamed)
+                        .with_move_destinations(destinations),
+                    pending,
+                )
             }
-            // Only once every rename has answered, so that none is left running
-            if let Some((to, err)) = unconfirmed {
-                return Err(destination::unconfirmed(&to, &err.to_string(), &controller));
-            }
-            pending
-        } else {
-            all_pairs
+            Method::Copy => (
+                context.with_recovery(copy_checkpoint::store_for(&to)),
+                destination_pairs(paths, &to),
+            ),
         };
 
-        let mut context = Context::new(controller.clone())
-            .with_renamed(renamed)
-            .with_verify(verify);
-        if matches!(method, Method::Copy) {
-            context = context.with_recovery(copy_checkpoint::store_for(&to));
-        }
-
-        context = report_to(context, &controller, msg_tx);
+        let mut context = report_to(context, &controller, msg_tx);
 
         context
             .recursive_copy_or_move(from_to_pairs, method)
@@ -243,15 +237,87 @@ async fn copy_or_move(
     .map_err(wrap_compio_spawn_error)?
 }
 
+async fn rename_move_items(
+    pairs: Vec<(PathBuf, PathBuf)>,
+    destinations: &mut MoveDestinations,
+    controller: &Controller,
+    rename: impl AsyncFn(&Path, &Path) -> io::Result<()>,
+) -> Result<(u64, Vec<(PathBuf, PathBuf)>), OperationError> {
+    let total = pairs.len() as u64;
+    let mut renamed = 0;
+    let mut pending = Vec::new();
+    let mut pairs = pairs.into_iter();
+    while let Some((from, mut to)) = pairs.next() {
+        controller
+            .check()
+            .await
+            .map_err(|state| OperationError::from_state(state, controller))?;
+        if from == to {
+            continue;
+        }
+        // Wait for the previous rename before checking this name. Some aliases (such as
+        // VFAT short names) only become resolvable once the previous item is in place.
+        if let Some(free) = destinations.redirect(&from, &to, controller).await? {
+            to = free;
+        }
+        if !matches!(compio::fs::symlink_metadata(&to).await, Err(err) if err.kind() == io::ErrorKind::NotFound)
+        {
+            pending.push((from, to));
+            continue;
+        }
+        controller
+            .check()
+            .await
+            .map_err(|state| OperationError::from_state(state, controller))?;
+
+        match destination::acknowledge(Stage::Publish, &to, rename(&from, &to).await) {
+            Ok(()) => {
+                log::info!("renamed {} to {}", from.display(), to.display());
+                destinations.record_completed(&from, &to);
+                renamed += 1;
+                // A rename moves the whole item, without walking it to count bytes.
+                controller.set_files(renamed, total, Some(from));
+                controller
+                    .check()
+                    .await
+                    .map_err(|state| OperationError::from_state(state, controller))?;
+                if pairs.len() != 0 || !pending.is_empty() {
+                    destinations.delivered(&to, controller).await?;
+                }
+            }
+            Err(err) if destination::unanswered(&err) => {
+                // This item may already be in place, and no other rename is in flight.
+                return Err(destination::unconfirmed(
+                    &to,
+                    &err.to_string(),
+                    Some(&from),
+                    destinations.last_completed(),
+                    controller,
+                ));
+            }
+            Err(err) => {
+                log::info!(
+                    "failed to rename {} to {}, fallback to recursive move: {err}",
+                    from.display(),
+                    to.display()
+                );
+                pending.push((from, to));
+            }
+        }
+    }
+    Ok((renamed, pending))
+}
+
 /// Let a copy or move report its progress and ask about conflicts.
 fn report_to(
     context: Context,
     controller: &Controller,
     msg_tx: Arc<TokioMutex<Sender<Message>>>,
 ) -> Context {
+    let controller = controller.clone();
     context
         .on_progress(report_progress(controller.clone()))
-        .on_replace(move |op, conflict_count| {
+        .on_replace_with_metadata(move |op, conflict_count, metadata| {
             let msg_tx = msg_tx.clone();
             Box::pin(handle_replace(
                 msg_tx,
@@ -259,6 +325,8 @@ fn report_to(
                 op.to.clone(),
                 true,
                 conflict_count,
+                metadata,
+                controller.clone(),
             ))
         })
 }
@@ -545,26 +613,15 @@ impl Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
-/// Where each of `paths` goes inside `to`. A copy into its own folder is numbered. So is an
-/// item whose name another one already takes, as search results from different folders can
-/// share a name: each arrives under its own name instead of taking the place of the other. An
-/// item moved into the folder it is in stays as it is.
-fn destination_pairs(paths: Vec<PathBuf>, to: &Path, method: &Method) -> Vec<(PathBuf, PathBuf)> {
-    let in_folder = |from: &Path| from.parent() == Some(to);
-    let moving = matches!(method, Method::Move { .. });
-    let mut claimed: HashSet<PathBuf> = paths
-        .iter()
-        .filter(|from| moving && in_folder(from))
-        .cloned()
-        .collect();
+/// A copy into its own folder is numbered, as is a copy of another item with the same name.
+fn destination_pairs(paths: Vec<PathBuf>, to: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut claimed = HashSet::new();
     paths
         .into_iter()
         .filter_map(|from| {
             //TODO: how to handle from missing file name?
             let mut target = to.join(from.file_name()?);
-            let in_place = moving && in_folder(&from);
-            let duplicating = !moving && in_folder(&from);
-            if !in_place && (duplicating || claimed.contains(&target)) {
+            if from.parent() == Some(to) || claimed.contains(&target) {
                 target = unique_path(&from, to, |path| {
                     claimed.contains(path) || matches!(path.try_exists(), Ok(true))
                 });
@@ -581,6 +638,19 @@ pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
 
 /// The name of `from` inside `to`, numbered until `taken` says it is free.
 fn unique_path(from: &Path, to: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    if from.file_name().is_none() {
+        return to.to_owned();
+    }
+    unique_paths(from, to, from.is_dir())
+        .find(|path| !taken(path))
+        .expect("numbered names")
+}
+
+fn unique_paths<'a>(
+    from: &'a Path,
+    to: &'a Path,
+    is_dir: bool,
+) -> impl Iterator<Item = PathBuf> + 'a {
     // List of compound extensions to check
     const COMPOUND_EXTENSIONS: &[&str] = &[
         ".tar.gz",
@@ -596,16 +666,14 @@ fn unique_path(from: &Path, to: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf
         ".tar.pz",
     ];
 
-    let Some(file_name) = from.file_name() else {
-        return to.to_owned();
-    };
+    let file_name = from.file_name().unwrap_or_default();
     // Names that are not UTF-8 are numbered too, as bytes
     let compound = file_name.to_str().and_then(|name| {
         COMPOUND_EXTENSIONS
             .iter()
             .find_map(|ext| Some((name.strip_suffix(ext)?, &ext[1..])))
     });
-    let (stem, ext): (OsString, Option<&OsStr>) = if from.is_dir() {
+    let (stem, ext): (OsString, Option<&OsStr>) = if is_dir {
         (file_name.to_owned(), None)
     } else if let Some((stem, ext)) = compound {
         (stem.into(), Some(OsStr::new(ext)))
@@ -616,19 +684,15 @@ fn unique_path(from: &Path, to: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf
         }
     };
 
-    let mut path = to.join(file_name);
-    let mut n = 0;
-    while taken(&path) {
-        n += 1;
+    std::iter::once(to.join(file_name)).chain((1..).map(move |n| {
         let mut name = stem.clone();
         name.push(format!(" ({} {n})", fl!("copy_noun")));
         if let Some(ext) = ext {
             name.push(".");
             name.push(ext);
         }
-        path = to.join(name);
-    }
-    path
+        to.join(name)
+    }))
 }
 
 /// Create a hidden, uniquely named staging file in `dir` (mode `0666` minus the umask, like a
@@ -1229,8 +1293,8 @@ pub enum OperationErrorType {
     /// An archive test read the archive and found it damaged. Any other error leaves the test
     /// incomplete.
     Damaged(String),
-    /// A move that does not know whether the destination is complete. It removed no source, and
-    /// the message asks to check the destination, so it is shown even after a cancellation.
+    /// A move that does not know whether the destination is complete. The message asks what
+    /// to check before retrying, so it is shown even after a cancellation.
     Unconfirmed(String),
 }
 #[derive(Clone, Debug)]

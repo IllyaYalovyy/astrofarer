@@ -352,7 +352,9 @@ destination-save-failed = Saving "{$path}" to storage failed: {$error}
 destination-publish-failed = Moving the finished result to "{$path}" failed: {$error}
 temporary-left-behind = Temporary data couldn't be removed and may remain at "{$path}".
 move-unconfirmed = The destination didn't confirm that "{$path}" is complete: {$error}
-    No source was deleted. Check the destination before trying again or deleting anything.
+move-unconfirmed-source = Source to check: "{$path}".
+move-unconfirmed-partial = The move partially completed. The last completed move was from "{$from}" to "{$to}".
+move-unconfirmed-retry = Check the original source paths and their destinations before trying again or deleting anything. Retry only the items that still need to move.
 failed-copy = Couldn't copy {$name}
 failed-trash = Couldn't move {$name} to the trash
 failed-delete = Couldn't delete {$name}

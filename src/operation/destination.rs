@@ -20,6 +20,13 @@ use crate::fl;
 #[cfg(test)]
 pub(crate) use self::fault::{acknowledge, connected, reach};
 
+/// Give saved work its final name, keeping it at `from` if that name is taken.
+pub(super) fn publish_noclobber(from: &Path, to: &Path) -> io::Result<()> {
+    let mut staged = tempfile::TempPath::try_from_path(from)?;
+    staged.disable_cleanup(true);
+    staged.persist_noclobber(to).map_err(|err| err.error)
+}
+
 /// What was being done at the destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Stage {
@@ -154,10 +161,29 @@ pub(crate) fn mount_root(path: &Path) -> Option<std::path::PathBuf> {
 pub(crate) fn unconfirmed(
     destination: &Path,
     cause: &str,
+    source: Option<&Path>,
+    last_completed: Option<(&Path, &Path)>,
     controller: &Controller,
 ) -> OperationError {
     let path = destination.display().to_string();
-    let message = fl!("move-unconfirmed", path = path, error = cause);
+    let mut message = fl!("move-unconfirmed", path = path, error = cause);
+    if let Some(path) = source {
+        message.push('\n');
+        message.push_str(&fl!(
+            "move-unconfirmed-source",
+            path = path.display().to_string()
+        ));
+    }
+    if let Some((from, to)) = last_completed {
+        message.push('\n');
+        message.push_str(&fl!(
+            "move-unconfirmed-partial",
+            from = from.display().to_string(),
+            to = to.display().to_string()
+        ));
+    }
+    message.push_str("\n\n");
+    message.push_str(&fl!("move-unconfirmed-retry"));
     OperationError::from_kind(OperationErrorType::Unconfirmed(message), controller)
 }
 

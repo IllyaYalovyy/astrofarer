@@ -387,6 +387,47 @@ async fn move_onto_existing_file_skip_keeps_both() {
 }
 
 #[test(compio::test)]
+async fn move_onto_dangling_link_offers_replace_and_skip() {
+    for (target, replace) in ["missing", "plain/child"]
+        .into_iter()
+        .flat_map(|target| [(target, true), (target, false)])
+    {
+        let (_tmp, src, dst) = src_dst();
+        let from = src.join("a");
+        let to = dst.join("a");
+        write(&from, "incoming", 0o644);
+        write(&dst.join("plain"), "regular file", 0o644);
+        symlink(target, &to).unwrap();
+        let answer = if replace {
+            ReplaceResult::Replace(false)
+        } else {
+            ReplaceResult::Skip(false)
+        };
+        let out = perform_with(move_op(&[&from], &dst), answer).await;
+        assert_eq!(out.replace_requests, 1);
+        out.ok();
+        if replace {
+            assert!(!from.exists());
+            assert_eq!(
+                snapshot(&dst),
+                BTreeMap::from([
+                    ("a".into(), file("incoming", 0o644)),
+                    ("plain".into(), file("regular file", 0o644)),
+                ])
+            );
+        } else {
+            assert_eq!(fs::read(&from).unwrap(), b"incoming");
+            assert_eq!(fs::read_link(&to).unwrap(), Path::new(target));
+            assert_eq!(
+                fs::read_to_string(dst.join("plain")).unwrap(),
+                "regular file"
+            );
+        }
+        assert!(!dst.join("missing").exists());
+    }
+}
+
+#[test(compio::test)]
 async fn move_onto_existing_file_keep_both_adds_numbered_copy() {
     let (_tmp, src, dst) = src_dst();
     write(&src.join("a.txt"), "new", 0o644);
@@ -545,6 +586,260 @@ async fn move_of_same_named_items_keeps_both() {
             (PathBuf::from("first"), Entry::Dir),
             (PathBuf::from("second"), Entry::Dir),
         ])
+    );
+}
+
+#[test(compio::test)]
+async fn move_of_same_named_files_keeps_both_twenty_times() {
+    for _ in 0..20 {
+        let (_tmp, src, dst) = src_dst();
+        let [x, y] = files_named_a(&src);
+
+        let out = perform(move_op(&[&x, &y], &dst)).await;
+        assert_eq!(out.replace_requests, 0);
+        out.ok();
+        assert!(!x.exists() && !y.exists());
+        assert_eq!(
+            snapshot(&dst),
+            BTreeMap::from([
+                (PathBuf::from("a"), file("from x", 0o644)),
+                (numbered("a", None), file("from y", 0o644)),
+            ])
+        );
+    }
+}
+
+fn files_named_a(src: &Path) -> [PathBuf; 2] {
+    ["x", "y"].map(|parent| {
+        let dir = src.join(parent);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("a");
+        write(&path, &format!("from {parent}"), 0o644);
+        path
+    })
+}
+
+#[test(compio::test)]
+async fn move_of_same_named_files_replace_all_keeps_both() {
+    let (_tmp, src, dst) = src_dst();
+    let [x, y] = files_named_a(&src);
+    write(&dst.join("a"), "old", 0o644);
+
+    let out = perform_with(move_op(&[&x, &y], &dst), ReplaceResult::Replace(true)).await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+    assert!(!x.exists() && !y.exists());
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([
+            (PathBuf::from("a"), file("from x", 0o644)),
+            (numbered("a", None), file("from y", 0o644)),
+        ])
+    );
+}
+
+#[test(compio::test)]
+async fn move_asks_before_replacing_a_distinct_unicode_name() {
+    let (_tmp, src, dst) = src_dst();
+    // Vithkuqi A is folded by newer Unicode tables. This filesystem keeps both names.
+    let upper = "\u{10570}";
+    let lower = "\u{10597}";
+    let x = src.join(upper);
+    let y = src.join(lower);
+    write(&x, "from x", 0o644);
+    write(&y, "from y", 0o644);
+    write(&dst.join(lower), "old", 0o644);
+    assert!(!dst.join(upper).exists());
+
+    let out = perform_with(move_op(&[&x, &y], &dst), ReplaceResult::Skip(false)).await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+    assert!(!x.exists() && y.exists());
+    assert_eq!(fs::read(&y).unwrap(), b"from y");
+    assert_eq!(fs::read(dst.join(upper)).unwrap(), b"from x");
+    assert_eq!(fs::read(dst.join(lower)).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+}
+
+#[test(compio::test)]
+async fn replace_all_moves_the_selected_merge_target_before_overwriting_its_old_path() {
+    for cancel_first in [false, true] {
+        let (_tmp, src, dst) = src_dst();
+        let folder = src.join("x/d");
+        let pending = dst.join("d/a");
+        let last = src.join("y/a");
+        for (path, payload) in [
+            (folder.join("a"), "incoming from folder"),
+            (pending.clone(), "pending at merge target"),
+            (last.clone(), "incoming from y"),
+            (dst.join("a"), "old at destination"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write(&path, payload, 0o644);
+        }
+
+        let mut selection = vec![folder.as_path(), pending.as_path(), last.as_path()];
+        if cancel_first {
+            let out = perform_with(move_op(&selection, &dst), ReplaceResult::Cancel).await;
+            assert_eq!(out.replace_requests, 1);
+            out.ok();
+            assert_eq!(fs::read(&pending).unwrap(), b"pending at merge target");
+            assert_eq!(fs::read(folder.join("a")).unwrap(), b"incoming from folder");
+            assert_eq!(fs::read(dst.join("a")).unwrap(), b"old at destination");
+            assert!(!last.exists());
+            selection.pop();
+        }
+
+        let out = perform_with(move_op(&selection, &dst), ReplaceResult::Replace(true)).await;
+        assert_eq!(out.replace_requests, 1);
+        out.ok();
+        assert!(!folder.exists() && !last.exists());
+        assert_eq!(fs::read(dst.join("a")).unwrap(), b"pending at merge target");
+        assert_eq!(fs::read(&pending).unwrap(), b"incoming from folder");
+        assert_eq!(
+            fs::read(dst.join(numbered("a", None))).unwrap(),
+            b"incoming from y"
+        );
+    }
+}
+
+#[test(compio::test)]
+async fn skip_all_keeps_a_selected_merge_target_and_moves_independent_entries() {
+    let (_tmp, src, dst) = src_dst();
+    let folder = src.join("x/d");
+    let pending = dst.join("d/a");
+    let independent = src.join("z/e");
+    fs::create_dir(dst.join("e")).unwrap();
+    for (path, content) in [
+        (folder.join("a"), "incoming at conflict"),
+        (folder.join("fresh"), "incoming without conflict"),
+        (pending.clone(), "selected merge target"),
+        (dst.join("a"), "old"),
+        (independent.join("new"), "independent"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(&path, content, 0o644);
+    }
+
+    let out = perform_with(
+        move_op(&[&folder, &pending, &independent], &dst),
+        ReplaceResult::Skip(true),
+    )
+    .await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+    assert_eq!(fs::read(&pending).unwrap(), b"selected merge target");
+    assert_eq!(fs::read(dst.join("a")).unwrap(), b"old");
+    assert_eq!(fs::read(folder.join("a")).unwrap(), b"incoming at conflict");
+    assert_eq!(
+        fs::read(dst.join("d/fresh")).unwrap(),
+        b"incoming without conflict"
+    );
+    assert_eq!(fs::read(dst.join("e/new")).unwrap(), b"independent");
+    assert!(!independent.exists() && !folder.join("fresh").exists());
+}
+
+#[test(compio::test)]
+async fn skip_all_retains_a_selected_folder_with_a_skipped_child() {
+    let (_tmp, src, dst) = src_dst();
+    let folder = src.join("x/d");
+    let pending = dst.join("d/a");
+    let independent = src.join("z/e");
+    fs::create_dir(dst.join("e")).unwrap();
+    for (path, content) in [
+        (folder.join("a/f"), "incoming at conflict"),
+        (folder.join("a/fresh"), "incoming without conflict"),
+        (pending.join("f"), "selected merge target"),
+        (pending.join("moved"), "sibling of skipped file"),
+        (dst.join("a/f"), "old"),
+        (independent.join("new"), "independent"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(&path, content, 0o644);
+    }
+
+    let out = perform_with(
+        move_op(&[&folder, &pending, &independent], &dst),
+        ReplaceResult::Skip(true),
+    )
+    .await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+    assert_eq!(
+        fs::read(pending.join("f")).unwrap(),
+        b"selected merge target"
+    );
+    assert_eq!(fs::read(dst.join("a/f")).unwrap(), b"old");
+    assert_eq!(
+        fs::read(folder.join("a/f")).unwrap(),
+        b"incoming at conflict"
+    );
+    assert_eq!(
+        fs::read(pending.join("fresh")).unwrap(),
+        b"incoming without conflict"
+    );
+    assert_eq!(
+        fs::read(dst.join("a/moved")).unwrap(),
+        b"sibling of skipped file"
+    );
+    assert_eq!(fs::read(dst.join("e/new")).unwrap(), b"independent");
+    assert!(!pending.join("moved").exists());
+    assert!(!folder.join("a/fresh").exists());
+    assert!(!independent.exists());
+}
+
+#[test(compio::test)]
+async fn move_of_same_named_folders_keeps_both_when_first_merges() {
+    let (_tmp, src, dst) = src_dst();
+    let [x, y] = ["x", "y"].map(|parent| {
+        let dir = src.join(parent).join("d");
+        fs::create_dir_all(&dir).unwrap();
+        write(&dir.join("f"), &format!("from {parent}"), 0o644);
+        dir
+    });
+    fs::create_dir(dst.join("d")).unwrap();
+    write(&dst.join("d/f"), "old", 0o644);
+
+    let out = perform_with(move_op(&[&x, &y], &dst), ReplaceResult::Replace(true)).await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+    assert!(!x.exists() && !y.exists());
+    assert_eq!(fs::read(dst.join("d/f")).unwrap(), b"from x");
+    assert_eq!(
+        fs::read(dst.join(numbered("d", None)).join("f")).unwrap(),
+        b"from y"
+    );
+}
+
+#[test(compio::test)]
+async fn move_of_same_named_files_can_retry_after_a_lost_rename_reply() {
+    use super::destination::fault::LostAck;
+
+    let (_tmp, src, dst) = src_dst();
+    let [x, y, ..] = same_named(&src);
+    let fault = LostAck::at(Stage::Publish, &dst);
+    let out = perform(move_op(&[&x, &y], &dst)).await;
+    assert_eq!(out.replace_requests, 0);
+    assert!(matches!(
+        out.result,
+        Err(OperationError {
+            kind: OperationErrorType::Unconfirmed(_),
+            ..
+        })
+    ));
+    drop(fault);
+    assert!(!x.exists());
+    assert_eq!(fs::read(&y).unwrap(), b"second");
+    assert_eq!(fs::read(dst.join("report.txt")).unwrap(), b"first");
+
+    let out = perform_with(move_op(&[&y], &dst), ReplaceResult::KeepBoth).await;
+    assert_eq!(out.replace_requests, 1);
+    out.ok();
+    assert!(!y.exists());
+    assert_eq!(fs::read(dst.join("report.txt")).unwrap(), b"first");
+    assert_eq!(
+        fs::read(dst.join(numbered("report", Some("txt")))).unwrap(),
+        b"second"
     );
 }
 

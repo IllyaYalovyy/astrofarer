@@ -635,12 +635,7 @@ impl Checkpoint {
         if fs::symlink_metadata(&self.destination).is_ok_and(|there| self.is_placeholder(&there)) {
             return fs::rename(&self.partial, &self.destination);
         }
-        let mut partial = tempfile::TempPath::try_from_path(&self.partial)?;
-        // It holds the work done, so it stays if it cannot be moved
-        partial.disable_cleanup(true);
-        partial
-            .persist_noclobber(&self.destination)
-            .map_err(|err| err.error)
+        super::destination::publish_noclobber(&self.partial, &self.destination)
     }
 
     /// The file under the destination's name and what the source is like, if that file is still

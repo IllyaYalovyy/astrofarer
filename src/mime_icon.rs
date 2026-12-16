@@ -68,6 +68,10 @@ pub fn mime_for_path(
     metadata_opt: Option<&fs::Metadata>,
     remote: bool,
 ) -> Mime {
+    // The supplied link metadata already gives the type. Opening its target can block.
+    if metadata_opt.is_some_and(fs::Metadata::is_symlink) {
+        return "inode/symlink".parse().unwrap();
+    }
     let path = path.as_ref();
     let mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
     // Try the shared mime info cache first

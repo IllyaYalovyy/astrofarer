@@ -54,9 +54,17 @@ data of a hard-linked file, which stays as durable as it was under `p`.
   `p` is removed. Nobody changes `p` between the last stamp and `remove_file`:
   the two are separate system calls. A listed regular file is not turned into a
   symlink before it is stamped. A replaced `p` never gets its old `id` back, by
-  being renamed back or by reuse of the inode number. "Nobody" includes the move
-  itself: if two sources have one destination name and the second replaces the
-  first there, the rule does not notice.
+  being renamed back or by reuse of the inode number. The move reserves the
+  plain names before publishing anything and numbers exact duplicates.
+  If a later item's target matches an entry already delivered by the move,
+  quick rename and recursive move give that item a free name before writing.
+  A merge that reuses a source entry's path waits for its destination to be
+  saved and its old entry removed, including within a single selected folder.
+  When a child needs its ancestor directory's name, the move saves it under a
+  free sibling name first. It stays there if the final rename is interrupted
+  before publication or the final name is taken.
+  A source directory must be empty before removal. Cleanup keeps directories
+  used by the destination and directories containing skipped entries.
   See [Unsupported states](#unsupported-states) for the broader limits on
   changes by other processes or users during copy and move.
 
@@ -97,10 +105,11 @@ In the scope of this proof, `d` is a different directory entry from `p`. Linking
 never overwrites an entry, and replacement checks for the same file. Removing
 `p` keeps `d`.
 
-**Case 2, `Copied(s)` of a file.** This is the copy used across devices. `s` was
-taken before the first read, and the commit was set only after the copy, and the
-rename if replacing, succeeded. The rule gives `e = s`, so the content did not
-change since before the copy (A3, A7). By A4, `d` holds it.
+**Case 2, `Copied(s)` of a file.** This covers moves that fall back to copying,
+including across devices and on FAT. `s` was taken before the first read, and the
+commit was set only after the copy, and the rename if replacing, succeeded.
+The rule gives `e = s`, so the content did not change since before the copy
+(A3, A7). By A4, `d` holds it.
 
 **Case 3, `Copied(s)` of a symlink.** `s` was taken, then the target of `p` was
 read, and the commit was set only if it equalled the target given to `d`. The
@@ -119,9 +128,12 @@ replacing, `t` is taken after the rename, so A7 covers the rename. Reading back
 shows what the system returns, which on a filesystem that ignores the advice can
 still be its cache.
 
-**Saved before removal.** All removals are ordered after all copies and links.
-Before the first one, the move saves the remaining copied files and every
-destination parent folder; an error there, or in an earlier batch, ends the move.
+**Saved before removal.** The move normally publishes all copies and links before
+starting removals. When a merge needs an occupied source path, it publishes
+that entry first, saves its destination and clears its old path. Directory
+removal follows cleanup of its children. Before any removal the move saves
+outstanding copies and their destination parent folders. A save error stops
+the move before that removal.
 So when `p` is removed, the entry `d` is on storage in every case (A5), and:
 
 - In case 1 the move never saves the file itself. By A5 its data is as durable
@@ -136,13 +148,18 @@ source. Files already removed satisfied the claim. The removal itself is not
 saved, so a crash can bring a source back beside its destination. Retrying a
 same-device move to the same place can fail on the links left behind; no data is
 lost (`move_cancelled_before_removal_keeps_source_and_can_be_retried`).
+If a merge has reused an earlier item's source path, that path now holds the
+merged item. Check the original source paths and their destinations before
+selecting the items that still need to move.
 
 **Lost answers.** Mounted storage can do a step and fail to say so. A copy, link,
 rename into place or save that gets no answer (`unanswered` in `destination.rs`)
-leaves the commit `Incomplete` or stops before the first removal, so the move ends
-with every source of the recursive move kept and asks to check the destination.
-The rename tried first is different: it is the move itself, so the item may
-already be at the destination. Nothing else is then done with it.
+stops the recursive move before removing the source for that step. Earlier
+removals may have completed, and the uncertain write may have reused one of
+their source paths. The failure names the uncertain destination, the source
+when known, and the most recent completed move if there was one. A quick rename
+with a lost answer may have moved the item already. The dialog asks users to
+check both sides before retrying.
 
 ## Conditions and regression tests
 
@@ -169,7 +186,8 @@ Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
 | A skipped file is not removed | C `move_onto_existing_file_skip_keeps_both` |
 | Nothing is removed unless saving succeeded | R `move_keeps_the_source_when_the_destination_is_not_saved` |
 | A GIO fallback copy is saved before removing the source | R `move_saves_the_gio_copy_before_removing_the_source` (local files) |
-| A lost answer keeps the source | R `lost_ack_*`; `app.rs` `lost_ack_of_a_pasted_move_keeps_the_source_and_asks_to_check` |
+| A lost answer during a recursive write keeps the affected source | R `lost_ack_*`; `app.rs` `lost_ack_of_a_pasted_move_keeps_the_source_and_asks_to_check` |
+| A lost answer after a merge reuses a source path reports the completed move | `app.rs` `lost_ack_after_reusing_a_move_source_reports_partial_completion` |
 | Case 4: a copy with other content is not committed | R `a_changed_destination_fails_verification_and_keeps_the_move_source`, `one_changed_destination_keeps_every_source_of_the_move`; `verify.rs` `only_identical_content_is_the_same` |
 | Case 4: a copy changed since is not trusted | U `a_verified_source_needs_both_files_unchanged`; R `a_destination_changed_after_verification_keeps_the_move_source` |
 | Case 4: a stopped comparison commits nothing | R `cancelling_while_verifying_keeps_the_source_and_discards_the_copy` |

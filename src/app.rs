@@ -11289,6 +11289,119 @@ mod extract_tests {
         }
     }
 
+    #[test]
+    fn move_onto_existing_file_renders_the_replace_dialog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let to = tmp.path().join("destination");
+        fs::create_dir(&to).unwrap();
+        let source = tmp.path().join("a");
+        fs::write(&source, "new").unwrap();
+        fs::write(to.join("a"), "old").unwrap();
+        render_move_conflict_and_skip(&source, &to, "move-existing-file-replace-dialog.png");
+        assert_eq!(fs::read(source).unwrap(), b"new");
+        assert_eq!(fs::read(to.join("a")).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_onto_fifo_link_renders_and_skips() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+
+        const CHILD: &str = "ASTROFARER_TEST_FIFO_MOVE_DIALOG";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::extract_tests::move_onto_fifo_link_renders_and_skips",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "FIFO conflict child exited with {status}");
+            return;
+        }
+        // Keep a regression that opens the FIFO from hanging the other tests.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(45));
+            eprintln!("the FIFO conflict did not finish without a writer");
+            std::process::exit(1);
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let to = tmp.path().join("destination");
+        fs::create_dir(&to).unwrap();
+        let source = tmp.path().join("a");
+        let fifo = tmp.path().join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: c_path is a valid C string in the disposable fixture.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        fs::write(&source, "new").unwrap();
+        symlink(&fifo, to.join("a")).unwrap();
+
+        render_move_conflict_and_skip(&source, &to, "move-fifo-link-replace-dialog.png");
+        assert_eq!(fs::read(source).unwrap(), b"new");
+        assert_eq!(fs::read_link(to.join("a")).unwrap(), fifo);
+        assert!(fs::symlink_metadata(fifo).unwrap().file_type().is_fifo());
+    }
+
+    fn render_move_conflict_and_skip(source: &Path, to: &Path, artifact: &str) {
+        use cosmic::iced::futures::StreamExt;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (performed, mut asked) = start(
+            Operation::Move {
+                paths: vec![source.to_owned()],
+                to: to.to_owned(),
+                cross_device_copy: false,
+                verify: false,
+            },
+            Controller::default(),
+        );
+        let message = next_question(&mut asked);
+        let Message::DialogPush(DialogPage::Replace { conflict_count, .. }, _) = &message else {
+            panic!("{message:?}");
+        };
+        assert_eq!(*conflict_count, 1);
+        let mut app = app_in(to);
+        let _ = app.update(message);
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(800.0, 600.0),
+            app.dialog().expect("a replace dialog"),
+        );
+        for text in [
+            fl!("replace-title", filename = "a"),
+            fl!("original-file"),
+            fl!("replace-with"),
+            fl!("replace"),
+            fl!("skip"),
+        ] {
+            ui.find(text)
+                .expect("the dialog shows the conflict and its actions");
+        }
+        if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the replace dialog")
+                .matches_image(PathBuf::from(dir).join(artifact))
+                .expect("save the rendered dialog");
+        }
+        let at = ui.find(fl!("skip")).unwrap().bounds().center();
+        ui.point_at(at);
+        let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        let skip = ui
+            .into_messages()
+            .next()
+            .expect("Skip should send a message");
+        assert!(matches!(
+            skip,
+            Message::ReplaceResult(ReplaceResult::Skip(false))
+        ));
+        let mut actions = cosmic::iced::runtime::task::into_stream(app.update(skip)).unwrap();
+        runtime.block_on(actions.next());
+        performed.join().unwrap().unwrap();
+    }
+
     /// The next thing an operation asks.
     fn next_question(asked: &mut mpsc::Receiver<Message>) -> Message {
         let start = std::time::Instant::now();
@@ -12410,11 +12523,21 @@ mod extract_tests {
                 )),
                 "{body}"
             );
+            let affected_source = if merge {
+                source.join("one.jpg")
+            } else {
+                source
+            };
             assert!(
-                body.ends_with(
-                    "\nNo source was deleted. Check the destination before trying again or \
-                     deleting anything."
-                ),
+                body.contains(&format!(
+                    "Source to check: \"{}\".",
+                    affected_source.display()
+                )),
+                "{body}"
+            );
+            assert!(
+                body.ends_with("Retry only the items that still need to move.")
+                    && !body.contains("partially completed"),
                 "{body}"
             );
 
@@ -12432,6 +12555,90 @@ mod extract_tests {
                 .matches_image(PathBuf::from(artifacts).join("move-unconfirmed.png"))
                 .expect("write the dialog render");
             }
+        }
+    }
+
+    #[test]
+    fn lost_ack_after_reusing_a_move_source_reports_partial_completion() {
+        use crate::operation::destination::{Stage, fault::LostAck};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let folder = dir.join("x/d");
+        let source = folder.join("a");
+        let dest = dir.join("dest");
+        let reused = dest.join("d/a");
+        let saved = dest.join("a");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(dest.join("d")).unwrap();
+        fs::write(&source, "incoming from folder").unwrap();
+        fs::write(&reused, "pending at merge target").unwrap();
+        fs::write(&saved, "old at destination").unwrap();
+
+        let mut app = app_in(dir);
+        let id = app.pending_operation_id;
+        let _queued = app.update(Message::PasteContents(
+            dest,
+            ClipboardPaste {
+                kind: ClipboardKind::Cut { is_dnd: false },
+                paths: vec![folder, reused.clone()],
+            },
+        ));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let _lost = LostAck::at(Stage::Publish, &reused);
+        let (performed, mut asked) = start(operation, controller);
+        let question = next_question(&mut asked);
+        let Message::DialogPush(DialogPage::Replace { to, tx, .. }, _) = question else {
+            panic!("{question:?}");
+        };
+        assert_eq!(to.path_opt(), Some(&saved));
+        tx.try_send(ReplaceResult::Replace(true)).unwrap();
+        let error = performed.join().unwrap().expect_err("the merge timed out");
+        assert!(matches!(error.kind, OperationErrorType::Unconfirmed(_)));
+        let _ = app.update(Message::PendingError(id, error));
+
+        assert_eq!(fs::read(&source).unwrap(), b"incoming from folder");
+        assert_eq!(fs::read(&reused).unwrap(), b"incoming from folder");
+        assert_eq!(fs::read(&saved).unwrap(), b"pending at merge target");
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::FailedOperations(ids)) if ids == &[id]
+        ));
+        let (operation, _, cause) = &app.failed_operations[&id];
+        let body = operation
+            .failed_message(cause)
+            .replace(['\u{2068}', '\u{2069}'], "");
+        for expected in [
+            format!(
+                "The destination didn't confirm that \"{}\" is complete",
+                reused.display()
+            ),
+            format!("Source to check: \"{}\".", source.display()),
+            format!(
+                "The move partially completed. The last completed move was from \"{}\" to \"{}\".",
+                reused.display(),
+                saved.display()
+            ),
+            "Retry only the items that still need to move.".to_string(),
+        ] {
+            assert!(body.contains(&expected), "{body}");
+        }
+
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                Size::new(780.0, 620.0),
+                Application::dialog(&app).expect("the failure dialog is shown"),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .expect("render the dialog")
+            .matches_image(PathBuf::from(artifacts).join("move-partially-completed.png"))
+            .expect("write the dialog render");
         }
     }
 
@@ -13540,6 +13747,60 @@ mod sidebar_tests {
             }
             other => panic!("unexpected {other:?} for {action:?}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_a_move_on_a_fifo_favorite_fails_without_a_writer() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let fixture = Fixture::new();
+        let mut app = fixture.start("alpha");
+        let _runtime = fixture.runtime.enter();
+        let fifo = fixture.path("bravo");
+        fs::remove_dir(&fifo).unwrap();
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: c_path is a valid C string in the disposable fixture.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let source = fixture.path("note");
+        fs::write(&source, "keep").unwrap();
+
+        let messages = drop_files(
+            &app,
+            std::slice::from_ref(&source),
+            &[bounds(&app, "bravo").center()],
+            DndAction::Move,
+        );
+        let [message @ Message::DndDropNav(entity_id, Some(_), DndAction::Move)] =
+            messages.as_slice()
+        else {
+            panic!("expected a move drop on the favorite: {messages:?}");
+        };
+        assert_eq!(*entity_id, entity(&app, "bravo"));
+        let mut actions =
+            cosmic::iced::runtime::task::into_stream(app.update(message.clone())).unwrap();
+        let pending = app.pending_operation_id - 1;
+        assert!(
+            matches!(&app.pending_operations[&pending].0, Operation::Move { to, .. } if to == &fifo)
+        );
+        let error = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), actions.next())
+                .await
+                .expect("the move drop must finish without a FIFO writer")
+        });
+        let Some(cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+            Message::PendingError(id, error),
+        ))) = error
+        else {
+            panic!("expected a destination error: {error:?}");
+        };
+        assert_eq!(id, pending);
+        assert!(
+            error.to_string().contains("invalid move destination"),
+            "{error}"
+        );
+        assert_eq!(fs::read(source).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(fifo).unwrap().file_type().is_fifo());
     }
 
     #[test]

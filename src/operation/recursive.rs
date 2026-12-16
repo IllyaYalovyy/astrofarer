@@ -5,6 +5,7 @@
 use super::ControllerState;
 use super::copy_checkpoint::{self, CONFIRM_EVERY, Checkpoint, FileIdentity, LockedCopy};
 use super::destination::{self, Stage};
+use super::move_destinations::{self, MoveDestinations};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::tree_checkpoint::{self, Content, TreeRecord};
 use super::verify::{self, Interrupted};
@@ -21,7 +22,7 @@ use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::future::Future;
@@ -110,6 +111,163 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 /// Tests check for cancellation after every chunk.
 #[cfg(test)]
 const PROGRESS_INTERVAL: Duration = Duration::ZERO;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveSource {
+    Directory,
+    Other,
+}
+
+/// A directory can be shared by a merge. Only a write to that exact path
+/// needs to vacate it. Files and links also obstruct writes below their path.
+fn blocking_sources<'a>(
+    sources: &'a HashMap<PathBuf, MoveSource>,
+    op: &Op,
+) -> impl Iterator<Item = &'a Path> {
+    op.to.ancestors().filter_map(move |candidate| {
+        let (path, kind) = sources.get_key_value(candidate)?;
+        (path != &op.from
+            && (*kind != MoveSource::Directory
+                || (*path == op.to && !matches!(op.kind, OpKind::Mkdir))))
+        .then_some(path.as_path())
+    })
+}
+
+/// A child that will take an ancestor directory's name must leave that directory
+/// before it can be removed. Save the child under a free sibling name first.
+async fn stage_ancestor_moves(
+    ops: &mut Vec<(usize, Op)>,
+    items: &[(PathBuf, PathBuf)],
+    destinations: &mut MoveDestinations,
+    controller: &Controller,
+) -> Result<(), OperationError> {
+    let children: Vec<_> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (item, op))| {
+            (matches!(op.kind, OpKind::Move { .. } | OpKind::Symlink { .. })
+                && op.from != op.to
+                && op.from.starts_with(&op.to)
+                && op.to.starts_with(&items[*item].0)
+                && !op.skipped.keep_source.get())
+            .then_some(i)
+        })
+        .collect();
+    if children.is_empty() {
+        return Ok(());
+    }
+    for (_, op) in ops.iter() {
+        destinations.reserve(&op.to);
+    }
+    for index in children {
+        let (item, op) = &mut ops[index];
+        let parent = op.to.parent().expect("source directory has a parent");
+        let sibling = destinations.keep_both(&op.from, parent, controller).await?;
+        let target = std::mem::replace(&mut op.to, sibling.clone());
+        let publish = (
+            *item,
+            Op {
+                kind: OpKind::PublishStaged,
+                from: sibling,
+                to: target,
+                skipped: op.skipped.clone(),
+                is_cleanup: false,
+                bytes: 0,
+            },
+        );
+        ops.push(publish);
+    }
+    Ok(())
+}
+
+/// Schedule the existing cleanup before writes that need its source path.
+/// A directory's cleanup follows publication and the cleanup of its children.
+fn order_move_dependencies(
+    ops: &mut Vec<(usize, Op)>,
+    sources: &HashMap<PathBuf, MoveSource>,
+) -> Result<HashSet<PathBuf>, &'static str> {
+    if !ops
+        .iter()
+        .any(|(_, op)| !op.is_cleanup && blocking_sources(sources, op).next().is_some())
+    {
+        return Ok(HashSet::new());
+    }
+
+    let mut publications = HashMap::new();
+    let mut cleanups = HashMap::new();
+    for (index, (_, op)) in ops.iter().enumerate() {
+        if op.is_cleanup {
+            cleanups.insert(op.from.as_path(), index);
+        } else {
+            publications.insert(op.from.as_path(), index);
+        }
+    }
+
+    let mut early = HashSet::new();
+    let mut dependents = vec![Vec::new(); ops.len()];
+    let mut blockers = vec![0; ops.len()];
+    let mut before = |first: usize, second: usize| {
+        dependents[first].push(second);
+        blockers[second] += 1;
+    };
+    for (index, (item, op)) in ops.iter().enumerate() {
+        if op.is_cleanup {
+            before(publications[op.from.as_path()], index);
+        } else {
+            for path in blocking_sources(sources, op) {
+                let source = cleanups.get(path).copied().unwrap_or(publications[path]);
+                before(source, index);
+                early.insert(path.to_path_buf());
+            }
+        }
+
+        if let Some(parent) = op.from.parent() {
+            let steps = if op.is_cleanup {
+                &cleanups
+            } else {
+                &publications
+            };
+            if let Some(&parent) = steps.get(parent)
+                && ops[parent].0 == *item
+            {
+                if op.is_cleanup {
+                    before(index, parent);
+                } else {
+                    before(parent, index);
+                }
+            }
+        }
+    }
+
+    let priority = |index: usize| {
+        let op = &ops[index].1;
+        let retire = op.is_cleanup && op.from.ancestors().any(|path| early.contains(path));
+        (!retire, index)
+    };
+    let mut ready: BTreeSet<_> = (0..ops.len())
+        .filter(|&index| blockers[index] == 0)
+        .map(priority)
+        .collect();
+    let mut order = Vec::with_capacity(ops.len());
+    while let Some((_, index)) = ready.pop_first() {
+        order.push(index);
+        for &dependent in &dependents[index] {
+            blockers[dependent] -= 1;
+            if blockers[dependent] == 0 {
+                ready.insert(priority(dependent));
+            }
+        }
+    }
+    if order.len() != ops.len() {
+        return Err("move entries need each other's source paths");
+    }
+
+    let mut unordered: Vec<_> = ops.drain(..).map(Some).collect();
+    for index in order {
+        ops.push(unordered[index].take().expect("step scheduled once"));
+    }
+    Ok(early)
+}
 
 /// Bytes per second that copies are slowed down to, or zero for full speed. Evidence runs set
 /// it to have time to watch a small copy, instead of copying more data.
@@ -315,6 +473,26 @@ fn destination_device(path: &Path) -> Option<u64> {
         .and_then(|meta| device_of(&meta))
 }
 
+/// FAT cannot hard link. Check the directory that would have held the link, since a
+/// recursive merge can reach a mount below the destination chosen for the batch.
+fn is_fat_directory(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: path is NUL-terminated, and stat points to writable storage.
+        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } == 0 {
+            // SAFETY: statfs initialized stat on success.
+            return unsafe { stat.assume_init() }.f_type == libc::MSDOS_SUPER_MAGIC;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+    false
+}
+
 pub enum Method {
     Copy,
     Move { cross_device_copy: bool },
@@ -359,7 +537,7 @@ pub struct Context {
     buf: Vec<u8>,
     controller: Controller,
     on_progress: Box<dyn OnProgress>,
-    on_replace: Pin<Box<dyn OnReplace>>,
+    on_replace: Box<ReplaceHandler>,
     pub(crate) op_sel: OperationSelection,
     replace_result_opt: Option<ReplaceResult>,
     remaining_conflicts: usize,
@@ -369,9 +547,11 @@ pub struct Context {
     renamed: u64,
     /// Whether this is a move, which has to tell when it cannot know about the destination.
     moving: bool,
-    /// Names the items of the operation are to get. "Keep both" gives none of them to another
-    /// item, so a kept item is never replaced by a later one, as when a copy is resumed.
+    /// Planned targets of a copy, including when it is resumed. "Keep both" reserves these
+    /// names for their original items.
     reserved: HashSet<PathBuf>,
+    /// The move's top-level destinations, including entries already delivered by quick rename.
+    move_destinations: Option<MoveDestinations>,
     /// Whether each copy is read back against its source before it counts.
     verify: bool,
     /// Where the checkpoints of copies are kept, if they are to be recoverable.
@@ -389,7 +569,7 @@ pub struct Context {
     lost: Cell<bool>,
     /// New names written and not known to be saved, as source, planned name and name.
     unsaved: Vec<(PathBuf, PathBuf, PathBuf)>,
-    /// Whether the current file made the name or temporary file it writes to.
+    /// Whether the current write acquired its destination. Move cleanup relies on this.
     created: bool,
     /// What retrying does with the file that a disconnection cut off.
     cut_off: Option<String>,
@@ -397,6 +577,8 @@ pub struct Context {
     kept_file: bool,
     /// Files, folders and links to be done.
     total_ops: usize,
+    #[cfg(test)]
+    reverse_walk: Option<bool>,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -409,9 +591,17 @@ pub struct Context {
     /// Runs between stamping the source and linking it or reading its target.
     #[cfg(test)]
     between_source_stamp_and_link: Option<Box<dyn FnOnce()>>,
+    /// Simulates a hard-link request that gets an error before creating the entry.
+    #[cfg(test)]
+    pub(super) before_hard_link: Option<Box<dyn FnOnce(&Path) -> io::Result<()>>>,
+    #[cfg(test)]
+    pub(super) fat_directory: Option<Box<dyn FnOnce(&Path) -> bool>>,
     /// Runs once a move has made a link, before the link counts as committed.
     #[cfg(test)]
-    after_link: Option<Box<dyn Fn()>>,
+    pub(super) after_link: Option<Box<dyn Fn()>>,
+    /// Runs after selecting the staging path and before opening either file.
+    #[cfg(test)]
+    before_copy_open: Option<Box<dyn FnOnce(&Path)>>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -426,6 +616,12 @@ impl<F> OnReplace for F where
 {
 }
 
+type ReplaceHandler = dyn for<'a> Fn(
+    &'a Op,
+    usize,
+    Option<fs::Metadata>,
+) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>>;
+
 impl Context {
     pub fn new(controller: Controller) -> Self {
         Self {
@@ -433,7 +629,9 @@ impl Context {
             buf: vec![0u8; 128 * 1024],
             controller,
             on_progress: Box::new(|_op, _progress| {}),
-            on_replace: Box::pin(|_op, _count| Box::pin(async { ReplaceResult::Cancel })),
+            on_replace: Box::new(|_op, _count, _metadata| {
+                Box::pin(async { ReplaceResult::Cancel })
+            }),
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
             remaining_conflicts: 0,
@@ -441,6 +639,7 @@ impl Context {
             renamed: 0,
             moving: false,
             reserved: HashSet::new(),
+            move_destinations: None,
             verify: false,
             recovery: None,
             tree: None,
@@ -454,6 +653,8 @@ impl Context {
             kept_file: false,
             total_ops: 0,
             #[cfg(test)]
+            reverse_walk: None,
+            #[cfg(test)]
             fail_copy_after: None,
             #[cfg(test)]
             fail_sync: false,
@@ -462,7 +663,13 @@ impl Context {
             #[cfg(test)]
             between_source_stamp_and_link: None,
             #[cfg(test)]
+            before_hard_link: None,
+            #[cfg(test)]
+            fat_directory: None,
+            #[cfg(test)]
             after_link: None,
+            #[cfg(test)]
+            before_copy_open: None,
         }
     }
 
@@ -477,11 +684,22 @@ impl Context {
             .filter(|(from, to)| from != to)
             .collect();
         self.moving = matches!(method, Method::Move { .. });
-        self.reserved = items.iter().map(|(_, to)| to.clone()).collect();
+        if self.moving {
+            if self.move_destinations.is_none() {
+                let mut destinations = MoveDestinations::default();
+                for (_, to) in &items {
+                    destinations.reserve(to);
+                }
+                self.move_destinations = Some(destinations);
+            }
+        } else {
+            self.reserved = items.iter().map(|(_, to)| to.clone()).collect();
+        }
         if self.retryable() {
             self.storage = Storage::of(&items);
         }
         let result = self.walk_and_run(&items, method).await;
+        self.move_destinations = None;
         // Storage that went away leaves the copy to be retried once it is back
         let retry = result.is_err()
             && self.retryable()
@@ -568,11 +786,10 @@ impl Context {
         method: Method,
     ) -> Result<OpFlow, OperationError> {
         let mut ops = Vec::new();
-        let mut cleanup_ops = Vec::new();
         let mut dirty_fds = Vec::new();
         let mut dirty_dirs = HashSet::new();
         let mut total_bytes = Some(0u64);
-        for (from_parent, to_parent) in items.iter().cloned() {
+        for (item, (from_parent, to_parent)) in items.iter().cloned().enumerate() {
             self.controller
                 .check()
                 .await
@@ -590,7 +807,17 @@ impl Context {
                 .flatten();
             let mut entries = Vec::new();
             let mut spans_devices = false;
-            for entry in WalkDir::new(&from_parent).follow_root_links(false) {
+            let walk = WalkDir::new(&from_parent).follow_root_links(false);
+            #[cfg(test)]
+            let walk = if let Some(reverse) = self.reverse_walk {
+                walk.sort_by(move |a, b| {
+                    let order = a.file_name().cmp(b.file_name());
+                    if reverse { order.reverse() } else { order }
+                })
+            } else {
+                walk
+            };
+            for entry in walk {
                 self.controller
                     .check()
                     .await
@@ -685,28 +912,53 @@ impl Context {
                         keep_source: keep_source.clone(),
                         commit: Cell::default(),
                         verified_at: OnceCell::new(),
+                        relocated_to: OnceCell::new(),
                     }),
                     is_cleanup: false,
                     bytes,
                 };
-                if matches!(method, Method::Move { .. })
-                    && !spans_devices
-                    && let Some(cleanup_op) = op.move_cleanup_op()
+                if !self.moving
+                    && let Some(parent) = op.to.parent()
                 {
-                    cleanup_ops.push(cleanup_op);
-                }
-                if let Some(parent) = op.to.parent() {
                     dirty_dirs.insert(parent.to_path_buf());
                 }
-                ops.push(op);
+                ops.push((item, op));
             }
 
             self.op_sel.ignored.push(from_parent);
         }
 
-        // Add cleanup ops after standard ops, in reverse
-        cleanup_ops.reverse();
-        ops.append(&mut cleanup_ops);
+        // Cleanup normally follows all destination writes. Reusing a source path
+        // requires publishing, saving and removing that source first.
+        let mut pending_sources = HashMap::new();
+        let early_cleanup = if self.moving {
+            pending_sources.extend(ops.iter().map(|(_, op)| {
+                let kind = if matches!(op.kind, OpKind::Mkdir) {
+                    MoveSource::Directory
+                } else {
+                    MoveSource::Other
+                };
+                (op.from.clone(), kind)
+            }));
+            stage_ancestor_moves(
+                &mut ops,
+                items,
+                self.move_destinations.as_mut().expect("move destinations"),
+                &self.controller,
+            )
+            .await?;
+            let cleanup: Vec<_> = ops
+                .iter()
+                .rev()
+                .filter(|(_, op)| !op.skipped.keep_source.get())
+                .filter_map(|(item, op)| Some((*item, op.move_cleanup_op()?)))
+                .collect();
+            ops.extend(cleanup);
+            order_move_dependencies(&mut ops, &pending_sources)
+                .map_err(|err| OperationError::from_err(err, &self.controller))?
+        } else {
+            HashSet::new()
+        };
 
         // A single file has its own checkpoint, if it is large enough to need one
         if let Some(store) = self.recovery.clone()
@@ -719,35 +971,92 @@ impl Context {
         }
 
         // Count potential conflicts (files that would need replacement)
-        self.remaining_conflicts = ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
-                ) && op.to.is_file()
-                    // What an interrupted run recorded is rechecked rather than asked about
-                    && !self
-                        .tree
-                        .as_ref()
-                        .is_some_and(|tree| tree.journal.entry(&op.from, &op.to).is_some())
-            })
-            .count();
+        self.remaining_conflicts = 0;
+        for (_, op) in &ops {
+            if !matches!(
+                op.kind,
+                OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
+            ) {
+                continue;
+            }
+            let occupied = if self.moving {
+                self.check_move().await?;
+                op.move_conflict().await?.is_some()
+            } else {
+                op.to.is_file()
+            };
+            // What an interrupted run recorded is rechecked rather than asked about.
+            if occupied
+                && !self
+                    .tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.journal.entry(&op.from, &op.to).is_some())
+            {
+                self.remaining_conflicts += 1;
+            }
+        }
 
         self.totals = Totals {
             bytes_done: 0,
             files_done: self.renamed,
             bytes: total_bytes.filter(|_| self.renamed == 0),
-            files: self.renamed + ops.iter().filter(|op| op.counts_as_file()).count() as u64,
+            files: self.renamed + ops.iter().filter(|(_, op)| op.counts_as_file()).count() as u64,
         };
 
         let total_ops = ops.len();
         self.total_ops = total_ops;
-        for (current_ops, mut op) in ops.into_iter().enumerate() {
+        let mut redirected = BTreeMap::new();
+        let mut retained_dirs = HashSet::new();
+        let mut remaining_items = items.len();
+        for (current_ops, (item, mut op)) in ops.into_iter().enumerate() {
             self.controller
                 .check()
                 .await
                 .map_err(|s| OperationError::from_state(s, &self.controller))?;
+
+            let (from_root, to_root) = &items[item];
+            let is_root = op.from == *from_root;
+            if let Some(destinations) = &mut self.move_destinations {
+                if is_root
+                    && !op.is_cleanup
+                    && let Some(to) = destinations
+                        .redirect(from_root, to_root, &self.controller)
+                        .await?
+                {
+                    redirected.insert(item, to);
+                }
+                if let Some(to) = redirected.get(&item) {
+                    if matches!(op.kind, OpKind::PublishStaged) {
+                        op.from = to.join(
+                            op.from
+                                .strip_prefix(to_root)
+                                .expect("staged under item root"),
+                        );
+                    }
+                    let relative = op
+                        .to
+                        .strip_prefix(to_root)
+                        .expect("destination under item root");
+                    op.to = if relative.as_os_str().is_empty() {
+                        to.clone()
+                    } else {
+                        to.join(relative)
+                    };
+                }
+                if !op.is_cleanup
+                    && let Some(parent) = op.to.parent()
+                {
+                    dirty_dirs.insert(parent.to_owned());
+                }
+            }
+            let protected = if op.is_cleanup || pending_sources.is_empty() {
+                None
+            } else {
+                blocking_sources(&pending_sources, &op).last()
+            };
+            if matches!(op.kind, OpKind::Rmdir) && retained_dirs.contains(&op.from) {
+                op.skipped.cleanup.set(true);
+            }
 
             let progress = Progress {
                 current_ops,
@@ -769,11 +1078,10 @@ impl Context {
                     .await
                     .map_err(|s| OperationError::from_state(s, &self.controller))?;
             }
-            let result = op.run(self, progress).await.map_err(|err| {
+            let result = op.run(self, progress, protected).await.map_err(|err| {
                 self.interrupts(err.as_ref());
-                // Ends the move here: removals come after all of the destination
                 if let Some(Unconfirmed(cause)) = err.downcast_ref() {
-                    return destination::unconfirmed(&op.to, cause, &self.controller);
+                    return self.unconfirmed(&op.to, cause, Some(&op.from));
                 }
                 OperationError::from_err(
                     format!(
@@ -787,6 +1095,49 @@ impl Context {
                 )
             })?;
             let OpResult { flow, sync_file } = result;
+            if flow == OpFlow::Skip
+                && !op.is_cleanup
+                && (protected.is_some()
+                    || op.from.ancestors().any(|path| early_cleanup.contains(path)))
+            {
+                // A skipped entry stays pending, so later writes cannot overwrite it.
+                retained_dirs.extend(
+                    op.from
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|dir| dir.starts_with(from_root))
+                        .map(Path::to_path_buf),
+                );
+            }
+            if self.moving && flow == OpFlow::Continue {
+                match op.kind {
+                    OpKind::Mkdir => {
+                        retained_dirs.insert(op.to.clone());
+                    }
+                    OpKind::Remove | OpKind::Rmdir => {
+                        pending_sources.remove(&op.from);
+                    }
+                    _ => {}
+                }
+            }
+            if op.is_cleanup
+                && flow == OpFlow::Continue
+                && let Some(destinations) = &mut self.move_destinations
+            {
+                let to = op.skipped.relocated_to.get().unwrap_or(&op.to);
+                destinations.record_completed(&op.from, to);
+            }
+            self.check_move().await?;
+
+            if is_root && !op.is_cleanup {
+                remaining_items -= 1;
+                if remaining_items > 0
+                    && flow == OpFlow::Continue
+                    && let Some(destinations) = &mut self.move_destinations
+                {
+                    destinations.delivered(&op.to, &self.controller).await?;
+                }
+            }
 
             if let Some(file) = sync_file {
                 dirty_fds.push((file, op.to.clone()));
@@ -833,6 +1184,14 @@ impl Context {
         Ok(OpFlow::Continue)
     }
 
+    fn unconfirmed(&self, to: &Path, cause: &str, from: Option<&Path>) -> OperationError {
+        let last_completed = self
+            .move_destinations
+            .as_ref()
+            .and_then(MoveDestinations::last_completed);
+        destination::unconfirmed(to, cause, from, last_completed, &self.controller)
+    }
+
     async fn sync(
         &self,
         dirty_fds: &mut Vec<(compio::fs::File, PathBuf)>,
@@ -850,11 +1209,7 @@ impl Context {
                     .map_err(|err| {
                         self.interrupts(&err);
                         if self.moving && destination::unanswered(&err) {
-                            return destination::unconfirmed(
-                                path,
-                                &err.to_string(),
-                                &self.controller,
-                            );
+                            return self.unconfirmed(path, &err.to_string(), None);
                         }
                         OperationError::from_err(
                             format!(
@@ -893,9 +1248,7 @@ impl Context {
             }
             let unanswered = e.0.iter().find(|(err, _)| destination::unanswered(err));
             match unanswered {
-                Some((err, path)) if self.moving => {
-                    destination::unconfirmed(path, &err.to_string(), &self.controller)
-                }
+                Some((err, path)) if self.moving => self.unconfirmed(path, &err.to_string(), None),
                 _ => OperationError::from_err(e, &self.controller),
             }
         })
@@ -922,6 +1275,11 @@ impl Context {
     /// The bytes of the operation are unknown then, as a rename tells no sizes.
     pub fn with_renamed(mut self, renamed: u64) -> Self {
         self.renamed = renamed;
+        self
+    }
+
+    pub(super) fn with_move_destinations(mut self, destinations: MoveDestinations) -> Self {
+        self.move_destinations = Some(destinations);
         self
     }
 
@@ -1126,9 +1484,45 @@ impl Context {
         self
     }
 
-    pub fn on_replace(mut self, f: impl OnReplace + 'static) -> Self {
-        self.on_replace = Box::pin(f);
+    pub fn on_replace(self, f: impl OnReplace + 'static) -> Self {
+        self.on_replace_with_metadata(move |op, count, _| f(op, count))
+    }
+
+    pub(super) fn on_replace_with_metadata(
+        mut self,
+        f: impl for<'a> Fn(
+            &'a Op,
+            usize,
+            Option<fs::Metadata>,
+        ) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>>
+        + 'static,
+    ) -> Self {
+        self.on_replace = Box::new(f);
         self
+    }
+
+    async fn check_move(&self) -> Result<(), OperationError> {
+        if self.moving {
+            self.controller
+                .check()
+                .await
+                .map_err(|state| OperationError::from_state(state, &self.controller))?;
+        }
+        Ok(())
+    }
+
+    async fn destination_is_fat(&mut self, parent: &Path) -> Result<bool, OperationError> {
+        self.check_move().await?;
+        #[cfg(test)]
+        if let Some(probe) = self.fat_directory.take() {
+            return Ok(probe(parent));
+        }
+        let parent = parent.to_path_buf();
+        let fat = compio::runtime::spawn_blocking(move || is_fat_directory(&parent))
+            .await
+            .map_err(super::wrap_compio_spawn_error)?;
+        self.check_move().await?;
+        Ok(fat)
     }
 
     /// Resolve a conflict with an existing destination file. On `Continue`, the path to write
@@ -1137,17 +1531,30 @@ impl Context {
     async fn replace(
         &mut self,
         op: &Op,
+        metadata: Option<fs::Metadata>,
     ) -> Result<ControlFlow<OpResult, (PathBuf, bool)>, Box<dyn Error>> {
         let replace_result = match self.replace_result_opt {
             Some(result) => result,
-            None => (self.on_replace)(op, self.remaining_conflicts).await,
+            None => (self.on_replace)(op, self.remaining_conflicts, metadata).await,
         };
+        self.check_move().await?;
 
         match replace_result {
             ReplaceResult::Replace(apply_to_all) => {
                 // Replacing a file with itself (e.g. via a symlinked directory) would destroy
                 // the only copy of the data.
-                if is_same_file(&op.from, &op.to).unwrap_or(false) {
+                let same_file = if self.moving {
+                    let (from, to) = (op.from.clone(), op.to.clone());
+                    compio::runtime::spawn_blocking(move || {
+                        is_same_file(&from, &to).unwrap_or(false)
+                    })
+                    .await
+                    .map_err(super::wrap_compio_spawn_error)?
+                } else {
+                    is_same_file(&op.from, &op.to).unwrap_or(false)
+                };
+                self.check_move().await?;
+                if same_file {
                     return Err(format!(
                         "{} and {} are the same file",
                         op.from.display(),
@@ -1162,9 +1569,15 @@ impl Context {
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
                 Some(to_parent) => Ok(ControlFlow::Continue((
-                    unique_path(&op.from, to_parent, |path| {
-                        self.reserved.contains(path) || matches!(path.try_exists(), Ok(true))
-                    }),
+                    if let Some(destinations) = &mut self.move_destinations {
+                        destinations
+                            .keep_both(&op.from, to_parent, &self.controller)
+                            .await?
+                    } else {
+                        unique_path(&op.from, to_parent, |path| {
+                            self.reserved.contains(path) || matches!(path.try_exists(), Ok(true))
+                        })
+                    },
                     false,
                 ))),
                 None => Err(format!("failed to get parent of {}", op.to.display()).into()),
@@ -1232,6 +1645,7 @@ struct Totals {
 pub enum OpKind {
     Copy,
     Move { cross_device_copy: bool },
+    PublishStaged,
     Mkdir,
     Remove,
     Rmdir,
@@ -1251,6 +1665,8 @@ pub struct Skip {
     commit: Cell<Commit>,
     /// Where the verified copy is, which can differ from the name first planned for it.
     verified_at: OnceCell<PathBuf>,
+    /// Keep Both can change the destination of the write after cleanup was planned.
+    relocated_to: OnceCell<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -1278,7 +1694,7 @@ impl Op {
         let kind = match self.kind {
             OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. } => OpKind::Remove,
             OpKind::Mkdir => OpKind::Rmdir,
-            OpKind::Remove | OpKind::Rmdir => return None,
+            OpKind::PublishStaged | OpKind::Remove | OpKind::Rmdir => return None,
         };
         Some(Self {
             kind,
@@ -1295,11 +1711,29 @@ impl Op {
         &mut self,
         ctx: &mut Context,
         progress: Progress,
+        protected: Option<&Path>,
     ) -> Result<OpResult, Box<dyn Error>> {
         if self.skipped.normal.get()
             || (self.is_cleanup && (self.skipped.cleanup.get() || self.skipped.keep_source.get()))
         {
             return Ok(OpResult::skip());
+        }
+
+        if let Some(protected) = protected {
+            // Let Skip or Cancel resolve the conflict, and let Keep Both choose a free path.
+            // A write into a still-needed source must wait for that source to be removed.
+            if self.counts_as_file()
+                && let ControlFlow::Break(result) = self.resolve_conflict(ctx).await?
+            {
+                return Ok(result);
+            }
+            if self.to.starts_with(protected) {
+                return Err(format!(
+                    "{} is still needed as a source for this move",
+                    self.to.display()
+                )
+                .into());
+            }
         }
 
         ctx.planned = Some(self.to.clone());
@@ -1352,8 +1786,16 @@ impl Op {
                 if let Some(hook) = ctx.between_source_stamp_and_link.take() {
                     hook();
                 }
+                ctx.check_move().await?;
                 // This is atomic and ensures `to` is not created by any other process
-                let linked = compio::fs::hard_link(&self.from, &link).await;
+                let linked = async {
+                    #[cfg(test)]
+                    if let Some(before_link) = ctx.before_hard_link.take() {
+                        before_link(&link)?;
+                    }
+                    compio::fs::hard_link(&self.from, &link).await
+                }
+                .await;
                 match destination::acknowledge(Stage::Publish, &link, linked) {
                     Ok(()) => {
                         if overwrite {
@@ -1372,25 +1814,59 @@ impl Op {
                         #[cfg(unix)]
                         const EXDEV: i32 = libc::EXDEV as _;
 
-                        if err.raw_os_error() == Some(EXDEV) {
-                            if cross_device_copy {
+                        let across_devices = err.raw_os_error() == Some(EXDEV);
+                        let fat_without_links =
+                            if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP))
+                                && let Some(parent) = link.parent()
+                            {
+                                ctx.destination_is_fat(parent).await?
+                            } else {
+                                false
+                            };
+                        if across_devices || fat_without_links {
+                            if across_devices && cross_device_copy {
                                 // Do not clean up if cross_device_copy is set. Cleanup runs
                                 // after all copies, so folders holding the copy are kept too.
                                 self.skipped.keep_source.set(true);
                             }
 
-                            // Try standard copy if hard link fails with cross device error
+                            // VFAT also needs to copy a same-device replacement because it has no hard links.
                             return self.run_inner_copy(ctx, progress, Some(overwrite)).await;
                         }
-                        // A temporary link that may have been made is only another name
                         if overwrite && destination::unanswered(&err) {
-                            _ = compio::fs::remove_file(&link).await;
+                            // We cannot tell whether we created the staging name.
+                            return Err(Box::new(Unconfirmed(format!(
+                                "{}: {err}",
+                                link.display()
+                            ))));
                         }
                         return Err(ctx.commit_error(err));
                     }
                 }
             }
+            OpKind::PublishStaged => {
+                ctx.check_move().await?;
+                let from = self
+                    .skipped
+                    .relocated_to
+                    .get()
+                    .unwrap_or(&self.from)
+                    .clone();
+                let to = self.to.clone();
+                let controller = ctx.controller.clone();
+                let renamed = compio::runtime::spawn_blocking(move || {
+                    if controller.is_cancelled() || controller.is_failed() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "move stopped"));
+                    }
+                    destination::publish_noclobber(&from, &to)
+                })
+                .await
+                .map_err(super::wrap_compio_spawn_error)?;
+                destination::acknowledge(Stage::Publish, &self.to, renamed)
+                    .map_err(|err| ctx.commit_error(err))?;
+            }
             OpKind::Mkdir => {
+                ctx.check_move().await?;
                 compio::fs::create_dir_all(&self.to)
                     .await
                     .map_err(|err| ctx.commit_error(err))?;
@@ -1435,6 +1911,7 @@ impl Op {
                 }
                 // `target` was read when the source was listed
                 let listed = fs::read_link(&self.from)? == target;
+                ctx.check_move().await?;
                 #[cfg(unix)]
                 let linked = std::os::unix::fs::symlink(&target, &link);
                 #[cfg(windows)]
@@ -1466,11 +1943,23 @@ impl Op {
         &mut self,
         ctx: &mut Context,
     ) -> Result<ControlFlow<OpResult, bool>, Box<dyn Error>> {
-        if !self.to.is_file() {
+        let metadata = if ctx.moving {
+            let metadata = self.move_conflict().await?;
+            ctx.check_move().await?;
+            let Some(entry) = metadata else {
+                return Ok(ControlFlow::Continue(false));
+            };
+            Some(entry)
+        } else if self.to.is_file() {
+            None
+        } else {
             return Ok(ControlFlow::Continue(false));
-        }
-        match ctx.replace(self).await? {
+        };
+        match ctx.replace(self, metadata).await? {
             ControlFlow::Continue((to, overwrite)) => {
+                if ctx.moving && to != self.to {
+                    _ = self.skipped.relocated_to.set(to.clone());
+                }
                 self.to = to;
                 Ok(ControlFlow::Continue(overwrite))
             }
@@ -1478,8 +1967,24 @@ impl Op {
         }
     }
 
+    /// Moves replace a link entry itself. The conflict dialog can use the same metadata.
+    async fn move_conflict(&self) -> Result<Option<fs::Metadata>, OperationError> {
+        let to = self.to.clone();
+        compio::runtime::spawn_blocking(move || {
+            move_destinations::probe(&to)
+                .ok()
+                .filter(|entry| entry.is_file() || entry.is_symlink())
+        })
+        .await
+        .map_err(super::wrap_compio_spawn_error)
+    }
+
     /// Atomically move the completed `temp` file over `self.to`, removing `temp` on failure.
     async fn rename_into_place(&self, ctx: &Context, temp: &Path) -> Result<(), Box<dyn Error>> {
+        if let Err(stopped) = ctx.check_move().await {
+            _ = compio::fs::remove_file(temp).await;
+            return Err(stopped.into());
+        }
         let renamed = compio::fs::rename(temp, &self.to).await;
         if let Err(err) = destination::acknowledge(Stage::Publish, &self.to, renamed) {
             _ = compio::fs::remove_file(temp).await;
@@ -1505,6 +2010,7 @@ impl Op {
             },
         };
 
+        ctx.check_move().await?;
         // Taken before reading, so that any change made while copying shows
         let source = SourceStamp::of(&self.from)?;
 
@@ -1583,7 +2089,7 @@ impl Op {
             let keep = !overwrite && matches!(&result, Err(err) if err.is::<Unconfirmed>());
             #[cfg(test)]
             let keep = keep || destination::connected(&self.to).is_err();
-            if result.is_err() && !keep {
+            if result.is_err() && !keep && (!ctx.moving || ctx.created) {
                 _ = compio::fs::remove_file(&self.to).await;
             }
             crate::operation::actively_writing_remove(&self.to);
@@ -1615,6 +2121,7 @@ impl Op {
                 Some(mut destination) => {
                     // The rename into place may have given the copy a new identity
                     if overwrite {
+                        ctx.check_move().await?;
                         destination =
                             SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(err))?;
                     }
@@ -1704,6 +2211,10 @@ impl Op {
         mut progress: Progress,
         saved: &mut Option<SavedCopy>,
     ) -> Result<OpResult, Box<dyn Error>> {
+        #[cfg(test)]
+        if let Some(before_open) = ctx.before_copy_open.take() {
+            before_open(&self.to);
+        }
         let (from_file_open_result, metadata, to_file_open_result) = cosmic::iced::futures::join!(
             async {
                 compio::fs::OpenOptions::new()
@@ -1726,10 +2237,28 @@ impl Op {
             }
         );
 
-        let from_file = from_file_open_result?;
+        if ctx.moving {
+            // The destination may have been acquired even if the source open failed.
+            ctx.created = to_file_open_result.is_ok();
+        }
+        let from_file = match from_file_open_result {
+            Ok(file) => file,
+            Err(err) => {
+                if let Ok(file) = to_file_open_result {
+                    _ = file.close().await;
+                }
+                return Err(err.into());
+            }
+        };
 
         let mut to_file = match to_file_open_result {
             Ok(file) => file,
+            // GIO's fallback can overwrite. In a move, an exclusive create that found
+            // another entry must leave it in place, including during error cleanup.
+            Err(why) if ctx.moving && why.kind() == io::ErrorKind::AlreadyExists => {
+                _ = from_file.close().await;
+                return Err(why.into());
+            }
             // There is nothing to fall back on for a partial file that was just created
             Err(why) if saved.is_some() => {
                 _ = from_file.close().await;
@@ -1747,7 +2276,7 @@ impl Op {
             #[cfg(feature = "gvfs")]
             Err(why) => {
                 // A backend that cannot create files this way has none under the name
-                ctx.created = why.kind() == io::ErrorKind::Unsupported;
+                ctx.created = !ctx.moving && why.kind() == io::ErrorKind::Unsupported;
                 _ = from_file.close().await;
                 return self.gio_file_copy(ctx, progress).await;
             }
@@ -1923,7 +2452,13 @@ impl Op {
         ctx: &mut Context,
         mut progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
-        _ = compio::fs::remove_file(&self.to).await;
+        let mut flags = gio::FileCopyFlags::ALL_METADATA;
+        if !ctx.moving {
+            _ = compio::fs::remove_file(&self.to).await;
+        }
+        if !ctx.moving || ctx.created {
+            flags |= gio::FileCopyFlags::OVERWRITE;
+        }
 
         let from = gio::File::for_path(&self.from);
         let to = gio::File::for_path(&self.to);
@@ -1937,11 +2472,8 @@ impl Op {
                 let glib_loop2 = glib_loop.clone();
                 glib::MainContext::ref_thread_default().spawn_local(async move {
                     // Create a future for copying the file with `gio::File`. This also creates a progress stream.
-                    let (gio_copy_fut, mut progress_stream) = from.copy_future(
-                        &to,
-                        gio::FileCopyFlags::OVERWRITE | gio::FileCopyFlags::ALL_METADATA,
-                        glib::Priority::LOW,
-                    );
+                    let (gio_copy_fut, mut progress_stream) =
+                        from.copy_future(&to, flags, glib::Priority::LOW);
 
                     let mut copy_fut = gio_copy_fut
                         .map(|result| result.map_err(GioCopyError::GLib))
@@ -2019,6 +2551,7 @@ impl Op {
         if !ctx.moving {
             return Ok(OpResult::continue_with(None));
         }
+        ctx.created = true;
         // Reopen the completed copy so the move saves its data before removal.
         let file = compio::fs::File::open(&self.to)
             .await
@@ -2552,6 +3085,7 @@ mod tests {
                 keep_source: Rc::new(Cell::new(false)),
                 commit: Cell::default(),
                 verified_at: OnceCell::new(),
+                relocated_to: OnceCell::new(),
             }),
             is_cleanup: false,
             bytes: BIG as u64,
@@ -2568,6 +3102,58 @@ mod tests {
             total_files: 1,
         };
         (op, progress)
+    }
+
+    #[test(compio::test)]
+    async fn failed_source_open_only_removes_staging_acquired_by_the_move() {
+        for occupied in [true, false] {
+            let tmp = tempdir().unwrap();
+            let from = tmp.path().join("from");
+            let to = tmp.path().join("to");
+            let earlier = tmp.path().join("earlier");
+            let away = tmp.path().join("away");
+            fs::write(&from, "incoming").unwrap();
+            fs::write(&to, "old").unwrap();
+            fs::write(&earlier, "earlier output").unwrap();
+
+            let staged = Rc::new(OnceCell::new());
+            let staged_path = staged.clone();
+            let mut ctx = Context::new(Controller::default());
+            ctx.moving = true;
+            let (incoming, held) = (from.clone(), away.clone());
+            ctx.before_copy_open = Some(Box::new(move |staging| {
+                if occupied {
+                    // Model a batch item already delivered under the staging name.
+                    fs::rename(&earlier, staging).unwrap();
+                }
+                fs::rename(&incoming, &held).unwrap();
+                staged_path.set(staging.to_owned()).unwrap();
+            }));
+            let (mut op, progress) = lone_move(&from, &to);
+            // Enter the native copy fallback used for cross-device replacement.
+            let result = op.run_inner_copy(&mut ctx, progress, Some(true)).await;
+            let error = result.err().expect("the source open must fail").to_string();
+            assert!(error.contains("for reading"), "{error}");
+            let staging = staged.get().unwrap();
+            if occupied {
+                assert_eq!(fs::read(staging).unwrap(), b"earlier output");
+            } else {
+                assert!(!staging.exists());
+            }
+            assert_eq!(fs::read(&to).unwrap(), b"old");
+            assert_eq!(fs::read(&away).unwrap(), b"incoming");
+
+            fs::rename(&away, &from).unwrap();
+            replacing_context(Controller::default())
+                .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&to).unwrap(), b"incoming");
+            assert!(!from.exists());
+            if occupied {
+                assert_eq!(fs::read(staging).unwrap(), b"earlier output");
+            }
+        }
     }
 
     const MOVE: Method = Method::Move {
@@ -2596,7 +3182,7 @@ mod tests {
 
         let message = unconfirmed(result);
         assert!(message.contains(&dst.join("tree").display().to_string()));
-        assert!(message.contains("No source was deleted. Check the destination"));
+        assert!(message.contains("Check the original source paths and their destinations"));
         assert_tree_complete(&from);
     }
 
@@ -2616,17 +3202,66 @@ mod tests {
                 .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
                 .await;
 
-            unconfirmed(result);
+            let message = unconfirmed(result);
             assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
-            // No temporary name is left, and the destination is the old file or the new one
-            assert_eq!(names(to.parent().unwrap()), ["a.txt"]);
+            let parent = to.parent().unwrap();
             let there = fs::read(&to).unwrap();
             if rename {
+                assert_eq!(names(parent), ["a.txt"]);
                 assert_eq!(there, vec![b'n'; BIG]);
             } else {
                 assert_eq!(there, b"old");
+                let entries = names(parent);
+                let [stage, destination] = entries.as_slice() else {
+                    panic!(
+                        "expected the reported staging link and the old destination: {entries:?}"
+                    );
+                };
+                assert_eq!(destination, "a.txt");
+                assert!(stage.starts_with(".astrofarer-"));
+                let stage = parent.join(stage);
+                assert!(message.contains(&stage.display().to_string()), "{message}");
+                assert_eq!(fs::read(stage).unwrap(), vec![b'n'; BIG]);
             }
         }
+    }
+
+    #[test(compio::test)]
+    async fn hard_link_timeout_before_creation_keeps_an_occupied_staging_name() {
+        let tmp = tempdir().unwrap();
+        let from = tmp.path().join("from");
+        let to = tmp.path().join("to");
+        let earlier = tmp.path().join("earlier");
+        fs::write(&from, "incoming").unwrap();
+        fs::write(&to, "old").unwrap();
+        fs::write(&earlier, "earlier output").unwrap();
+
+        let staged = Rc::new(OnceCell::new());
+        let path = staged.clone();
+        let mut ctx = replacing_context(Controller::default());
+        ctx.before_hard_link = Some(Box::new(move |staging| {
+            // Model a quick rename already delivered here and a request that never created a link.
+            fs::rename(&earlier, staging).unwrap();
+            path.set(staging.to_owned()).unwrap();
+            Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))
+        }));
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+        let stage = staged.get().unwrap();
+        let message = unconfirmed(result);
+        assert!(message.contains(&stage.display().to_string()), "{message}");
+        assert_eq!(fs::read(stage).unwrap(), b"earlier output");
+        assert_eq!(fs::read(&from).unwrap(), b"incoming");
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+
+        replacing_context(Controller::default())
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read(to).unwrap(), b"incoming");
+        assert_eq!(fs::read(stage).unwrap(), b"earlier output");
     }
 
     #[test(compio::test)]
@@ -2865,6 +3500,219 @@ mod tests {
         assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
         assert!(!from.exists());
         assert_eq!(names(to.parent().unwrap()), ["a.txt"]);
+    }
+
+    async fn start_ancestor_merge(
+        first: &Path,
+        second: &Path,
+        dest: &Path,
+        reverse: bool,
+    ) -> (Context, Vec<(PathBuf, PathBuf)>, PathBuf) {
+        let controller = Controller::default();
+        let mut destinations = MoveDestinations::default();
+        let pairs = destinations
+            .plan(vec![first.to_owned(), second.to_owned()], dest, &controller)
+            .await
+            .unwrap();
+        let numbered = pairs[1].1.clone();
+        let (renamed, pending) = super::super::rename_move_items(
+            pairs,
+            &mut destinations,
+            &controller,
+            async |from, to| compio::fs::rename(from, to).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed, 1);
+        assert_eq!(pending, [(first.to_owned(), dest.join("d"))]);
+        let mut context = Context::new(controller)
+            .with_renamed(renamed)
+            .with_move_destinations(destinations);
+        context.reverse_walk = Some(reverse);
+        (context, pending, numbered)
+    }
+
+    #[test(compio::test)]
+    async fn child_moved_to_its_parent_name_survives_the_folder_merge() {
+        #[derive(Clone, Copy)]
+        enum BeforePublish {
+            Finish,
+            Cancel,
+            OccupyTarget,
+        }
+        use BeforePublish::*;
+        for (reverse, action) in [
+            (false, Finish),
+            (true, Finish),
+            (false, Cancel),
+            (true, OccupyTarget),
+        ] {
+            let tmp = tempdir().unwrap();
+            let dest = tmp.path().join("dest");
+            let plain = dest.join("d");
+            let first = plain.join("d");
+            let second = tmp.path().join("y/d");
+            for (dir, content) in [(&first, "first"), (&second, "second")] {
+                fs::create_dir_all(dir).unwrap();
+                fs::write(dir.join("f"), content).unwrap();
+            }
+            fs::write(first.join("d"), "child").unwrap();
+
+            let (mut context, pending, numbered) =
+                start_ancestor_merge(&first, &second, &dest, reverse).await;
+            let controller = context.controller.clone();
+            context = context.on_progress(move |op, _| {
+                if matches!(op.kind, OpKind::PublishStaged) {
+                    match action {
+                        Cancel => controller.cancel(),
+                        OccupyTarget => fs::write(&op.to, "other file").unwrap(),
+                        Finish => {}
+                    }
+                }
+            });
+            let result = context
+                .recursive_copy_or_move(
+                    pending,
+                    Method::Move {
+                        cross_device_copy: false,
+                    },
+                )
+                .await;
+            assert_eq!(fs::read(numbered.join("f")).unwrap(), b"second");
+            assert!(!second.exists());
+            let staged = super::super::unique_paths(&first, &plain, false)
+                .nth(1)
+                .unwrap();
+            match action {
+                Finish => {
+                    assert!(result.unwrap() == OpFlow::Continue);
+                    assert_eq!(fs::read(&first).unwrap(), b"child");
+                    assert!(!staged.exists());
+                }
+                Cancel => {
+                    assert!(result.is_err() && context.controller.is_cancelled());
+                    assert!(!first.exists());
+                    assert_eq!(fs::read(&staged).unwrap(), b"child");
+                }
+                OccupyTarget => {
+                    assert!(
+                        result
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains(&staged.display().to_string())
+                    );
+                    assert_eq!(fs::read(&first).unwrap(), b"other file");
+                    assert_eq!(fs::read(&staged).unwrap(), b"child");
+                }
+            }
+            assert_eq!(fs::read(plain.join("f")).unwrap(), b"first");
+        }
+    }
+
+    #[test(compio::test)]
+    async fn same_named_folder_merge_into_ancestor_preserves_unread_sources() {
+        for (reverse, interrupt) in [(false, false), (true, false), (false, true)] {
+            let tmp = tempdir().unwrap();
+            let dest = tmp.path().join("dest");
+            let plain = dest.join("d");
+            let first = plain.join("d");
+            let second = tmp.path().join("y/d");
+            let outer = first.join("f");
+            let inner = first.join("d/f");
+            let directory = first.join("g");
+            let incoming = first.join("d/g");
+            for (path, content) in [
+                (&outer, "outer"),
+                (&inner, "inner"),
+                (&second.join("f"), "numbered"),
+                (&plain.join("f"), "old"),
+                (&incoming, "file moving into the old directory path"),
+            ] {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, content).unwrap();
+            }
+            fs::create_dir(&directory).unwrap();
+
+            let (mut context, pending, numbered) =
+                start_ancestor_merge(&first, &second, &dest, reverse).await;
+            let expected_conflict = outer.clone();
+            let stop = context.controller.clone();
+            context = context.on_replace(move |op, _| {
+                assert_eq!(op.from, expected_conflict);
+                Box::pin(async { ReplaceResult::Replace(true) })
+            });
+            if interrupt {
+                let directory = directory.clone();
+                context = context.on_progress(move |op, _| {
+                    if matches!(op.kind, OpKind::Rmdir) && op.from == directory {
+                        stop.cancel();
+                    }
+                });
+            }
+            let result = context
+                .recursive_copy_or_move(
+                    pending,
+                    Method::Move {
+                        cross_device_copy: false,
+                    },
+                )
+                .await;
+            assert_eq!(fs::read(numbered.join("f")).unwrap(), b"numbered");
+            assert!(plain.join("g").is_dir());
+            assert_eq!(fs::read_dir(plain.join("g")).unwrap().count(), 0);
+            if interrupt {
+                assert!(result.is_err() && context.controller.is_cancelled());
+                assert!(directory.is_dir());
+                assert_eq!(
+                    fs::read(incoming).unwrap(),
+                    b"file moving into the old directory path"
+                );
+                continue;
+            }
+            assert!(result.unwrap() == OpFlow::Continue);
+            assert_eq!(fs::read(plain.join("f")).unwrap(), b"outer");
+            assert_eq!(fs::read(outer).unwrap(), b"inner");
+            assert_eq!(
+                fs::read(directory).unwrap(),
+                b"file moving into the old directory path"
+            );
+            assert!(!inner.parent().unwrap().exists() && !second.exists());
+        }
+    }
+
+    #[test(compio::test)]
+    async fn move_of_same_named_trees_retargets_a_recursive_collision() {
+        let tmp = tempdir().unwrap();
+        let [x, y, to] = ["x", "y", "to"].map(|dir| tmp.path().join(dir).join("d"));
+        for (directory, content) in [(&x, "from x"), (&y, "from y"), (&to, "old")] {
+            fs::create_dir_all(directory.join("sub")).unwrap();
+            fs::write(directory.join("sub/f"), content).unwrap();
+        }
+        let asked = Cell::new(0);
+        let mut ctx = Context::new(Controller::default()).on_replace(move |op, _| {
+            assert_eq!(op.from, x.join("sub/f"));
+            asked.set(asked.get() + 1);
+            assert_eq!(asked.get(), 1);
+            Box::pin(async { ReplaceResult::Replace(true) })
+        });
+        // Give both items the same resolved target, as with a name alias that appears
+        // only after the first item in the recursive phase has written its output.
+        let x = tmp.path().join("x/d");
+        let flow = ctx
+            .recursive_copy_or_move(
+                [(x.clone(), to.clone()), (y.clone(), to.clone())],
+                Method::Move {
+                    cross_device_copy: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(flow == OpFlow::Continue);
+        assert_eq!(fs::read(to.join("sub/f")).unwrap(), b"from x");
+        let sibling = to.with_file_name(format!("d ({} 1)", fl!("copy_noun")));
+        assert_eq!(fs::read(sibling.join("sub/f")).unwrap(), b"from y");
+        assert!(!x.exists() && !y.exists());
     }
 
     /// `<root>/tree` with nested folders, an empty folder, a relative symlink and a file.

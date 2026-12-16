@@ -173,11 +173,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   from different folders, into one folder keeps them all: each later one gets a
   numbered name, while one already in that folder keeps its own. A move used to
   let the last one replace the others without asking, and **Keep both** never
-  takes the name meant for another item of the same copy or move. The replace dialog says which folder each file is in, and in the grid
-  view the tooltip of a search or Recent result shows its full path.
+  takes the name meant for another item of the same copy or move. Choosing
+  **Replace** with **Apply to all** keeps other items in the move under their
+  own names. The replace dialog says which folder each file is in, and in the
+  grid view the tooltip of a search or Recent result shows its full path.
 - When a network share or other mounted destination does not confirm that a move
-  reached it, for example because the connection timed out, the move stops
-  without deleting any source and asks you to check the destination.
+  reached it, the move stops and reports any known partial completion. It asks
+  you to check the source and destination paths before retrying.
 - Moving no longer deletes a source file that changed or was replaced after it
   reached the destination, or one whose move was cancelled while the destination
   was being saved. Such a move is reported as failed or cancelled.
