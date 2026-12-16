@@ -18,11 +18,13 @@ may_remove_source(stopped, c, e, f)  ⇔  ¬stopped ∧ ( (c = Linked(s) ∧ e.i
 
 ## Claim
 
-Call the bytes of a file, or the target of a symlink, its *content*. Under the
-assumptions below, when a move removes a source `p`, the destination `d` holds
-the content of `p`, and what the move added is on storage: the folder entry `d`,
-and the data of a copy. The move does not save the data of a hard-linked file,
-which stays as durable as it was under `p`.
+The claim and proof apply only under the storage assumptions below and outside
+the [unsupported states](#unsupported-states).
+
+Call the bytes of a file, or the target of a symlink, its *content*. When a move
+removes a source `p`, the destination `d` holds the content of `p`. The folder
+entry `d` and the data of any copy are on storage. The move does not save the
+data of a hard-linked file, which stays as durable as it was under `p`.
 
 ## Storage assumptions
 
@@ -55,6 +57,27 @@ which stays as durable as it was under `p`.
   being renamed back or by reuse of the inode number. "Nobody" includes the move
   itself: if two sources have one destination name and the second replaces the
   first there, the rule does not notice.
+  See [Unsupported states](#unsupported-states) for the broader limits on
+  changes by other processes or users during copy and move.
+
+## Unsupported states
+
+Astrofarer makes no promise about copy or move behavior in these states.
+
+- A destination reaches a source of the same operation through a symlinked
+  folder or a bind mount.
+- Two differently spelled names resolve to the same entry, as can happen in
+  case-insensitive folders, with VFAT short names, or when trailing dots or
+  spaces are ignored.
+- Another process or user changes a source or destination while the operation
+  or its dialog is open.
+- The host cannot read `/proc` or the mount table.
+- In a shared folder, another user renames or replaces entries the operation
+  created.
+
+Existing refusals in these states remain best effort. File any review finding
+that depends on one of these states as a follow-up. Such findings never block
+another task.
 
 ## Proof
 
@@ -70,8 +93,9 @@ a copied file sets `Verified` instead of `Copied` when verification was asked fo
 Had `p` been replaced since `s`, the ids would differ (A1, A7). So `d` was linked
 to the file now at `p`, and by A2 and A7 they are still one file. `d` has its
 content, including later writes, which is why `len` and `mtime` are not compared.
-`d` is another name than `p`: linking never overwrites a name, and replacing a
-file with itself is refused. Removing `p` keeps `d`.
+In the scope of this proof, `d` is a different directory entry from `p`. Linking
+never overwrites an entry, and replacement checks for the same file. Removing
+`p` keeps `d`.
 
 **Case 2, `Copied(s)` of a file.** This is the copy used across devices. `s` was
 taken before the first read, and the commit was set only after the copy, and the

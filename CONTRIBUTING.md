@@ -46,6 +46,8 @@ same checks for pushes to `main` and for proposed changes.
   selection target, keyboard path, and affected windows or dialogs.
 - For file mutations, use disposable fixtures and verify contents and metadata,
   cancellation, collisions, partial failure, and source preservation as relevant.
+  When changing or reviewing copy and move operations, see
+  [Unsupported states](src/operation/source_removal.md#unsupported-states).
 - Performance claims need comparable before/after measurements.
 
 Run `./scripts/check.sh` and the affected cases in [TESTING.md](TESTING.md).
