@@ -836,15 +836,21 @@ mod tests {
         let columns = config.tab.columns;
         assert!(columns.show_modified && columns.show_size);
         assert!(!columns.show_created && !columns.show_type);
+        assert!(!columns.show_owner && !columns.show_permissions && !columns.show_extension);
 
         let mut tab = config.tab;
         tab.columns.toggle(HeadingOptions::Type);
         tab.columns.toggle(HeadingOptions::Size);
+        tab.columns.toggle(HeadingOptions::Owner);
+        tab.columns.toggle(HeadingOptions::Permissions);
+        tab.columns.toggle(HeadingOptions::Extension);
         tab.columns.modified_width = 260;
         config.set_tab(&open(), tab).unwrap();
 
         // A restart reads them back
         assert_eq!(load().tab, tab);
+        let columns = load().tab.columns;
+        assert!(columns.show_owner && columns.show_permissions && columns.show_extension);
     }
 
     #[test]

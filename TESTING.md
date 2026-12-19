@@ -165,9 +165,12 @@ take a screenshot or recording of the panel and the footer for each case.
       its folder. In grid view their tooltips show the two paths.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
-- [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type and Size
-      (Name is not offered). All tabs follow, and the choice survives a restart.
-- [ ] Sort ascending and descending by Type and Created, with folders sorted first and inline. Hide the
+- [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type, Size,
+      Owner, Permissions and Extension (Name is not offered). All tabs follow, and the choice survives a restart.
+- [ ] With Owner, Permissions and Extension shown, owners and permissions match `ls -l`, and `chmod` on a listed
+      disposable file changes its row. Over SFTP the owner is the remote one; where a location reports none, as
+      over SMB, the cells are blank and the list is as quick as before.
+- [ ] Sort ascending and descending by Type, Created, Owner, Permissions and Extension, with folders sorted first and inline. Hide the
       sorted column: the list is sorted by name.
 - [ ] Drag each column divider: the resize cursor shows, the divider follows the pointer, headings stay
       over their values, columns stop at a minimum width, and widths survive a restart. Double-click a

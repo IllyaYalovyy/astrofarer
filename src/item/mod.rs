@@ -27,7 +27,7 @@ mod state;
 mod thumbnail;
 
 pub use self::fs_kind::FsKind;
-pub use self::metadata::ItemMetadata;
+pub use self::metadata::{ItemMetadata, Owner, permissions_label};
 pub use self::state::ItemState;
 pub use self::thumbnail::ItemThumbnail;
 
@@ -253,6 +253,22 @@ pub(crate) fn gvfs_created(info: &gio::FileInfo) -> Option<u64> {
         .then(|| info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_CREATED))
 }
 
+/// Owner of a file on a GIO location: the name there, or else the number. Users of this system
+/// with that number may be other people, so it is not looked up.
+#[cfg(feature = "gvfs")]
+pub(crate) fn gvfs_owner(info: &gio::FileInfo) -> Option<String> {
+    info.attribute_as_string(gio::FILE_ATTRIBUTE_OWNER_USER)
+        .or_else(|| info.attribute_as_string(gio::FILE_ATTRIBUTE_UNIX_UID))
+        .map(String::from)
+}
+
+/// Unix mode of a file on a GIO location. Backends without one leave the attribute unset.
+#[cfg(feature = "gvfs")]
+pub(crate) fn gvfs_mode(info: &gio::FileInfo) -> Option<u32> {
+    info.has_attribute(gio::FILE_ATTRIBUTE_UNIX_MODE)
+        .then(|| info.attribute_uint32(gio::FILE_ATTRIBUTE_UNIX_MODE))
+}
+
 #[cfg(feature = "gvfs")]
 pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconSizes) -> Item {
     let file_name = file_info
@@ -329,6 +345,8 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
             size_opt,
             children_opt,
             is_dir,
+            owner_opt: gvfs_owner(&file_info),
+            mode_opt: gvfs_mode(&file_info),
         },
         hidden,
         image_dimensions: (!remote && mime.type_() == mime::IMAGE)
@@ -610,6 +628,17 @@ impl Item {
             .entry(self.mime.clone())
             .or_insert_with_key(crate::mime_app::mime_description)
             .clone()
+    }
+
+    /// Extension of a file as shown in the Extension column, without the dot.
+    pub fn extension(&self) -> Option<&str> {
+        if self.metadata.is_dir() {
+            return None;
+        }
+        Path::new(&self.name)
+            .extension()?
+            .to_str()
+            .filter(|extension| !extension.is_empty())
     }
 
     pub fn can_gallery(&self) -> bool {

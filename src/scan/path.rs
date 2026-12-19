@@ -44,6 +44,9 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
                 gio::FILE_ATTRIBUTE_STANDARD_SIZE.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_TYPE.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_NAME.as_str(),
+                gio::FILE_ATTRIBUTE_OWNER_USER.as_str(),
+                gio::FILE_ATTRIBUTE_UNIX_UID.as_str(),
+                gio::FILE_ATTRIBUTE_UNIX_MODE.as_str(),
             ]
             .join(",");
 

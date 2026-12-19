@@ -136,6 +136,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The operations panel names each compression, extraction, archive test, copy
   and move with its items, and says whether it is preparing, working, finishing,
   paused or cancelling. A cancelled job no longer shows controls while it stops.
+- List view has optional Owner, Permissions and Extension columns, chosen like
+  the others from the list header's menu or **View > Columns**, and can be sorted
+  by them. Permissions are written as in `ls -l` (`rwxr-xr-x`). Names of owners
+  are looked up in the background: until one is known, or if there is none, its
+  number is shown. Values a location does not report are blank. Where a narrow
+  view cannot hold all chosen columns, the last ones are left out until it is wider.
 
 ### Changed
 

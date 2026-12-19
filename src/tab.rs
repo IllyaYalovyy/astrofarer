@@ -58,8 +58,8 @@ use crate::folder_size::{FolderSize, FolderSizes, SizeCell, SizeKey, compare_siz
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::grouping::{GroupBy, GroupKey};
 use crate::item::{
-    ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail,
-    SearchItem, folder_name, item_from_path, item_from_search_item,
+    ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, Owner,
+    SearchItem, folder_name, item_from_path, item_from_search_item, permissions_label,
 };
 use crate::large_image::{
     LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
@@ -360,13 +360,26 @@ fn compare_folders(a: &Item, b: &Item, folders_first: bool) -> Ordering {
     }
 }
 
-/// Unknown creation times go last in both directions.
-fn compare_created(a: Option<SystemTime>, b: Option<SystemTime>, ascending: bool) -> Ordering {
+/// Orders the values of a column by `compare`. Unknown ones go last in both directions.
+fn compare_known<T>(
+    a: Option<T>,
+    b: Option<T>,
+    ascending: bool,
+    compare: impl Fn(&T, &T) -> Ordering,
+) -> Ordering {
     match (a, b) {
-        (Some(a), Some(b)) if ascending => a.cmp(&b),
-        (Some(a), Some(b)) => b.cmp(&a),
-        _ => b.is_some().cmp(&a.is_some()),
+        (Some(a), Some(b)) if ascending => compare(&a, &b),
+        (Some(a), Some(b)) => compare(&b, &a),
+        (a, b) => b.is_some().cmp(&a.is_some()),
     }
+}
+
+/// Name of a user of this system. This may wait for a directory service on the network.
+fn user_name(uid: u32) -> Option<String> {
+    #[cfg(unix)]
+    return uzers::get_user_by_uid(uid).and_then(|user| user.name().to_str().map(str::to_owned));
+    #[cfg(not(unix))]
+    return None;
 }
 
 pub struct TaskWrapper(pub cosmic::Task<Message>);
@@ -508,6 +521,8 @@ pub enum Message {
     /// Running total of a folder size walk of the list view
     FolderSizeProgress(u64, DirProgress),
     FolderSizeCounted(u64, FolderSize),
+    /// The name of a user of this system, if there is one.
+    UserName(u32, Option<String>),
     #[cfg(feature = "gvfs")]
     DirectoryChildren(PathBuf, usize),
     Checksums(PathBuf, ChecksumState),
@@ -545,6 +560,9 @@ pub enum HeadingOptions {
     TrashedOn,
     Type,
     Created,
+    Owner,
+    Permissions,
+    Extension,
 }
 
 impl fmt::Display for HeadingOptions {
@@ -556,6 +574,9 @@ impl fmt::Display for HeadingOptions {
             Self::TrashedOn => write!(f, "{}", fl!("trashed-on")),
             Self::Type => write!(f, "{}", fl!("column-type")),
             Self::Created => write!(f, "{}", fl!("column-created")),
+            Self::Owner => write!(f, "{}", fl!("owner")),
+            Self::Permissions => write!(f, "{}", fl!("column-permissions")),
+            Self::Extension => write!(f, "{}", fl!("column-extension")),
         }
     }
 }
@@ -569,6 +590,9 @@ impl HeadingOptions {
             Self::TrashedOn.to_string(),
             Self::Type.to_string(),
             Self::Created.to_string(),
+            Self::Owner.to_string(),
+            Self::Permissions.to_string(),
+            Self::Extension.to_string(),
         ]
     }
 }
@@ -684,6 +708,8 @@ pub struct Tab {
     /// Total folder sizes of the list view; interior mutability lets drawing read the
     /// mounts and building the subscriptions start walks.
     pub(crate) folder_sizes: RefCell<FolderSizes>,
+    /// Names of the owners looked up for the Owner column; `None` for users without one
+    user_names: FxHashMap<u32, Option<String>>,
     /// Last answer about available space, with the folder it was asked for
     available_space: Option<(PathBuf, u64)>,
     /// Folders the user asked Details to count
@@ -781,6 +807,7 @@ impl Tab {
             window_id,
             large_image_manager: LargeImageManager::new(),
             folder_sizes: RefCell::default(),
+            user_names: FxHashMap::default(),
             available_space: None,
             dir_sizes: FxHashMap::default(),
         }
@@ -2854,6 +2881,9 @@ impl Tab {
             Message::FolderSizeCounted(id, size) => {
                 self.folder_sizes.get_mut().counted(id, size);
             }
+            Message::UserName(uid, name) => {
+                self.user_names.insert(uid, name);
+            }
             #[cfg(feature = "gvfs")]
             Message::DirectoryChildren(path, children) => {
                 if let Some(ref mut items) = self.items_opt {
@@ -3015,10 +3045,44 @@ impl Tab {
                     || self.config.view != View::List
                     || self.config.columns.shows(column)
             }
-            HeadingOptions::Type | HeadingOptions::Created => {
+            HeadingOptions::Type
+            | HeadingOptions::Created
+            | HeadingOptions::Owner
+            | HeadingOptions::Permissions
+            | HeadingOptions::Extension => {
                 !self.location.is_trash() && self.config.columns.shows(column)
             }
         }
+    }
+
+    /// Owner of `item` as shown in the Owner column: a user without a known name is shown by
+    /// number.
+    fn owner_label<'a>(&'a self, item: &'a Item) -> Option<Cow<'a, str>> {
+        Some(match item.metadata.owner()? {
+            Owner::Uid(uid) => match self.user_names.get(&uid) {
+                Some(Some(name)) => Cow::Borrowed(name.as_str()),
+                _ => Cow::Owned(uid.to_string()),
+            },
+            Owner::Reported(owner) => Cow::Borrowed(owner),
+        })
+    }
+
+    /// A listed owner whose name the Owner column still needs. They are looked up one at a time
+    /// and in this order, as system and local users come before those of a directory service,
+    /// which may be slow to answer.
+    fn next_user_to_name(&self) -> Option<u32> {
+        if !self.columns_customizable() || !self.config.columns.shows(HeadingOptions::Owner) {
+            return None;
+        }
+        self.items_opt
+            .iter()
+            .flatten()
+            .filter_map(|item| match item.metadata.owner()? {
+                Owner::Uid(uid) => Some(uid),
+                Owner::Reported(_) => None,
+            })
+            .filter(|uid| !self.user_names.contains_key(uid))
+            .min()
     }
 
     /// Whether this view can count and show the total size of folders: it is a list
@@ -3359,10 +3423,45 @@ impl Tab {
             HeadingOptions::Created => items.sort_by(|a, b| {
                 compare_folders(a.1, b.1, folders_first)
                     .then_with(|| {
-                        compare_created(
+                        compare_known(
                             a.1.metadata.created(),
                             b.1.metadata.created(),
                             sort_direction,
+                            Ord::cmp,
+                        )
+                    })
+                    .then_with(|| LANGUAGE_SORTER.compare(&a.1.display_name, &b.1.display_name))
+            }),
+            HeadingOptions::Owner | HeadingOptions::Extension => {
+                // Indexed by item position, which is the first member of each entry
+                let labels: Vec<_> = items
+                    .iter()
+                    .map(|(_, item)| match sort_name {
+                        HeadingOptions::Owner => self.owner_label(item),
+                        _ => item.extension().map(Cow::Borrowed),
+                    })
+                    .collect();
+                items.sort_by(|a, b| {
+                    compare_folders(a.1, b.1, folders_first)
+                        .then_with(|| {
+                            compare_known(
+                                labels[a.0].as_deref(),
+                                labels[b.0].as_deref(),
+                                sort_direction,
+                                |a, b| LANGUAGE_SORTER.compare(a, b),
+                            )
+                        })
+                        .then_with(|| LANGUAGE_SORTER.compare(&a.1.display_name, &b.1.display_name))
+                });
+            }
+            HeadingOptions::Permissions => items.sort_by(|a, b| {
+                compare_folders(a.1, b.1, folders_first)
+                    .then_with(|| {
+                        compare_known(
+                            a.1.metadata.permissions(),
+                            b.1.metadata.permissions(),
+                            sort_direction,
+                            Ord::cmp,
                         )
                     })
                     .then_with(|| LANGUAGE_SORTER.compare(&a.1.display_name, &b.1.display_name))
@@ -4520,6 +4619,18 @@ impl Tab {
                                         .unwrap_or_default(),
                                     HeadingOptions::Type => item.type_label(),
                                     HeadingOptions::Size => size_text.clone(),
+                                    HeadingOptions::Owner => self
+                                        .owner_label(item)
+                                        .map(Cow::into_owned)
+                                        .unwrap_or_default(),
+                                    HeadingOptions::Permissions => item
+                                        .metadata
+                                        .permissions()
+                                        .map(permissions_label)
+                                        .unwrap_or_default(),
+                                    HeadingOptions::Extension => {
+                                        item.extension().unwrap_or_default().to_owned()
+                                    }
                                 };
                                 let text = widget::text::body(value)
                                     .wrapping(text::Wrapping::None)
@@ -5821,6 +5932,18 @@ impl Tab {
             ));
         }
 
+        // The list shows numbers until the names are known, however long that takes
+        if let Some(uid) = self.next_user_to_name() {
+            subscriptions.push(Subscription::run_with(uid, |&uid| {
+                futures::stream::once(async move {
+                    let name = tokio::task::spawn_blocking(move || user_name(uid))
+                        .await
+                        .unwrap_or_default();
+                    Message::UserName(uid, name)
+                })
+            }));
+        }
+
         subscriptions.extend(folder_sizes);
         subscriptions.extend(self.dir_size_subscriptions());
         Subscription::batch(subscriptions)
@@ -6893,6 +7016,197 @@ mod tests {
         assert!(ui.find(epoch.as_str()).is_err(), "unknown must stay blank");
         save_render(&mut ui, "gvfs-created-column");
         Ok(())
+    }
+
+    /// Four files with their own permissions; the one named last cannot be read by its location.
+    #[cfg(unix)]
+    fn attributes_tab() -> io::Result<(TempDir, Tab, u32)> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        for (name, mode) in [
+            ("a-script.sh", 0o750),
+            ("b-archive.tar.gz", 0o600),
+            ("c-README", 0o644),
+            ("d-unknown.txt", 0o644),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, name)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+        let uid = fs::metadata(dir.path())?.uid();
+        let location = Location::Path(dir.path().to_owned());
+        let (_, mut items) = location.scan(IconSizes::default());
+        for item in &mut items {
+            if item.name == "d-unknown.txt" {
+                item.metadata = ItemMetadata::SimpleFile { size: 1 };
+            }
+        }
+        let mut tab = Tab::new(
+            location,
+            config_showing(&[
+                HeadingOptions::Modified,
+                HeadingOptions::Owner,
+                HeadingOptions::Permissions,
+                HeadingOptions::Extension,
+            ]),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(items);
+        Ok((dir, tab, uid))
+    }
+
+    /// The text drawn under `heading` in the row of each file of [`attributes_tab`].
+    #[cfg(unix)]
+    fn attribute_cells(tab: &Tab, heading: &str) -> [String; 4] {
+        use iced_test::selector::{Candidate, Target};
+
+        let key_binds = HashMap::new();
+        let modifiers = Modifiers::empty();
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            COLUMNS_FRAME,
+            tab.view(
+                &key_binds,
+                &modifiers,
+                false,
+                &[],
+                &crate::templates::NO_TEMPLATES,
+            ),
+        );
+        save_render(&mut ui, "owner-permissions-extension");
+        // Cells start at most one gap left of their heading
+        let gap = f32::from(cosmic::theme::spacing().space_xxs);
+        let header = text_bounds(&mut ui, heading);
+        [
+            "a-script.sh",
+            "b-archive.tar.gz",
+            "c-README",
+            "d-unknown.txt",
+        ]
+        .map(|name| {
+            let row = text_bounds(&mut ui, &crate::item::Item::display_name(name));
+            let cell = ui.find(|candidate: Candidate<'_>| {
+                let Candidate::Text { bounds, .. } = candidate else {
+                    return None;
+                };
+                ((header.x - gap..=header.x).contains(&bounds.x)
+                    && (bounds.center_y() - row.center_y()).abs() < 1.0)
+                    .then(|| Target::from(candidate))
+            });
+            match cell {
+                Ok(Target::Text { content, .. }) => content,
+                cell => panic!("no {heading} cell for {name}: {cell:?}"),
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_permissions_and_extension_are_shown_and_sorted() -> io::Result<()> {
+        let (_dir, mut tab, uid) = attributes_tab()?;
+        let number = uid.to_string();
+
+        // The list is complete before the name of the owner is known, and without waiting for it
+        assert_eq!(tab.next_user_to_name(), Some(uid));
+        assert_eq!(
+            attribute_cells(&tab, "Owner"),
+            [number.as_str(), &number, &number, ""]
+        );
+        assert_eq!(
+            attribute_cells(&tab, "Permissions"),
+            ["rwxr-x---", "rw-------", "rw-r--r--", ""]
+        );
+        assert_eq!(attribute_cells(&tab, "Extension"), ["sh", "gz", "", "txt"]);
+
+        // A user without a name keeps the number and is not looked up again
+        tab.update(Message::UserName(uid, None), Modifiers::empty());
+        assert_eq!(tab.next_user_to_name(), None);
+        assert_eq!(
+            tab.owner_label(&tab.items_opt().unwrap()[0]).unwrap(),
+            number
+        );
+        tab.update(
+            Message::UserName(uid, Some("ada".into())),
+            Modifiers::empty(),
+        );
+        assert_eq!(attribute_cells(&tab, "Owner"), ["ada", "ada", "ada", ""]);
+
+        let (script, archive, readme, unknown) = (
+            "a-script.sh",
+            "b-archive.tar.gz",
+            "c-README",
+            "d-unknown.txt",
+        );
+        for (column, ascending, expected) in [
+            (
+                HeadingOptions::Owner,
+                true,
+                [script, archive, readme, unknown],
+            ),
+            (
+                HeadingOptions::Permissions,
+                true,
+                [archive, readme, script, unknown],
+            ),
+            (
+                HeadingOptions::Permissions,
+                false,
+                [script, readme, archive, unknown],
+            ),
+            (
+                HeadingOptions::Extension,
+                true,
+                [archive, script, unknown, readme],
+            ),
+            (
+                HeadingOptions::Extension,
+                false,
+                [unknown, script, archive, readme],
+            ),
+        ] {
+            tab.sort_name = column;
+            tab.sort_direction = ascending;
+            assert_eq!(sorted_names(&tab), expected, "{column:?} {ascending}");
+        }
+
+        // Nothing is looked up for a column that is not shown
+        tab.user_names.clear();
+        tab.config.columns.toggle(HeadingOptions::Owner);
+        assert_eq!(tab.next_user_to_name(), None);
+        Ok(())
+    }
+
+    #[cfg(feature = "gvfs")]
+    #[test]
+    fn gvfs_owner_and_permissions_are_those_the_location_reports() {
+        use crate::item::Owner;
+
+        let item = |fill: &dyn Fn(&gio::FileInfo)| {
+            let info = gio::FileInfo::new();
+            info.set_name("file.txt");
+            info.set_display_name("file.txt");
+            info.set_file_type(gio::FileType::Regular);
+            info.set_size(1);
+            fill(&info);
+            crate::item::item_from_gvfs_info("/x/file.txt".into(), info, IconSizes::default())
+        };
+        let named = item(&|info| {
+            info.set_attribute_string(gio::FILE_ATTRIBUTE_OWNER_USER, "remote-user");
+            info.set_attribute_uint32(gio::FILE_ATTRIBUTE_UNIX_UID, 0);
+            info.set_attribute_uint32(gio::FILE_ATTRIBUTE_UNIX_MODE, 0o100_640);
+        });
+        assert_eq!(named.metadata.owner(), Some(Owner::Reported("remote-user")));
+        assert_eq!(named.metadata.permissions(), Some(0o640));
+        // User 0 there is not looked up here
+        let numbered = item(&|info| info.set_attribute_uint32(gio::FILE_ATTRIBUTE_UNIX_UID, 0));
+        assert_eq!(numbered.metadata.owner(), Some(Owner::Reported("0")));
+        let silent = item(&|_| ());
+        assert_eq!(silent.metadata.owner(), None);
+        assert_eq!(silent.metadata.permissions(), None);
     }
 
     #[test]

@@ -1374,6 +1374,8 @@ mod trash {
     //! Deleting uses the real desktop trash, which must never be touched by tests. The scenario
     //! therefore runs in a child copy of this test binary whose `XDG_DATA_HOME` points into a
     //! private temporary directory (GIO reads it once, so it cannot be changed in-process).
+    //! `HOME` points there too: GIO uses that trash only for files on the same device as the home
+    //! folder, and the temporary directory may be a mount of its own.
 
     use test_log::test;
 
@@ -1390,6 +1392,7 @@ mod trash {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--test-threads=1", "--nocapture", "private_trash_child_"])
             .env(ROOT_VAR, root.path())
+            .env("HOME", root.path())
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("TMPDIR", root.path())
             .output()
@@ -1506,6 +1509,7 @@ mod trash {
                 "private_trash_same_named_child",
             ])
             .env(ROOT_VAR, root.path())
+            .env("HOME", root.path())
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("TMPDIR", root.path())
             .output()

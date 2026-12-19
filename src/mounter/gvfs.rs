@@ -13,7 +13,9 @@ use tokio::sync::{mpsc, watch};
 use super::{Mounter, MounterAuth, MounterItem, MounterItems, MounterMessage};
 use crate::config::IconSizes;
 use crate::err_str;
-use crate::item::{Item, ItemMetadata, ItemState, ItemThumbnail, gvfs_created};
+use crate::item::{
+    Item, ItemMetadata, ItemState, ItemThumbnail, gvfs_created, gvfs_mode, gvfs_owner,
+};
 use crate::location::Location;
 use crate::scan::parse_hidden_file;
 
@@ -27,7 +29,10 @@ standard::size,\
 standard::icon,\
 standard::is-hidden,\
 time::modified,\
-time::created";
+time::created,\
+owner::user,\
+unix::uid,\
+unix::mode";
 
 fn resolve_uri(uri: &str) -> (String, gio::File) {
     let file = gio::File::for_uri(uri);
@@ -194,6 +199,8 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
                 size_opt,
                 children_opt,
                 is_dir,
+                owner_opt: gvfs_owner(&info),
+                mode_opt: gvfs_mode(&info),
             }
         };
 

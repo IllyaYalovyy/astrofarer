@@ -32,6 +32,8 @@ trashed-on = Trashed
 size = Size
 column-type = Type
 column-created = Created
+column-permissions = Permissions
+column-extension = Extension
 type-folder = Folder
 columns = Columns
 
@@ -540,6 +542,9 @@ sort-by-size = Sort by size
 sort-by-trashed = Sort by delete time
 sort-by-type = Sort by type
 sort-by-created = Sort by created
+sort-by-owner = Sort by owner
+sort-by-permissions = Sort by permissions
+sort-by-extension = Sort by extension
 remove-from-recents = Remove from recents
 
 ## Desktop
@@ -625,6 +630,12 @@ sort-type-a-z = Type A-Z
 sort-type-z-a = Type Z-A
 sort-newest-created = Newest created
 sort-oldest-created = Oldest created
+sort-owner-a-z = Owner A-Z
+sort-owner-z-a = Owner Z-A
+sort-permissions-ascending = Permissions ascending
+sort-permissions-descending = Permissions descending
+sort-extension-a-z = Extension A-Z
+sort-extension-z-a = Extension Z-A
 
 ## Group by (list view)
 group-by = Group by

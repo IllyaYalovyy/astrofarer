@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tab::HeadingOptions;
 
-/// Narrowest a column can be made. Four of them still fit at [`CONDENSED_WIDTH`].
+/// Narrowest a column can be made.
 pub const MIN_COLUMN_WIDTH: f32 = 64.0;
 /// Narrowest the Size column can be while it shows every byte, wide enough for terabytes.
 pub const EXACT_SIZE_WIDTH: f32 = 176.0;
@@ -25,17 +25,23 @@ pub const EXACT_SIZE_WIDTH: f32 = 176.0;
 pub const CONDENSED_WIDTH: f32 = 600.0;
 /// Space that widening other columns leaves to Name.
 const NAME_RESERVE: f32 = 220.0;
+/// Least Name keeps before the last columns are left out of a narrow view.
+const NAME_MINIMUM: f32 = 100.0;
 /// Combined width of the default columns, which are never shrunk to make room for Name.
 const DEFAULT_DATA_WIDTH: f32 = 300.0;
 /// Distance from a divider within which it can be grabbed.
 const DIVIDER_REACH: f32 = 4.0;
 
-/// Columns the user can show and hide, in display order. Name is always shown.
-pub const OPTIONAL_COLUMNS: [HeadingOptions; 4] = [
+/// Columns the user can show and hide, in display order. Name is always shown. The last ones
+/// are the first to go where not all fit.
+pub const OPTIONAL_COLUMNS: [HeadingOptions; 7] = [
     HeadingOptions::Modified,
     HeadingOptions::Created,
     HeadingOptions::Type,
     HeadingOptions::Size,
+    HeadingOptions::Owner,
+    HeadingOptions::Permissions,
+    HeadingOptions::Extension,
 ];
 
 /// The user's list view columns.
@@ -46,10 +52,16 @@ pub struct ColumnConfig {
     pub show_created: bool,
     pub show_type: bool,
     pub show_size: bool,
+    pub show_owner: bool,
+    pub show_permissions: bool,
+    pub show_extension: bool,
     pub modified_width: u16,
     pub created_width: u16,
     pub type_width: u16,
     pub size_width: u16,
+    pub owner_width: u16,
+    pub permissions_width: u16,
+    pub extension_width: u16,
 }
 
 impl ColumnConfig {
@@ -58,10 +70,16 @@ impl ColumnConfig {
         show_created: false,
         show_type: false,
         show_size: true,
+        show_owner: false,
+        show_permissions: false,
+        show_extension: false,
         modified_width: 200,
         created_width: 200,
         type_width: 150,
         size_width: 100,
+        owner_width: 120,
+        permissions_width: 130,
+        extension_width: 100,
     };
 
     /// Whether `column` is shown. Columns that cannot be hidden are always shown.
@@ -72,6 +90,9 @@ impl ColumnConfig {
             HeadingOptions::Created => self.show_created,
             HeadingOptions::Type => self.show_type,
             HeadingOptions::Size => self.show_size,
+            HeadingOptions::Owner => self.show_owner,
+            HeadingOptions::Permissions => self.show_permissions,
+            HeadingOptions::Extension => self.show_extension,
         }
     }
 
@@ -82,6 +103,9 @@ impl ColumnConfig {
             HeadingOptions::Created => self.show_created = !self.show_created,
             HeadingOptions::Type => self.show_type = !self.show_type,
             HeadingOptions::Size => self.show_size = !self.show_size,
+            HeadingOptions::Owner => self.show_owner = !self.show_owner,
+            HeadingOptions::Permissions => self.show_permissions = !self.show_permissions,
+            HeadingOptions::Extension => self.show_extension = !self.show_extension,
         }
     }
 
@@ -93,6 +117,9 @@ impl ColumnConfig {
             HeadingOptions::Created => self.created_width,
             HeadingOptions::Type => self.type_width,
             HeadingOptions::Size => self.size_width,
+            HeadingOptions::Owner => self.owner_width,
+            HeadingOptions::Permissions => self.permissions_width,
+            HeadingOptions::Extension => self.extension_width,
         }
     }
 
@@ -103,6 +130,9 @@ impl ColumnConfig {
             HeadingOptions::Created => self.created_width = width,
             HeadingOptions::Type => self.type_width = width,
             HeadingOptions::Size => self.size_width = width,
+            HeadingOptions::Owner => self.owner_width = width,
+            HeadingOptions::Permissions => self.permissions_width = width,
+            HeadingOptions::Extension => self.extension_width = width,
         }
     }
 
@@ -131,7 +161,8 @@ pub struct ListColumns {
 impl ListColumns {
     /// `shown` are the columns in display order, `inset` the space on each side of a row and
     /// `gap` the space between row cells. Stored widths that do not fit are shrunk towards
-    /// [`MIN_COLUMN_WIDTH`] without changing `config`.
+    /// [`MIN_COLUMN_WIDTH`] without changing `config`. Where even that leaves no room for Name,
+    /// the last columns are left out.
     #[cfg(test)]
     pub fn new(
         config: &ColumnConfig,
@@ -152,14 +183,24 @@ impl ListColumns {
         gap: f32,
         size_floor: f32,
     ) -> Self {
+        let mut layout = Self {
+            columns: Vec::new(),
+            budget: 0.0,
+            size_floor,
+        };
+        let mut room = view_width.max(CONDENSED_WIDTH) - 2.0 * inset - NAME_MINIMUM;
+        let fitting = shown
+            .iter()
+            .take_while(|&&column| {
+                room -= layout.floor(column) + gap;
+                room >= 0.0
+            })
+            .count();
+        let shown = &shown[..fitting];
         let count = shown.len() as f32;
         let budget =
             (view_width - 2.0 * inset - NAME_RESERVE - count * gap).max(DEFAULT_DATA_WIDTH);
-        let mut layout = Self {
-            columns: Vec::new(),
-            budget,
-            size_floor,
-        };
+        layout.budget = budget;
         let mut columns: Vec<_> = shown
             .iter()
             .map(|&column| {
@@ -503,7 +544,11 @@ impl<'a, Message: Clone + 'a> From<ResizableHeader<'a, Message>> for Element<'a,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use HeadingOptions::{Created, Modified, Size as SizeColumn, Type};
+    use HeadingOptions::{
+        Created, Extension, Modified, Owner, Permissions, Size as SizeColumn, Type,
+    };
+
+    const FOUR: [HeadingOptions; 4] = [Modified, Created, Type, SizeColumn];
 
     fn widths(columns: &ListColumns) -> Vec<f32> {
         columns.columns.iter().map(|&(_, width)| width).collect()
@@ -527,7 +572,7 @@ mod tests {
     #[test]
     fn columns_that_do_not_fit_are_shrunk_without_changing_the_settings() {
         let config = ColumnConfig::default();
-        let layout = ListColumns::new(&config, &OPTIONAL_COLUMNS, CONDENSED_WIDTH, 24.0, 8.0);
+        let layout = ListColumns::new(&config, &FOUR, CONDENSED_WIDTH, 24.0, 8.0);
         let drawn = widths(&layout);
         assert!(
             drawn.iter().all(|&width| width >= MIN_COLUMN_WIDTH),
@@ -537,15 +582,48 @@ mod tests {
         assert_eq!(config, ColumnConfig::default());
 
         // With room, the stored widths are used as they are
-        let layout = ListColumns::new(&config, &OPTIONAL_COLUMNS, 1200.0, 24.0, 8.0);
-        assert_eq!(widths(&layout), [200.0, 200.0, 150.0, 100.0]);
+        let layout = ListColumns::new(&config, &OPTIONAL_COLUMNS, 1400.0, 24.0, 8.0);
+        assert_eq!(
+            widths(&layout),
+            [200.0, 200.0, 150.0, 100.0, 120.0, 130.0, 100.0]
+        );
+    }
+
+    #[test]
+    fn narrow_views_leave_out_the_last_columns_to_keep_the_name() {
+        let config = ColumnConfig::default();
+        // The spacings of the compact, standard and spacious themes
+        for (inset, gap) in [(12.0, 4.0), (24.0, 8.0), (36.0, 12.0)] {
+            for size_floor in [MIN_COLUMN_WIDTH, EXACT_SIZE_WIDTH] {
+                let mut most = 0;
+                for view_width in [CONDENSED_WIDTH, 660.0, 720.0, 800.0, 1000.0] {
+                    let layout = ListColumns::with_size_floor(
+                        &config,
+                        &OPTIONAL_COLUMNS,
+                        view_width,
+                        inset,
+                        gap,
+                        size_floor,
+                    );
+                    let drawn: Vec<_> = layout.columns.iter().map(|&(shown, _)| shown).collect();
+                    assert_eq!(drawn, OPTIONAL_COLUMNS[..drawn.len()]);
+                    // Those up to Size always fit, and a wider view never shows fewer
+                    assert!(drawn.len() >= most.max(4), "{view_width}: {drawn:?}");
+                    most = drawn.len();
+                    let used = widths(&layout).iter().sum::<f32>() + drawn.len() as f32 * gap;
+                    let name = view_width - 2.0 * inset - used;
+                    assert!(name >= NAME_MINIMUM, "{view_width}: {name} left for Name");
+                }
+                assert_eq!(most, OPTIONAL_COLUMNS.len());
+            }
+        }
     }
 
     #[test]
     fn a_size_column_with_every_byte_is_not_shrunk_below_its_floor() {
         let mut config = ColumnConfig::default();
         for view_width in [CONDENSED_WIDTH, 800.0, 1200.0] {
-            for shown in [&[Modified, SizeColumn][..], &OPTIONAL_COLUMNS] {
+            for shown in [&[Modified, SizeColumn][..], &FOUR] {
                 let layout = ListColumns::with_size_floor(
                     &config,
                     shown,
@@ -573,7 +651,7 @@ mod tests {
     fn header_has_row_gaps_except_before_the_last_column() {
         let layout = ListColumns::new(
             &ColumnConfig::default(),
-            &OPTIONAL_COLUMNS,
+            &[Modified, Type, Owner, Permissions, Extension],
             1200.0,
             24.0,
             8.0,
@@ -583,9 +661,10 @@ mod tests {
             header,
             [
                 (Modified, 208.0),
-                (Created, 208.0),
-                (Type, 150.0),
-                (SizeColumn, 100.0)
+                (Type, 158.0),
+                (Owner, 128.0),
+                (Permissions, 130.0),
+                (Extension, 100.0)
             ]
         );
     }
@@ -616,10 +695,10 @@ mod tests {
     #[test]
     fn resizing_a_shrunk_layout_keeps_the_other_columns_as_drawn() {
         let mut config = ColumnConfig::default();
-        let layout = ListColumns::new(&config, &OPTIONAL_COLUMNS, 700.0, 24.0, 8.0);
+        let layout = ListColumns::new(&config, &FOUR, 700.0, 24.0, 8.0);
         let drawn = widths(&layout);
         layout.resize(&mut config, SizeColumn, drawn[3] - 5.0);
-        let after = ListColumns::new(&config, &OPTIONAL_COLUMNS, 700.0, 24.0, 8.0);
+        let after = ListColumns::new(&config, &FOUR, 700.0, 24.0, 8.0);
         assert_eq!(
             widths(&after),
             [drawn[0], drawn[1], drawn[2], (drawn[3] - 5.0).max(64.0)]

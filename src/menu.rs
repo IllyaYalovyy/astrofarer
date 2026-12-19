@@ -98,6 +98,9 @@ fn sort_entries(trash: bool) -> impl Iterator<Item = (String, HeadingOptions)> {
     if !trash {
         entries.push((fl!("sort-by-type"), HeadingOptions::Type));
         entries.push((fl!("sort-by-created"), HeadingOptions::Created));
+        entries.push((fl!("sort-by-owner"), HeadingOptions::Owner));
+        entries.push((fl!("sort-by-permissions"), HeadingOptions::Permissions));
+        entries.push((fl!("sort-by-extension"), HeadingOptions::Extension));
     }
     entries.into_iter()
 }
@@ -120,10 +123,24 @@ fn sort_menu_entries(tab_opt: Option<&Tab>) -> Vec<(String, HeadingOptions, bool
         (fl!("sort-type-z-a"), HeadingOptions::Type, false),
         (fl!("sort-newest-created"), HeadingOptions::Created, false),
         (fl!("sort-oldest-created"), HeadingOptions::Created, true),
+        (fl!("sort-owner-a-z"), HeadingOptions::Owner, true),
+        (fl!("sort-owner-z-a"), HeadingOptions::Owner, false),
+        (
+            fl!("sort-permissions-ascending"),
+            HeadingOptions::Permissions,
+            true,
+        ),
+        (
+            fl!("sort-permissions-descending"),
+            HeadingOptions::Permissions,
+            false,
+        ),
+        (fl!("sort-extension-a-z"), HeadingOptions::Extension, true),
+        (fl!("sort-extension-z-a"), HeadingOptions::Extension, false),
     ];
     entries.retain(|&(_, column, _)| {
         tab_opt.map_or_else(
-            || !matches!(column, HeadingOptions::Type | HeadingOptions::Created),
+            || ColumnConfig::DEFAULT.shows(column),
             |tab| tab.can_sort_by(column),
         )
     });
@@ -984,7 +1001,7 @@ mod tests {
 
     #[test]
     fn sort_menu_follows_the_shown_columns() {
-        use HeadingOptions::{Created, Modified, Name, Size, Type};
+        use HeadingOptions::{Created, Extension, Modified, Name, Owner, Permissions, Size, Type};
 
         let mut config = TabConfig::default();
         let defaults = [
@@ -1008,6 +1025,15 @@ mod tests {
                 (Created, true)
             ]
         );
+
+        for column in [Owner, Permissions, Extension] {
+            config.columns.toggle(column);
+            assert_eq!(
+                sort_columns(config)[10..],
+                [(column, true), (column, false)]
+            );
+            config.columns.toggle(column);
+        }
 
         config.columns.toggle(Modified);
         config.columns.toggle(Size);
