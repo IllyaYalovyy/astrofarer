@@ -56,6 +56,7 @@ use crate::dialog::DialogKind;
 use crate::edge_scroll::EdgeScroll;
 use crate::folder_size::{FolderSize, FolderSizes, SizeCell, SizeKey, compare_sizes};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
+use crate::git_status::{self, GitBadge, GitBadges};
 use crate::grouping::{GroupBy, GroupKey};
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, Owner,
@@ -714,6 +715,8 @@ pub struct Tab {
     available_space: Option<(PathBuf, u64)>,
     /// Folders the user asked Details to count
     dir_sizes: FxHashMap<PathBuf, DirSize>,
+    /// Git badges as last read for the folder, shared by the tabs read together
+    git_badges: Arc<GitBadges>,
 }
 
 /// Calculate file checksums in a single pass over the file. To add another
@@ -810,6 +813,7 @@ impl Tab {
             user_names: FxHashMap::default(),
             available_space: None,
             dir_sizes: FxHashMap::default(),
+            git_badges: Arc::default(),
         }
     }
 
@@ -3237,6 +3241,32 @@ impl Tab {
         }
     }
 
+    /// The folder whose files get Git badges: an ordinary one shown in the main window.
+    pub(crate) fn git_folder(&self) -> Option<&PathBuf> {
+        match &self.location {
+            Location::Path(path) if matches!(self.mode, Mode::App) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Takes the badges read for `folders`, ignoring those for a folder since left.
+    pub(crate) fn set_git_badges(&mut self, folders: &[PathBuf], badges: &Arc<GitBadges>) {
+        if self
+            .git_folder()
+            .is_some_and(|folder| folders.contains(folder))
+        {
+            self.git_badges = badges.clone();
+        }
+    }
+
+    /// The badge of the file in this folder that `item` lists. Only its name counts: its
+    /// path is the one the folder was opened with, which may lead through a link, while
+    /// the location and the badges have the resolved one.
+    pub(crate) fn git_badge(&self, item: &Item) -> Option<GitBadge> {
+        let name = item.path_opt()?.file_name()?;
+        self.git_badges.get(&self.git_folder()?.join(name)).copied()
+    }
+
     /// The columns right of Name at the current view width.
     fn list_columns(&self) -> ListColumns {
         let cosmic_theme::Spacing {
@@ -4193,16 +4223,23 @@ impl Tab {
                         Some(path) => path.display().to_string(),
                         None => item.name.clone(),
                     };
-                    if let Some(description) = difference.description() {
+                    let git_badge = self.git_badge(item);
+                    let descriptions = [
+                        difference.description(),
+                        git_badge.map(GitBadge::description),
+                    ];
+                    for description in descriptions.into_iter().flatten() {
                         tooltip = format!("{tooltip}\n{description}");
                     }
                     //TODO: one focus group per grid item (needs custom widget)
                     let buttons: Vec<Element<Message>> = vec![
-                        widget::button::custom(
+                        widget::button::custom(git_status::with_badge(
                             widget::icon::icon(item.icon_handle_grid.clone())
                                 .content_fit(ContentFit::Contain)
                                 .size(icon_sizes.grid()),
-                        )
+                            icon_sizes.grid(),
+                            git_badge,
+                        ))
                         .padding(space_xxxs)
                         .class(button_style(
                             item.state.selected,
@@ -4675,10 +4712,13 @@ impl Tab {
 
                     let row = if condensed {
                         widget::row::with_children([
-                            widget::icon::icon(item.icon_handle_list_condensed.clone())
-                                .content_fit(ContentFit::Contain)
-                                .size(icon_size)
-                                .into(),
+                            git_status::with_badge(
+                                widget::icon::icon(item.icon_handle_list_condensed.clone())
+                                    .content_fit(ContentFit::Contain)
+                                    .size(icon_size),
+                                icon_size,
+                                self.git_badge(item),
+                            ),
                             widget::column::with_children([
                                 name(Item::list_display_name(item.display_name.clone())).into(),
                                 //TODO: translate?
@@ -4732,10 +4772,13 @@ impl Tab {
                         .spacing(space_xxs)
                     } else {
                         widget::row::with_children([
-                            widget::icon::icon(item.icon_handle_list.clone())
-                                .content_fit(ContentFit::Contain)
-                                .size(icon_size)
-                                .into(),
+                            git_status::with_badge(
+                                widget::icon::icon(item.icon_handle_list.clone())
+                                    .content_fit(ContentFit::Contain)
+                                    .size(icon_size),
+                                icon_size,
+                                self.git_badge(item),
+                            ),
                             name(Item::list_display_name(item.display_name.clone()))
                                 .width(Length::Fill)
                                 .into(),
@@ -6134,6 +6177,7 @@ mod tests {
     };
     use crate::config::{IconSizes, TabConfig, ThumbCfg};
     use crate::folder_size::{FolderSize, MAX_JOBS, SizeCell};
+    use crate::git_status::GitBadge;
     use crate::scan::scan_path;
     use crate::templates::Templates;
 
@@ -6735,6 +6779,102 @@ mod tests {
                 .matches_image(path)
                 .expect("write the list view render");
         }
+    }
+
+    #[test]
+    fn git_badges_sit_on_the_icons_of_both_views() -> io::Result<()> {
+        use super::View;
+        use iced_test::selector::Candidate;
+
+        let dir = tempfile::tempdir()?;
+        for name in ["clean.txt", "edited.txt", "new.txt"] {
+            fs::write(dir.path().join(name), name)?;
+        }
+        image::RgbImage::from_pixel(320, 200, image::Rgb([230, 200, 40]))
+            .save(dir.path().join("photo.png"))
+            .expect("image");
+        let mut tab = Tab::new(
+            Location::Path(dir.path().to_owned()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(tab.location.scan(IconSizes::default()).1);
+        let photo = dir.path().join("photo.png");
+        let thumbnail = widget::image::Handle::from_path(&photo);
+        tab.update(
+            Message::Thumbnail(photo, ItemThumbnail::Image(thumbnail, None)),
+            Modifiers::empty(),
+        );
+        let badges = [
+            ("edited.txt", GitBadge::Modified),
+            ("new.txt", GitBadge::Untracked),
+            ("photo.png", GitBadge::Modified),
+        ]
+        .map(|(name, badge)| (dir.path().join(name), badge));
+        tab.set_git_badges(
+            &[dir.path().to_owned()],
+            &Arc::new(badges.into_iter().collect()),
+        );
+
+        // The condensed list is another layout
+        for (view, width, name) in [
+            (View::Grid, 700.0, "grid"),
+            (View::List, 900.0, "list"),
+            (View::List, 400.0, "condensed-list"),
+        ] {
+            tab.set_view(view);
+            let key_binds = HashMap::new();
+            let modifiers = Modifiers::empty();
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(width, 400.0),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
+            );
+            save_render(&mut ui, &format!("git-badges-{name}"));
+            for (file, badge) in [
+                ("clean.txt", None),
+                ("edited.txt", Some("M")),
+                ("new.txt", Some("?")),
+                ("photo.png", Some("M")),
+            ] {
+                let label = text_bounds(&mut ui, &crate::item::Item::display_name(file));
+                // The icon is above the name in the grid and left of it in the list
+                let on_icon = |bounds: cosmic::iced::Rectangle| {
+                    let (x, y) = (
+                        bounds.center_x() - label.center_x(),
+                        bounds.center_y() - label.center_y(),
+                    );
+                    if view == View::Grid {
+                        x.abs() < 40.0 && (-80.0..0.0).contains(&y)
+                    } else {
+                        bounds.x < label.x && y.abs() < 32.0
+                    }
+                };
+                for letter in ["M", "?"] {
+                    let found = ui.find(|candidate: Candidate<'_>| match candidate {
+                        Candidate::Text {
+                            content, bounds, ..
+                        } if content == letter && on_icon(bounds) => Some(()),
+                        _ => None,
+                    });
+                    assert_eq!(
+                        found.is_ok(),
+                        badge == Some(letter),
+                        "{name} {file} {letter}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     // The expected numbers are those of the fixed 200 px Modified and 100 px Size columns that

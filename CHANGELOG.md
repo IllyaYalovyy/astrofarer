@@ -142,6 +142,17 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   are looked up in the background: until one is known, or if there is none, its
   number is shown. Values a location does not report are blank. Where a narrow
   view cannot hold all chosen columns, the last ones are left out until it is wider.
+- In the working tree of a local Git repository, files changed since the last
+  commit, staged or not, have a round **M** badge on their icon or thumbnail, and
+  files Git does not track a square **?**, in grid and list view; in grid view the
+  tooltip says which. Unchanged files, ignored files and folders have none. The
+  status is read in the background when the folder is opened or refreshed or its
+  files change; after a commit, refresh the folder. Nothing a repository configures
+  is run and nothing in it is written. As filters such as Git LFS or git-crypt are
+  not run either, a file that uses one counts as changed once it is written again,
+  even with the same contents, until the next `git status`. Repositories with
+  SHA-256 objects, reftable references, or a split or sparse index cannot be read
+  and show no badges.
 
 ### Changed
 

@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.12.0"
+version = "1.13.0"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -20,6 +20,9 @@ cosmic-mime-apps = { git = "https://github.com/pop-os/cosmic-mime-apps.git", opt
 dirs = "7.0.0"
 gio = { version = "0.22", optional = true }
 glib = { version = "0.22", optional = true }
+# Reads the status of working trees in this process, so that no command a repository
+# configures can run. Without default features it has no network or TLS parts.
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 glob = "0.3"
 ignore = "0.4"
 image.workspace = true

@@ -28,6 +28,7 @@ mod dir_size;
 mod edge_scroll;
 mod folder_size;
 pub mod format_time;
+mod git_status;
 pub mod grouping;
 pub mod item;
 mod key_bind;
@@ -56,6 +57,17 @@ pub(crate) type FxOrderMap<K, V> = ordermap::OrderMap<K, V, rustc_hash::FxBuildH
 
 pub(crate) fn err_str<T: ToString>(err: T) -> String {
     err.to_string()
+}
+
+/// Whether the current user has the rights `mode`, such as `libc::R_OK`, on `path`.
+pub(crate) fn can_access(path: &std::path::Path, mode: libc::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
 }
 
 //TODO: translate, add more levels?

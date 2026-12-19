@@ -170,6 +170,12 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] With Owner, Permissions and Extension shown, owners and permissions match `ls -l`, and `chmod` on a listed
       disposable file changes its row. Over SFTP the owner is the remote one; where a location reports none, as
       over SMB, the cells are blank and the list is as quick as before.
+- [ ] In a disposable Git repository with an ignored file, change a tracked file and create a new one, also in a
+      subfolder: they get an `M` disc and a `?` square in grid and list view, over thumbnails too; unchanged and
+      ignored files get none. `git add` keeps the `M`. After `git commit`, and after `git restore`, Reload removes it.
+      With `core.fsmonitor` set to a script that leaves a mark, opening the folder leaves none, and `.git/index`
+      keeps its checksum. Scrolling and switching views does not read `.git/index` again. Middle-click a link to
+      the repository and to its subfolder: the new tabs show the same badges at once.
 - [ ] Sort ascending and descending by Type, Created, Owner, Permissions and Extension, with folders sorted first and inline. Hide the
       sorted column: the list is sorted by name.
 - [ ] Drag each column divider: the resize cursor shows, the divider follows the pointer, headings stay

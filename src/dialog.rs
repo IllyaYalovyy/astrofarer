@@ -572,13 +572,7 @@ struct App {
 
 /// Whether the current user may create entries in the folder `path`.
 fn is_writable_dir(path: &std::path::Path) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
-    path.is_dir() && unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) } == 0
+    path.is_dir() && crate::can_access(path, libc::W_OK | libc::X_OK)
 }
 
 impl App {
