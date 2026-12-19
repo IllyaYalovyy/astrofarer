@@ -56,8 +56,9 @@ use crate::dialog::DialogKind;
 use crate::edge_scroll::EdgeScroll;
 use crate::folder_size::{FolderSize, FolderSizes, SizeCell, SizeKey, compare_sizes};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
-use crate::git_status::{self, GitBadge, GitBadges};
+use crate::git_status::{GitBadge, GitBadges};
 use crate::grouping::{GroupBy, GroupKey};
+use crate::icon_badge::with_badges;
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, Owner,
     SearchItem, folder_name, item_from_path, item_from_search_item, permissions_label,
@@ -4233,11 +4234,12 @@ impl Tab {
                     }
                     //TODO: one focus group per grid item (needs custom widget)
                     let buttons: Vec<Element<Message>> = vec![
-                        widget::button::custom(git_status::with_badge(
+                        widget::button::custom(with_badges(
                             widget::icon::icon(item.icon_handle_grid.clone())
                                 .content_fit(ContentFit::Contain)
                                 .size(icon_sizes.grid()),
                             icon_sizes.grid(),
+                            item.is_symlink,
                             git_badge,
                         ))
                         .padding(space_xxxs)
@@ -4710,15 +4712,19 @@ impl Tab {
                             .collect()
                     };
 
+                    let icon = |handle: &widget::icon::Handle| {
+                        with_badges(
+                            widget::icon::icon(handle.clone())
+                                .content_fit(ContentFit::Contain)
+                                .size(icon_size),
+                            icon_size,
+                            item.is_symlink,
+                            self.git_badge(item),
+                        )
+                    };
                     let row = if condensed {
                         widget::row::with_children([
-                            git_status::with_badge(
-                                widget::icon::icon(item.icon_handle_list_condensed.clone())
-                                    .content_fit(ContentFit::Contain)
-                                    .size(icon_size),
-                                icon_size,
-                                self.git_badge(item),
-                            ),
+                            icon(&item.icon_handle_list_condensed),
                             widget::column::with_children([
                                 name(Item::list_display_name(item.display_name.clone())).into(),
                                 //TODO: translate?
@@ -4741,10 +4747,7 @@ impl Tab {
                         .spacing(space_xxs)
                     } else if is_search {
                         widget::row::with_children([
-                            widget::icon::icon(item.icon_handle_list_condensed.clone())
-                                .content_fit(ContentFit::Contain)
-                                .size(icon_size)
-                                .into(),
+                            icon(&item.icon_handle_list_condensed),
                             widget::column::with_children([
                                 name(
                                     Item::list_display_name(item.display_name.clone()).ellipsize(
@@ -4772,13 +4775,7 @@ impl Tab {
                         .spacing(space_xxs)
                     } else {
                         widget::row::with_children([
-                            git_status::with_badge(
-                                widget::icon::icon(item.icon_handle_list.clone())
-                                    .content_fit(ContentFit::Contain)
-                                    .size(icon_size),
-                                icon_size,
-                                self.git_badge(item),
-                            ),
+                            icon(&item.icon_handle_list),
                             name(Item::list_display_name(item.display_name.clone()))
                                 .width(Length::Fill)
                                 .into(),
@@ -6874,6 +6871,166 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_links_are_marked_in_every_view_and_open_their_targets() -> io::Result<()> {
+        use super::{Command, View};
+        use cosmic::iced::Rectangle;
+        use iced_test::selector::Candidate;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("file.txt"), "text")?;
+        fs::create_dir(path("folder"))?;
+        image::RgbImage::from_pixel(64, 64, image::Rgb([230, 200, 40]))
+            .save(path("photo.png"))
+            .expect("image");
+        fs::hard_link(path("file.txt"), path("hard.txt"))?;
+        symlink("file.txt", path("to-file.txt"))?;
+        symlink("folder", path("to-folder"))?;
+        symlink("photo.png", path("to-photo.png"))?;
+        symlink("missing.txt", path("to-nothing.txt"))?;
+        let links = ["to-file.txt", "to-folder", "to-photo.png", "to-nothing.txt"];
+        let others = ["file.txt", "folder", "hard.txt", "photo.png"];
+
+        let mut tab = Tab::new(
+            Location::Path(dir.path().to_owned()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(tab.location.scan(IconSizes::default()).1);
+        for name in ["photo.png", "to-photo.png"] {
+            let thumbnail = widget::image::Handle::from_path(path("photo.png"));
+            tab.update(
+                Message::Thumbnail(path(name), ItemThumbnail::Image(thumbnail, None)),
+                Modifiers::empty(),
+            );
+        }
+        // A link can have a Git badge too
+        tab.set_git_badges(
+            &[dir.path().to_owned()],
+            &Arc::new(
+                [(path("to-file.txt"), GitBadge::Untracked)]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+
+        let smallest = IconSizes {
+            list: 50.try_into().unwrap(),
+            grid: 50.try_into().unwrap(),
+        };
+        for (view, width, name, icon_sizes, selected) in [
+            (View::Grid, 700.0, "grid", IconSizes::default(), false),
+            (View::List, 900.0, "list", IconSizes::default(), false),
+            // The condensed list is another layout
+            (View::List, 400.0, "condensed", IconSizes::default(), false),
+            (
+                View::Grid,
+                700.0,
+                "grid-selected",
+                IconSizes::default(),
+                true,
+            ),
+            (
+                View::List,
+                900.0,
+                "list-selected",
+                IconSizes::default(),
+                true,
+            ),
+            (View::Grid, 700.0, "grid-small", smallest, false),
+            (View::List, 900.0, "list-small", smallest, false),
+            (View::List, 400.0, "condensed-small", smallest, false),
+        ] {
+            tab.set_view(view);
+            tab.config.icon_sizes = icon_sizes;
+            for item in tab.items_opt.iter_mut().flatten() {
+                item.state.selected = selected;
+            }
+            let size = crate::icon_badge::badge_size(match (view, width < 600.0) {
+                (View::Grid, _) => icon_sizes.grid(),
+                (View::List, false) => icon_sizes.list(),
+                (View::List, true) => icon_sizes.list_condensed(),
+            });
+            let key_binds = HashMap::new();
+            let modifiers = Modifiers::empty();
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                cosmic::iced::Size::new(width, 600.0),
+                tab.view(
+                    &key_binds,
+                    &modifiers,
+                    false,
+                    &[],
+                    &crate::templates::NO_TEMPLATES,
+                ),
+            );
+            save_render(&mut ui, &format!("symbolic-links-{name}"));
+            for file in links.into_iter().chain(others) {
+                let label = text_bounds(&mut ui, &crate::item::Item::display_name(file));
+                // Badges are the only square containers of their size. The icon is above
+                // the name in the grid and left of it in the list.
+                let mut badges: Vec<Rectangle> = Vec::new();
+                let _ = ui.find(|candidate: Candidate<'_>| {
+                    if let Candidate::Container { bounds, .. } = candidate
+                        && bounds.width == size
+                        && bounds.height == size
+                        && if view == View::Grid {
+                            (bounds.center_x() - label.center_x()).abs() < 40.0
+                                && (-80.0..0.0).contains(&(bounds.center_y() - label.center_y()))
+                        } else {
+                            bounds.x < label.x
+                                && (bounds.center_y() - label.center_y()).abs() < 24.0
+                        }
+                        && !badges.contains(&bounds)
+                    {
+                        badges.push(bounds);
+                    }
+                    None::<()>
+                });
+                let expected =
+                    usize::from(links.contains(&file)) + usize::from(file == "to-file.txt");
+                assert_eq!(badges.len(), expected, "{name} {file}");
+                if let [one, other] = badges[..] {
+                    assert!(
+                        one.intersection(&other).is_none(),
+                        "{name} {one:?} {other:?}"
+                    );
+                }
+            }
+        }
+
+        // Opening a link goes to the folder or opens the file it leads to
+        let index = |tab: &Tab, name: &str| {
+            let items = tab.items_opt.as_ref().expect("items");
+            items.iter().position(|item| item.name == name)
+        };
+        let commands = tab.update(
+            Message::DoubleClick(index(&tab, "to-file.txt")),
+            Modifiers::empty(),
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::OpenFile(paths) if paths[..] == [path("to-file.txt")]
+            )),
+            "{commands:?}"
+        );
+        tab.update(
+            Message::DoubleClick(index(&tab, "to-folder")),
+            Modifiers::empty(),
+        );
+        assert_eq!(
+            tab.location.path_opt().map(fs::canonicalize).transpose()?,
+            Some(fs::canonicalize(path("folder"))?)
+        );
         Ok(())
     }
 

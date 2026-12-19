@@ -139,6 +139,7 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
         name,
         display_name,
         is_mount_point: false,
+        is_symlink: path_opt.is_some_and(|path| path.is_symlink()),
         metadata: ItemMetadata::Trash { size, entry },
         hidden: false,
         location_opt,

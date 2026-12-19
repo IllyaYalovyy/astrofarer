@@ -11,13 +11,13 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use cosmic::iced::widget::{container, stack};
-use cosmic::iced::{Background, Border, Length, alignment};
-use cosmic::{Element, Theme, theme, widget};
+use cosmic::iced::Length;
+use cosmic::{Element, theme, widget};
 use git2::{ErrorCode, Repository, RepositoryOpenFlags, Status, StatusOptions};
 use rustc_hash::FxHashMap;
 
 use crate::fl;
+use crate::icon_badge::badge_style;
 use crate::item::FsKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,55 +62,25 @@ impl GitBadge {
         }
     }
 
-    /// A disc for modified and a square for untracked files, so that shape, letter and
-    /// color all tell them apart.
-    fn style(self, theme: &Theme, size: f32) -> container::Style {
-        let cosmic = theme.cosmic();
-        let (colors, radius) = match self {
-            Self::Modified => (&cosmic.warning, size / 2.0),
-            Self::Untracked => (&cosmic.success, size / 6.0),
-        };
-        container::Style {
-            text_color: Some(colors.on.into()),
-            background: Some(Background::Color(colors.base.into())),
-            // Sets the badge off from a thumbnail of the same color
-            border: Border {
-                color: cosmic.bg_color().into(),
-                width: 1.0,
-                radius: radius.into(),
-            },
-            ..container::Style::default()
-        }
-    }
-}
-
-/// `icon`, which is `icon_size` wide and high, with `badge` in its lower right corner.
-pub fn with_badge<'a, Message: 'a>(
-    icon: widget::Icon,
-    icon_size: u16,
-    badge: Option<GitBadge>,
-) -> Element<'a, Message> {
-    let Some(badge) = badge else {
-        return icon.into();
-    };
-    let size = (f32::from(icon_size) * 0.4).clamp(14.0, 28.0);
-    let letter = widget::text(badge.letter())
-        .size(size * 0.7)
-        .line_height(cosmic::iced::widget::text::LineHeight::Relative(1.0))
-        .font(cosmic::font::bold());
-    let badge_view =
+    /// The badge, `size` wide and high. A disc for modified and a square for untracked
+    /// files, so that shape, letter and color all tell them apart.
+    pub fn view<'a, Message: 'a>(self, size: f32) -> Element<'a, Message> {
+        let letter = widget::text(self.letter())
+            .size(size * 0.7)
+            .line_height(cosmic::iced::widget::text::LineHeight::Relative(1.0))
+            .font(cosmic::font::bold());
         widget::container(letter)
             .center(Length::Fixed(size))
             .class(theme::Container::custom(move |theme| {
-                badge.style(theme, size)
-            }));
-    let icon_size = Length::Fixed(f32::from(icon_size));
-    let corner = widget::container(badge_view)
-        .width(icon_size)
-        .height(icon_size)
-        .align_x(alignment::Horizontal::Right)
-        .align_y(alignment::Vertical::Bottom);
-    stack![icon, corner].into()
+                let cosmic = theme.cosmic();
+                let (colors, radius) = match self {
+                    Self::Modified => (&cosmic.warning, size / 2.0),
+                    Self::Untracked => (&cosmic.success, size / 6.0),
+                };
+                badge_style(theme, colors.base, colors.on, radius)
+            }))
+            .into()
+    }
 }
 
 /// Reads the badges of the files directly in `folders`, whose paths are canonical. Each

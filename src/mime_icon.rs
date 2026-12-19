@@ -38,12 +38,16 @@ impl MimeIconCache {
                     return None;
                 }
                 let icon_name = icon_names.remove(0);
-                let mut named = icon::from_name(icon_name).prefer_svg(true).size(key.size);
-                if !icon_names.is_empty() {
-                    let fallback_names =
-                        icon_names.into_iter().map(std::borrow::Cow::from).collect();
-                    named = named.fallback(Some(icon::IconFallback::Names(fallback_names)));
-                }
+                // The theme may have none of them, such as the COSMIC one for a broken link
+                let fallback_names = icon_names
+                    .into_iter()
+                    .map(std::borrow::Cow::from)
+                    .chain([FALLBACK_MIME_ICON.into()])
+                    .collect();
+                let named = icon::from_name(icon_name)
+                    .prefer_svg(true)
+                    .size(key.size)
+                    .fallback(Some(icon::IconFallback::Names(fallback_names)));
                 Some(named.handle())
             })
             .clone()

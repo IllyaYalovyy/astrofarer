@@ -25,6 +25,7 @@ const TARGET_URI_ATTRIBUTE: &str = "standard::target-uri";
 const SCAN_ATTRIBUTES: &str = "standard::name,\
 standard::display-name,\
 standard::type,\
+standard::is-symlink,\
 standard::size,\
 standard::icon,\
 standard::is-hidden,\
@@ -237,6 +238,7 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
         items.push(Item {
             name,
             is_mount_point: false,
+            is_symlink: info.boolean(gio::FILE_ATTRIBUTE_STANDARD_IS_SYMLINK),
             display_name,
             metadata,
             hidden,

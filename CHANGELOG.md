@@ -153,6 +153,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   even with the same contents, until the next `git status`. Repositories with
   SHA-256 objects, reftable references, or a split or sparse index cannot be read
   and show no badges.
+- Symbolic links have a small arrow in the lower left corner of their icon or
+  thumbnail in list, compact list and grid view, also in search results and Trash.
+  Links whose target is missing, which folders left out before, are now listed and
+  marked too.
 
 ### Changed
 

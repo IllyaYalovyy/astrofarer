@@ -43,6 +43,7 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
                 gio::FILE_ATTRIBUTE_TIME_CREATED.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_SIZE.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_TYPE.as_str(),
+                gio::FILE_ATTRIBUTE_STANDARD_IS_SYMLINK.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_NAME.as_str(),
                 gio::FILE_ATTRIBUTE_OWNER_USER.as_str(),
                 gio::FILE_ATTRIBUTE_UNIX_UID.as_str(),
@@ -114,7 +115,9 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
                             hidden_files = parse_hidden_file(&path);
                         }
 
+                        // A link whose target cannot be read is listed as itself
                         let metadata = fs::metadata(&path)
+                            .or_else(|_| fs::symlink_metadata(&path))
                             .inspect_err(|err| {
                                 log::warn!(
                                     "failed to read metadata for entry at {}: {}",

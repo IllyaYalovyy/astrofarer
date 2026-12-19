@@ -30,6 +30,7 @@ mod folder_size;
 pub mod format_time;
 mod git_status;
 pub mod grouping;
+mod icon_badge;
 pub mod item;
 mod key_bind;
 pub(crate) mod large_image;

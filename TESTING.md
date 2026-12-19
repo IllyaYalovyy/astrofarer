@@ -176,6 +176,10 @@ take a screenshot or recording of the panel and the footer for each case.
       With `core.fsmonitor` set to a script that leaves a mark, opening the folder leaves none, and `.git/index`
       keeps its checksum. Scrolling and switching views does not read `.git/index` again. Middle-click a link to
       the repository and to its subfolder: the new tabs show the same badges at once.
+- [ ] In a disposable folder with a file, an image, a folder, a hard link and symbolic links to the file, the image,
+      the folder and a missing name: only the symbolic links have an arrow, in list, compact list and grid view, also
+      over the thumbnail, when selected, and at the smallest zoom. Opening the working links opens their targets.
+      Delete the file: its link stays, with the arrow.
 - [ ] Sort ascending and descending by Type, Created, Owner, Permissions and Extension, with folders sorted first and inline. Hide the
       sorted column: the list is sorted by name.
 - [ ] Drag each column divider: the resize cursor shows, the divider follows the pointer, headings stay

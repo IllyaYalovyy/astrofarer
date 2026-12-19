@@ -339,6 +339,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
         name: file_name.into(),
         display_name,
         is_mount_point: false,
+        is_symlink: file_info.boolean(gio::FILE_ATTRIBUTE_STANDARD_IS_SYMLINK),
         metadata: ItemMetadata::GvfsPath {
             mtime,
             crtime_opt: gvfs_created(&file_info),
@@ -458,6 +459,7 @@ pub fn item_from_entry(
         name,
         display_name,
         is_mount_point: false,
+        is_symlink: path.is_symlink(),
         metadata: ItemMetadata::Path {
             metadata,
             children_opt,
@@ -565,6 +567,8 @@ pub struct FileChecksums {
 pub struct Item {
     pub name: String,
     pub is_mount_point: bool,
+    /// The entry is a symbolic link, whether the other fields describe the link or its target.
+    pub is_symlink: bool,
     pub display_name: String,
     pub metadata: ItemMetadata,
     pub hidden: bool,
