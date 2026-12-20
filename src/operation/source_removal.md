@@ -206,7 +206,8 @@ They establish ordering. Durability still depends on the storage assumptions.
 
 - Permissions, owner, ACLs, extended attributes and times. Copies keep some of
   them on a best-effort basis, and the rule compares none beyond `mtime`.
-- Items moved by one `rename` before the recursive move starts. They never reach
-  the rule.
+- Items moved by one `rename` before the recursive move starts, and files a
+  recursive move renames because the filesystem has no hard links (`Renamed`).
+  The source entry is the destination then, so they never reach the rule.
 - Drag and drop across devices keeps every source, as a choice of behaviour. The
   claim does not depend on it.

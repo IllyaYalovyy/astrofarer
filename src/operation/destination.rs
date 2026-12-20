@@ -11,7 +11,7 @@
 use std::cell::OnceCell;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::{Controller, OperationError, OperationErrorType};
@@ -25,6 +25,86 @@ pub(super) fn publish_noclobber(from: &Path, to: &Path) -> io::Result<()> {
     let mut staged = tempfile::TempPath::try_from_path(from)?;
     staged.disable_cleanup(true);
     staged.persist_noclobber(to).map_err(|err| err.error)
+}
+
+/// Rename `from` to `to`, failing with `AlreadyExists` if anything has that name. Fails with
+/// `Unsupported` where the system or the filesystem cannot promise that.
+#[cfg(target_os = "linux")]
+pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes());
+    let (c_from, c_to) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both paths are NUL-terminated strings that outlive the call
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    Err(match error.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => io::ErrorKind::Unsupported.into(),
+        _ => error,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn rename_new(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Remove the file at `path` if `ours` tells that it is the one the operation made, without
+/// removing another program's file that takes the name meanwhile. What is there is first renamed
+/// to a hidden name that nothing else uses and looked at there; another file gets its name back.
+///
+/// Fails with where something may be left: the file that could not be removed or given back,
+/// or `path` itself where the filesystem cannot rename without replacing.
+pub(crate) fn remove_own(path: &Path, ours: impl Fn(&fs::Metadata) -> bool) -> Result<(), PathBuf> {
+    // What is not even ours before is not set aside
+    match fs::symlink_metadata(path) {
+        Ok(there) if ours(&there) => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            log::warn!("failed to look at {}: {err}", path.display());
+            return Err(path.to_path_buf());
+        }
+    }
+    let aside = hidden_path(path);
+    match rename_new(path, &aside) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            log::warn!("failed to set {} aside to remove it: {err}", path.display());
+            return Err(path.to_path_buf());
+        }
+    }
+    let removed = match fs::symlink_metadata(&aside) {
+        Ok(there) if ours(&there) => fs::remove_file(&aside),
+        _ => rename_new(&aside, path),
+    };
+    removed.map_err(|err| {
+        log::warn!("failed to remove or restore {}: {err}", aside.display());
+        aside
+    })
+}
+
+/// A random hidden name beside `path`.
+fn hidden_path(path: &Path) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    path.with_file_name(format!(".astrofarer-{random:016x}.tmp"))
 }
 
 /// What was being done at the destination.
@@ -443,6 +523,67 @@ mod tests {
         for refused in [libc::ENOSPC, libc::EACCES, libc::EROFS, libc::ENOENT] {
             assert!(!disconnected(&code(refused)), "{}", code(refused));
         }
+    }
+
+    #[test]
+    fn only_the_own_file_is_removed_even_if_another_takes_the_name_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, theirs) = (tmp.path().join("a"), tmp.path().join("theirs"));
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Calls `then` once the file at the name is set aside, after it looked like ours
+        fn looked_at<'a>(
+            then: &'a dyn Fn(&fs::Metadata) -> bool,
+        ) -> impl Fn(&fs::Metadata) -> bool + 'a {
+            let calls = std::cell::Cell::new(0);
+            move |there| {
+                calls.set(calls.get() + 1);
+                calls.get() == 1 || then(there)
+            }
+        }
+
+        // Another program renames its file to the name while this one is looked at
+        fs::write(&path, "ours").unwrap();
+        fs::write(&theirs, "theirs").unwrap();
+        remove_own(
+            &path,
+            looked_at(&|_| {
+                fs::rename(&theirs, &path).unwrap();
+                true
+            }),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(), ["a"]);
+
+        // A file that only looked like ours is given its name back
+        remove_own(&path, looked_at(&|_| false)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(), ["a"]);
+
+        remove_own(&path, |there| there.len() == 6).unwrap();
+        assert!(names().is_empty());
+        remove_own(&path, |_| panic!("nothing is there")).unwrap();
+
+        // What cannot be given back is named
+        fs::write(&path, "theirs").unwrap();
+        let left = remove_own(
+            &path,
+            looked_at(&|_| {
+                fs::write(&path, "newer").unwrap();
+                false
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(fs::read(&left).unwrap(), b"theirs");
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
     }
 
     #[test]

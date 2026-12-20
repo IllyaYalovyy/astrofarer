@@ -588,7 +588,8 @@ impl Checkpoint {
         keep_attributes(file, source, &self.destination);
         file.sync_all()?;
         File::open(folder_of(&self.destination)?)?.sync_all()?;
-        self.discard()
+        remove_if(&self.partial, |there| self.is_partial(there))?;
+        self.remove_record()
     }
 
     /// Copies what follows the first `offset` bytes of the source into `file`, the resumed
@@ -704,11 +705,20 @@ impl Checkpoint {
 
     /// Removes the partial file, the empty file holding the destination's name and the record. A
     /// file that took the place of either is left alone. The caller holds the record lock.
-    /// Can be called again if it fails.
-    pub(crate) fn discard(&self) -> io::Result<()> {
+    /// Can be called again if it fails. Returns where an empty file may be left under the
+    /// destination's name, or another file that held it while it was removed.
+    pub(crate) fn discard(&self) -> io::Result<Option<PathBuf>> {
         // Remove the record before unlinking the lock that serializes its users.
         remove_if(&self.partial, |there| self.is_partial(there))?;
-        remove_if(&self.destination, |there| self.is_placeholder(there))?;
+        // That name is public, so it may be another's by the time it is removed
+        let left =
+            super::destination::remove_own(&self.destination, |there| self.is_placeholder(there))
+                .err();
+        self.remove_record()?;
+        Ok(left)
+    }
+
+    fn remove_record(&self) -> io::Result<()> {
         remove_if(&self.record, |_| true)?;
         remove_if(&self.lock_path(), |_| true)
     }
@@ -729,8 +739,8 @@ impl Checkpoint {
                 err.kind() == io::ErrorKind::NotFound && !folder_of(&self.partial)?.is_dir()
             }
         };
-        self.discard()?;
-        Ok(left.then(|| self.partial.clone()))
+        let placeholder = self.discard()?;
+        Ok(left.then(|| self.partial.clone()).or(placeholder))
     }
 
     fn lock_path(&self) -> PathBuf {

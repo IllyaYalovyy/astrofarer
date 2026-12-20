@@ -8156,8 +8156,17 @@ impl Application for App {
                             )),
                         )
                         .tertiary_action(
-                            widget::button::text(fl!("cancel"))
-                                .on_press(Message::ReplaceResult(ReplaceResult::Cancel)),
+                            widget::row::with_children([
+                                widget::button::text(fl!("cancel"))
+                                    .on_press(Message::ReplaceResult(ReplaceResult::Cancel))
+                                    .into(),
+                                widget::button::text(fl!("keep-both"))
+                                    .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth(
+                                        *apply_to_all,
+                                    )))
+                                    .into(),
+                            ])
+                            .spacing(space_xxs),
                         )
                 } else {
                     dialog
@@ -8167,7 +8176,7 @@ impl Application for App {
                         )
                         .tertiary_action(
                             widget::button::text(fl!("keep-both"))
-                                .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth)),
+                                .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth(false))),
                         )
                 }
             }
@@ -11314,7 +11323,10 @@ mod extract_tests {
         use crate::operation::copy_checkpoint::test_store::Recording;
         use crate::operation::reader::throttle::Throttle;
 
-        for answer in [ReplaceResult::Replace(false), ReplaceResult::KeepBoth] {
+        for answer in [
+            ReplaceResult::Replace(false),
+            ReplaceResult::KeepBoth(false),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let [large, other, target, state] =
                 ["large", "other", "target", "state"].map(|name| tmp.path().join(name));
@@ -11345,7 +11357,7 @@ mod extract_tests {
             drop(held);
             first_copy.join().unwrap().unwrap();
 
-            let mut expected = if answer == ReplaceResult::KeepBoth {
+            let mut expected = if answer == ReplaceResult::KeepBoth(false) {
                 vec![
                     (target.join("name.bin"), data.clone()),
                     (target.join("name (Copy 1).bin"), b"other".to_vec()),
@@ -11371,6 +11383,27 @@ mod extract_tests {
         render_move_conflict_and_skip(&source, &to, "move-existing-file-replace-dialog.png");
         assert_eq!(fs::read(source).unwrap(), b"new");
         assert_eq!(fs::read(to.join("a")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn move_onto_existing_file_can_keep_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let to = tmp.path().join("destination");
+        fs::create_dir(&to).unwrap();
+        let source = tmp.path().join("a");
+        fs::write(&source, "new").unwrap();
+        fs::write(to.join("a"), "old").unwrap();
+        render_move_conflict_and_answer(
+            &source,
+            &to,
+            "move-existing-file-keep-both.png",
+            fl!("keep-both"),
+            ReplaceResult::KeepBoth(false),
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read(to.join("a")).unwrap(), b"old");
+        let copy = to.join(format!("a ({} 1)", fl!("copy_noun")));
+        assert_eq!(fs::read(copy).unwrap(), b"new");
     }
 
     #[cfg(unix)]
@@ -11415,6 +11448,22 @@ mod extract_tests {
     }
 
     fn render_move_conflict_and_skip(source: &Path, to: &Path, artifact: &str) {
+        render_move_conflict_and_answer(
+            source,
+            to,
+            artifact,
+            fl!("skip"),
+            ReplaceResult::Skip(false),
+        );
+    }
+
+    fn render_move_conflict_and_answer(
+        source: &Path,
+        to: &Path,
+        artifact: &str,
+        button: String,
+        answer: ReplaceResult,
+    ) {
         use cosmic::iced::futures::StreamExt;
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -11446,6 +11495,8 @@ mod extract_tests {
             fl!("replace-with"),
             fl!("replace"),
             fl!("skip"),
+            fl!("keep-both"),
+            fl!("cancel"),
         ] {
             ui.find(text)
                 .expect("the dialog shows the conflict and its actions");
@@ -11456,19 +11507,16 @@ mod extract_tests {
                 .matches_image(PathBuf::from(dir).join(artifact))
                 .expect("save the rendered dialog");
         }
-        let at = ui.find(fl!("skip")).unwrap().bounds().center();
+        let at = ui.find(button).unwrap().bounds().center();
         ui.point_at(at);
         let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
         let _ = ui.simulate(iced_test::simulator::click());
-        let skip = ui
+        let chosen = ui
             .into_messages()
             .next()
-            .expect("Skip should send a message");
-        assert!(matches!(
-            skip,
-            Message::ReplaceResult(ReplaceResult::Skip(false))
-        ));
-        let mut actions = cosmic::iced::runtime::task::into_stream(app.update(skip)).unwrap();
+            .expect("the button should send a message");
+        assert!(matches!(chosen, Message::ReplaceResult(result) if result == answer));
+        let mut actions = cosmic::iced::runtime::task::into_stream(app.update(chosen)).unwrap();
         runtime.block_on(actions.next());
         performed.join().unwrap().unwrap();
     }

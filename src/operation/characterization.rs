@@ -427,6 +427,38 @@ async fn move_onto_dangling_link_offers_replace_and_skip() {
     }
 }
 
+/// The desktop's file service used to delete the link without asking.
+#[test(compio::test)]
+async fn copy_onto_dangling_link_asks_and_keeps_it_unless_replaced() {
+    for answer in [
+        ReplaceResult::Replace(false),
+        ReplaceResult::Skip(false),
+        ReplaceResult::KeepBoth(false),
+    ] {
+        let (_tmp, src, dst) = src_dst();
+        write(&src.join("a"), "incoming", 0o644);
+        symlink("missing", dst.join("a")).unwrap();
+
+        let out = perform_with(copy_op(&[&src.join("a")], &dst), answer).await;
+        assert_eq!(out.replace_requests, 1);
+        out.ok();
+
+        let copy = match answer {
+            ReplaceResult::Replace(_) => Some(dst.join("a")),
+            ReplaceResult::KeepBoth(false) => Some(dst.join(numbered("a", None))),
+            _ => None,
+        };
+        if !matches!(answer, ReplaceResult::Replace(_)) {
+            assert_eq!(fs::read_link(dst.join("a")).unwrap(), Path::new("missing"));
+        }
+        if let Some(copy) = copy {
+            assert!(!copy.is_symlink());
+            assert_eq!(fs::read(copy).unwrap(), b"incoming");
+        }
+        assert_eq!(fs::read(src.join("a")).unwrap(), b"incoming");
+    }
+}
+
 #[test(compio::test)]
 async fn move_onto_existing_file_keep_both_adds_numbered_copy() {
     let (_tmp, src, dst) = src_dst();
@@ -435,7 +467,7 @@ async fn move_onto_existing_file_keep_both_adds_numbered_copy() {
 
     let out = perform_with(
         move_op(&[&src.join("a.txt")], &dst),
-        ReplaceResult::KeepBoth,
+        ReplaceResult::KeepBoth(false),
     )
     .await;
     assert_eq!(out.replace_requests, 1);
@@ -1196,7 +1228,7 @@ async fn move_of_same_named_files_can_retry_after_a_lost_rename_reply() {
     assert_eq!(fs::read(&y).unwrap(), b"second");
     assert_eq!(fs::read(dst.join("report.txt")).unwrap(), b"first");
 
-    let out = perform_with(move_op(&[&y], &dst), ReplaceResult::KeepBoth).await;
+    let out = perform_with(move_op(&[&y], &dst), ReplaceResult::KeepBoth(false)).await;
     assert_eq!(out.replace_requests, 1);
     out.ok();
     assert!(!y.exists());
@@ -1255,7 +1287,7 @@ async fn keep_both_never_takes_the_name_of_a_later_same_named_item() {
 
     // Keep both for the first report.txt, then Replace for all for x.txt. The second
     // report.txt was given "report (copy 1).txt" before the copy started.
-    let answers = [ReplaceResult::KeepBoth, ReplaceResult::Replace(true)];
+    let answers = [ReplaceResult::KeepBoth(false), ReplaceResult::Replace(true)];
     let out = perform_answering(
         copy_op(&[&first, &src.join("x.txt"), &second], &dst),
         Controller::default(),

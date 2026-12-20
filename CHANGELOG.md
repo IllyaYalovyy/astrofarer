@@ -184,6 +184,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A copy or move no longer replaces a file that another job or program puts at
+  the destination just after Astrofarer found the name free. It asks about that
+  file as about any existing one, and only **Replace** overwrites it. The question
+  of a copy or move now also offers **Keep both**. Copies that fall back to the
+  desktop's file service (as to phones) no longer delete what is at the
+  destination first, and say what to do if it refuses to create the file. When a
+  failed copy cannot tell its own partly copied file from another program's, it
+  leaves the file and says where it is. Moves
+  within a network folder or phone without hard links rename the file instead
+  of failing after a conflict, and a copy over a link that leads nowhere asks first.
 - Retrying an interrupted move with **Replace** finishes moving files already
   linked at the destination. Dragging across mount points keeps the sources.
 - Moves that fall back to GIO save the copied file before removing the source.

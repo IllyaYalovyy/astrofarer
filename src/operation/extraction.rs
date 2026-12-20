@@ -164,40 +164,10 @@ fn publish(folder: &Path, to: &Path, name: &str) -> Result<PathBuf, Unpublished>
 /// Renames the folder `from` to `to`, failing with `AlreadyExists` if anything has that name.
 fn rename_new(from: &Path, to: &Path) -> Result<(), Unpublished> {
     destination::reach(Stage::Publish, to)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes());
-        let (c_from, c_to) = (
-            c_path(from).map_err(io::Error::from)?,
-            c_path(to).map_err(io::Error::from)?,
-        );
-        // SAFETY: both paths are NUL-terminated strings that outlive the call
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                c_from.as_ptr(),
-                libc::AT_FDCWD,
-                c_to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        // Some file systems do not support the flag
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
-        ) {
-            return Err(error.into());
-        }
+    match destination::rename_new(from, to) {
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => rename_over_reserved(from, to),
+        result => Ok(result?),
     }
-    rename_over_reserved(from, to)
 }
 
 /// [`rename_new`] where the system cannot rename without replacing.

@@ -49,6 +49,8 @@ pub(crate) enum Commit {
     Incomplete,
     /// The destination is a hard link to the source, so writes to the source reach it too.
     Linked(SourceStamp),
+    /// The source itself was renamed to the destination, which leaves nothing to remove.
+    Renamed,
     /// The destination holds its own copy of the source.
     Copied(SourceStamp),
     /// As `Copied`, and the copy was read back with the same content as the source.
@@ -70,7 +72,7 @@ pub(crate) fn may_remove_source(
 ) -> bool {
     !stopped
         && match commit {
-            Commit::Incomplete => false,
+            Commit::Incomplete | Commit::Renamed => false,
             Commit::Linked(linked) => source.identity == linked.identity,
             Commit::Copied(copied) => source == copied,
             Commit::Verified {

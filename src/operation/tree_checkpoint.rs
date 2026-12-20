@@ -102,6 +102,9 @@ impl Journal {
                 Line::File(key, entry) => {
                     entries.insert(key, entry);
                 }
+                Line::Taken(key) => {
+                    entries.remove(&key);
+                }
                 Line::Mount(path) => mounts.push(path),
             }
             valid = fields.read;
@@ -119,6 +122,8 @@ impl Journal {
 /// What is added to a record after its start.
 enum Line {
     File((PathBuf, PathBuf), Entry),
+    /// Another file took the name before this job wrote it, which leaves the job no claim to it
+    Taken((PathBuf, PathBuf)),
     Mount(PathBuf),
 }
 
@@ -148,6 +153,7 @@ impl<'a> Fields<'a> {
     fn line(&mut self) -> Option<Line> {
         let done = match self.next()? {
             b"mounted" => return self.path().map(Line::Mount),
+            b"taken" => return Some(Line::Taken((self.path()?, self.path()?))),
             b"writing" => false,
             b"copied" => true,
             _ => return None,
@@ -272,6 +278,21 @@ impl TreeRecord {
                 self.append(source, planned, copy, Some(FileIdentity::from(&metadata)));
             }
             Err(err) => log::warn!("failed to record the copy {}: {err}", copy.display()),
+        }
+    }
+
+    /// Records that something else took the name `copy` before it was written, so that nothing
+    /// there is taken for this job's.
+    pub(super) fn taken(&mut self, source: &Path, planned: &Path, copy: &Path) {
+        let claimed = self
+            .journal
+            .entry(source, planned)
+            .is_some_and(|entry| entry.copy == copy);
+        let paths = [source, planned].map(|path| path.as_os_str().as_bytes());
+        if claimed && self.write(&encode([b"taken".as_slice(), paths[0], paths[1]]), copy) {
+            self.journal
+                .entries
+                .remove(&(source.to_path_buf(), planned.to_path_buf()));
         }
     }
 
@@ -815,6 +836,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_taken_by_another_job_is_neither_copied_nor_claimed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [from, to, store] = ["from", "to", "state"].map(|n| tmp.path().join(n));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let (source, copy) = (from.join("big"), to.join("big"));
+        fs::write(&source, vec![7; 4096]).unwrap();
+        // The job that won the name was interrupted with its partial copy saved
+        let (winner, lock) = Checkpoint::create(&store, &source, &copy, false).unwrap();
+        drop(lock);
+
+        let mut record = TreeRecord::create(&store, &[(from.clone(), to.clone())], false).unwrap();
+        let path = record.path.clone();
+        record.writing(&source, &copy, &copy);
+        record.taken(&source, &copy, &copy);
+        drop(record);
+
+        let journal = TreeRecord::open(&path).unwrap().journal;
+        assert_eq!(journal.copied(), 0);
+        assert!(!journal.claims(&source, &copy));
+        assert_eq!(discard(&path).unwrap(), None);
+        assert!(winner.partial().exists());
+        assert_eq!(copy_checkpoint::saved(&store), [winner]);
+    }
+
+    #[test]
     fn discarding_removes_only_cut_off_files() {
         let tmp = tempfile::tempdir().unwrap();
         let [from, to, store] = ["from", "to", "state"].map(|n| tmp.path().join(n));
@@ -832,6 +879,11 @@ mod tests {
         fs::write(to.join("done"), "ab").unwrap();
         record.copied(&from.join("done"), &to.join("done"), &to.join("done"));
         fs::write(from.join("done"), "abcd").unwrap();
+        // Another program's file that took the name first, which happens to start the same
+        record.writing(&from.join("late"), &to.join("late"), &to.join("late"));
+        fs::write(from.join("late"), "abcd").unwrap();
+        fs::write(to.join("late"), "").unwrap();
+        record.taken(&from.join("late"), &to.join("late"), &to.join("late"));
 
         assert_eq!(
             discard(&path).unwrap_err().kind(),
@@ -841,10 +893,15 @@ mod tests {
         assert_eq!(discard(&path).unwrap(), None);
 
         assert!(!to.join("cut").exists());
-        for (name, content) in [("whole", "abcd"), ("theirs", "xy"), ("done", "ab")] {
+        for (name, content) in [
+            ("whole", "abcd"),
+            ("theirs", "xy"),
+            ("done", "ab"),
+            ("late", ""),
+        ] {
             assert_eq!(fs::read_to_string(to.join(name)).unwrap(), content);
         }
-        assert_eq!(fs::read_dir(&from).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&from).unwrap().count(), 5);
         assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
         assert_eq!(discard(&path).unwrap(), None);
     }

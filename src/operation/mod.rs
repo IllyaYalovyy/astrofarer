@@ -171,7 +171,7 @@ fn strip_archive_extension(file_name: &str) -> &str {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReplaceResult {
     Replace(bool),
-    KeepBoth,
+    KeepBoth(bool),
     Skip(bool),
     Cancel,
 }
@@ -225,10 +225,7 @@ async fn copy_or_move(
                 let mut destinations = MoveDestinations::default();
                 let pairs = destinations.plan(paths, &to, &controller).await?;
                 let (renamed, pending) =
-                    rename_move_items(pairs, &mut destinations, &controller, async |from, to| {
-                        compio::fs::rename(from, to).await
-                    })
-                    .await?;
+                    rename_move_items(pairs, &mut destinations, &controller, rename_item).await?;
                 (
                     context
                         .with_renamed(renamed)
@@ -252,6 +249,24 @@ async fn copy_or_move(
     })
     .await
     .map_err(wrap_compio_spawn_error)?
+}
+
+/// Rename `from` to the name `to`, which was free, without replacing a file that has taken it
+/// since.
+async fn rename_item(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    compio::runtime::spawn_blocking(move || match destination::rename_new(&from, &to) {
+        // Renaming a folder never replaces a file, so it needs no promise of the filesystem
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported
+                && fs::symlink_metadata(&from).is_ok_and(|item| item.is_dir()) =>
+        {
+            fs::rename(&from, &to)
+        }
+        result => result,
+    })
+    .await
+    .map_err(|_| io::Error::other("renaming stopped"))?
 }
 
 async fn rename_move_items(
