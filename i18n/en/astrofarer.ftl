@@ -349,6 +349,7 @@ item-and-others = "{$name}" and {$others} more
 failed-compress = Couldn't compress {$name}
 archive-already-exists = "{$name}" already exists and was not replaced. Choose another archive name.
 archive-duplicate-entry = "{$name}" would be added to the archive more than once. Select each item only once, without also selecting items inside a selected folder.
+archive-zip-name = "{$name}" has a name that is not valid Unicode text, which a ZIP archive cannot store. Choose .tgz or .tar.zst instead.
 destination-create-failed = Couldn't create temporary data for "{$path}": {$error}
 destination-write-failed = Writing to "{$path}" failed: {$error}
 destination-save-failed = Saving "{$path}" to storage failed: {$error}

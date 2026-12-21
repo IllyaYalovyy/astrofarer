@@ -184,6 +184,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Compressing no longer leaves out files and folders whose names are not valid
+  Unicode text while reporting success. TAR archives now store those names as
+  they are. A ZIP cannot, so creating one fails and names the first such item.
 - A copy or move no longer replaces a file that another job or program puts at
   the destination just after Astrofarer found the name free. It asks about that
   file as about any existing one, and only **Replace** overwrites it. The question

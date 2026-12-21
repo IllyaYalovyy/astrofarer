@@ -801,6 +801,33 @@ fn finish_tar_zst<W: io::Write>(archive: TarZstBuilder<W>) -> io::Result<W> {
         .map_err(io::IntoInnerError::into_error)
 }
 
+/// Adds `path` to the TAR `archive` as `name`, whatever bytes that is made of.
+fn append_path<W: io::Write>(
+    archive: &mut tar::Builder<W>,
+    path: &Path,
+    name: &Path,
+) -> io::Result<()> {
+    let bytes = name.as_os_str().as_encoded_bytes();
+    let mut header = tar::Header::new_gnu();
+    if name.to_str().is_some() || bytes.len() <= header.as_old().name.len() {
+        return archive.append_path_with_name(path, name);
+    }
+    // A longer name goes into an entry of its own, ahead of the one it names. `tar` writes that
+    // itself only if the name starts as Unicode text, which it also wants in the second header.
+    let link_name = b"././@LongLink";
+    header.as_old_mut().name[..link_name.len()].copy_from_slice(link_name);
+    header.set_entry_type(tar::EntryType::GNULongName);
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(bytes.len() as u64 + 1);
+    header.set_cksum();
+    archive.append(&header, bytes.chain(&[0][..]))?;
+    // Readers take the name from the entry above, not this one
+    archive.append_path_with_name(path, "long-name")
+}
+
 /// Adds each of `paths`, named relative to `base`, to the TAR `archive`.
 fn append_paths<W: io::Write>(
     archive: &mut tar::Builder<W>,
@@ -819,15 +846,10 @@ fn append_paths<W: io::Write>(
         controller.set_progress((i as f32) / total_paths as f32);
         report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
 
-        if let Some(relative_path) = path
+        let relative_path = path
             .strip_prefix(base)
-            .map_err(|e| OperationError::from_err(e, controller))?
-            .to_str()
-        {
-            archive
-                .append_path_with_name(path, relative_path)
-                .map_err(|e| failed(&e))?;
-        }
+            .map_err(|e| OperationError::from_err(e, controller))?;
+        append_path(archive, path, relative_path).map_err(|e| failed(&e))?;
         bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
     }
     report_all_done(controller);
@@ -930,6 +952,22 @@ fn write_archive(
                 .map_err(|e| Stage::Save.error(to, &e, controller))?;
         }
         ArchiveType::Zip => {
+            // ZIP names are text. Refuse the first that is not before compressing anything.
+            let names = paths
+                .iter()
+                .map(|path| {
+                    let name = path
+                        .strip_prefix(base)
+                        .map_err(|e| OperationError::from_err(e, controller))?;
+                    name.to_str().ok_or_else(|| {
+                        let name = name.to_string_lossy();
+                        OperationError::from_err(
+                            fl!("archive-zip-name", name = name.as_ref()),
+                            controller,
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let mut archive = zip::ZipWriter::new(io::BufWriter::new(output));
 
             let total_paths = paths.len();
@@ -937,7 +975,7 @@ fn write_archive(
             let mut bytes_done = 0u64;
             let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
             let mut buffer = vec![0; ARCHIVE_CHUNK];
-            for (i, path) in paths.iter().enumerate() {
+            for (i, (path, relative_path)) in paths.iter().zip(names).enumerate() {
                 checkpoint(controller)?;
 
                 controller.set_progress((i as f32) / total_paths as f32);
@@ -948,78 +986,72 @@ fn write_archive(
                     zip_options =
                         zip_options.with_aes_encryption(Aes256, password.as_deref().unwrap());
                 }
-                if let Some(relative_path) = path
-                    .strip_prefix(base)
-                    .map_err(|e| OperationError::from_err(e, controller))?
-                    .to_str()
+                let mut file =
+                    fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
+                let metadata = file
+                    .metadata()
+                    .map_err(|e| OperationError::from_err(e, controller))?;
+
+                if let Ok(modified) = metadata.modified()
+                    && let Some(last_modified) = archive::system_time_to_zip_date_time(modified)
                 {
-                    let mut file = fs::File::open(path)
-                        .map_err(|e| OperationError::from_err(e, controller))?;
-                    let metadata = file
-                        .metadata()
-                        .map_err(|e| OperationError::from_err(e, controller))?;
+                    zip_options = zip_options.last_modified_time(last_modified);
+                }
 
-                    if let Ok(modified) = metadata.modified()
-                        && let Some(last_modified) = archive::system_time_to_zip_date_time(modified)
-                    {
-                        zip_options = zip_options.last_modified_time(last_modified);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let mode = metadata.mode();
+                    zip_options = zip_options.unix_permissions(mode);
+                }
+
+                if path.is_file() {
+                    let total = metadata.len();
+                    if total >= 4 * 1024 * 1024 * 1024 {
+                        // The large file option must be enabled for files above 4 GiB
+                        zip_options = zip_options.large_file(true);
                     }
+                    // Directories are stored, and a stored entry takes no level
+                    zip_options = zip_options
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .compression_level(Some(i64::from(level.deflate_level())));
+                    archive
+                        .start_file(relative_path, zip_options)
+                        .map_err(|e| failed(&e))?;
+                    let mut current = 0;
+                    loop {
+                        checkpoint(controller)?;
 
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        let mode = metadata.mode();
-                        zip_options = zip_options.unix_permissions(mode);
-                    }
-
-                    if path.is_file() {
-                        let total = metadata.len();
-                        if total >= 4 * 1024 * 1024 * 1024 {
-                            // The large file option must be enabled for files above 4 GiB
-                            zip_options = zip_options.large_file(true);
+                        let count = file
+                            .read(&mut buffer)
+                            .map_err(|e| OperationError::from_err(e, controller))?;
+                        if count == 0 {
+                            break;
                         }
-                        // Directories are stored, and a stored entry takes no level
-                        zip_options = zip_options
-                            .compression_method(zip::CompressionMethod::Deflated)
-                            .compression_level(Some(i64::from(level.deflate_level())));
                         archive
-                            .start_file(relative_path, zip_options)
+                            .write_all(&buffer[..count])
                             .map_err(|e| failed(&e))?;
-                        let mut current = 0;
-                        loop {
-                            checkpoint(controller)?;
+                        current += count;
 
-                            let count = file
-                                .read(&mut buffer)
-                                .map_err(|e| OperationError::from_err(e, controller))?;
-                            if count == 0 {
-                                break;
-                            }
-                            archive
-                                .write_all(&buffer[..count])
-                                .map_err(|e| failed(&e))?;
-                            current += count;
-
-                            let file_progress = current as f32 / total as f32;
-                            let total_progress = (i as f32 + file_progress) / total_paths as f32;
-                            controller.set_progress(total_progress);
-                            // The file may grow while it is read; its listed
-                            // size keeps the count within the total.
-                            let listed = sizes.as_ref().map_or(0, |s| s[i]);
-                            report_archive_progress(
-                                controller,
-                                i,
-                                total_paths,
-                                bytes_done + (current as u64).min(listed),
-                                total_bytes,
-                                path,
-                            );
-                        }
-                    } else {
-                        archive
-                            .add_directory(relative_path, zip_options)
-                            .map_err(|e| failed(&e))?;
+                        let file_progress = current as f32 / total as f32;
+                        let total_progress = (i as f32 + file_progress) / total_paths as f32;
+                        controller.set_progress(total_progress);
+                        // The file may grow while it is read; its listed
+                        // size keeps the count within the total.
+                        let listed = sizes.as_ref().map_or(0, |s| s[i]);
+                        report_archive_progress(
+                            controller,
+                            i,
+                            total_paths,
+                            bytes_done + (current as u64).min(listed),
+                            total_bytes,
+                            path,
+                        );
                     }
+                } else {
+                    archive
+                        .add_directory(relative_path, zip_options)
+                        .map_err(|e| failed(&e))?;
                 }
                 bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
             }
@@ -2295,7 +2327,7 @@ mod tests {
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
         simple_fs,
     };
-    use crate::app::{CompressionLevel, CompressionThreads};
+    use crate::app::{ArchiveType, CompressionLevel, CompressionThreads};
     use crate::app::{DialogPage, Message};
     use crate::fl;
 
@@ -2666,6 +2698,125 @@ mod tests {
         assert_eq!(fs::read_link(&link)?, Path::new("a/FileA"));
         assert_eq!(fs::read_to_string(&link)?, "a");
 
+        Ok(())
+    }
+
+    /// Every file and folder below `root`, with the contents of the files.
+    #[cfg(unix)]
+    fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        walkdir::WalkDir::new(root)
+            .min_depth(1)
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let contents = entry
+                    .file_type()
+                    .is_file()
+                    .then(|| fs::read(entry.path()).unwrap());
+                let name = entry.path().strip_prefix(root).unwrap().to_path_buf();
+                (name, contents)
+            })
+            .collect()
+    }
+
+    /// A folder and a file with names that are not Unicode text, as old drives hold them. The
+    /// long ones do not fit a TAR header, and some of them start with such a byte.
+    #[cfg(unix)]
+    fn names_that_are_not_unicode(root: &Path) -> io::Result<Vec<PathBuf>> {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let name = |start: &[u8], length: usize| {
+            let mut bytes = start.to_vec();
+            bytes.resize(start.len() + length, b'x');
+            OsString::from_vec(bytes)
+        };
+        let folder = root.join(name(b"\xc9t\xe9", 0));
+        let empty = folder.join(name(b"\xf1", 150));
+        fs::create_dir_all(&empty)?;
+        fs::write(folder.join("plain.txt"), "plain")?;
+        fs::write(folder.join(name(b"caf\xe9", 0)), "short")?;
+        fs::write(folder.join(name(b"\xe9", 150)), "long")?;
+        let file = root.join(name(b"\xfc", 120));
+        fs::write(&file, "selected")?;
+        Ok(vec![folder, file])
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn tar_keeps_names_that_are_not_unicode() -> Result<(), Box<dyn std::error::Error>> {
+        for archive_type in [ArchiveType::Tgz, ArchiveType::TarZst] {
+            let fs = tempdir()?;
+            let source = fs.path().join("source");
+            fs::create_dir(&source)?;
+            let paths = names_that_are_not_unicode(&source)?;
+            let out = fs.path().join("out");
+            fs::create_dir(&out)?;
+            let archive = out.join(format!("names{}", archive_type.extension()));
+
+            let (tx, _rx) = mpsc::channel(1);
+            let msg_tx = std::sync::Arc::new(sync::Mutex::new(tx));
+            let controller = Controller::default();
+            Operation::Compress {
+                paths,
+                to: archive.clone(),
+                archive_type,
+                level: CompressionLevel::default(),
+                threads: CompressionThreads::default(),
+                password: None,
+            }
+            .perform(&msg_tx, controller.clone())
+            .await?;
+
+            let expected = tree(&source);
+            let progress = controller.snapshot();
+            assert_eq!(progress.total_files, Some(expected.len() as u64));
+            assert_eq!(progress.files_done, expected.len() as u64);
+
+            Operation::Extract {
+                paths: Box::new([archive]),
+                to: out.clone(),
+                password: None,
+            }
+            .perform(&msg_tx, Controller::default())
+            .await?;
+            assert_eq!(tree(&out.join("names")), expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn zip_refuses_a_name_that_is_not_unicode() -> Result<(), Box<dyn std::error::Error>> {
+        let fs = tempdir()?;
+        let source = fs.path().join("source");
+        fs::create_dir(&source)?;
+        let mut paths = names_that_are_not_unicode(&source)?;
+        let plain = source.join("first.txt");
+        fs::write(&plain, "first")?;
+        paths.insert(0, plain);
+        let first = paths[1].file_name().unwrap().to_string_lossy().into_owned();
+        let out = fs.path().join("out");
+        fs::create_dir(&out)?;
+
+        let (tx, _rx) = mpsc::channel(1);
+        let error = Operation::Compress {
+            paths,
+            to: out.join("names.zip"),
+            archive_type: ArchiveType::Zip,
+            level: CompressionLevel::default(),
+            threads: CompressionThreads::default(),
+            password: None,
+        }
+        .perform(&sync::Mutex::new(tx).into(), Controller::default())
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            fl!("archive-zip-name", name = first.as_str())
+        );
+        assert_eq!(fs::read_dir(&out)?.count(), 0);
         Ok(())
     }
 }
