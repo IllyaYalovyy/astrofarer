@@ -629,14 +629,38 @@ impl Checkpoint {
     }
 
     /// Gives the partial file the destination's name, which has to be free or still held for
-    /// this copy.
+    /// this copy. Fails with `AlreadyExists`, leaving what has the name as it is, if another
+    /// file has it, or the empty one holding it was written to or touched.
     pub(crate) fn publish(&self) -> io::Result<()> {
         // The name is moved, so it has to still be that of the file that was written
         self.check_partial_name()?;
-        if fs::symlink_metadata(&self.destination).is_ok_and(|there| self.is_placeholder(&there)) {
-            return fs::rename(&self.partial, &self.destination);
+        // Swapped, so that what held the name can be looked at without anything replacing it
+        match super::destination::exchange(&self.partial, &self.destination) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return super::destination::publish_noclobber(&self.partial, &self.destination);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                let there = fs::symlink_metadata(&self.destination);
+                if there.is_ok_and(|there| self.is_placeholder(&there)) {
+                    return fs::rename(&self.partial, &self.destination);
+                }
+                return super::destination::publish_noclobber(&self.partial, &self.destination);
+            }
+            Err(err) => return Err(err),
         }
-        super::destination::publish_noclobber(&self.partial, &self.destination)
+        // Only this copy uses the name of its partial file
+        if fs::symlink_metadata(&self.partial).is_ok_and(|there| self.is_placeholder(&there)) {
+            if let Err(err) = fs::remove_file(&self.partial) {
+                log::warn!("failed to remove {}: {err}", self.partial.display());
+            }
+            return Ok(());
+        }
+        super::destination::exchange(&self.partial, &self.destination)?;
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the destination of the copy exists",
+        ))
     }
 
     /// The file under the destination's name and what the source is like, if that file is still
@@ -1826,6 +1850,34 @@ mod tests {
 
         fixture.assert_unpublished();
         assert_eq!(entries(&fixture.folder), 1);
+    }
+
+    #[test]
+    fn a_held_name_written_to_or_touched_is_not_replaced() {
+        for written in [false, true] {
+            let fixture = fixture();
+            let checkpoint = fixture.interrupted();
+            let held = open_to_change(&fixture.destination);
+            if written {
+                held.write_all_at(b"theirs", 0).unwrap();
+            } else {
+                held.set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+            let expected: &[u8] = if written { b"theirs" } else { b"" };
+
+            let err = checkpoint.publish().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&fixture.destination).unwrap(), expected);
+            assert_eq!(
+                fs::read(&checkpoint.partial).unwrap(),
+                fixture.data[..CONFIRMED as usize]
+            );
+            assert_eq!(checkpoint.discard_interrupted().unwrap(), None);
+            assert_eq!(fs::read(&fixture.destination).unwrap(), expected);
+            assert_eq!(entries(&fixture.folder), 1);
+            assert_eq!(entries(&fixture.store), 0);
+        }
     }
 
     #[test]

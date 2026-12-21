@@ -357,6 +357,7 @@ temporary-left-behind = Temporary data couldn't be removed and may remain at "{$
 partial-left-behind = A partly copied file may remain at "{$path}". It was left there because another program may have put a file there. Check that file, and move or delete it if you don't need it, before trying again.
 copy-not-created = The storage did not accept "{$path}" as a new file, so nothing was written there and the original was kept. Check that it has room and allows new files there, then try again, or copy the file to another place first.
 destination-name-taken = Something else now has the name "{$path}". It was left as it is. Move or rename it, then try again.
+copy-name-lost = "{$path}" was not copied: while it was being copied, another program put its own file under that name or changed the empty file that held it. That file was left as it is. Move or rename it, then copy again.
 move-unconfirmed = The destination didn't confirm that "{$path}" is complete: {$error}
 move-unconfirmed-source = Source to check: "{$path}".
 move-unconfirmed-partial = The move partially completed. The last completed move was from "{$from}" to "{$to}".

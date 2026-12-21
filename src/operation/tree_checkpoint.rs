@@ -12,6 +12,8 @@
 //! never reached storage. Continuing the copy [compares](compare) every file that is there with
 //! its source. The entries only tell which of the files that differ are the job's own to write
 //! again: a copy not touched since it was made, and the start of one that was being written.
+//! A large file is written under a name of its own, with its [checkpoint](copy_checkpoint)
+//! holding the name with an empty file, so nothing under the name of such a copy is the job's.
 //! Entries are written without waiting for storage; losing some only means being asked more. A
 //! cut off entry is dropped, with what follows it.
 //!
@@ -42,6 +44,8 @@ pub(super) struct Entry {
     pub(super) copy: PathBuf,
     /// The copy as it was once it was in place. `None` while it was being written.
     pub(super) done: Option<FileIdentity>,
+    /// Whether it was written under another name, while its checkpoint held this one
+    pub(super) held: bool,
 }
 
 /// The content of a record.
@@ -151,11 +155,12 @@ impl<'a> Fields<'a> {
     }
 
     fn line(&mut self) -> Option<Line> {
-        let done = match self.next()? {
+        let (done, held) = match self.next()? {
             b"mounted" => return self.path().map(Line::Mount),
             b"taken" => return Some(Line::Taken((self.path()?, self.path()?))),
-            b"writing" => false,
-            b"copied" => true,
+            b"writing" => (false, false),
+            b"holding" => (false, true),
+            b"copied" => (true, false),
             _ => return None,
         };
         let key = (self.path()?, self.path()?);
@@ -171,7 +176,7 @@ impl<'a> Fields<'a> {
         } else {
             None
         };
-        Some(Line::File(key, Entry { copy, done }))
+        Some(Line::File(key, Entry { copy, done, held }))
     }
 }
 
@@ -268,14 +273,21 @@ impl TreeRecord {
 
     /// Records that the new name `copy` is about to be written from `source`.
     pub(super) fn writing(&mut self, source: &Path, planned: &Path, copy: &Path) {
-        self.append(source, planned, copy, None);
+        self.append(source, planned, copy, None, false);
+    }
+
+    /// Records that the copy of `source` is about to be written beside `copy`, whose name its
+    /// checkpoint holds with an empty file.
+    pub(super) fn holding(&mut self, source: &Path, planned: &Path, copy: &Path) {
+        self.append(source, planned, copy, None, true);
     }
 
     /// Records that `copy` is in place.
     pub(super) fn copied(&mut self, source: &Path, planned: &Path, copy: &Path) {
         match fs::symlink_metadata(copy) {
             Ok(metadata) => {
-                self.append(source, planned, copy, Some(FileIdentity::from(&metadata)));
+                let done = Some(FileIdentity::from(&metadata));
+                self.append(source, planned, copy, done, false);
             }
             Err(err) => log::warn!("failed to record the copy {}: {err}", copy.display()),
         }
@@ -316,7 +328,14 @@ impl TreeRecord {
     }
 
     /// An entry that cannot be saved only means that less is known when continuing.
-    fn append(&mut self, source: &Path, planned: &Path, copy: &Path, done: Option<FileIdentity>) {
+    fn append(
+        &mut self,
+        source: &Path,
+        planned: &Path,
+        copy: &Path,
+        done: Option<FileIdentity>,
+        held: bool,
+    ) {
         let numbers = done.map(|file| {
             [
                 file.device.to_string(),
@@ -326,10 +345,10 @@ impl TreeRecord {
                 file.modified_nanos.to_string(),
             ]
         });
-        let tag: &[u8] = if done.is_some() {
-            b"copied"
-        } else {
-            b"writing"
+        let tag: &[u8] = match (done, held) {
+            (Some(_), _) => b"copied",
+            (None, true) => b"holding",
+            (None, false) => b"writing",
         };
         let paths = [source, planned, copy].map(|path| path.as_os_str().as_bytes());
         let bytes = encode(
@@ -344,6 +363,7 @@ impl TreeRecord {
         let entry = Entry {
             copy: copy.to_path_buf(),
             done,
+            held,
         };
         self.journal
             .entries
@@ -495,7 +515,8 @@ pub(super) fn discard(record: &Path) -> io::Result<Option<PathBuf>> {
         .collect();
     for ((source, _), entry) in &tree.journal.entries {
         let copy = entry.copy.as_path();
-        if entry.done.is_some() || whole.contains(copy) {
+        // A held name had only the empty file, which its checkpoint removes
+        if entry.done.is_some() || entry.held || whole.contains(copy) {
             continue;
         }
         // The start of the source and no more: nothing is lost with it
@@ -859,6 +880,80 @@ mod tests {
         assert_eq!(discard(&path).unwrap(), None);
         assert!(winner.partial().exists());
         assert_eq!(copy_checkpoint::saved(&store), [winner]);
+    }
+
+    #[test]
+    fn discarding_leaves_a_file_that_took_a_held_name_and_removes_the_jobs_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [from, to, store] = ["from", "to", "state"].map(|n| tmp.path().join(n));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let mut record = TreeRecord::create(&store, &[(from.clone(), to.clone())], false).unwrap();
+        let path = record.path.clone();
+        let data = vec![7; 4096];
+        let mut partials = Vec::new();
+        // Another program's files under held names, also one whose checkpoint went with a
+        // cancelled resume, and the job's own partial and cut off files
+        for name in [
+            "empty",
+            "start",
+            "same",
+            "touched",
+            "partial",
+            "cut",
+            "cancelled",
+        ] {
+            let (source, copy) = (from.join(name), to.join(name));
+            fs::write(&source, &data).unwrap();
+            if name == "cut" {
+                record.writing(&source, &copy, &copy);
+                fs::write(&copy, &data[..100]).unwrap();
+                continue;
+            }
+            record.holding(&source, &copy, &copy);
+            if name == "cancelled" {
+                fs::write(&copy, &data[..100]).unwrap();
+                continue;
+            }
+            let (mut checkpoint, file) = Checkpoint::create(&store, &source, &copy, false).unwrap();
+            file.write_all_at(&data[..100], 0).unwrap();
+            checkpoint.confirm(&file, 100).unwrap();
+            partials.push(checkpoint.partial().to_path_buf());
+            let theirs = to.join("theirs");
+            match name {
+                "empty" => drop(File::create(&theirs).unwrap()),
+                "start" => fs::write(&theirs, &data[..100]).unwrap(),
+                "same" => fs::write(&theirs, &data).unwrap(),
+                "touched" => File::options()
+                    .write(true)
+                    .open(&copy)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap(),
+                _ => {}
+            }
+            if theirs.exists() {
+                fs::rename(&theirs, &copy).unwrap();
+            }
+        }
+        drop(record);
+
+        assert_eq!(discard(&path).unwrap(), None);
+
+        for (name, content) in [
+            ("empty", &[][..]),
+            ("start", &data[..100]),
+            ("same", &data),
+            ("touched", &[]),
+            ("cancelled", &data[..100]),
+        ] {
+            assert_eq!(fs::read(to.join(name)).unwrap(), content, "{name}");
+        }
+        for gone in [to.join("partial"), to.join("cut")].iter().chain(&partials) {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 5);
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
     }
 
     #[test]

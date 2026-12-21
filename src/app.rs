@@ -11355,7 +11355,18 @@ mod extract_tests {
             tx.try_send(answer).unwrap();
             second_copy.join().unwrap().unwrap();
             drop(held);
-            first_copy.join().unwrap().unwrap();
+            let first_result = first_copy.join().unwrap();
+            if answer == ReplaceResult::Replace(false) {
+                // The first copy lost the name it held, and says so instead of claiming it
+                let path = target.join("name.bin").display().to_string();
+                let error = first_result.expect_err("the name was taken").to_string();
+                assert!(
+                    error.contains(&fl!("copy-name-lost", path = path)),
+                    "{error}"
+                );
+            } else {
+                first_result.unwrap();
+            }
 
             let mut expected = if answer == ReplaceResult::KeepBoth(false) {
                 vec![

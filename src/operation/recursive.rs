@@ -1182,7 +1182,8 @@ pub struct Context {
     /// Whether a step failed because storage was disconnected.
     lost: Cell<bool>,
     /// New names written and not known to be saved, as source, planned name and name.
-    unsaved: Vec<(PathBuf, PathBuf, PathBuf)>,
+    /// Source, planned and chosen destination, and whether a checkpoint held the name
+    unsaved: Vec<(PathBuf, PathBuf, PathBuf, bool)>,
     /// What the current write left, which tells what may be removed if it fails.
     written: Written,
     /// What to tell with the failure of the current step.
@@ -1399,8 +1400,12 @@ impl Context {
             self.tree = self.record(store, items).await;
         }
         if let Some(tree) = &mut self.tree {
-            for (from, planned, to) in &self.unsaved {
-                tree.writing(from, planned, to);
+            for (from, planned, to, held) in &self.unsaved {
+                if *held {
+                    tree.holding(from, planned, to);
+                } else {
+                    tree.writing(from, planned, to);
+                }
             }
         }
     }
@@ -2069,7 +2074,10 @@ impl Context {
             }
             Err(err) => return Err(err.into()),
         };
-        let was_writing = entry.as_ref().is_some_and(|entry| entry.done.is_none());
+        // A name held for a large file never had any of it
+        let was_writing = entry
+            .as_ref()
+            .is_some_and(|entry| entry.done.is_none() && !entry.held);
         let content = match &op.kind {
             OpKind::Symlink { target, .. } => {
                 if there.is_symlink() && fs::read_link(&op.to)? == *target {
@@ -2160,7 +2168,7 @@ impl Context {
 
     /// The checkpoint for copying `from` to the new file `to`. `None` copies straight to `to`:
     /// for a small file, and wherever a checkpoint cannot be kept.
-    async fn save_copy(&self, from: &Path, to: &Path) -> Option<SavedCopy> {
+    async fn save_copy(&mut self, from: &Path, to: &Path) -> Option<SavedCopy> {
         let store = self.recovery.clone()?;
         #[cfg(feature = "gvfs")]
         if is_gvfs_fuse_path(from) || is_gvfs_fuse_path(to) {
@@ -2169,6 +2177,10 @@ impl Context {
         let source = fs::symlink_metadata(from).ok()?;
         if !source.is_file() || source.len() < CONFIRM_EVERY {
             return None;
+        }
+        // Before the name is held, so that nothing found under it is taken for the job's
+        if let (Some(tree), Some(planned)) = (&mut self.tree, &self.planned) {
+            tree.holding(from, planned, to);
         }
         let (from, to, verify) = (from.to_path_buf(), to.to_path_buf(), self.verify);
         let created =
@@ -2919,10 +2931,6 @@ impl Op {
         let source = SourceStamp::of(&self.from)?;
 
         let final_to = self.to.clone();
-        // Before the new name exists, so that what is cut off under it is known to be ours
-        if !overwrite && let (Some(tree), Some(planned)) = (&mut ctx.tree, &ctx.planned) {
-            tree.writing(&self.from, planned, &self.to);
-        }
         // A move removes sources and a replacement takes a name that is in use, which
         // continuing a copy does not do
         let mut saved = if overwrite || ctx.moving {
@@ -2930,6 +2938,13 @@ impl Op {
         } else {
             ctx.save_copy(&self.from, &self.to).await
         };
+        // Before the new name exists, so that what is cut off under it is known to be ours
+        if !overwrite
+            && saved.is_none()
+            && let (Some(tree), Some(planned)) = (&mut ctx.tree, &ctx.planned)
+        {
+            tree.writing(&self.from, planned, &self.to);
+        }
         if let Some(saved) = &saved {
             self.to = saved.checkpoint.partial().to_path_buf();
         } else if overwrite {
@@ -2969,7 +2984,16 @@ impl Op {
                 && let Err(err) = saved.publish().await
             {
                 cut_off = ctx.interrupts(&err);
-                result = Err(ctx.commit_error(err));
+                result = Err(if err.kind() == io::ErrorKind::AlreadyExists {
+                    // The name was held, so what has it now is another's, and stays so
+                    if let (Some(tree), Some(planned)) = (&mut ctx.tree, &ctx.planned) {
+                        tree.taken(&self.from, planned, &final_to);
+                    }
+                    let path = final_to.display().to_string();
+                    fl!("copy-name-lost", path = path).into()
+                } else {
+                    ctx.commit_error(err)
+                });
             }
             if result.is_err()
                 && !cut_off
@@ -3019,8 +3043,12 @@ impl Op {
             })
             && let Some(planned) = &ctx.planned
         {
-            ctx.unsaved
-                .push((self.from.clone(), planned.clone(), final_to.clone()));
+            ctx.unsaved.push((
+                self.from.clone(),
+                planned.clone(),
+                final_to.clone(),
+                checkpointed,
+            ));
         }
 
         if overwrite {
@@ -4262,6 +4290,11 @@ mod tests {
     #[test(compio::test)]
     async fn a_file_that_takes_the_name_late_is_asked_about_and_kept() {
         for &route in ROUTES {
+            // A name held by a checkpoint is lost to the copy: see
+            // `a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file`
+            if route == Route::CheckpointedCopy {
+                continue;
+            }
             for answer in [
                 ReplaceResult::Replace(false),
                 ReplaceResult::KeepBoth(false),
@@ -4346,13 +4379,250 @@ mod tests {
                 .to_string();
             if route != Route::QuickMove {
                 let path = to.display().to_string();
-                let expected = fl!("destination-name-taken", path = path);
+                let expected = if route == Route::CheckpointedCopy {
+                    fl!("copy-name-lost", path = path)
+                } else {
+                    fl!("destination-name-taken", path = path)
+                };
                 assert!(message.contains(&expected), "{route:?}: {message}");
             }
             assert_eq!(questions, 0, "{route:?}");
             assert!(to.is_dir(), "{route:?}");
             assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG], "{route:?}");
         }
+    }
+
+    /// What another program does to the name a large copy holds with an empty file.
+    #[derive(Clone, Copy, Debug)]
+    enum Taking {
+        Replaced,
+        ReplacedEmpty,
+        WrittenTo,
+        Touched,
+    }
+
+    const TAKINGS: [Taking; 4] = [
+        Taking::Replaced,
+        Taking::ReplacedEmpty,
+        Taking::WrittenTo,
+        Taking::Touched,
+    ];
+
+    /// Does `taking` to the held name `to`, returning what is left there.
+    fn take_name(taking: Taking, to: &Path) -> Vec<u8> {
+        let theirs = to.with_file_name("theirs");
+        match taking {
+            Taking::Replaced => {
+                fs::write(&theirs, "theirs").unwrap();
+                fs::rename(&theirs, to).unwrap();
+            }
+            Taking::ReplacedEmpty => {
+                fs::File::create(&theirs).unwrap();
+                fs::rename(&theirs, to).unwrap();
+            }
+            Taking::WrittenTo => fs::write(to, "theirs").unwrap(),
+            Taking::Touched => fs::File::options()
+                .write(true)
+                .open(to)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap(),
+        }
+        fs::read(to).unwrap()
+    }
+
+    #[test(compio::test)]
+    async fn a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file() {
+        for taking in TAKINGS {
+            for verify in [false, true] {
+                let what = format!("{taking:?} verify={verify}");
+                let tmp = tempdir().unwrap();
+                let [from, to, store] = ["from", "to", "store"].map(|n| tmp.path().join(n));
+                fs::create_dir(&from).unwrap();
+                fs::write(from.join("big"), vec![b'n'; BIG]).unwrap();
+                let source = fs::metadata(from.join("big")).unwrap();
+                let copy = to.join("big");
+                let left = Rc::new(RefCell::new(None));
+                let mut context = Context::new(Controller::default())
+                    .with_verify(verify)
+                    .with_recovery(Some(store.clone()))
+                    .on_replace(|_, _| panic!("asked about a name the copy held"))
+                    .on_progress({
+                        let (copy, left) = (copy.clone(), left.clone());
+                        move |_, progress| {
+                            if progress.current_bytes > 0 && left.borrow().is_none() {
+                                assert_eq!(fs::read(&copy).unwrap(), b"", "held while copying");
+                                *left.borrow_mut() = Some(take_name(taking, &copy));
+                            }
+                        }
+                    });
+
+                let error = context
+                    .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: reported as copied"))
+                    .to_string();
+
+                let path = copy.display().to_string();
+                assert!(
+                    error.contains(&fl!("copy-name-lost", path = path)),
+                    "{what}: {error}"
+                );
+                let left = left.take().expect("the name was taken");
+                assert_eq!(fs::read(&copy).unwrap(), left, "{what}");
+                assert_eq!(names(&to), ["big"], "{what}");
+                assert_eq!(names(&store), [] as [&str; 0], "{what}");
+                let now = fs::metadata(from.join("big")).unwrap();
+                assert_eq!(
+                    fs::read(from.join("big")).unwrap(),
+                    vec![b'n'; BIG],
+                    "{what}"
+                );
+                assert_eq!(
+                    now.modified().unwrap(),
+                    source.modified().unwrap(),
+                    "{what}"
+                );
+                // Only the folder that was made is shown
+                assert_eq!(context.op_sel.selected, std::slice::from_ref(&to), "{what}");
+                assert_eq!(context.totals.files_done, 0, "{what}");
+                assert_eq!(context.op_sel.verified, 0, "{what}");
+            }
+        }
+    }
+
+    #[test(compio::test)]
+    async fn a_cancelled_resume_leaves_no_claim_on_a_name_it_only_held() {
+        let tmp = tempdir().unwrap();
+        let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let large = vec![b'n'; BIG];
+        fs::write(from.join("big"), &large).unwrap();
+        let items = vec![(from.clone(), to.clone())];
+        drop(TreeRecord::create(&store, &items, false).unwrap());
+
+        // Cancelled while the large file is copied, with its name held
+        let controller = Controller::default();
+        let mut context = Context::new(controller.clone())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store))
+            .on_progress(move |_, progress| {
+                if progress.current_bytes > 0 {
+                    controller.cancel();
+                }
+            });
+        assert!(!matches!(
+            context
+                .recursive_copy_or_move(items.clone(), Method::Copy)
+                .await,
+            Ok(OpFlow::Continue)
+        ));
+        assert_eq!(names(&to), [] as [&str; 0]);
+        // Then another program puts the start of the source there
+        fs::write(to.join("big"), &large[..BIG / 2]).unwrap();
+
+        let asked = Rc::new(Cell::new(0));
+        let mut context = Context::new(Controller::default())
+            .with_recovery(Some(store.clone()))
+            .with_resumed(tree_record(&store))
+            .on_replace({
+                let asked = asked.clone();
+                move |_, _| {
+                    asked.set(asked.get() + 1);
+                    Box::pin(async { ReplaceResult::Cancel })
+                }
+            });
+        _ = context
+            .recursive_copy_or_move(items.clone(), Method::Copy)
+            .await;
+        assert_eq!(asked.get(), 1);
+        assert_eq!(fs::read(to.join("big")).unwrap(), &large[..BIG / 2]);
+
+        let record = tree_checkpoint::all(&store).remove(0).path;
+        assert_eq!(tree_checkpoint::discard(&record).unwrap(), None);
+        assert_eq!(fs::read(to.join("big")).unwrap(), &large[..BIG / 2]);
+        assert_eq!(names(&to), ["big"]);
+        assert_eq!(names(&store), [] as [&str; 0]);
+    }
+
+    #[test(compio::test)]
+    async fn resuming_asks_before_replacing_a_file_that_took_a_held_name() {
+        let tmp = tempdir().unwrap();
+        let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let large = vec![b'n'; BIG];
+        // Placed there by another program: nothing, the start, the whole source, and a touch
+        let taken = ["empty", "start", "same", "touched"];
+        let items = taken
+            .iter()
+            .chain(&["last"])
+            .map(|name| (from.join(name), to.join(name)))
+            .collect::<Vec<_>>();
+        let mut record = TreeRecord::create(&store, &items, false).unwrap();
+        for (name, content) in [
+            ("empty", &b""[..]),
+            ("start", &large[..BIG / 2]),
+            ("same", &large),
+            ("touched", b""),
+        ] {
+            let (source, copy) = (from.join(name), to.join(name));
+            fs::write(&source, &large).unwrap();
+            record.holding(&source, &copy, &copy);
+            drop(Checkpoint::create(&store, &source, &copy, false).unwrap());
+            if name == "touched" {
+                take_name(Taking::Touched, &copy);
+            } else {
+                let theirs = to.join("theirs");
+                fs::write(&theirs, content).unwrap();
+                fs::rename(&theirs, &copy).unwrap();
+            }
+        }
+        fs::write(from.join("last"), "last").unwrap();
+        drop(record);
+        let contents = || taken.map(|name| fs::read(to.join(name)).unwrap());
+        let before = contents();
+
+        let resume = async |fail| {
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let mut context = Context::new(Controller::default())
+                .with_recovery(Some(store.clone()))
+                .with_resumed(tree_record(&store))
+                .on_replace({
+                    let asked = asked.clone();
+                    move |op, _| {
+                        asked.borrow_mut().push(op.to.clone());
+                        Box::pin(async { ReplaceResult::Skip(false) })
+                    }
+                });
+            context.fail_copy_after = fail;
+            let result = context
+                .recursive_copy_or_move(items.clone(), Method::Copy)
+                .await;
+            (result, asked.take())
+        };
+        // Stops at the last file, so that the record of the job stays
+        let (result, asked) = resume(Some(1)).await;
+        assert!(result.is_err());
+        assert_eq!(
+            asked,
+            ["empty", "start", "touched"].map(|name| to.join(name))
+        );
+        assert_eq!(contents(), before);
+        assert_eq!(copy_checkpoint::saved(&store), []);
+
+        // Nothing there is the job's own now, also not the file that matched
+        for name in taken {
+            fs::write(from.join(name), "changed since").unwrap();
+        }
+        let (result, asked) = resume(None).await;
+        result.unwrap();
+        assert_eq!(asked, taken.map(|name| to.join(name)));
+        assert_eq!(contents(), before);
+        assert_eq!(fs::read_to_string(to.join("last")).unwrap(), "last");
+        assert_eq!(names(&store), [] as [&str; 0]);
     }
 
     #[test(compio::test)]

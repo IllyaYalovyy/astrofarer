@@ -194,6 +194,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   leaves the file and says where it is. Moves
   within a network folder or phone without hard links rename the file instead
   of failing after a conflict, and a copy over a link that leads nowhere asks first.
+- A copy of a file of 64 MiB or more now fails, naming the file, when another
+  program replaces, writes to or touches the empty file holding its name. That
+  file is left as it is, and the copy is not counted as done. Resuming an
+  interrupted folder copy asks before replacing such a file, even one that
+  matches the source, and discarding the copy leaves it.
 - Retrying an interrupted move with **Replace** finishes moving files already
   linked at the destination. Dragging across mount points keeps the sources.
 - Moves that fall back to GIO save the copied file before removing the source.

@@ -31,6 +31,28 @@ pub(super) fn publish_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 /// `Unsupported` where the system or the filesystem cannot promise that.
 #[cfg(target_os = "linux")]
 pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with(from, to, libc::RENAME_NOREPLACE)
+}
+
+/// Swap the files at `a` and `b` in one step, failing with `NotFound` if either is missing. Fails
+/// with `Unsupported` where the system or the filesystem cannot do that.
+#[cfg(target_os = "linux")]
+pub(super) fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    rename_with(a, b, libc::RENAME_EXCHANGE)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn rename_new(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn exchange(_a: &Path, _b: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -44,7 +66,7 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
             c_from.as_ptr(),
             libc::AT_FDCWD,
             c_to.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     if result == 0 {
@@ -55,11 +77,6 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => io::ErrorKind::Unsupported.into(),
         _ => error,
     })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn rename_new(_from: &Path, _to: &Path) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Remove the file at `path` if `ours` tells that it is the one the operation made, without
