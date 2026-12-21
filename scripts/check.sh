@@ -4,6 +4,9 @@
 # status check: scripts/check.sh fmt|clippy|test.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Every stage builds another variant, so incremental caches are rarely reused,
+# and Cargo never removes them: they would fill the disk.
+export CARGO_INCREMENTAL=0
 
 stage_fmt() {
     cargo fmt --all -- --check

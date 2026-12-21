@@ -7,7 +7,9 @@ Clippy, property tests, 5,000 Shuttle schedules, the application's three feature
 configurations, the tests of the thumbnailer and applet crates, and all workspace
 targets. Core Clippy warnings fail the check;
 workspace-wide lock/RefCell guards held across await also fail it. Other existing
-application warnings remain visible.
+application warnings remain visible. It builds with `CARGO_INCREMENTAL=0`, so
+its many variants do not pile up incremental caches in `target`; `cargo build`
+and `cargo test` run outside the script stay incremental.
 
 ## Headless UI tests
 
