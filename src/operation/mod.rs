@@ -719,15 +719,30 @@ fn unique_path(from: &Path, to: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf
         return to.to_owned();
     }
     unique_paths(from, to, from.is_dir())
+        .map(longest_accepted)
         .find(|path| !taken(path))
         .expect("numbered names")
 }
 
+/// The first of `spellings` that the drive does not call too long. If it calls all of them that,
+/// the longest, for the operation to report.
+fn longest_accepted(mut spellings: impl Iterator<Item = PathBuf>) -> PathBuf {
+    let too_long = |path: &PathBuf| matches!(path.symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::InvalidFilename);
+    let longest = spellings.next().expect("a spelling");
+    if !too_long(&longest) {
+        return longest;
+    }
+    spellings.find(|path| !too_long(path)).unwrap_or(longest)
+}
+
+/// The name of `from` inside `to`, then numbered ones. Each comes in one or more spellings, the
+/// longest first. Drives differ in how long a name may be and in how they count it, so whoever
+/// looks a spelling up and hears that it is too long goes on to the next.
 fn unique_paths<'a>(
     from: &'a Path,
     to: &'a Path,
     is_dir: bool,
-) -> impl Iterator<Item = PathBuf> + 'a {
+) -> impl Iterator<Item = impl Iterator<Item = PathBuf>> + 'a {
     // List of compound extensions to check
     const COMPOUND_EXTENSIONS: &[&str] = &[
         ".tar.gz",
@@ -761,15 +776,58 @@ fn unique_paths<'a>(
         }
     };
 
-    std::iter::once(to.join(file_name)).chain((1..).map(move |n| {
-        let mut name = stem.clone();
-        name.push(format!(" ({} {n})", fl!("copy_noun")));
-        if let Some(ext) = ext {
-            name.push(".");
-            name.push(ext);
+    (0..).map(move |n| {
+        // The name itself comes first, as it is
+        let mut number = OsString::new();
+        let (mut start, mut tail) = (file_name.to_owned(), OsString::new());
+        if n > 0 {
+            number.push(format!(" ({} {n})", fl!("copy_noun")));
+            start.clone_from(&stem);
+            tail.clone_from(&number);
+            if let Some(ext) = ext {
+                tail.push(".");
+                tail.push(ext);
+            }
         }
-        to.join(name)
-    }))
+        // A numbered name gets shorter by giving up the end of its stem. If even an empty stem
+        // leaves no room for the extension, what follows the dot is only the end of a long name,
+        // and the whole name is cut instead
+        std::iter::successors(
+            Some((start, tail)),
+            move |(start, tail)| match without_last_char(start) {
+                Some(start) => Some((start.to_owned(), tail.clone())),
+                None => (*tail != number).then(|| (file_name.to_owned(), number.clone())),
+            },
+        )
+        .map(|(mut name, tail)| {
+            name.push(tail);
+            name
+        })
+        // FAT looks up a name it cannot store without complaint. No drive takes more than 255
+        // UTF-16 units, so longer ones are not offered
+        .filter(move |name| n == 0 || name.to_string_lossy().encode_utf16().count() <= 255)
+        .take(if n == 0 { 1 } else { usize::MAX })
+        .map(move |name| to.join(name))
+    })
+}
+
+/// `name` without its last character, or without its last byte where that is not part of one.
+#[cfg(unix)]
+fn without_last_char(name: &OsStr) -> Option<&OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = name.as_bytes();
+    let end = bytes.utf8_chunks().last()?;
+    let cut = match end.valid().chars().next_back() {
+        Some(last) if end.invalid().is_empty() => last.len_utf8(),
+        _ => 1,
+    };
+    Some(OsStr::from_bytes(&bytes[..bytes.len() - cut]))
+}
+
+#[cfg(not(unix))]
+fn without_last_char(_name: &OsStr) -> Option<&OsStr> {
+    None
 }
 
 /// Create a hidden, uniquely named staging file in `dir` (mode `0666` minus the umask, like a

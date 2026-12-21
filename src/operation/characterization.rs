@@ -1589,6 +1589,104 @@ async fn same_named_items_with_names_that_are_not_utf8_keep_both() {
 }
 
 #[test(compio::test)]
+async fn keep_both_shortens_a_name_as_long_as_the_drive_allows() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let copy = fl!("copy_noun");
+    // Linux drives take 255 bytes. This many are left beside the number and `ext`
+    let room = |ext: &str| 255 - format!(" ({copy} 1){ext}").len();
+    let long_ext = format!(".{}", "x".repeat(245));
+    let dotted = format!("Mr. {}", "a".repeat(251));
+    // The name, what is kept of it before the number, and what follows the number
+    let cases: [(Vec<u8>, Vec<u8>, &str); 7] = [
+        (
+            format!("{}.html", "a".repeat(250)).into(),
+            "a".repeat(room(".html")).into(),
+            ".html",
+        ),
+        // The cut falls between characters
+        (
+            format!("{}.html", "é".repeat(125)).into(),
+            "é".repeat(room(".html") / 2).into(),
+            ".html",
+        ),
+        (
+            format!("{}.tar.gz", "€".repeat(82)).into(),
+            "€".repeat(room(".tar.gz") / 3).into(),
+            ".tar.gz",
+        ),
+        // A name in an older encoding is cut between bytes
+        (
+            [&[0xa3; 251][..], b".txt"].concat(),
+            vec![0xa3; room(".txt")],
+            ".txt",
+        ),
+        // The extension just fits beside the number
+        (format!("nine char{long_ext}").into(), Vec::new(), &long_ext),
+        // There is no stem to cut
+        (".tar.gz".into(), Vec::new(), ".tar.gz"),
+        // What follows the dot is most of the name, not an extension that could be kept
+        (dotted.clone().into(), dotted[..room("")].into(), ""),
+    ];
+    for (name, kept, ext) in cases {
+        let name = OsString::from_vec(name);
+        let numbered = |n: u32| {
+            let mut numbered = kept.clone();
+            numbered.extend(format!(" ({copy} {n}){ext}").into_bytes());
+            PathBuf::from(OsString::from_vec(numbered))
+        };
+        for op in [copy_op, move_op] {
+            let (_tmp, src, dst) = src_dst();
+            for dir in [&src, &dst] {
+                let content = if *dir == src { "new" } else { "old" };
+                write(&dir.join("0.txt"), content, 0o644);
+                write(&dir.join(&name), content, 0o644);
+            }
+
+            // The answer for all is given at the first file. No question can show the name
+            // that is not UTF-8
+            perform_with(
+                op(&[&src.join("0.txt"), &src.join(&name)], &dst),
+                ReplaceResult::KeepBoth(true),
+            )
+            .await
+            .ok();
+
+            assert_eq!(
+                snapshot(&dst),
+                BTreeMap::from([
+                    (PathBuf::from("0.txt"), file("old", 0o644)),
+                    (self::numbered("0", Some("txt")), file("new", 0o644)),
+                    (PathBuf::from(&name), file("old", 0o644)),
+                    (numbered(1), file("new", 0o644)),
+                ])
+            );
+
+            // Pasting into its own folder numbers it the same way, past the taken name
+            perform(copy_op(&[&dst.join(&name)], &dst)).await.ok();
+            assert_eq!(fs::read_to_string(dst.join(numbered(2))).unwrap(), "old");
+        }
+    }
+}
+
+#[test]
+fn keep_both_offers_a_drive_that_counts_characters_the_whole_name_first() {
+    let copy = fl!("copy_noun");
+    // exFAT and NTFS store this, numbered, although it is well over 255 bytes
+    let title = "あ".repeat(100);
+
+    let first = super::unique_paths(Path::new(&format!("{title}.txt")), Path::new("usb"), false)
+        .nth(1)
+        .and_then(|mut spellings| spellings.next());
+
+    assert_eq!(
+        first,
+        Some(PathBuf::from(format!("usb/{title} ({copy} 1).txt")))
+    );
+}
+
+#[test(compio::test)]
 async fn same_named_items_onto_a_taken_name_ask_only_for_the_first() {
     let (_tmp, src, dst) = src_dst();
     let [first, second, ..] = same_named(&src);

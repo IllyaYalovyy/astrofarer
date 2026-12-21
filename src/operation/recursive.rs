@@ -5592,6 +5592,7 @@ mod tests {
             assert!(!second.exists());
             let staged = super::super::unique_paths(&first, &plain, false)
                 .nth(1)
+                .and_then(|mut spellings| spellings.next())
                 .unwrap();
             match action {
                 Finish => {

@@ -119,22 +119,29 @@ impl MoveDestinations {
         let is_dir = compio::fs::metadata(from)
             .await
             .is_ok_and(|entry| entry.is_dir());
-        for candidate in unique_paths(from, parent, is_dir) {
-            check(controller).await?;
-            if self.reserved.contains(&candidate) {
-                continue;
-            }
-            match checked_probe(&candidate, controller).await? {
-                Ok(_) => continue,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    self.reserve(&candidate);
-                    return Ok(candidate);
+        for spellings in unique_paths(from, parent, is_dir) {
+            let mut spellings = spellings.peekable();
+            while let Some(candidate) = spellings.next() {
+                check(controller).await?;
+                if self.reserved.contains(&candidate) {
+                    break;
                 }
-                Err(err) => {
-                    return Err(OperationError::from_err(
-                        format!("failed to check destination {}: {err}", candidate.display()),
-                        controller,
-                    ));
+                match checked_probe(&candidate, controller).await? {
+                    Ok(_) => break,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        self.reserve(&candidate);
+                        return Ok(candidate);
+                    }
+                    // The drive takes no name this long
+                    Err(err)
+                        if err.kind() == io::ErrorKind::InvalidFilename
+                            && spellings.peek().is_some() => {}
+                    Err(err) => {
+                        return Err(OperationError::from_err(
+                            format!("failed to check destination {}: {err}", candidate.display()),
+                            controller,
+                        ));
+                    }
                 }
             }
         }

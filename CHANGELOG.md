@@ -184,6 +184,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Keep both** now works for files and folders whose names are already as long
+  as the drive allows, such as some saved web pages and downloads, and so does
+  pasting one into its own folder. The end of the name is cut to make room for
+  the number, and the extension stays. Previously the job failed with "File name
+  too long".
 - Moving a folder together with an item inside it, as search results can list
   them, or the same item twice, is now refused before anything moves, also when
   dropped on the folder's parent or pasted into the folder. The message names the
