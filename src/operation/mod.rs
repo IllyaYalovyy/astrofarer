@@ -201,11 +201,15 @@ async fn copy_or_move(
 
         let context = Context::new(controller.clone()).with_verify(verify);
         let (context, from_to_pairs) = match method {
-            Method::Move { .. } => {
+            Method::Move { cross_device_copy } => {
                 controller
                     .check()
                     .await
                     .map_err(|state| OperationError::from_state(state, &controller))?;
+                // Moving a folder first would leave the selected items inside it missing.
+                if let Some(message) = overlapping_move(&paths, &to, cross_device_copy) {
+                    return Err(OperationError::from_err(message, &controller));
+                }
                 // A favorite can stop being a directory. Inspect its type without opening it.
                 let metadata = compio::fs::metadata(&to).await;
                 controller
@@ -249,6 +253,47 @@ async fn copy_or_move(
     })
     .await
     .map_err(wrap_compio_spawn_error)?
+}
+
+/// Describe the first item of a move to `to` that is selected twice or lies inside another
+/// selected folder, so that the whole move can be refused before anything changes. A drag
+/// (`cross_device_copy`) keeps a folder on another device or mount than `to`, copying it, so
+/// such a folder needs no refusal.
+pub fn overlapping_move(paths: &[PathBuf], to: &Path, cross_device_copy: bool) -> Option<String> {
+    let mut sorted: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    // Component order puts every path directly after the selected folders that contain it.
+    sorted.sort_unstable();
+    // Only a folder known to be on another device or mount than `to` is copied by a drag.
+    let copied = |folder: &Path| {
+        cross_device_copy
+            && matches!(
+                recursive::placement(
+                    folder,
+                    fs::symlink_metadata(folder).ok().as_ref(),
+                    recursive::destination_device(to),
+                    to,
+                    cfg!(target_os = "linux"),
+                ),
+                recursive::Placement::OtherDevice | recursive::Placement::OtherMount
+            )
+    };
+    sorted.windows(2).find_map(|pair| {
+        let (folder, path) = (pair[0], pair[1]);
+        if !path.starts_with(folder) || copied(folder) {
+            None
+        } else if path == folder {
+            Some(fl!(
+                "move-selected-twice",
+                path = path.display().to_string()
+            ))
+        } else {
+            Some(fl!(
+                "move-selected-inside",
+                path = path.display().to_string(),
+                folder = folder.display().to_string()
+            ))
+        }
+    })
 }
 
 /// Rename `from` to the name `to`, which was free, without replacing a file that has taken it

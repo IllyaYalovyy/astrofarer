@@ -444,6 +444,45 @@ fn write_directory(path: &Path, directory: bool) -> &Path {
     }
 }
 
+/// Where a source entry lies against the folder a drag writes it to. A drag copies, keeping
+/// the source, to another device or mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Placement {
+    OtherDevice,
+    OtherMount,
+    Same,
+    Unknown,
+}
+
+/// Where the source entry `from`, with `metadata`, lies against `directory`, on
+/// `destination_device`. Mounts are only compared when `mounts` is set.
+pub(super) fn placement(
+    from: &Path,
+    metadata: Option<&fs::Metadata>,
+    destination_device: Option<u64>,
+    directory: &Path,
+    mounts: bool,
+) -> Placement {
+    let device = metadata.and_then(device_of);
+    if let (Some(device), Some(destination_device)) = (device, destination_device)
+        && device != destination_device
+    {
+        return Placement::OtherDevice;
+    }
+    if !mounts {
+        return if device.is_some() && destination_device.is_some() {
+            Placement::Same
+        } else {
+            Placement::Unknown
+        };
+    }
+    match same_mount(from, directory) {
+        Some(true) => Placement::Same,
+        Some(false) => Placement::OtherMount,
+        None => Placement::Unknown,
+    }
+}
+
 /// A bind mount can have the same device number as the source.
 fn same_mount(from: &Path, directory: &Path) -> Option<bool> {
     #[cfg(target_os = "linux")]
@@ -1078,7 +1117,7 @@ fn device_of(meta: &fs::Metadata) -> Option<u64> {
 
 /// Device that would hold `path` once created: the one of its nearest existing ancestor.
 ///
-fn destination_device(path: &Path) -> Option<u64> {
+pub(super) fn destination_device(path: &Path) -> Option<u64> {
     path.ancestors()
         .find_map(|ancestor| fs::metadata(ancestor.join(".")).ok())
         .and_then(|meta| device_of(&meta))
@@ -1497,20 +1536,22 @@ impl Context {
                     })?;
                     to_parent.join(relative)
                 };
-                if let Some(destination_device) = destination_device_id
-                    && let Some(device) = metadata.as_ref().and_then(device_of)
-                {
-                    // Any entry on another device, including a mount inside the source,
-                    // makes the whole item a copy that leaves the source untouched.
-                    spans_devices |= device != destination_device;
-                }
-                if cfg!(target_os = "linux")
-                    && self.copy_across_mounts
-                    && !spans_devices
-                    && !spans_mounts
-                {
-                    spans_mounts =
-                        same_mount(from, write_directory(&to, file_type.is_dir())) != Some(true);
+                // Any entry on another device or mount, including a mount inside the source,
+                // makes the whole item a copy that leaves the source untouched.
+                if self.copy_across_mounts {
+                    let mounts = cfg!(target_os = "linux") && !spans_devices && !spans_mounts;
+                    match placement(
+                        from,
+                        metadata.as_ref(),
+                        destination_device_id,
+                        write_directory(&to, file_type.is_dir()),
+                        mounts,
+                    ) {
+                        Placement::OtherDevice => spans_devices = true,
+                        // A mount that cannot be told apart is taken as another one.
+                        Placement::OtherMount | Placement::Unknown if mounts => spans_mounts = true,
+                        _ => {}
+                    }
                 }
                 // A file whose size cannot be read leaves the total unknown.
                 let bytes = if entry.file_type().is_file() {

@@ -2801,7 +2801,10 @@ impl Tab {
                     Location::Desktop(to, ..)
                     | Location::Path(to)
                     | Location::Network(_, _, Some(to)) => {
-                        if let Ok(entries) = fs::read_dir(&to) {
+                        // A move of an overlapping selection is passed on whole, to be refused.
+                        let overlapping = matches!(from.kind, ClipboardKind::Cut { is_dnd }
+                            if crate::operation::overlapping_move(&from.paths, &to, is_dnd).is_some());
+                        if !overlapping && let Ok(entries) = fs::read_dir(&to) {
                             for i in entries.into_iter().filter_map(Result::ok) {
                                 let i = i.path();
                                 from.paths.retain(|p| &i != p);

@@ -85,7 +85,7 @@ use crate::operation::progress_text::{
 use crate::operation::progress_view::{footer_body, interrupted_row, pending_row, search_row};
 use crate::operation::{
     Controller, InterruptedCopy, Operation, OperationError, OperationErrorType, OperationSelection,
-    ReplaceResult, copy_unique_path,
+    ReplaceResult, copy_unique_path, overlapping_move,
 };
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
@@ -5587,6 +5587,18 @@ impl Application for App {
                 }
             }
             Message::PasteContents(to, mut contents) => {
+                // Check the whole selection, including a folder pasted into itself: the move
+                // refuses it before anything changes.
+                if let ClipboardKind::Cut { is_dnd } = contents.kind
+                    && overlapping_move(&contents.paths, &to, is_dnd).is_some()
+                {
+                    return self.operation(Operation::Move {
+                        paths: contents.paths,
+                        to,
+                        cross_device_copy: is_dnd,
+                        verify: self.config.verify_copies,
+                    });
+                }
                 contents.paths.retain(|p| *p != to);
                 if into_itself(&contents.paths, &to) {
                     log::warn!("not putting {:?} into itself at {to:?}", contents.paths);
@@ -12770,6 +12782,136 @@ mod extract_tests {
             .matches_image(PathBuf::from(artifacts).join("move-partially-completed.png"))
             .expect("write the dialog render");
         }
+    }
+
+    /// A move of a folder together with a file inside it is refused before anything moves,
+    /// whether pasted elsewhere, dropped on the folder's own parent or pasted into the folder,
+    /// and the failure dialog says how to correct the selection. Renders go to
+    /// `KTASK_ARTIFACT_DIR` when set; use `ICED_TEST_BACKEND=tiny-skia`.
+    #[test]
+    fn moving_a_folder_with_a_file_inside_it_moves_nothing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+        let report = src.join("report");
+        let file = report.join("q4/sales.txt");
+        let notes = src.join("notes.txt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(&file, "sales").unwrap();
+        fs::write(&notes, "notes").unwrap();
+        let mut app = app_in(&src);
+        let pane = app.tab_model.active();
+        let expected = fl!(
+            "move-selected-inside",
+            path = file.display().to_string(),
+            folder = report.display().to_string()
+        );
+        let cut = |is_dnd, paths: &[&PathBuf]| ClipboardPaste {
+            kind: ClipboardKind::Cut { is_dnd },
+            paths: paths.iter().map(|p| p.to_path_buf()).collect(),
+        };
+
+        let routes = [
+            Message::PasteContents(dest.clone(), cut(false, &[&notes, &file, &report])),
+            // A drag without a key, onto the folder that holds `report`
+            Message::TabMessage(
+                Some(pane),
+                tab::Message::Drop(Some((
+                    Location::Path(src.clone()),
+                    cut(true, &[&report, &file]),
+                ))),
+            ),
+            Message::PasteContents(report.clone(), cut(false, &[&report, &file])),
+        ];
+        for route in routes {
+            let id = app.pending_operation_id;
+            let _queued = app.update(route);
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let (tx, _rx) = mpsc::channel(1);
+            let error = compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+                .expect_err("the selection overlaps");
+            let _ = app.update(Message::PendingError(id, error));
+
+            assert_eq!(fs::read_to_string(&file).unwrap(), "sales");
+            assert_eq!(fs::read_dir(&report).unwrap().count(), 1);
+            assert!(notes.exists());
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+            let (operation, _, cause) = &app.failed_operations[&id];
+            let body = operation.failed_message(cause);
+            assert!(body.contains(&expected), "{body}");
+        }
+
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                Size::new(640.0, 520.0),
+                Application::dialog(&app).expect("the failure dialog is shown"),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .expect("render the dialog")
+            .matches_image(PathBuf::from(artifacts).join("move-overlapping-selection.png"))
+            .expect("write the dialog render");
+        }
+    }
+
+    /// Shift-dragging a file onto the folder already holding a different file of that name,
+    /// together with that file, asks what to do and gives no numbered name: the file already
+    /// there is left out of the move, as the selection does not overlap.
+    #[test]
+    fn shift_drop_of_a_same_named_file_asks_to_replace() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, other) = (tmp.path().join("dest"), tmp.path().join("other"));
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(dest.join("notes.txt"), "kept").unwrap();
+        fs::write(other.join("notes.txt"), "incoming").unwrap();
+        let mut app = app_in(&dest);
+        let pane = app.tab_model.active();
+        app.modifiers = Modifiers::SHIFT;
+
+        let id = app.pending_operation_id;
+        let _queued = app.update(Message::TabMessage(
+            Some(pane),
+            tab::Message::Drop(Some((
+                Location::Path(dest.clone()),
+                ClipboardPaste {
+                    kind: ClipboardKind::Cut { is_dnd: true },
+                    paths: vec![dest.join("notes.txt"), other.join("notes.txt")],
+                },
+            ))),
+        ));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let (performed, mut asked) = start(operation, controller);
+        let question = next_question(&mut asked);
+        let Message::DialogPush(DialogPage::Replace { to, tx, .. }, _) = question else {
+            panic!("{question:?}");
+        };
+        assert_eq!(to.path_opt(), Some(&dest.join("notes.txt")));
+        tx.try_send(ReplaceResult::Cancel).unwrap();
+        let _ = performed.join().unwrap();
+
+        let names: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["notes.txt"]);
+        assert_eq!(fs::read_to_string(dest.join("notes.txt")).unwrap(), "kept");
+        assert_eq!(
+            fs::read_to_string(other.join("notes.txt")).unwrap(),
+            "incoming"
+        );
     }
 
     /// The setting is switched in Settings and reaches a pasted move, which then keeps its

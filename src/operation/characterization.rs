@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::futures::{StreamExt, future};
-use tempfile::{TempDir, tempdir};
+use tempfile::{TempDir, tempdir, tempdir_in};
 use test_log::test;
 use tokio::sync::Mutex as TokioMutex;
 use walkdir::WalkDir;
@@ -282,6 +282,178 @@ async fn move_several_items_in_one_operation() {
         ])
     );
     assert!(sel.ignored.is_empty() && sel.selected.is_empty());
+}
+
+/// A folder and an item inside it, a duplicate, and sibling folders whose names share a prefix
+fn overlap_fixture(src: &Path) -> [PathBuf; 5] {
+    let report = src.join("report");
+    fs::create_dir_all(report.join("2026/q4")).unwrap();
+    write(&report.join("2026/q4/sales.txt"), "sales", 0o644);
+    fs::create_dir(src.join("reports")).unwrap();
+    write(&src.join("reports/old.txt"), "old", 0o644);
+    write(&src.join("unrelated.txt"), "keep", 0o644);
+    [
+        src.join("unrelated.txt"),
+        report.clone(),
+        report.join("2026/q4/sales.txt"),
+        report.join("2026"),
+        src.join("reports"),
+    ]
+}
+
+/// Move each overlapping selection from `src` to `dst` and check that it is refused with
+/// nothing changed, then that `report` and `reports` still move together.
+async fn assert_overlapping_moves_are_refused(src: &Path, dst: &Path) {
+    let [unrelated, report, file, subfolder, reports] = overlap_fixture(src);
+    let (src_before, dst_before) = (snapshot(src), snapshot(dst));
+    let inside = |path: &Path, folder: &Path| {
+        fl!(
+            "move-selected-inside",
+            path = path.display().to_string(),
+            folder = folder.display().to_string()
+        )
+    };
+    let twice = fl!(
+        "move-selected-twice",
+        path = unrelated.display().to_string()
+    );
+    let cases = [
+        (
+            vec![unrelated.as_path(), &report, &file],
+            inside(&file, &report),
+        ),
+        (
+            vec![unrelated.as_path(), &file, &report],
+            inside(&file, &report),
+        ),
+        (
+            vec![unrelated.as_path(), &subfolder, &report],
+            inside(&subfolder, &report),
+        ),
+        (
+            vec![report.as_path(), &unrelated, &reports, &subfolder],
+            inside(&subfolder, &report),
+        ),
+        (vec![unrelated.as_path(), &reports, &unrelated], twice),
+    ];
+    for (paths, expected) in cases {
+        let out = perform(move_op(&paths, dst)).await;
+        assert_eq!(out.replace_requests, 0);
+        assert_eq!(out.err(), expected, "{paths:?}");
+        assert_eq!(snapshot(src), src_before, "{paths:?}");
+        assert_eq!(snapshot(dst), dst_before, "{paths:?}");
+    }
+
+    perform(move_op(&[&report, &reports], dst)).await.ok();
+    assert_eq!(
+        fs::read_to_string(dst.join("report/2026/q4/sales.txt")).unwrap(),
+        "sales"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("reports/old.txt")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        snapshot(src).into_keys().collect::<Vec<_>>(),
+        [PathBuf::from("unrelated.txt")]
+    );
+}
+
+#[test(compio::test)]
+async fn drag_on_the_same_drive_refuses_an_overlap_where_a_file_has_the_folder_name() {
+    let (_tmp, src, dst) = src_dst();
+    let [notes, report, sales, ..] = overlap_fixture(&src);
+    write(&dst.join("report"), "other", 0o644);
+    let (src_before, dst_before) = (snapshot(&src), snapshot(&dst));
+
+    let out = perform(Operation::Move {
+        paths: vec![notes, report.clone(), sales.clone()],
+        to: dst.clone(),
+        cross_device_copy: true,
+        verify: false,
+    })
+    .await;
+
+    assert_eq!(out.replace_requests, 0);
+    let expected = fl!(
+        "move-selected-inside",
+        path = sales.display().to_string(),
+        folder = report.display().to_string()
+    );
+    assert_eq!(out.err(), expected);
+    assert_eq!(snapshot(&src), src_before);
+    assert_eq!(snapshot(&dst), dst_before);
+}
+
+#[test(compio::test)]
+async fn move_refuses_a_folder_selected_with_items_inside_it() {
+    let (_tmp, src, dst) = src_dst();
+    assert_overlapping_moves_are_refused(&src, &dst).await;
+}
+
+#[test(compio::test)]
+async fn move_by_copying_refuses_a_folder_selected_with_items_inside_it() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_tmp, src, _) = src_dst();
+    let Ok(dst) = tempdir_in("/dev/shm") else {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    };
+    let device = |path: &Path| fs::metadata(path).unwrap().dev();
+    if device(&src) == device(dst.path()) {
+        eprintln!("skipped: the temporary directory and /dev/shm share one device");
+        return;
+    }
+    assert_overlapping_moves_are_refused(&src, dst.path()).await;
+}
+
+#[test(compio::test)]
+async fn drag_to_another_device_still_copies_a_folder_and_an_item_inside_it() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_tmp, src, _) = src_dst();
+    let Ok(dst) = tempdir_in("/dev/shm") else {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    };
+    let device = |path: &Path| fs::metadata(path).unwrap().dev();
+    if device(&src) == device(dst.path()) {
+        eprintln!("skipped: the temporary directory and /dev/shm share one device");
+        return;
+    }
+    let [_, report, file, ..] = overlap_fixture(&src);
+    let before = snapshot(&src);
+
+    // A drag without a key copies across devices and keeps the originals
+    let op = Operation::Move {
+        paths: vec![report, file],
+        to: dst.path().to_path_buf(),
+        cross_device_copy: true,
+        verify: false,
+    };
+    perform(op).await.ok();
+
+    assert_eq!(snapshot(&src), before);
+    let copied = |path: &str| fs::read_to_string(dst.path().join(path)).unwrap();
+    assert_eq!(copied("sales.txt"), "sales");
+    assert_eq!(copied("report/2026/q4/sales.txt"), "sales");
+}
+
+#[test(compio::test)]
+async fn copy_of_a_folder_with_an_item_inside_it_still_copies_both() {
+    let (_tmp, src, dst) = src_dst();
+    let [_, report, file, ..] = overlap_fixture(&src);
+    let before = snapshot(&src);
+
+    perform(copy_op(&[&report, &file], &dst)).await.ok();
+
+    assert_eq!(snapshot(&src), before);
+    assert_eq!(fs::read_to_string(dst.join("sales.txt")).unwrap(), "sales");
+    assert_eq!(
+        fs::read_to_string(dst.join("report/2026/q4/sales.txt")).unwrap(),
+        "sales"
+    );
 }
 
 #[test(compio::test)]
@@ -601,6 +773,74 @@ async fn move_drag_keeps_source_files_and_symlinks_across_a_bind_mount() {
             (PathBuf::from("fresh"), Entry::Link(target.clone())),
         ])
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn drag_across_a_bind_mount_copies_a_folder_and_an_item_inside_it() {
+    // Run this fixture in a private mount namespace via unshare.
+    if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
+        return;
+    }
+    use std::process::Command;
+
+    let (tmp, src, dst) = src_dst();
+    let backing = tmp.path().join("backing");
+    fs::create_dir(&backing).unwrap();
+    let [_, report, sales, ..] = overlap_fixture(&src);
+    let before = snapshot(&src);
+    let mount = |args: &[&Path]| Command::new(args[0]).args(&args[1..]).status().unwrap();
+    assert!(mount(&[Path::new("mount"), Path::new("--bind"), &backing, &dst]).success());
+    let moved = |cross_device_copy| Operation::Move {
+        paths: vec![report.clone(), sales.clone()],
+        to: dst.clone(),
+        cross_device_copy,
+        verify: false,
+    };
+
+    let refused = perform(moved(false)).await;
+    let unchanged = (snapshot(&src), snapshot(&dst));
+    // A drag without a key copies to another mount and keeps the originals
+    let dragged = perform(moved(true)).await;
+    let copied = snapshot(&dst);
+    assert!(mount(&[Path::new("umount"), &dst]).success());
+
+    let expected = fl!(
+        "move-selected-inside",
+        path = sales.display().to_string(),
+        folder = report.display().to_string()
+    );
+    assert_eq!(refused.err(), expected);
+    assert_eq!(unchanged.0, before);
+    assert!(unchanged.1.is_empty());
+    dragged.ok();
+    assert_eq!(snapshot(&src), before);
+    assert_eq!(copied[Path::new("sales.txt")], file("sales", 0o644));
+    assert_eq!(
+        copied[Path::new("report/2026/q4/sales.txt")],
+        file("sales", 0o644)
+    );
+
+    // A file named like the folder at the other mount is a conflict, not an overlap
+    let (occupied, held) = (tmp.path().join("occupied"), tmp.path().join("held"));
+    fs::create_dir(&occupied).unwrap();
+    fs::create_dir(&held).unwrap();
+    write(&held.join("report"), "other", 0o644);
+    assert!(mount(&[Path::new("mount"), Path::new("--bind"), &held, &occupied]).success());
+    let out = perform(Operation::Move {
+        paths: vec![report.clone(), sales.clone()],
+        to: occupied.clone(),
+        cross_device_copy: true,
+        verify: false,
+    })
+    .await;
+    assert!(mount(&[Path::new("umount"), &occupied]).success());
+
+    // The copy stops at that file, as it does without the overlap
+    let err = out.err();
+    assert!(err.contains("File exists"), "{err}");
+    assert_eq!(snapshot(&src), before);
+    assert_eq!(fs::read_to_string(held.join("report")).unwrap(), "other");
 }
 
 #[test(compio::test)]

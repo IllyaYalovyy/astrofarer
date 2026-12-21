@@ -184,6 +184,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Moving a folder together with an item inside it, as search results can list
+  them, or the same item twice, is now refused before anything moves, also when
+  dropped on the folder's parent or pasted into the folder. The message names the
+  item and asks to select it only once or select just the folder. Previously the
+  folder moved first and the move stopped partly done. A drag to another drive
+  or mount, which copies, still copies both.
 - Compressing no longer leaves out files and folders whose names are not valid
   Unicode text while reporting success. TAR archives now store those names as
   they are. A ZIP cannot, so creating one fails and names the first such item.
