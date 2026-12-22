@@ -184,6 +184,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Copy to** and **Move to** check the chosen folder as pasting does: a
+  folder is not put into itself.
 - The dialogs for a new file, a new folder and a new name now say that a name
   is taken when a link that leads nowhere has it, instead of offering to go on.
 - **Rename** no longer replaces another item that took the new name after the

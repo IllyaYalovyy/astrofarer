@@ -1396,6 +1396,23 @@ impl App {
         )
     }
 
+    /// The paths that a dialog for a destination was opened for and the folder chosen in it,
+    /// unless it was cancelled.
+    fn take_dialog_destination(
+        &mut self,
+        result: DialogResult,
+    ) -> Option<(Box<[PathBuf]>, PathBuf)> {
+        let file_dialog = self.file_dialog_opt.take()?;
+        let DialogResult::Open(chosen) = result else {
+            return None;
+        };
+        let window = self.windows.remove(&file_dialog.window_id())?;
+        let WindowKind::FileDialog(paths) = window.kind else {
+            return None;
+        };
+        Some((paths?, chosen.into_iter().next()?))
+    }
+
     fn move_to(&mut self, paths: &[impl AsRef<Path>]) -> Task<Message> {
         self.destination_selection_dialog(
             paths,
@@ -4489,29 +4506,11 @@ impl Application for App {
                 return self.copy_to(&selected_paths);
             }
             Message::CopyToResult(result) => {
-                match result {
-                    DialogResult::Cancel => {}
-                    DialogResult::Open(selected_paths) => {
-                        let mut file_paths = None;
-                        if let Some(file_dialog) = &self.file_dialog_opt
-                            && let Some(window) = self.windows.remove(&file_dialog.window_id())
-                            && let WindowKind::FileDialog(paths) = window.kind
-                        {
-                            file_paths = paths;
-                        }
-                        if let Some(file_paths) = file_paths
-                            && !selected_paths.is_empty()
-                        {
-                            self.file_dialog_opt = None;
-                            return self.operation(Operation::Copy {
-                                paths: file_paths.to_vec(),
-                                to: selected_paths[0].clone(),
-                                verify: self.config.verify_copies,
-                            });
-                        }
-                    }
+                if let Some((paths, to)) = self.take_dialog_destination(result) {
+                    let kind = ClipboardKind::Copy;
+                    let paths = paths.into_vec();
+                    return self.update(Message::PasteContents(to, ClipboardPaste { kind, paths }));
                 }
-                self.file_dialog_opt = None;
             }
             Message::Cut(entity_opt) => {
                 self.set_cut(entity_opt);
@@ -4885,29 +4884,13 @@ impl Application for App {
                 return self.extract_to(&selected_paths);
             }
             Message::ExtractToResult(result) => {
-                match result {
-                    DialogResult::Cancel => {}
-                    DialogResult::Open(selected_paths) => {
-                        let mut archive_paths = None;
-                        if let Some(file_dialog) = &self.file_dialog_opt
-                            && let Some(window) = self.windows.remove(&file_dialog.window_id())
-                            && let WindowKind::FileDialog(paths) = window.kind
-                        {
-                            archive_paths = paths;
-                        }
-                        if let Some(archive_paths) = archive_paths
-                            && !selected_paths.is_empty()
-                        {
-                            self.file_dialog_opt = None;
-                            return self.operation(Operation::Extract {
-                                paths: archive_paths,
-                                to: selected_paths[0].clone(),
-                                password: None,
-                            });
-                        }
-                    }
+                if let Some((paths, to)) = self.take_dialog_destination(result) {
+                    return self.operation(Operation::Extract {
+                        paths,
+                        to,
+                        password: None,
+                    });
                 }
-                self.file_dialog_opt = None;
             }
             Message::VerifyArchive(entity_opt) => {
                 // One check per archive, so that each gets its own result and password
@@ -5129,30 +5112,11 @@ impl Application for App {
                 return self.move_to(&selected_paths);
             }
             Message::MoveToResult(result) => {
-                match result {
-                    DialogResult::Cancel => {}
-                    DialogResult::Open(selected_paths) => {
-                        let mut file_paths = None;
-                        if let Some(file_dialog) = &self.file_dialog_opt
-                            && let Some(window) = self.windows.remove(&file_dialog.window_id())
-                            && let WindowKind::FileDialog(paths) = window.kind
-                        {
-                            file_paths = paths;
-                        }
-                        if let Some(file_paths) = file_paths
-                            && !selected_paths.is_empty()
-                        {
-                            self.file_dialog_opt = None;
-                            return self.operation(Operation::Move {
-                                paths: file_paths.to_vec(),
-                                to: selected_paths[0].clone(),
-                                cross_device_copy: false,
-                                verify: self.config.verify_copies,
-                            });
-                        }
-                    }
+                if let Some((paths, to)) = self.take_dialog_destination(result) {
+                    let kind = ClipboardKind::Cut { is_dnd: false };
+                    let paths = paths.into_vec();
+                    return self.update(Message::PasteContents(to, ClipboardPaste { kind, paths }));
                 }
-                self.file_dialog_opt = None;
             }
             Message::NetworkAuth(mounter_key, uri, auth, auth_tx) => {
                 return self.push_dialog(
