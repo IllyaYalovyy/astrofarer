@@ -1076,6 +1076,7 @@ pub struct Context {
     on_replace: Box<ReplaceHandler>,
     pub(crate) op_sel: OperationSelection,
     replace_result_opt: Option<ReplaceResult>,
+    /// The conflicts not yet answered, among them the one of the question being asked.
     remaining_conflicts: usize,
     /// What has been done of the whole operation, and what it amounts to.
     totals: Totals,
@@ -1508,6 +1509,7 @@ impl Context {
                         reused: OnceCell::new(),
                         verified_at: OnceCell::new(),
                         relocated_to: OnceCell::new(),
+                        counted: Cell::new(false),
                     }),
                     is_cleanup: false,
                     bytes,
@@ -1602,6 +1604,7 @@ impl Context {
                     .is_some_and(|tree| tree.journal.entry(&op.from, &op.to).is_some())
             {
                 self.remaining_conflicts += 1;
+                op.skipped.counted.set(true);
             }
         }
 
@@ -2191,7 +2194,17 @@ impl Context {
         let replace_result = match self.replace_result_opt {
             Some(result) => result,
             None if self.keeping_both => ReplaceResult::KeepBoth(false),
-            None => (self.on_replace)(op, self.remaining_conflicts, metadata).await,
+            None => {
+                // A name that a Keep both answer, an edit since an interrupted run or another
+                // program took after the first count is asked about like the counted ones.
+                if !op.skipped.counted.replace(true) {
+                    self.remaining_conflicts += 1;
+                }
+                let answer = (self.on_replace)(op, self.remaining_conflicts, metadata).await;
+                self.remaining_conflicts -= 1;
+                op.skipped.counted.set(false);
+                answer
+            }
         };
         self.check_move().await?;
 
@@ -2396,6 +2409,8 @@ pub struct Skip {
     verified_at: OnceCell<PathBuf>,
     /// Keep Both can change the destination of the write after cleanup was planned.
     relocated_to: OnceCell<PathBuf>,
+    /// Whether the conflicts still to answer include this file's.
+    counted: Cell<bool>,
 }
 
 #[derive(Debug)]
@@ -2496,7 +2511,6 @@ impl Op {
                 tree.taken(&self.from, planned, &self.to);
             }
             ctx.name_taken = true;
-            ctx.remaining_conflicts += 1;
             result = self.run_inner(ctx, progress.clone()).await;
         }
         if result.is_err() {

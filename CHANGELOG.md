@@ -184,6 +184,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Apply to all** in the Replace question of a copy or move now counts only
+  the conflicts still left, so it goes down after each answered question
+  instead of keeping the starting number.
 - **Copy to** and **Move to** check the chosen folder as pasting does: a
   folder is not put into itself.
 - The dialogs for a new file, a new folder and a new name now say that a name

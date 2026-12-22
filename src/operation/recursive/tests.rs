@@ -87,7 +87,7 @@ async fn resuming_asks_before_replacing_a_file_that_it_only_found_to_match() {
     fs::create_dir(&from).unwrap();
     fs::create_dir(&to).unwrap();
     // Copied in this order, so that the last one can fail after the others were looked at
-    let names_in_order = ["found", "taken", "edited", "written", "last"];
+    let names_in_order = ["found", "taken", "edited", "written", "last", "later"];
     let items = names_in_order.map(|name| (from.join(name), to.join(name)));
     let large = "n".repeat(BIG);
     for name in names_in_order {
@@ -110,6 +110,8 @@ async fn resuming_asks_before_replacing_a_file_that_it_only_found_to_match() {
     fs::write(to.join("edited"), "as copied").unwrap();
     record.copied(&from.join("edited"), &to.join("edited"), &to.join("edited"));
     fs::write(to.join("edited"), "edited").unwrap();
+    // There before the job, and asked about only after the edited one
+    fs::write(to.join("later"), "old").unwrap();
     // Written by the job, which stopped before recording it as copied
     writing(&mut record, "written");
     fs::write(to.join("written"), "written").unwrap();
@@ -130,13 +132,15 @@ async fn resuming_asks_before_replacing_a_file_that_it_only_found_to_match() {
     }
 
     let asked = Rc::new(RefCell::new(Vec::new()));
+    let counts = Rc::new(RefCell::new(Vec::new()));
     let mut context = Context::new(Controller::default())
         .with_recovery(Some(store.clone()))
         .with_resumed(tree_record(&store))
         .on_replace({
-            let asked = asked.clone();
-            move |op, _| {
+            let (asked, counts) = (asked.clone(), counts.clone());
+            move |op, remaining| {
                 asked.borrow_mut().push(op.to.clone());
+                counts.borrow_mut().push(remaining);
                 Box::pin(async { ReplaceResult::Skip(false) })
             }
         });
@@ -147,12 +151,15 @@ async fn resuming_asks_before_replacing_a_file_that_it_only_found_to_match() {
 
     assert_eq!(
         asked.take(),
-        ["found", "taken", "edited"].map(|name| to.join(name))
+        ["found", "taken", "edited", "later"].map(|name| to.join(name))
     );
+    // Each question counts its own file, also one the first count left out
+    assert_eq!(*counts.borrow(), [2, 2, 2, 1]);
     for (name, content) in [
         ("found", "found"),
         ("taken", large.as_str()),
         ("edited", "edited"),
+        ("later", "old"),
         // The job's own copy is replaced as before
         ("written", "changed since"),
         ("last", "last"),
@@ -523,6 +530,7 @@ fn lone_move(from: &Path, to: &Path) -> (Op, Progress) {
             reused: OnceCell::new(),
             verified_at: OnceCell::new(),
             relocated_to: OnceCell::new(),
+            counted: Cell::new(false),
         }),
         is_cleanup: false,
         bytes: BIG as u64,
@@ -3328,4 +3336,77 @@ async fn same_device_move_removes_source_tree() {
     assert!(from.symlink_metadata().is_err(), "source should be gone");
     assert_tree_complete(&to);
     assert_eq!(names(tmp.path()), ["moved"]);
+}
+
+#[test(compio::test)]
+async fn the_conflict_count_of_each_question_leaves_out_the_answered_ones() {
+    for method in [Method::Copy, MOVE] {
+        let tmp = tempdir().unwrap();
+        let [from, to] = ["from", "to"].map(|name| tmp.path().join(name));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(from.join(name), name).unwrap();
+            fs::write(to.join(name), "old").unwrap();
+        }
+        let counts = Rc::new(RefCell::new(Vec::new()));
+        let answers = RefCell::new(
+            [
+                ReplaceResult::Replace(false),
+                ReplaceResult::KeepBoth(false),
+                ReplaceResult::Skip(false),
+            ]
+            .into_iter(),
+        );
+        let mut ctx = Context::new(Controller::default()).on_replace({
+            let counts = counts.clone();
+            move |_, remaining| {
+                counts.borrow_mut().push(remaining);
+                let answer = answers.borrow_mut().next().unwrap();
+                Box::pin(async move { answer })
+            }
+        });
+        let items = ["a", "b", "c"].map(|name| (from.join(name), to.join(name)));
+        ctx.recursive_copy_or_move(items, method)
+            .await
+            .ok()
+            .unwrap();
+
+        assert_eq!(*counts.borrow(), [3, 2, 1]);
+    }
+}
+
+#[test(compio::test)]
+async fn the_question_counts_a_file_whose_name_an_earlier_keep_both_took() {
+    let tmp = tempdir().unwrap();
+    let [from, to] = ["from", "to"].map(|name| tmp.path().join(name));
+    fs::create_dir_all(&from).unwrap();
+    fs::create_dir_all(&to).unwrap();
+    let numbered = format!("photo ({} 1)", fl!("copy_noun"));
+    for name in ["photo", numbered.as_str()] {
+        fs::write(from.join(name), "new").unwrap();
+    }
+    fs::write(to.join("photo"), "old").unwrap();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let answers =
+        RefCell::new([ReplaceResult::KeepBoth(false), ReplaceResult::Skip(false)].into_iter());
+    let mut ctx = Context::new(Controller::default()).on_replace({
+        let asked = asked.clone();
+        move |op, remaining| {
+            asked.borrow_mut().push((op.to.clone(), remaining));
+            let answer = answers.borrow_mut().next().unwrap();
+            Box::pin(async move { answer })
+        }
+    });
+    // `photo` sorts before its numbered name, whatever order the drive lists them in
+    ctx.reverse_walk = Some(false);
+    ctx.recursive_copy_or_move([(from, to.clone())], Method::Copy)
+        .await
+        .ok()
+        .unwrap();
+
+    assert_eq!(
+        *asked.borrow(),
+        [(to.join("photo"), 1), (to.join(&numbered), 1)]
+    );
 }
