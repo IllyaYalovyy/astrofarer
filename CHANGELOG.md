@@ -275,6 +275,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - When compression or extraction cannot write its result, for example because a
   network share or drive was disconnected, the error names the failed step and
   the destination, and any temporary file or folder that could not be removed.
+- A folder extracted from a TAR-based archive (`.tar`, `.tar.gz`, `.tar.zst`
+  and others) appears only once its files are saved to the drive, as with ZIP,
+  7z and RAR. This also saves whatever else is waiting to be written to that
+  drive. If the drive goes away while saving, no folder appears and the error
+  names the saving step.
 - Cancelling or pausing compression and extraction takes effect while a large
   file or a folder with many items is being processed, not only afterwards.
 - A cancelled or failed extraction, such as of a damaged archive or with a wrong

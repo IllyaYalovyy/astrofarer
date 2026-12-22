@@ -43,6 +43,20 @@ pub(super) fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     rename_with(a, b, RenameFlags::EXCHANGE)
 }
 
+/// Flush everything pending on the filesystem that holds `file` to storage. Since Linux 5.8 this
+/// also fails if a write to any file there failed since `file` was opened.
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_filesystem(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: the descriptor stays open for the duration of the call
+    if unsafe { libc::syncfs(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(super) fn rename_new(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())

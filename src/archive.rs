@@ -765,16 +765,38 @@ impl<D: Part> Read for Parts<D> {
     }
 }
 
-/// Unpacks the TAR from `reader` into `directory` and then reads to the end. A compressed stream
-/// keeps its checksum there, after the last entry, and only that tells whether the data is intact.
+/// Unpacks the TAR from `reader` into `directory`, reads to the end and saves what was unpacked to
+/// storage. A compressed stream keeps its checksum after the last entry, and only that tells
+/// whether the data is intact.
 ///
 /// The checks for cancellation are on the unpacked side, as a little compressed input can hold a
 /// very large file.
 fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> io::Result<()> {
+    // Opened before anything is unpacked, so that the flush also reports a failed write to a file
+    // the library has already closed
+    #[cfg(target_os = "linux")]
+    let handle = {
+        // The private staging parent is on the same filesystem as the new folder. Its own
+        // permissions allow creating a file even if the new folder has restrictive defaults.
+        let staging = directory.parent().unwrap_or(directory);
+        let (file, path) = tempfile::NamedTempFile::new_in(staging)
+            .map_err(|e| io::Error::other(Unsaved(e)))?
+            .into_parts();
+        path.close().map_err(|e| io::Error::other(Unsaved(e)))?;
+        file
+    };
     let mut archive = tar::Archive::new(Controlled::new(reader, controller.clone()));
     archive.unpack(directory)?;
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    Ok(())
+    checkpoint(controller).map_err(io::Error::other)?;
+    // The library writes and closes each file itself, so the whole filesystem is flushed. On FAT
+    // and exFAT only saving a file or folder also empties the drive's write cache.
+    #[cfg(target_os = "linux")]
+    destination::reach(Stage::Save, directory)
+        .and_then(|()| destination::sync_filesystem(&handle))
+        .and_then(|()| handle.sync_all())
+        .map_err(|e| io::Error::other(Unsaved(e)))?;
+    checkpoint(controller).map_err(io::Error::other)
 }
 
 /// Fails unless `path` starts like a gzip-compressed TAR.
@@ -836,16 +858,15 @@ fn write_failure(
     if controller.is_cancelled() || source.get().is_some() {
         return None;
     }
+    // A known save failure belongs to the destination even when a library hides the OS error.
+    if let Some(unsaved) = error.get_ref().and_then(|e| e.downcast_ref::<Unsaved>()) {
+        return Some(Stage::Save.error(destination, &unsaved.0, controller));
+    }
     let cause = system_cause(error)?;
-    let stage = if error.get_ref().is_some_and(|e| e.is::<Unsaved>()) {
-        Stage::Save
-    } else {
-        Stage::Write
-    };
-    Some(stage.error(destination, cause, controller))
+    Some(Stage::Write.error(destination, cause, controller))
 }
 
-/// An error from flushing an unpacked file to storage.
+/// An error preparing for or flushing unpacked files to storage.
 #[derive(Debug)]
 struct Unsaved(io::Error);
 

@@ -185,6 +185,13 @@ fn system_errors_and_cancellation_are_not_blamed_on_the_archive() {
             .unwrap_err()
             .to_string();
         assert!(!error.contains("damaged"), "{name}: {error}");
+        #[cfg(target_os = "linux")]
+        if name == "a.tar.gz" {
+            assert!(error.contains("Saving"), "{name}: {error}");
+            assert!(error.contains(&*file.to_string_lossy()), "{name}: {error}");
+            assert!(error.contains("Not a directory"), "{name}: {error}");
+        }
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
 
         let controller = Controller::default();
         controller.cancel();
@@ -479,6 +486,280 @@ fn zip_cancelled_part_way_publishes_nothing() {
     })
     .unwrap_err();
 
+    assert!(controller.is_cancelled());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// A TAR of `entries`: a name, a type, the data or link target, and a mode.
+fn tar_of(entries: &[(&str, tar::EntryType, &[u8], u32)]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for &(name, kind, data, mode) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        header.set_mtime(1);
+        if kind.is_symlink() {
+            header.set_size(0);
+            builder
+                .append_link(
+                    &mut header,
+                    name,
+                    Path::new(std::str::from_utf8(data).unwrap()),
+                )
+                .unwrap();
+        } else {
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, name, data).unwrap();
+        }
+    }
+    builder.into_inner().unwrap()
+}
+
+#[test]
+fn tar_with_pipes_unpacks_at_once_and_writes_none() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let pipe = root.path().join("pipe");
+    let c_path = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the path is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    // Keeps a write to the pipe from blocking, so that it would show
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&pipe)
+        .unwrap();
+    use tar::EntryType::{Fifo, Regular, Symlink};
+    let archive = root.path().join("pipes.tar");
+    fs::write(
+        &archive,
+        tar_of(&[
+            ("inner-pipe", Fifo, b"", 0o644),
+            ("to-inner", Symlink, b"inner-pipe", 0o777),
+            ("to-outer", Symlink, pipe.as_os_str().as_bytes(), 0o777),
+            ("file", Regular, b"data", 0o644),
+            // A folder reached through a link that then leads to the pipe
+            ("hop", Symlink, b".", 0o777),
+            ("hop/through", Regular, b"data", 0o644),
+            ("hop/sub/deeper", Regular, b"data", 0o644),
+            ("hop", Symlink, pipe.as_os_str().as_bytes(), 0o777),
+        ]),
+    )
+    .unwrap();
+    let dest = root.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let (done, finished) = std::sync::mpsc::channel();
+    let (from, to) = (archive.clone(), dest.clone());
+    std::thread::spawn(move || {
+        let result = extract(&from, &to, &to, &None, &Controller::default());
+        done.send(result.map_err(|e| e.to_string())).unwrap();
+    });
+    let result = finished.recv_timeout(Duration::from_secs(5));
+    if result.is_err() {
+        // Lets an extraction stuck on the pipe go on, then fails
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe),
+        );
+        panic!("extraction did not finish");
+    }
+    result.unwrap().unwrap();
+
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"data");
+    assert_eq!(fs::read(dest.join("through")).unwrap(), b"data");
+    assert_eq!(fs::read(dest.join("sub/deeper")).unwrap(), b"data");
+    assert_eq!(fs::read_link(dest.join("to-outer")).unwrap(), pipe);
+    assert_eq!(fs::read_link(dest.join("hop")).unwrap(), pipe);
+    assert!(fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo());
+    let mut written = Vec::new();
+    match reader.read_to_end(&mut written) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => panic!("{e}"),
+    }
+    assert!(written.is_empty());
+}
+
+#[test]
+fn tar_entries_their_owner_may_not_read_keep_their_modes() {
+    use tar::EntryType::{Directory, Regular};
+    let (root, _outside, dest) = setup();
+    let archive = root.path().join("locked.tar");
+    fs::write(
+        &archive,
+        tar_of(&[
+            ("closed/", Directory, b"", 0o300),
+            ("closed/secret", Regular, b"secret", 0o000),
+            ("closed/sub/", Directory, b"", 0o000),
+        ]),
+    )
+    .unwrap();
+
+    extract(&archive, &dest, &dest, &None, &Controller::default()).unwrap();
+
+    let mode = |path: &str| {
+        fs::symlink_metadata(dest.join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("closed/secret"), 0o000);
+    assert_eq!(mode("closed/sub"), 0o000);
+    assert_eq!(mode("closed"), 0o300);
+    // Let the temporary folder be removed
+    fs::set_permissions(dest.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Extracts the TAR made by `build` for the folder it is unpacked into, as the app does.
+fn extract_tar_new(build: impl FnOnce(&Path) -> Vec<u8>) -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let archive = root.path().join("archive.tar");
+    let controller = Controller::default();
+    let out =
+        crate::operation::extraction::into_new_folder(root.path(), "out", &controller, |dir| {
+            fs::write(&archive, build(dir)).unwrap();
+            extract(&archive, dir, root.path(), &None, &controller)
+        })
+        .unwrap();
+    (root, out)
+}
+
+#[test]
+fn deep_tar_is_saved_and_published() {
+    // Holding a folder open for each level would pass the usual limit of 1,024 open files
+    let deep = vec!["a"; 600].join("/");
+    let (_root, out) = extract_tar_new(|_| {
+        tar_of(&[(
+            &format!("{deep}/file"),
+            tar::EntryType::Regular,
+            b"data",
+            0o644,
+        )])
+    });
+    assert_eq!(fs::read(out.join(&deep).join("file")).unwrap(), b"data");
+}
+
+#[test]
+fn file_written_through_a_short_link_near_the_path_limit_is_saved() {
+    use tar::EntryType::{Regular, Symlink};
+    let (_root, out) = extract_tar_new(|dir| {
+        // Folders of at most 100 bytes, whose full name is a few bytes short of 4,096
+        let length = 4088 - dir.as_os_str().len() - 1;
+        let mut names: Vec<String> = Vec::new();
+        let mut long = 0;
+        while long < length {
+            let name = (length - long).saturating_sub(1).clamp(1, 100);
+            long += name + usize::from(!names.is_empty());
+            names.push("l".repeat(name));
+        }
+        let long = names.join("/");
+        // Each link leads 8 folders further, through the one before it, and the last is short
+        let mut entries = vec![(format!("{long}/x"), Regular, String::new())];
+        let parts: Vec<_> = names.chunks(8).collect();
+        for (i, part) in parts.iter().enumerate() {
+            let through = match i {
+                0 => String::new(),
+                _ => format!("link{}/", i - 1),
+            };
+            let target = format!("{through}{}", part.join("/"));
+            assert!(target.len() < 1000, "{}", target.len());
+            let name = if i + 1 == parts.len() {
+                "short".to_owned()
+            } else {
+                format!("link{i}")
+            };
+            entries.push((name, Symlink, target));
+        }
+        // Its full name is longer than 4,095 bytes
+        assert!(dir.join(&long).join("file.txt").as_os_str().len() > 4095);
+        entries.push(("short/file.txt".to_owned(), Regular, "data".into()));
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, kind, data)| (name.as_str(), *kind, data.as_bytes(), 0o755))
+            .collect();
+        tar_of(&entries)
+    });
+    assert_eq!(fs::read(out.join("short/file.txt")).unwrap(), b"data");
+}
+
+#[test]
+fn tar_into_a_folder_its_owner_may_not_list_is_saved_and_keeps_its_mode() {
+    let (_root, out) = extract_tar_new(|dir| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o2300)).unwrap();
+        tar_of(&[("file", tar::EntryType::Regular, b"data", 0o644)])
+    });
+    assert_eq!(fs::read(out.join("file")).unwrap(), b"data");
+    assert_eq!(
+        fs::metadata(&out).unwrap().permissions().mode() & 0o7777,
+        0o2300
+    );
+    // Let the temporary folder be removed
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_empty_tar_does_not_change_folder_permissions() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("folder");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o2100)).unwrap();
+    let before = fs::metadata(&dir).unwrap();
+    // An empty TAR does not need to change the folder at all. A temporary chmod, even
+    // if restored, would update its ctime. Wait beyond the filesystem clock tick.
+    std::thread::sleep(Duration::from_millis(20));
+    unpack_tar(&tar_of(&[])[..], &dir, &Controller::default()).unwrap();
+    let after = fs::metadata(&dir).unwrap();
+    assert_eq!(after.mode(), before.mode());
+    assert_eq!(
+        (after.ctime(), after.ctime_nsec()),
+        (before.ctime(), before.ctime_nsec())
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn tar_cancelled_while_saving_publishes_nothing() {
+    use tar::EntryType::{Directory, Regular};
+    let bytes = tar_of(&[
+        ("locked/", Directory, b"", 0o555),
+        ("locked/one", Regular, b"first file", 0o644),
+        ("two", Regular, b"second file", 0o644),
+    ]);
+    let controller = Controller::default();
+    // Cancels once the archive is read to its end, when only saving is left
+    struct CancelAtEnd(io::Cursor<Vec<u8>>, Controller);
+    impl Read for CancelAtEnd {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.0.read(buf)?;
+            if count == 0 {
+                self.1.cancel();
+            }
+            Ok(count)
+        }
+    }
+    let archive = CancelAtEnd(io::Cursor::new(bytes), controller.clone());
+    let root = tempfile::tempdir().unwrap();
+    let unpacked = std::cell::Cell::new(false);
+
+    crate::operation::extraction::into_new_folder(root.path(), "out", &controller, |dir| {
+        let result = unpack_tar(archive, dir, &controller);
+        unpacked.set(fs::read(dir.join("two")).is_ok_and(|data| data == b"second file"));
+        result.map_err(|e| OperationError::from_err(e, &controller))
+    })
+    .unwrap_err();
+
+    assert!(unpacked.get());
     assert!(controller.is_cancelled());
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }

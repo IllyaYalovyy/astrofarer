@@ -3551,7 +3551,8 @@ async fn disconnect_during_extraction_keeps_the_archive_and_names_the_leftover()
     // `extract_write_failure_names_the_destination` covers those with a real error.
     for (archive_type, stages) in [
         (ArchiveType::Zip, &[Create, Write, Save, Publish][..]),
-        (ArchiveType::Tgz, &[Create, Publish][..]),
+        (ArchiveType::Tgz, &[Create, Save, Publish][..]),
+        (ArchiveType::TarZst, &[Save][..]),
     ] {
         for &stage in stages {
             let case = format!("{archive_type:?} {stage:?}");
