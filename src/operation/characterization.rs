@@ -614,6 +614,76 @@ async fn copy_onto_dangling_link_asks_and_keeps_it_unless_replaced() {
     }
 }
 
+/// Old archives, drives and other systems leave names that are not Unicode text.
+#[test(compio::test)]
+async fn conflicts_between_names_that_are_not_utf8_are_asked_and_answered() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = OsStr::from_bytes(b"caf\xe9.txt");
+    let mut numbered = OsStr::from_bytes(b"caf\xe9").to_owned();
+    numbered.push(format!(" ({} 1).txt", fl!("copy_noun")));
+    for (op, moving) in [
+        (copy_op as fn(&[&Path], &Path) -> _, false),
+        (move_op, true),
+    ] {
+        for answer in [
+            ReplaceResult::Replace(false),
+            ReplaceResult::KeepBoth(false),
+            ReplaceResult::Skip(false),
+            ReplaceResult::Cancel,
+        ] {
+            let (_tmp, src, dst) = src_dst();
+            write(&src.join(name), "new", 0o644);
+            write(&dst.join(name), "old", 0o644);
+
+            let out = perform_with(op(&[&src.join(name)], &dst), answer).await;
+            assert_eq!(out.replace_requests, 1, "{answer:?}");
+            out.ok();
+
+            let replaced = answer == ReplaceResult::Replace(false);
+            let kept_both = answer == ReplaceResult::KeepBoth(false);
+            let old = if replaced { "new" } else { "old" };
+            let mut expected = BTreeMap::from([(PathBuf::from(name), file(old, 0o644))]);
+            if kept_both {
+                expected.insert(PathBuf::from(&numbered), file("new", 0o644));
+            }
+            assert_eq!(snapshot(&dst), expected, "{answer:?}");
+            assert_eq!(
+                src.join(name).exists(),
+                !moving || !(replaced || kept_both),
+                "{answer:?}"
+            );
+        }
+    }
+}
+
+/// Folders merge, so the names inside them meet without ever being selected.
+#[test(compio::test)]
+async fn merged_folders_ask_about_names_that_are_not_utf8_and_apply_to_all() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let names = [b"caf\xe9", b"na\xefv"].map(|name| Path::new("d").join(OsStr::from_bytes(name)));
+    for op in [copy_op, move_op] {
+        let (_tmp, src, dst) = src_dst();
+        for (dir, content) in [(&src, "new"), (&dst, "old")] {
+            fs::create_dir(dir.join("d")).unwrap();
+            for name in &names {
+                write(&dir.join(name), content, 0o644);
+            }
+        }
+
+        let out = perform_with(op(&[&src.join("d")], &dst), ReplaceResult::Replace(true)).await;
+        assert_eq!(out.replace_requests, 1);
+        out.ok();
+
+        for name in &names {
+            assert_eq!(fs::read(dst.join(name)).unwrap(), b"new", "{name:?}");
+        }
+    }
+}
+
 #[test(compio::test)]
 async fn move_onto_existing_file_keep_both_adds_numbered_copy() {
     let (_tmp, src, dst) = src_dst();
@@ -1619,8 +1689,7 @@ async fn keep_both_shortens_a_name_as_long_as_the_drive_allows() {
                 write(&dir.join(&name), content, 0o644);
             }
 
-            // The answer for all is given at the first file. No question can show the name
-            // that is not UTF-8
+            // The answer for all is given at the first file
             perform_with(
                 op(&[&src.join("0.txt"), &src.join(&name)], &dst),
                 ReplaceResult::KeepBoth(true),

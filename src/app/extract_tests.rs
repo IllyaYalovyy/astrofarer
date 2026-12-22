@@ -1114,6 +1114,29 @@ fn move_onto_existing_file_can_keep_both() {
 }
 
 #[test]
+fn a_name_that_is_not_utf8_gets_the_replace_dialog() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let to = tmp.path().join("destination");
+    fs::create_dir(&to).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    let source = tmp.path().join(name);
+    fs::write(&source, "new").unwrap();
+    fs::write(to.join(name), "old").unwrap();
+
+    render_move_conflict_and_answer(
+        &source,
+        &to,
+        "non-utf8-name-replace-dialog.png",
+        fl!("replace"),
+        ReplaceResult::Replace(false),
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read(to.join(name)).unwrap(), b"new");
+}
+
+#[test]
 fn move_onto_fifo_link_renders_and_skips() {
     use std::os::unix::fs::{FileTypeExt, symlink};
 
@@ -1195,8 +1218,9 @@ fn render_move_conflict_and_answer(
         Size::new(800.0, 600.0),
         app.dialog().expect("a replace dialog"),
     );
+    let name = source.file_name().unwrap().to_string_lossy();
     for text in [
-        fl!("replace-title", filename = "a"),
+        fl!("replace-title", filename = name.as_ref()),
         fl!("original-file"),
         fl!("replace-with"),
         fl!("replace"),

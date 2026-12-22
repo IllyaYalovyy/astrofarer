@@ -17,7 +17,7 @@ use zip::AesMode::Aes256;
 use crate::app::{DialogPage, Message, REPLACE_BUTTON_ID};
 use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::config::IconSizes;
-use crate::item::{get_filename_from_path, item_from_entry, item_from_path};
+use crate::item::{Item, item_from_entry};
 use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
@@ -74,8 +74,6 @@ async fn handle_replace(
     let items = if let Some(to_metadata) = move_conflict {
         let prepared = compio::runtime::spawn_blocking(move || {
             let sizes = IconSizes::default();
-            let from_name = get_filename_from_path(&file_from)?;
-            let to_name = get_filename_from_path(&file_to)?;
             let from_metadata = move_destinations::probe(&file_from).map_err(|err| {
                 format!("failed to read metadata for {}: {err}", file_from.display())
             })?;
@@ -88,8 +86,8 @@ async fn handle_replace(
                 .then(|| fs::read_link(&file_to).ok())
                 .flatten();
             Ok((
-                item_from_entry(file_from, from_name, from_metadata, sizes),
-                item_from_entry(file_to, to_name, to_metadata, sizes),
+                replace_item(file_from, from_metadata, sizes),
+                replace_item(file_to, to_metadata, sizes),
                 from_link_target,
                 to_link_target,
             ))
@@ -104,8 +102,14 @@ async fn handle_replace(
         }
     } else {
         let sizes = IconSizes::default();
-        item_from_path(file_from, sizes)
-            .and_then(|from| item_from_path(file_to, sizes).map(|to| (from, to, None, None)))
+        let item = |path: PathBuf| match fs::metadata(&path) {
+            Ok(metadata) => Ok(replace_item(path, metadata, sizes)),
+            Err(err) => Err(format!(
+                "failed to read metadata for {}: {err}",
+                path.display()
+            )),
+        };
+        item(file_from).and_then(|from| item(file_to).map(|to| (from, to, None, None)))
     };
     let (item_from, item_to, from_link_target, to_link_target) = match items {
         Ok((from, to, from_link_target, to_link_target)) => (
@@ -139,6 +143,16 @@ async fn handle_replace(
         ))
         .await;
     rx.recv().await.unwrap_or(ReplaceResult::Cancel)
+}
+
+/// One side of the Replace question. A name that is not valid Unicode is shown with replacement
+/// marks; the operation goes on using the path.
+fn replace_item(path: PathBuf, metadata: fs::Metadata, sizes: IconSizes) -> Item {
+    let name = path.file_name().map_or_else(
+        || fl!("filesystem"),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    item_from_entry(path, name, metadata, sizes)
 }
 
 fn get_directory_name(file_name: &str) -> &str {

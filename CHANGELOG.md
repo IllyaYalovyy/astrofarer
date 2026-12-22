@@ -184,6 +184,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Copying or moving onto an existing file whose name is not valid Unicode text,
+  as old archives and drives can leave behind, now asks whether to replace it,
+  showing replacement marks for what cannot be read. Previously the job was
+  cancelled without a question.
 - Cancelling a file-service copy requests cancellation even if progress stalls.
   If storage may still be writing, the message identifies the destination to
   check before retrying. The source and any possible partial copy are kept.
