@@ -2006,21 +2006,18 @@ async fn rename_symlink_renames_the_link_not_its_target() {
 }
 
 #[test(compio::test)]
-async fn rename_onto_existing_file_silently_overwrites_it() {
+async fn rename_onto_existing_file_fails_and_keeps_both() {
     let tmp = tempdir().unwrap();
     let from = tmp.path().join("from.txt");
     let to = tmp.path().join("to.txt");
     write(&from, "new", 0o644);
     write(&to, "precious", 0o644);
 
-    let out = perform(rename_op(&from, &to)).await;
-    // KNOWN DEFECT: rename(2) replaces an existing destination file without any replace
-    // dialog, so the previous contents of `to` are lost.
-    assert_eq!(out.replace_requests, 0);
-    out.ok();
+    let msg = perform(rename_op(&from, &to)).await.err();
 
-    assert!(!from.exists());
-    assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+    assert!(msg.contains("File exists"), "{msg}");
+    assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+    assert_eq!(fs::read_to_string(&to).unwrap(), "precious");
 }
 
 #[test(compio::test)]
@@ -2034,13 +2031,10 @@ async fn rename_onto_incompatible_or_non_empty_destination_fails() {
     write(&file_path, "data", 0o644);
     let before = snapshot(tmp.path());
 
-    // A file cannot replace a directory, nor a directory a non-empty directory.
-    let msg = perform(rename_op(&file_path, &dir)).await.err();
-    assert!(msg.contains("Is a directory"), "{msg}");
-    let msg = perform(rename_op(&dir, &full)).await.err();
-    assert!(msg.contains("Directory not empty"), "{msg}");
-    let msg = perform(rename_op(&dir, &file_path)).await.err();
-    assert!(msg.contains("Not a directory"), "{msg}");
+    for (from, to) in [(&file_path, &dir), (&dir, &full), (&dir, &file_path)] {
+        let msg = perform(rename_op(from, to)).await.err();
+        assert!(msg.contains("File exists"), "{msg}");
+    }
 
     assert_eq!(snapshot(tmp.path()), before);
 }
@@ -2099,19 +2093,43 @@ async fn new_file_creates_empty_file_and_selects_it() {
 }
 
 #[test(compio::test)]
-async fn new_file_over_existing_file_truncates_it() {
+async fn new_file_over_existing_file_fails_and_keeps_its_contents() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("existing.txt");
     write(&path, "precious", 0o600);
 
-    // KNOWN DEFECT: creating a file that already exists succeeds and empties it instead of
-    // failing or picking a unique name, so existing data is lost.
-    let sel = perform(Operation::NewFile { path: path.clone() })
+    let msg = perform(Operation::NewFile { path: path.clone() })
         .await
-        .ok();
+        .err();
 
-    assert_eq!(fs::read(&path).unwrap(), b"");
-    assert_eq!(sel.selected, vec![path]);
+    assert!(msg.contains("File exists"), "{msg}");
+    assert_eq!(fs::read(&path).unwrap(), b"precious");
+}
+
+#[test(compio::test)]
+async fn a_paused_move_to_trash_lets_another_operation_run() {
+    let tmp = tempdir().unwrap();
+    let created = tmp.path().join("new.txt");
+    let paused = Controller::default();
+    paused.pause();
+    let to_trash = Operation::Delete {
+        paths: vec![tmp.path().join("missing")],
+    };
+
+    let trashing = perform_controlled(to_trash, ReplaceResult::Cancel, paused.clone());
+    let creating = async {
+        let created = perform(Operation::NewFile {
+            path: created.clone(),
+        })
+        .await;
+        paused.cancel();
+        created
+    };
+    let (trashed, created_file) = future::join(trashing, creating).await;
+
+    created_file.ok();
+    assert!(created.is_file());
+    assert!(trashed.result.is_err());
 }
 
 #[test(compio::test)]
@@ -2124,7 +2142,7 @@ async fn new_file_on_existing_directory_fails() {
         .await
         .err();
 
-    assert!(msg.contains("Is a directory"), "{msg}");
+    assert!(msg.contains("File exists"), "{msg}");
     assert!(path.is_dir());
 }
 

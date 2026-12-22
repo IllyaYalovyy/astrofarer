@@ -184,6 +184,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Rename** no longer replaces another item that took the new name after the
+  dialog was shown: it fails and both items stay as they were.
+- **New file** no longer empties a file that took the same name after the
+  dialog was shown: it fails and the file keeps its contents.
+- A paused move to the Trash no longer stops every other file operation until
+  it is resumed.
+- A malformed answer from the search index no longer stops the search with a
+  crash.
 - Items inside a folder in the Trash show the right original location when
   the folder had letters outside ASCII in its path. Each byte of such a letter
   was shown as a separate wrong character.

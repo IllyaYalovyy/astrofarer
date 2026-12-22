@@ -348,7 +348,7 @@ fn parse_rows(mut data: &[u8]) -> Option<Vec<Vec<&str>>> {
         let mut row = Vec::with_capacity(columns);
         let mut start = 0;
         for end in ends {
-            if end < start || values[end] != 0 {
+            if end < start || values.get(end) != Some(&0) {
                 return None;
             }
             row.push(std::str::from_utf8(&values[start..end]).ok()?);
@@ -567,6 +567,9 @@ pub(crate) mod tests {
         let mut bad = data.clone();
         bad[20..24].copy_from_slice(&17i32.to_ne_bytes());
         assert_eq!(parse_rows(&bad), None);
+        let mut past_the_values = data.clone();
+        past_the_values[20..24].copy_from_slice(&60i32.to_ne_bytes());
+        assert_eq!(parse_rows(&past_the_values), None);
         assert_eq!(parse_rows(&row(&["a", "b"])), Some(vec![vec!["a", "b"]]));
     }
 

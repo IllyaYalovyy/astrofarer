@@ -826,6 +826,30 @@ fn without_last_char(name: &OsStr) -> Option<&OsStr> {
 
 /// Create a hidden, uniquely named staging file in `dir` (mode `0666` minus the umask, like a
 /// normal file creation).
+/// Rename `from` to `to`, failing with `AlreadyExists` if another item has that name.
+fn rename_keeping_others(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let taken = || io::Error::from_raw_os_error(libc::EEXIST);
+    match destination::rename_new(from, to) {
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(taken());
+            }
+            fs::rename(from, to)
+        }
+        // Where names differ only by case and the filesystem ignores case, `to` names `from`
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let (old, new) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
+            if (old.dev(), old.ino()) != (new.dev(), new.ino()) {
+                return Err(err);
+            }
+            fs::rename(from, to)
+        }
+        renamed => renamed,
+    }
+}
+
 fn create_staging_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
     destination::reach(Stage::Create, dir)?;
     let mut builder = tempfile::Builder::new();
@@ -1977,12 +2001,10 @@ impl Operation {
             Self::Delete { paths } => {
                 let total = paths.len();
                 for (i, path) in paths.into_iter().enumerate() {
-                    futures::executor::block_on(async {
-                        controller
-                            .check()
-                            .await
-                            .map_err(|s| OperationError::from_state(s, &controller))
-                    })?;
+                    controller
+                        .check()
+                        .await
+                        .map_err(|s| OperationError::from_state(s, &controller))?;
 
                     controller.set_progress((i as f32) / (total as f32));
                     controller.set_files(i as u64, total as u64, Some(path.clone()));
@@ -2171,7 +2193,10 @@ impl Operation {
                         .check()
                         .await
                         .map_err(|s| OperationError::from_state(s, &controller))?;
-                    compio::fs::File::create(&path)
+                    compio::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
                         .await
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                     Result::<_, OperationError>::Ok(OperationSelection {
@@ -2246,8 +2271,10 @@ impl Operation {
                         .check()
                         .await
                         .map_err(|s| OperationError::from_state(s, &controller))?;
-                    compio::fs::rename(&from, &to)
+                    let (old, new) = (from.clone(), to.clone());
+                    compio::runtime::spawn_blocking(move || rename_keeping_others(&old, &new))
                         .await
+                        .map_err(wrap_compio_spawn_error)?
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: vec![from],
