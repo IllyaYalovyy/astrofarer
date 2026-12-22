@@ -2,6 +2,7 @@ use gio::prelude::*;
 use mime_guess::mime;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -37,25 +38,6 @@ thread_local! {
     pub(crate) static FORBID_TRASH_COUNT_QUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn percent_decode(s: &str) -> Option<String> {
-    let (mut r, mut b) = (String::with_capacity(s.len()), s.bytes());
-    while let Some(c) = b.next() {
-        if c == b'%' {
-            let (hi, lo) = (b.next()?, b.next()?);
-            let h = |x: u8| match x {
-                b'0'..=b'9' => Some(x - b'0'),
-                b'a'..=b'f' => Some(x - b'a' + 10),
-                b'A'..=b'F' => Some(x - b'A' + 10),
-                _ => None,
-            };
-            r.push((h(hi)? << 4 | h(lo)?) as char);
-        } else {
-            r.push(c as char);
-        }
-    }
-    Some(r)
-}
-
 /// For a path inside a trash `files/` directory, reconstruct the original path
 /// by reading the parent `.trashinfo` file.
 ///
@@ -70,9 +52,10 @@ pub fn original_path_for_trash_child(p: &Path) -> Option<PathBuf> {
     let mut trashinfo_name = top.as_os_str().to_os_string();
     trashinfo_name.push(".trashinfo");
     let info = std::fs::read_to_string(root.join("info").join(trashinfo_name)).ok()?;
-    let orig = percent_decode(info.lines().find_map(|l| l.strip_prefix("Path="))?.trim())?;
+    let encoded = info.lines().find_map(|l| l.strip_prefix("Path="))?.trim();
+    let orig: Vec<u8> = percent_encoding::percent_decode_str(encoded).collect();
     let rel = p.strip_prefix(files.join(top)).ok()?;
-    let mut result = PathBuf::from(&orig);
+    let mut result = PathBuf::from(OsString::from_vec(orig));
     if !rel.as_os_str().is_empty() {
         result.push(rel);
     }
@@ -109,7 +92,6 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
 
     let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = match size {
         TrashItemSize::Entries(_) => (
-            //TODO: make this a static
             "inode/directory".parse().unwrap(),
             folder_icon(&entry.original_path, sizes.grid()),
             folder_icon(&entry.original_path, sizes.list()),
@@ -376,5 +358,29 @@ impl TrashExt for Trash {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trashed_folder_with_a_non_ascii_name_gives_the_original_path_of_its_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("Trash");
+        let child = trash.join("files/notes/sub/a.txt");
+        fs::create_dir_all(child.parent().unwrap()).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        fs::write(
+            trash.join("info/notes.trashinfo"),
+            "[Trash Info]\nPath=/home/u/%D0%BD%D0%BE%D1%82%D0%B0%20%231\nDeletionDate=2026-01-01T00:00:00\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            original_path_for_trash_child(&child),
+            Some(PathBuf::from("/home/u/нота #1/sub/a.txt"))
+        );
     }
 }

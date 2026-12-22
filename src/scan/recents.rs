@@ -59,7 +59,6 @@ pub fn scan_recents(sizes: IconSizes) -> Vec<Item> {
 
 pub fn uri_to_path(uri: String) -> Option<PathBuf> {
     uri.parse::<url::Url>().ok().and_then(|url| {
-        //TODO support for external drive or cloud?
         if url.scheme() == "file" {
             url.to_file_path().ok()
         } else {

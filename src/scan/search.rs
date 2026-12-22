@@ -1,4 +1,5 @@
 use regex::Regex;
+use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -274,8 +275,8 @@ impl<'a> ContentReader<'a> {
                     done_rx.recv_timeout(EXTRACTION_POLL)
                 {
                     if self.cancelled.load(Ordering::Relaxed) {
-                        if let Ok(pid) = libc::pid_t::try_from(pid) {
-                            unsafe { libc::kill(pid, libc::SIGKILL) };
+                        if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                            let _ = kill_process(pid, Signal::KILL);
                         }
                         break;
                     }
@@ -709,7 +710,6 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             ignore::WalkBuilder::new(tab_path)
                 .standard_filters(false)
                 .hidden(!show_hidden)
-                //TODO: only use this on supported targets
                 .same_file_system(true)
                 .build_parallel()
                 .run(|| {
@@ -719,13 +719,11 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                         }
 
                         let Ok(entry) = entry_res else {
-                            // Skip invalid entries
                             return ignore::WalkState::Skip;
                         };
                         progress.checked.fetch_add(1, Ordering::Relaxed);
 
                         let Some(file_name) = entry.file_name().to_str() else {
-                            // Skip anything with an invalid name
                             return ignore::WalkState::Skip;
                         };
 

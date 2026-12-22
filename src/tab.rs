@@ -34,7 +34,6 @@ use std::fmt;
 use std::fs::{self, File};
 use std::hash::Hash;
 use std::io::Read;
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
@@ -83,16 +82,15 @@ use list_groups::{GROUP_HEADER_HEIGHT, ListEntry, ListMetrics, Motion};
 pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(500);
 pub const HOVER_DURATION: Duration = Duration::from_millis(1600);
 pub const TYPE_SELECT_TIMEOUT: Duration = Duration::from_millis(1000);
-//TODO: best limit for search items
 const MAX_SEARCH_LATENCY: Duration = Duration::from_millis(20);
 const MAX_SEARCH_RESULTS: usize = 200;
-//TODO: configurable thumbnail size?
 pub const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32);
 
-// Thumbnail generation semaphore - limits parallel thumbnail workers
-// Uses 4 workers for balanced throughput and memory usage
-pub static THUMB_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::const_new(num_cpus::get().min(4)));
+/// Limits how many thumbnails are made at once.
+pub static THUMB_SEMAPHORE: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    tokio::sync::Semaphore::const_new(workers.min(4))
+});
 
 pub(crate) static SORT_OPTION_FALLBACK: LazyLock<FxHashMap<String, (HeadingOptions, bool)>> =
     LazyLock::new(|| {
@@ -190,7 +188,6 @@ fn button_style(
     condensed_radius: bool,
     desktop: bool,
 ) -> theme::Button {
-    //TODO: move to libcosmic?
     let look = ItemLook {
         selected,
         highlighted,
@@ -306,7 +303,6 @@ fn tab_complete(path: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
     }
 
     completions.sort_by(|a, b| LANGUAGE_SORTER.compare(&a.0, &b.0));
-    //TODO: make the list scrollable?
     completions.truncate(8);
     Ok(completions)
 }
@@ -352,10 +348,7 @@ fn compare_known<T>(
 
 /// Name of a user of this system. This may wait for a directory service on the network.
 fn user_name(uid: u32) -> Option<String> {
-    #[cfg(unix)]
-    return uzers::get_user_by_uid(uid).and_then(|user| user.name().to_str().map(str::to_owned));
-    #[cfg(not(unix))]
-    return None;
+    uzers::get_user_by_uid(uid).and_then(|user| user.name().to_str().map(str::to_owned))
 }
 
 pub struct TaskWrapper(pub cosmic::Task<Message>);
@@ -628,10 +621,7 @@ impl fmt::Debug for SearchContextWrapper {
     }
 }
 
-// TODO when creating items, pass <Arc<SelectedItems>> to each item
-// as a drag data, so that when dnd is initiated, they are all included
 pub struct Tab {
-    //TODO: make more items private
     pub location: Location,
     pub location_ancestors: Vec<(Location, String)>,
     pub location_title: String,
@@ -793,7 +783,6 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        //TODO: is it possible to return a &str?
         self.location_title.clone()
     }
 
@@ -941,7 +930,6 @@ impl Tab {
         let forward = self.sort_direction || !self.can_sort_by(self.sort_name);
 
         if let Some(ref mut items) = self.items_opt {
-            // First, deselect all items
             for item in items.iter_mut() {
                 item.state.selected = false;
             }
@@ -969,7 +957,6 @@ impl Tab {
                 return self.select_focus.is_some();
             };
 
-            // Check if all entered characters are the same
             if !chars.all(|c| c == first) {
                 return self.select_focus.is_some();
             }
@@ -1162,7 +1149,6 @@ impl Tab {
             .find(|(_, header)| (header.y + header.height + 1.0 - rect.y).abs() < 0.5)
             .map_or(rect.y, |(_, header)| header.y);
 
-        //TODO: move to function
         let visible_rect = {
             let point = match self.scroll_opt {
                 Some(offset) => Point::new(0.0, offset.y),
@@ -1442,7 +1428,6 @@ impl Tab {
         self.location_title = self.location.title();
         self.edit_location = None;
         self.items_opt = None;
-        //TODO: remember scroll by location?
         self.scroll_opt = None;
         self.select_focus = None;
         self.search_context = None;
@@ -1454,7 +1439,6 @@ impl Tab {
             // Navigating in history
             self.history_i = history_i;
         } else {
-            // Truncate history to remove next entries
             self.history.truncate(self.history_i + 1);
 
             // Compact consecutive matching paths
@@ -1476,7 +1460,7 @@ impl Tab {
                 }
             }
 
-            // Push to the front of history
+            // Append to the history and make the new entry current
             self.history_i = self.history.len();
             self.history.push(location.clone());
         }
@@ -1718,7 +1702,6 @@ impl Tab {
                         Instant::now(),
                     ));
                 }
-                // Unhighlight all items when config changes
                 if let Some(ref mut items) = self.items_opt {
                     for item in items.iter_mut() {
                         item.state.highlighted = false;
@@ -1946,7 +1929,6 @@ impl Tab {
                     }
                 }
                 if let Some((row, col)) = pos_opt {
-                    // Should mod_shift be available?
                     self.select_position(row, col, mod_shift);
 
                     commands.extend(self.trigger_async_decode());
@@ -2021,8 +2003,6 @@ impl Tab {
                             self.select_position(row, col, mod_shift);
                         }
                     } else {
-                        // Select first item
-                        //TODO: select first in scroll
                         self.select_position(0, 0, mod_shift);
                     }
                     if let Some(offset) = self.select_focus_scroll() {
@@ -2177,8 +2157,6 @@ impl Tab {
                             }
                         }
                     } else {
-                        // Select first item
-                        //TODO: select first in scroll
                         self.select_position(0, 0, mod_shift);
                     }
                     if let Some(offset) = self.select_focus_scroll() {
@@ -2221,8 +2199,6 @@ impl Tab {
                             }
                         }
                     } else {
-                        // Select first item
-                        //TODO: select first in scroll
                         self.select_position(0, 0, mod_shift);
                     }
                     if let Some(offset) = self.select_focus_scroll() {
@@ -2269,8 +2245,6 @@ impl Tab {
                             self.select_position(row, col, mod_shift);
                         }
                     } else {
-                        // Select first item
-                        //TODO: select first in scroll
                         self.select_position(0, 0, mod_shift);
                     }
                     if let Some(offset) = self.select_focus_scroll() {
@@ -2392,7 +2366,7 @@ impl Tab {
                                     }
                                     ResolveResult::Cd(loc) => cd = Some(loc),
                                     ResolveResult::OpenTrash => commands.push(Command::OpenTrash),
-                                    ResolveResult::OpenProperties => {} //TODO: open properties?
+                                    ResolveResult::OpenProperties => {}
                                     _ => {}
                                 }
                             }
@@ -2404,7 +2378,6 @@ impl Tab {
                 }
             }
             Message::Reload => {
-                //TODO: support keeping selected locations without paths
                 let selected_paths = self
                     .selected_locations()
                     .into_iter()
@@ -2451,7 +2424,6 @@ impl Tab {
                     {
                         if let Some(path) = clicked_item.path_opt() {
                             if clicked_item.metadata.is_dir() {
-                                //cd = Some(Location::Path(path.clone()));
                                 commands.push(Command::OpenInNewTab(path.clone()));
                             } else {
                                 commands.push(Command::OpenFile(vec![path.clone()]));
@@ -2623,7 +2595,6 @@ impl Tab {
                     for item in self.items_opt().map_or(Vec::new(), |items| {
                         items.iter().filter(|item| item.state.selected).collect()
                     }) {
-                        #[cfg(unix)]
                         if let (Some(path), Some(mode)) = (
                             item.path_opt(),
                             item.file_metadata().map(|metadata| metadata.mode()),
@@ -2698,7 +2669,6 @@ impl Tab {
                                     false,
                                     widget::icon::Data::Svg(handle.clone()),
                                 )),
-                                //TODO: text thumbnails?
                                 ItemThumbnail::Text(_text) => None,
                             };
                             if let Some(handle) = handle_opt {
@@ -2713,7 +2683,6 @@ impl Tab {
                 }
             }
             Message::ImageDecoded(path, width, height, pixels, display_size, generation) => {
-                // Create handle from pre-decoded RGBA data (fast!)
                 let handle = widget::image::Handle::from_rgba(width, height, pixels);
 
                 // Store decoded image handle if generation still matches (not superseded)
@@ -3354,7 +3323,6 @@ impl Tab {
                     let (a_is_entry, a_size) = get_size(a.1);
                     let (b_is_entry, b_size) = get_size(b.1);
 
-                    //TODO: use folders_first?
                     match (a_is_entry, b_is_entry) {
                         (true, false) => Ordering::Less,
                         (false, true) => Ordering::Greater,
@@ -3491,7 +3459,6 @@ impl Tab {
             container = container.style(|t| {
                 let mut a = widget::container::Style::default();
                 let t = t.cosmic();
-                // todo use theme drop target color
                 let mut bg = t.accent_color();
                 bg.alpha = 0.2;
                 a.background = Some(Color::from(bg).into());
@@ -3514,7 +3481,6 @@ impl Tab {
             ..
         } = theme::spacing();
 
-        //TODO: display error messages when image not found?
         let mut name_opt = None;
         let mut element_opt: Option<Element<Message>> = None;
         if let Some(index) = self.select_focus
@@ -3582,7 +3548,6 @@ impl Tab {
                                 .align_x(cosmic::iced::Alignment::Center)
                                 .into()
                         } else {
-                            //TODO: use widget::image::viewer, when its zoom can be reset
                             crate::load_image::loaded_image(image_handle).into()
                         };
 
@@ -3644,7 +3609,6 @@ impl Tab {
             if let Some(element) = element_opt {
                 row = row.push(element);
             } else {
-                //TODO: what to do when no image?
                 row = row.push(space::horizontal().width(Length::Fill));
                 row = row.push(space::vertical().height(Length::Fill));
             }
@@ -3699,7 +3663,6 @@ impl Tab {
                 .width
         }
         fn text_width_body(content: &str) -> f32 {
-            //TODO: should libcosmic set the font when using widget::text::body?
             text_width(content, font::default(), 14.0, 20.0)
         }
         fn text_width_heading(content: &str) -> f32 {
@@ -3819,7 +3782,6 @@ impl Tab {
         if let Some(edit_location) = &self.edit_location {
             let mut text_input = None;
 
-            //TODO: allow editing other locations
             if let Location::Network(ref uri, ..) = edit_location.location {
                 let location = edit_location.location.clone();
                 text_input = Some(
@@ -3868,7 +3830,6 @@ impl Tab {
                         let selected = edit_location.selected == Some(i);
                         column = column.push(
                             widget::button::custom(widget::text::body(name))
-                                //TODO: match to design
                                 .class(if selected {
                                     theme::Button::Standard
                                 } else {
@@ -4133,7 +4094,6 @@ impl Tab {
             rows_m1 + 1
         };
 
-        //TODO: move to function
         let visible_rect = {
             // Use cached content height to clamp scroll offset after resize
             let max_scroll_y = self
@@ -4185,7 +4145,6 @@ impl Tab {
                 );
                 item.state.rect_opt.set(Some(item_rect));
 
-                //TODO: error if the row or col is already set?
                 while grid_elements.len() <= row {
                     grid_elements.push(Vec::new());
                 }
@@ -4209,7 +4168,6 @@ impl Tab {
                     for description in descriptions.into_iter().flatten() {
                         tooltip = format!("{tooltip}\n{description}");
                     }
-                    //TODO: one focus group per grid item (needs custom widget)
                     let buttons: Vec<Element<Message>> = vec![
                         widget::button::custom(with_badges(
                             widget::icon::icon(item.icon_handle_grid.clone())
@@ -4469,7 +4427,6 @@ impl Tab {
 
         let rule_padding = theme::active().cosmic().corner_radii.radius_xs[0] as u16;
 
-        //TODO: move to function
         let visible_rect = {
             // Use cached content height to clamp scroll offset after resize. Collapsing a
             // section shortens the list at once, so a grouped list uses the new height.
@@ -4704,7 +4661,6 @@ impl Tab {
                             icon(&item.icon_handle_list_condensed),
                             widget::column::with_children([
                                 name(Item::list_display_name(item.display_name.clone())).into(),
-                                //TODO: translate?
                                 mark_difference(
                                     widget::text::caption(format!("{modified_text} - {size_text}")),
                                     difference.newer || difference.size_differs,
@@ -4813,7 +4769,6 @@ impl Tab {
                                     .into(),
                                 widget::column::with_children([
                                     Item::list_display_name(item.display_name.clone()).into(),
-                                    //TODO: translate?
                                     widget::text::body(format!("{modified_text} - {size_text}"))
                                         .into(),
                                 ])
@@ -5269,23 +5224,20 @@ impl Tab {
                         files: 1,
                     });
                 }
-                #[cfg(unix)]
-                {
-                    let mode = metadata.mode();
-                    user_name.insert(
-                        uzers::get_user_by_uid(metadata.uid())
-                            .and_then(|user| user.name().to_str().map(ToOwned::to_owned))
-                            .unwrap_or_default(),
-                    );
-                    mode_user.insert(get_mode_part(mode, MODE_SHIFT_USER));
-                    group_name.insert(
-                        uzers::get_group_by_gid(metadata.gid())
-                            .and_then(|group| group.name().to_str().map(ToOwned::to_owned))
-                            .unwrap_or_default(),
-                    );
-                    mode_group.insert(get_mode_part(mode, MODE_SHIFT_GROUP));
-                    mode_other.insert(get_mode_part(mode, MODE_SHIFT_OTHER));
-                }
+                let mode = metadata.mode();
+                user_name.insert(
+                    uzers::get_user_by_uid(metadata.uid())
+                        .and_then(|user| user.name().to_str().map(ToOwned::to_owned))
+                        .unwrap_or_default(),
+                );
+                mode_user.insert(get_mode_part(mode, MODE_SHIFT_USER));
+                group_name.insert(
+                    uzers::get_group_by_gid(metadata.gid())
+                        .and_then(|group| group.name().to_str().map(ToOwned::to_owned))
+                        .unwrap_or_default(),
+                );
+                mode_group.insert(get_mode_part(mode, MODE_SHIFT_GROUP));
+                mode_other.insert(get_mode_part(mode, MODE_SHIFT_OTHER));
             }
         }
         let mut mime_types: Vec<(String, u64)> = mime_type_counts.into_iter().collect();
@@ -5370,85 +5322,82 @@ impl Tab {
             }
         }
 
-        #[cfg(unix)]
-        {
-            // Only return mode part if it's the only one
-            fn selected_mode_part(mut modes: BTreeSet<u32>) -> Option<usize> {
-                match (modes.pop_first(), modes.pop_first()) {
-                    (Some(mode), None) => Some(mode.try_into().unwrap()),
-                    _ => None,
-                }
+        // Only return mode part if it's the only one
+        fn selected_mode_part(mut modes: BTreeSet<u32>) -> Option<usize> {
+            match (modes.pop_first(), modes.pop_first()) {
+                (Some(mode), None) => Some(mode.try_into().unwrap()),
+                _ => None,
             }
+        }
 
-            // Convert a limited number of values from a set into a comma separated list
-            fn join_set(set: BTreeSet<String>) -> String {
-                let limit = 5;
-                let mut title = set.into_iter().collect::<Vec<String>>();
-                if title.len() > limit {
-                    title.truncate(limit);
-                    title.push("...".to_string());
-                }
-                title.join(", ")
+        // Convert a limited number of values from a set into a comma separated list
+        fn join_set(set: BTreeSet<String>) -> String {
+            let limit = 5;
+            let mut title = set.into_iter().collect::<Vec<String>>();
+            if title.len() > limit {
+                title.truncate(limit);
+                title.push("...".to_string());
             }
+            title.join(", ")
+        }
 
-            let mode_part_user = selected_mode_part(mode_user);
-            settings.push(
-                widget::settings::item::builder(join_set(user_name))
-                    .description(fl!("owner"))
-                    .control(
-                        widget::dropdown(
-                            Cow::Borrowed(MODE_NAMES.as_slice()),
-                            mode_part_user,
-                            move |selected| {
-                                Message::ShiftPermissions(
-                                    None,
-                                    MODE_SHIFT_USER,
-                                    selected.try_into().unwrap(),
-                                )
-                            },
-                        )
-                        .placeholder(fl!("mixed")),
-                    ),
-            );
-
-            let mode_part_group = selected_mode_part(mode_group);
-            settings.push(
-                widget::settings::item::builder(join_set(group_name))
-                    .description(fl!("group"))
-                    .control(
-                        widget::dropdown(
-                            Cow::Borrowed(MODE_NAMES.as_slice()),
-                            mode_part_group,
-                            move |selected| {
-                                Message::ShiftPermissions(
-                                    None,
-                                    MODE_SHIFT_GROUP,
-                                    selected.try_into().unwrap(),
-                                )
-                            },
-                        )
-                        .placeholder(fl!("mixed")),
-                    ),
-            );
-
-            let mode_part_other = selected_mode_part(mode_other);
-            settings.push(
-                widget::settings::item::builder(fl!("other")).control(
+        let mode_part_user = selected_mode_part(mode_user);
+        settings.push(
+            widget::settings::item::builder(join_set(user_name))
+                .description(fl!("owner"))
+                .control(
                     widget::dropdown(
                         Cow::Borrowed(MODE_NAMES.as_slice()),
-                        mode_part_other,
+                        mode_part_user,
                         move |selected| {
                             Message::ShiftPermissions(
                                 None,
-                                MODE_SHIFT_OTHER,
+                                MODE_SHIFT_USER,
                                 selected.try_into().unwrap(),
                             )
                         },
                     )
                     .placeholder(fl!("mixed")),
                 ),
-            );
-        }
+        );
+
+        let mode_part_group = selected_mode_part(mode_group);
+        settings.push(
+            widget::settings::item::builder(join_set(group_name))
+                .description(fl!("group"))
+                .control(
+                    widget::dropdown(
+                        Cow::Borrowed(MODE_NAMES.as_slice()),
+                        mode_part_group,
+                        move |selected| {
+                            Message::ShiftPermissions(
+                                None,
+                                MODE_SHIFT_GROUP,
+                                selected.try_into().unwrap(),
+                            )
+                        },
+                    )
+                    .placeholder(fl!("mixed")),
+                ),
+        );
+
+        let mode_part_other = selected_mode_part(mode_other);
+        settings.push(
+            widget::settings::item::builder(fl!("other")).control(
+                widget::dropdown(
+                    Cow::Borrowed(MODE_NAMES.as_slice()),
+                    mode_part_other,
+                    move |selected| {
+                        Message::ShiftPermissions(
+                            None,
+                            MODE_SHIFT_OTHER,
+                            selected.try_into().unwrap(),
+                        )
+                    },
+                )
+                .placeholder(fl!("mixed")),
+            ),
+        );
 
         if !settings.is_empty() {
             let mut section = widget::settings::section();
@@ -5509,7 +5458,6 @@ impl Tab {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        //TODO: how many thumbnail loads should be in flight at once?
         let jobs = self.thumb_config.jobs.get() as usize;
         let mut subscriptions = Vec::with_capacity(jobs + 3);
 
@@ -5518,7 +5466,6 @@ impl Tab {
         let folder_sizes: Vec<_> = self.folder_sizes.borrow().subscriptions().collect();
 
         if let Some(items) = &self.items_opt {
-            //TODO: move to function
             let visible_rect = {
                 let point = match self.scroll_opt {
                     Some(offset) => Point::new(0.0, offset.y),
@@ -5694,7 +5641,6 @@ impl Tab {
                                     let message = {
                                         let path = path.clone();
 
-                                        // Acquire semaphore permit
                                         let _permit = THUMB_SEMAPHORE.acquire().await.unwrap();
 
                                         tokio::task::spawn_blocking(move || {
@@ -5791,7 +5737,6 @@ impl Tab {
                             }
                             let cancelled = Arc::new(atomic::AtomicBool::new(false));
                             let _cancel_on_drop = CancelOnDrop(cancelled.clone());
-                            //TODO: optimal size?
                             let (results_tx, results_rx) = mpsc::channel(65536);
 
                             let ready = Arc::new(atomic::AtomicBool::new(false));
@@ -7258,7 +7203,6 @@ mod tests {
     }
 
     /// Four files with their own permissions; the one named last cannot be read by its location.
-    #[cfg(unix)]
     fn attributes_tab() -> io::Result<(TempDir, Tab, u32)> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -7299,7 +7243,6 @@ mod tests {
     }
 
     /// The text drawn under `heading` in the row of each file of [`attributes_tab`].
-    #[cfg(unix)]
     fn attribute_cells(tab: &Tab, heading: &str) -> [String; 4] {
         use iced_test::selector::{Candidate, Target};
 
@@ -7343,7 +7286,6 @@ mod tests {
         })
     }
 
-    #[cfg(unix)]
     #[test]
     fn owner_permissions_and_extension_are_shown_and_sorted() -> io::Result<()> {
         let (_dir, mut tab, uid) = attributes_tab()?;
@@ -8104,11 +8046,8 @@ mod tests {
         }
         let outside = tempfile::tempdir()?;
         fs::write(outside.path().join("big"), vec![0u8; 100_000])?;
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(outside.path(), root.path().join("link_dir"))?;
-            std::os::unix::fs::symlink(outside.path().join("big"), root.path().join("link"))?;
-        }
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link_dir"))?;
+        std::os::unix::fs::symlink(outside.path().join("big"), root.path().join("link"))?;
         Ok(DirSizeFixture {
             root,
             _outside: outside,
@@ -8134,12 +8073,9 @@ mod tests {
     async fn dir_size_reports_monotonic_progress_ending_at_final_size() -> io::Result<()> {
         let fixture = dir_size_fixture()?;
         let (root, bytes, files) = (fixture.root.path(), fixture.bytes, fixture.files);
-        #[cfg(unix)]
-        {
-            // The links resolve now, so counting them would show in the totals.
-            assert_eq!(fs::metadata(root.join("link"))?.len(), 100_000);
-            assert!(root.join("link_dir/big").is_file());
-        }
+        // The links resolve now, so counting them would show in the totals.
+        assert_eq!(fs::metadata(root.join("link"))?.len(), 100_000);
+        assert!(root.join("link_dir/big").is_file());
         let mut seen = Vec::new();
         let total = crate::dir_size::calculate_dir_size(
             root,
@@ -8628,7 +8564,6 @@ mod tests {
         ids
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn details_count_a_folder_only_when_asked() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;

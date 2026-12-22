@@ -228,7 +228,6 @@ fn check_ram_available(width: u32, height: u32) -> (bool, Option<String>) {
         }
         Err(e) => {
             log::warn!("Failed to read /proc/meminfo: {}. Skipping RAM check.", e);
-            // Graceful fallback: assume RAM is available
             (true, None)
         }
     }
@@ -236,7 +235,6 @@ fn check_ram_available(width: u32, height: u32) -> (bool, Option<String>) {
 
 #[cfg(not(target_os = "linux"))]
 fn check_ram_available(_width: u32, _height: u32) -> (bool, Option<String>) {
-    // RAM checking not implemented for this platform
     (true, None)
 }
 
@@ -250,7 +248,6 @@ pub fn check_memory_available(width: u32, height: u32) -> (bool, Option<String>)
         return (false, Some(error_msg));
     }
 
-    // Check system RAM availability
     check_ram_available(width, height)
 }
 
@@ -263,7 +260,6 @@ pub async fn decode_large_image(
     path: PathBuf,
     target_dimensions: Option<(u32, u32)>,
 ) -> Option<(PathBuf, u32, u32, Vec<u8>)> {
-    // Decode image in blocking thread pool (CPU-intensive work should not block)
     tokio::task::spawn_blocking(move || {
         log::info!("Starting async decode of {}", path.display());
 
@@ -284,7 +280,6 @@ pub async fn decode_large_image(
                                 let orig_width = rgba.width();
                                 let orig_height = rgba.height();
 
-                                // Resize if target dimensions provided
                                 let (final_img, width, height) = if let Some((target_w, target_h)) = target_dimensions {
                                     log::info!(
                                         "Resizing {}x{} -> {}x{} for memory optimization: {}",
@@ -292,7 +287,6 @@ pub async fn decode_large_image(
                                         path.display()
                                     );
 
-                                    // Use Lanczos3 for high-quality downsampling
                                     let resized = image::imageops::resize(
                                         &rgba,
                                         target_w,
@@ -389,7 +383,6 @@ impl LargeImageManager {
         display_size: Option<(u32, u32)>,
         generation: u64,
     ) -> bool {
-        // Check if this decode is still current (not superseded by a newer one)
         if let Some(&current_gen) = self.decode_generations.get(&path)
             && generation != current_gen
         {
@@ -504,7 +497,6 @@ impl LargeImageManager {
         let needs_redecode = self.needs_redecode_for_size(path, display_dimensions);
 
         if is_currently_decoding && !needs_redecode {
-            // Get current generation for the ongoing decode
             let generation = self.decode_generations.get(path).copied().unwrap_or(0);
             return (false, None, generation);
         }
@@ -525,7 +517,6 @@ impl LargeImageManager {
             None
         };
 
-        // Check memory for target size (if resizing) or full size
         let (check_w, check_h) = target_dimensions.unwrap_or((width, height));
         if !self.ensure_memory_available(path, check_w, check_h) {
             return (false, None, 0);
@@ -547,7 +538,6 @@ impl LargeImageManager {
             );
         }
 
-        // Mark as decoding
         self.decoding_images.insert(path.clone());
         (true, target_dimensions, generation)
     }

@@ -53,11 +53,8 @@ impl Staging {
         destination::reach(Stage::Create, dir)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(STAGING_PREFIX).suffix(".part");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
         builder.tempdir_in(dir).map(|dir| Self(Some(dir)))
     }
 
@@ -76,7 +73,6 @@ impl Staging {
         let dir = dir.keep();
         destination::connected(&dir)?;
         // An archive can hold read-only folders, which would keep their contents from removal
-        #[cfg(unix)]
         make_removable(&dir);
         fs::remove_dir_all(dir)
     }
@@ -93,7 +89,6 @@ impl Drop for Staging {
 }
 
 /// Gives the owner full access to `dir` and every folder below it, without following links.
-#[cfg(unix)]
 fn make_removable(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -127,7 +122,6 @@ impl From<io::Error> for Unpublished {
 /// Moves `folder` to `to/name`, or to a numbered name, without replacing anything.
 fn publish(folder: &Path, to: &Path, name: &str) -> Result<PathBuf, Unpublished> {
     // Moving a folder to another parent needs write access to it, which an archive can deny
-    #[cfg(unix)]
     let read_only = {
         use std::os::unix::fs::PermissionsExt;
         let permissions = fs::metadata(folder)?.permissions();
@@ -151,7 +145,6 @@ fn publish(folder: &Path, to: &Path, name: &str) -> Result<PathBuf, Unpublished>
         }
     };
 
-    #[cfg(unix)]
     if let Some(permissions) = read_only
         && let Err(err) = fs::set_permissions(&target, permissions)
     {
@@ -173,18 +166,14 @@ fn rename_new(from: &Path, to: &Path) -> Result<(), Unpublished> {
 /// [`rename_new`] where the system cannot rename without replacing.
 fn rename_over_reserved(from: &Path, to: &Path) -> Result<(), Unpublished> {
     // Creating a folder claims the name; the rename then replaces only that empty folder
-    #[cfg(unix)]
     fs::create_dir(to)?;
     destination::reach(Stage::Publish, to)
         .and_then(|()| fs::rename(from, to))
         .map_err(|error| {
-            #[cfg(unix)]
             let placeholder = destination::connected(to)
                 .and_then(|()| fs::remove_dir(to))
                 .is_err()
                 .then(|| to.to_path_buf());
-            #[cfg(not(unix))]
-            let placeholder = None;
             Unpublished { error, placeholder }
         })
 }

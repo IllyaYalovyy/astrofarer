@@ -358,15 +358,12 @@ fn left_note(path: &Path) -> Note {
 
 /// The `file` just created at `path`, if it can be recognized there later.
 async fn created_file(file: &compio::fs::File, path: &Path) -> Written {
-    #[cfg(unix)]
     if !is_gvfs_fuse_path(path)
         && let Ok(metadata) = file.metadata().await
     {
         use std::os::unix::fs::MetadataExt;
         return Written::Created((metadata.dev(), metadata.ino()));
     }
-    #[cfg(not(unix))]
-    let _ = (file, path);
     Written::Unknown
 }
 
@@ -386,41 +383,18 @@ fn temp_path_beside(final_path: &Path) -> PathBuf {
 
 /// Whether both paths (following symlinks) are the same file on disk.
 fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
-        Ok(a.dev() == b.dev() && a.ino() == b.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
-    }
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
 /// The Linux mount ID of a path, without following a final symlink.
 #[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-    // SAFETY: the path is nul-terminated and stat points to writable storage of the right size.
-    let result = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-            libc::STATX_MNT_ID,
-            stat.as_mut_ptr(),
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: statx succeeded and filled the zero-initialized result.
-    let stat = unsafe { stat.assume_init() };
-    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+    let stat = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)?;
+    if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "mount ID unavailable",
@@ -497,16 +471,8 @@ fn same_mount(from: &Path, directory: &Path) -> Option<bool> {
 type EntryId = (u64, u64);
 
 fn entry_id(metadata: &fs::Metadata) -> Option<EntryId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 fn regular_entry_id(metadata: &fs::Metadata) -> Option<EntryId> {
@@ -619,70 +585,45 @@ fn move_symlink_replacement(
         }
         return Ok(ordinary);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::MetadataExt;
 
-        let (source, destination) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
-        if !source.is_symlink() || !destination.is_symlink() {
-            return Ok(Replacement::Refuse);
-        }
-        if source.dev() != destination.dev() {
-            return Ok(ordinary);
-        }
-        if !symlink_has_target(from, target)
-            || !symlink_survives_cleanup(to, cleanup)?
-            || if keep_source {
-                destination_depends_on_source(from, to, true)?
-            } else {
-                !cleanup.parent_matches(from)?
-            }
-        {
-            return Ok(Replacement::Refuse);
-        }
-        Ok(Replacement::Reuse(
-            Commit::Copied(SourceStamp::from_metadata(&source)),
-            ReusedDestination::Symlink {
-                target: target.to_path_buf(),
-                stamp: SourceStamp::from_metadata(&destination),
-            },
-        ))
+    let (source, destination) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
+    if !source.is_symlink() || !destination.is_symlink() {
+        return Ok(Replacement::Refuse);
     }
-    #[cfg(not(unix))]
+    if source.dev() != destination.dev() {
+        return Ok(ordinary);
+    }
+    if !symlink_has_target(from, target)
+        || !symlink_survives_cleanup(to, cleanup)?
+        || if keep_source {
+            destination_depends_on_source(from, to, true)?
+        } else {
+            !cleanup.parent_matches(from)?
+        }
     {
-        let _ = (cleanup, keep_source);
-        Ok(ordinary)
+        return Ok(Replacement::Refuse);
     }
+    Ok(Replacement::Reuse(
+        Commit::Copied(SourceStamp::from_metadata(&source)),
+        ReusedDestination::Symlink {
+            target: target.to_path_buf(),
+            stamp: SourceStamp::from_metadata(&destination),
+        },
+    ))
 }
 
 fn symlink_survives_cleanup(path: &Path, cleanup: &CleanupEntries) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        Ok(!cleanup.affects_path(path, true)?)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, cleanup);
-        Ok(false)
-    }
+    Ok(!cleanup.affects_path(path, true)?)
 }
 
 fn destination_depends_on_source(from: &Path, to: &Path, follow_leaf: bool) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        // Following both links may have failed because the source symlink itself is dangling.
-        let mut source_entry = CleanupEntries::default();
-        source_entry.insert(from, entry_id(&fs::symlink_metadata(from)?));
-        source_entry.affects_path(to, follow_leaf)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (from, to, follow_leaf);
-        Ok(true)
-    }
+    // Following both links may have failed because the source symlink itself is dangling.
+    let mut source_entry = CleanupEntries::default();
+    source_entry.insert(from, entry_id(&fs::symlink_metadata(from)?));
+    source_entry.affects_path(to, follow_leaf)
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 struct PlannedNames {
     by_name: BTreeMap<std::ffi::OsString, EntryId>,
@@ -692,17 +633,13 @@ struct PlannedNames {
 /// The directory entries the planner may remove, keyed by physical parent directory.
 #[derive(Default)]
 struct CleanupEntries {
-    #[cfg(unix)]
     names: BTreeMap<EntryId, PlannedNames>,
-    #[cfg(unix)]
     parents: BTreeMap<PathBuf, Option<EntryId>>,
-    #[cfg(unix)]
     unidentified: bool,
     #[cfg(all(unix, test))]
     sibling_probes: std::sync::atomic::AtomicUsize,
 }
 
-#[cfg(unix)]
 fn entry_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -711,27 +648,19 @@ fn entry_parent(path: &Path) -> &Path {
 
 impl CleanupEntries {
     fn insert(&mut self, path: &Path, inode: Option<EntryId>) {
-        #[cfg(unix)]
-        {
-            let parent = self
-                .parents
-                .entry(entry_parent(path).to_path_buf())
-                .or_insert_with_key(|path| fs::metadata(path).ok().as_ref().and_then(entry_id));
-            if let (Some(parent), Some(name), Some(inode)) = (*parent, path.file_name(), inode) {
-                let names = self.names.entry(parent).or_default();
-                names.by_name.insert(name.to_owned(), inode);
-            } else {
-                self.unidentified = true;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, inode);
+        let parent = self
+            .parents
+            .entry(entry_parent(path).to_path_buf())
+            .or_insert_with_key(|path| fs::metadata(path).ok().as_ref().and_then(entry_id));
+        if let (Some(parent), Some(name), Some(inode)) = (*parent, path.file_name(), inode) {
+            let names = self.names.entry(parent).or_default();
+            names.by_name.insert(name.to_owned(), inode);
+        } else {
+            self.unidentified = true;
         }
     }
 
     fn remove(&mut self, path: &Path) {
-        #[cfg(unix)]
         if let Some(parent) = self.parents.get(entry_parent(path)).copied().flatten()
             && let Some(names) = self.names.get_mut(&parent)
             && let Some(name) = path.file_name()
@@ -741,45 +670,26 @@ impl CleanupEntries {
         {
             siblings.remove(name);
         }
-        #[cfg(not(unix))]
-        let _ = path;
     }
 
     fn entry_matches(&self, path: &Path) -> io::Result<bool> {
-        #[cfg(unix)]
-        {
-            let parent = self.parents.get(entry_parent(path)).copied().flatten();
-            let expected = parent
-                .and_then(|id| self.names.get(&id))
-                .and_then(|names| names.by_name.get(path.file_name()?));
-            Ok(expected.is_some()
-                && self.parent_matches(path)?
-                && entry_id(&fs::symlink_metadata(path)?).as_ref() == expected)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            Ok(false)
-        }
+        let parent = self.parents.get(entry_parent(path)).copied().flatten();
+        let expected = parent
+            .and_then(|id| self.names.get(&id))
+            .and_then(|names| names.by_name.get(path.file_name()?));
+        Ok(expected.is_some()
+            && self.parent_matches(path)?
+            && entry_id(&fs::symlink_metadata(path)?).as_ref() == expected)
     }
 
     fn parent_matches(&self, path: &Path) -> io::Result<bool> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::MetadataExt;
 
-            let parent = entry_parent(path);
-            let live = fs::metadata(parent)?;
-            Ok(self.parents.get(parent).copied().flatten() == Some((live.dev(), live.ino())))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            Ok(false)
-        }
+        let parent = entry_parent(path);
+        let live = fs::metadata(parent)?;
+        Ok(self.parents.get(parent).copied().flatten() == Some((live.dev(), live.ino())))
     }
 
-    #[cfg(unix)]
     fn contains(&self, path: &Path, entry: &fs::Metadata) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
 
@@ -836,7 +746,6 @@ impl CleanupEntries {
         Ok(true)
     }
 
-    #[cfg(unix)]
     fn affects_path(&self, path: &Path, follow_leaf: bool) -> io::Result<bool> {
         if self.unidentified {
             return Ok(true);
@@ -875,7 +784,6 @@ impl CleanupEntries {
     }
 }
 
-#[cfg(unix)]
 enum PathCheck {
     Resolved,
     Cleanup,
@@ -883,7 +791,6 @@ enum PathCheck {
 }
 
 /// Follow each path component in order, including links used as directories.
-#[cfg(unix)]
 fn path_uses_cleanup(
     path: &Path,
     resolved: &mut PathBuf,
@@ -1096,16 +1003,8 @@ impl Storage {
 
 /// Identifier of the device holding `meta`, where the platform exposes one.
 fn device_of(meta: &fs::Metadata) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(meta.dev())
-    }
-    #[cfg(not(unix))]
-    {
-        _ = meta;
-        None
-    }
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.dev())
 }
 
 /// Device that would hold `path` once created: the one of its nearest existing ancestor.
@@ -1121,19 +1020,13 @@ pub(super) fn destination_device(path: &Path) -> Option<u64> {
 fn is_fat_directory(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-            return false;
-        };
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: path is NUL-terminated, and stat points to writable storage.
-        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } == 0 {
-            // SAFETY: statfs initialized stat on success.
-            return unsafe { stat.assume_init() }.f_type == libc::MSDOS_SUPER_MAGIC;
-        }
+        rustix::fs::statfs(path).is_ok_and(|stat| stat.f_type == libc::MSDOS_SUPER_MAGIC)
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = path;
-    false
+    {
+        let _ = path;
+        false
+    }
 }
 
 pub enum Method {
@@ -1213,8 +1106,8 @@ pub struct Context {
     storage: Storage,
     /// Whether a step failed because storage was disconnected.
     lost: Cell<bool>,
-    /// New names written and not known to be saved, as source, planned name and name.
-    /// Source, planned and chosen destination, and whether a checkpoint held the name
+    /// New names written and not known to be saved: source, planned and chosen destination, and
+    /// whether a checkpoint held the name.
     unsaved: Vec<(PathBuf, PathBuf, PathBuf, bool)>,
     /// What the current write left, which tells what may be removed if it fails.
     written: Written,
@@ -1354,7 +1247,6 @@ impl Context {
         from_to_pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>,
         method: Method,
     ) -> Result<OpFlow, OperationError> {
-        // Skip matching source and destination
         let items: Vec<_> = from_to_pairs
             .into_iter()
             .filter(|(from, to)| from != to)
@@ -1925,7 +1817,6 @@ impl Context {
                     }
                     // The from path is ignored in the operation selection if it is a top level item
                     if self.op_sel.ignored.contains(&op.from) {
-                        // So add the to path to the selection
                         self.op_sel.selected.push(op.to);
                     }
                 }
@@ -2685,9 +2576,6 @@ impl Op {
                     }
                     Err(err) => {
                         // https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
-                        #[cfg(windows)]
-                        const EXDEV: i32 = 17;
-                        #[cfg(unix)]
                         const EXDEV: i32 = libc::EXDEV as _;
 
                         let across_devices = err.raw_os_error() == Some(EXDEV);
@@ -2805,14 +2693,7 @@ impl Op {
                 // `target` was read when the source was listed
                 let listed = fs::read_link(&self.from)? == target;
                 ctx.check_move().await?;
-                #[cfg(unix)]
                 let linked = std::os::unix::fs::symlink(&target, &link);
-                #[cfg(windows)]
-                let linked = if target.is_dir() {
-                    std::os::windows::fs::symlink_dir(target, &link)
-                } else {
-                    std::os::windows::fs::symlink_file(target, &link)
-                };
                 destination::acknowledge(Stage::Publish, &link, linked)
                     .map_err(|err| self.create_error(ctx, err, overwrite))?;
                 if overwrite {
@@ -2926,7 +2807,8 @@ impl Op {
         }
     }
 
-    /// Atomically move the completed `temp` file over `self.to`, removing `temp` on failure.
+    /// Atomically move the completed `temp` file over `self.to`. A failure removes `temp`, unless
+    /// the outcome is unconfirmed: then it stays and the error names it.
     async fn rename_into_place(
         &self,
         ctx: &mut Context,
@@ -3320,11 +3202,9 @@ impl Op {
             }
         }
 
-        // Prevent spamming the progress callbacks.
         let mut last_progress_update = Instant::now();
         // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
         let mut buf_in = std::mem::take(&mut ctx.buf);
-        // Track where the current read/write position is at.
         let mut pos = 0;
 
         loop {
@@ -3425,13 +3305,11 @@ impl Op {
                     .context("failed to write")?;
             }
 
-            // Avoid spamming progress messages too early.
             let current = Instant::now();
             if current.duration_since(last_progress_update) >= PROGRESS_INTERVAL {
                 last_progress_update = current;
                 (ctx.on_progress)(self, &progress);
 
-                // Also check if the progress was cancelled.
                 if let Err(state) = ctx.controller.check().await {
                     ctx.buf = buf_out;
                     tracing::warn!(
@@ -3507,7 +3385,6 @@ impl Op {
             glib_context.with_thread_default(move || {
                 let glib_loop2 = glib_loop.clone();
                 glib::MainContext::ref_thread_default().spawn_local(async move {
-                    // Create a future for copying the file with `gio::File`. This also creates a progress stream.
                     let (gio_copy_fut, mut progress_stream) =
                         from.copy_future(&to, flags, glib::Priority::LOW);
 
@@ -3558,7 +3435,6 @@ impl Op {
                         if current.duration_since(last_progress_update).as_millis() > 49 {
                             last_progress_update = current;
                             (ctx.on_progress)(self, &progress);
-                            // Also check if the progress was cancelled.
                             let state = ctx.controller.state();
                             if matches!(state, ControllerState::Cancelled | ControllerState::Failed)
                             {
@@ -5222,7 +5098,7 @@ mod tests {
             let first = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
             assert!(first.is_err());
             assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
-            if !inaccessible || unsafe { libc::geteuid() } != 0 {
+            if !inaccessible || !rustix::process::geteuid().is_root() {
                 let err = fs::metadata(to.join("link")).unwrap_err();
                 let expected = if inaccessible {
                     io::ErrorKind::PermissionDenied
@@ -6423,7 +6299,7 @@ mod tests {
         assert!(is_same_file(&from.join("file"), &to.join("file")).unwrap());
 
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o300)).unwrap();
-        if unsafe { libc::geteuid() } != 0 {
+        if !rustix::process::geteuid().is_root() {
             assert_eq!(
                 fs::read_dir(&shared).err().unwrap().kind(),
                 io::ErrorKind::PermissionDenied
@@ -6456,7 +6332,7 @@ mod tests {
         assert!(first.is_err());
         let inode = fs::symlink_metadata(to.join("link")).unwrap().ino();
         fs::set_permissions(&external, fs::Permissions::from_mode(0o000)).unwrap();
-        if unsafe { libc::geteuid() } != 0 {
+        if !rustix::process::geteuid().is_root() {
             assert_eq!(
                 fs::metadata(to.join("link")).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied

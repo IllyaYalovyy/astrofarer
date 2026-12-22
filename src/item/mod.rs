@@ -233,17 +233,8 @@ fn gvfs_dir_is_remote(dir: &Path) -> bool {
     remote
 }
 
-#[cfg(not(target_os = "windows"))]
 fn hidden_attribute(_metadata: &Metadata) -> bool {
     false
-}
-
-#[cfg(target_os = "windows")]
-fn hidden_attribute(metadata: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    // https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
-    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN == FILE_ATTRIBUTE_HIDDEN
 }
 
 /// GIO creation time in seconds. Backends that do not record one leave the attribute unset.
@@ -283,7 +274,6 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
 
     let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = if is_dir {
         (
-            //TODO: make this a static
             "inode/directory".parse().unwrap(),
             folder_icon(&path, sizes.grid()),
             folder_icon(&path, sizes.list()),
@@ -294,7 +284,6 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
         // @todo - expose this as a config option?
         let mime = mime_for_path(&path, None, true);
 
-        //TODO: clean this up, implement for trash
         let icon_name_opt = if mime == "application/x-desktop" {
             is_desktop = true;
             get_desktop_file_icon(&path)
@@ -407,7 +396,6 @@ pub fn item_from_entry(
     let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) =
         if metadata.is_dir() {
             (
-                //TODO: make this a static
                 "inode/directory".parse().unwrap(),
                 folder_icon(&path, sizes.grid()),
                 folder_icon(&path, sizes.list()),
@@ -415,7 +403,6 @@ pub fn item_from_entry(
             )
         } else {
             let mime = mime_for_path(&path, Some(&metadata), remote);
-            //TODO: clean this up, implement for trash
             let icon_name_opt = if mime == "application/x-desktop" {
                 is_desktop = true;
                 get_desktop_file_icon(&path)
@@ -654,16 +641,13 @@ impl Item {
             ItemMetadata::Path { metadata, .. } => Some(metadata.clone()),
             #[cfg(feature = "gvfs")]
             ItemMetadata::GvfsPath { .. } => self.path_opt().and_then(|p| fs::metadata(p).ok()),
-            _ => {
-                //TODO: other metadata types
-                None
-            }
+            _ => None,
         }
     }
 
     fn preview(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
-        // This loads the image only if thumbnailing worked
+        // The fallback shown when there is no thumbnail
         let icon = widget::icon::icon(self.icon_handle_grid.clone())
             .content_fit(ContentFit::Contain)
             .size(IconSizes::default().grid())
@@ -819,7 +803,6 @@ impl Item {
                 )));
             }
 
-            #[cfg(unix)]
             if let Some(path) = self.path_opt() {
                 use std::os::unix::fs::MetadataExt;
 
@@ -1014,8 +997,6 @@ impl Item {
                     format_time(time, &date_time_formatter, &time_formatter)
                 )));
             }
-        } else {
-            //TODO: other metadata
         }
 
         row = row.push(column);

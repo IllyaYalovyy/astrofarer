@@ -52,7 +52,6 @@ impl EditLocation {
                 }
                 self.selected = Some(selected);
 
-                // Automatically resolve if there is only one completion
                 if completions.len() == 1
                     && let Some(resolved) = self.resolve()
                 {
@@ -114,7 +113,6 @@ impl Location {
                 self.clone()
             }
         } else if let Some(mut path) = self.path_opt().cloned() {
-            // Canonicalize path, if possible
             if let Ok(canonical) = fs::canonicalize(&path) {
                 path = canonical;
             }
@@ -210,7 +208,6 @@ impl Location {
                     None
                 }
             },
-            //TODO: support other locations?
             None => None,
         };
         (parent_item_opt, items)

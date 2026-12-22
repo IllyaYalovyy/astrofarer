@@ -21,26 +21,10 @@ pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 
 /// Bytes available to the user on the filesystem holding `path`, if it says.
 /// This can block, notably on network filesystems.
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)] // The field types differ between targets
 pub(crate) fn available_space(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `path` is a C string and `stat` has room for the result
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: statvfs succeeded, so it filled `stat`
-    let stat = unsafe { stat.assume_init() };
+    let stat = rustix::fs::statvfs(path).ok()?;
     // Some virtual and remote filesystems report no blocks instead of failing
-    (stat.f_blocks != 0).then(|| (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn available_space(_path: &Path) -> Option<u64> {
-    None
+    (stat.f_blocks != 0).then(|| stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

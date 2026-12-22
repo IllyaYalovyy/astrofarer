@@ -66,15 +66,9 @@ pub(crate) fn err_str<T: ToString>(err: T) -> String {
     err.to_string()
 }
 
-/// Whether the current user has the rights `mode`, such as `libc::R_OK`, on `path`.
-pub(crate) fn can_access(path: &std::path::Path, mode: libc::c_int) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
-    unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
+/// Whether the current user has the rights `access` on `path`.
+pub(crate) fn can_access(path: &std::path::Path, access: rustix::fs::Access) -> bool {
+    rustix::fs::access(path, access).is_ok()
 }
 
 //TODO: translate, add more levels?
@@ -248,7 +242,6 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if &arg == "--network" {
             Location::Network("network:///".to_string(), fl!("networks"), None)
         } else {
-            //TODO: support more URLs
             let path = match url::Url::parse(&arg) {
                 Ok(url) if url.scheme() == "file" => if let Ok(path) = url.to_file_path() { path } else {
                     log::warn!("invalid argument {arg:?}");

@@ -184,6 +184,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Items inside a folder in the Trash show the right original location when
+  the folder had letters outside ASCII in its path. Each byte of such a letter
+  was shown as a separate wrong character.
 - **Extract** now unpacks a .tar.gz or .tar.bz2 whose compressed data is
   several parts joined together, as fast parallel compressors such as pbzip2
   make, wherever the split is. Previously only the first part was read, so the

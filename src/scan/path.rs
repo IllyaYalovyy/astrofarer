@@ -8,7 +8,6 @@ use crate::item::{self, FsKind, Item};
 use crate::localize::LANGUAGE_SORTER;
 use crate::trash::item_from_trash_child;
 
-// parse .hidden file and return files path
 pub fn parse_hidden_file(path: &PathBuf) -> Box<[String]> {
     let Ok(file) = File::open(path) else {
         return Default::default();

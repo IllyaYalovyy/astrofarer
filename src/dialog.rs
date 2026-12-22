@@ -24,6 +24,7 @@ use notify_debouncer_full::notify::{self, RecommendedWatcher};
 use notify_debouncer_full::{DebouncedEvent, Debouncer, RecommendedCache, new_debouncer};
 use recently_used_xbel::update_recently_used;
 use rustc_hash::{FxHashMap, FxHashSet};
+use rustix::fs::Access;
 use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -254,7 +255,6 @@ impl<M: Send + 'static> Dialog<M> {
         mapper: fn(DialogMessage) -> M,
         on_result: impl Fn(DialogResult) -> M + 'static,
     ) -> (Self, Task<M>) {
-        //TODO: only do this once somehow?
         crate::localize::localize();
 
         let (config_handler, config) = Config::load();
@@ -572,7 +572,7 @@ struct App {
 
 /// Whether the current user may create entries in the folder `path`.
 fn is_writable_dir(path: &std::path::Path) -> bool {
-    path.is_dir() && crate::can_access(path, libc::W_OK | libc::X_OK)
+    path.is_dir() && crate::can_access(path, Access::WRITE_OK | Access::EXEC_OK)
 }
 
 impl App {
@@ -664,7 +664,6 @@ impl App {
             }
         }
         row = row.push(
-            //TODO: easier way to create buttons with rich text
             widget::button::custom(
                 widget::row::with_children([Element::from(&self.accept_label)])
                     .padding([0, space_s])
@@ -990,7 +989,6 @@ impl App {
             // Watch new paths
             for path in &new_paths {
                 if !old_paths.contains(path) {
-                    //TODO: should this be recursive?
                     match watcher.watch(path, notify::RecursiveMode::NonRecursive) {
                         Ok(()) => {
                             log::debug!("watching {}", path.display());
@@ -1137,7 +1135,6 @@ impl Application for App {
     fn dialog(&self) -> Option<Element<'_, Message>> {
         let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
 
-        //TODO: should gallery view just be a dialog?
         if self.tab.gallery {
             return Some(
                 widget::column::with_children([
@@ -1296,7 +1293,6 @@ impl Application for App {
         let mut nav = cosmic::widget::nav_bar(nav_model, |entity| {
             cosmic::action::cosmic(cosmic::app::Action::NavBar(entity))
         })
-        //TODO .on_close(|entity| cosmic::cosmic::action::app(Message::NavBarClose(entity)))
         .close_icon(
             widget::icon::from_name("media-eject-symbolic")
                 .size(16)
@@ -1421,7 +1417,6 @@ impl Application for App {
                             let path = parent.join(name);
                             match fs::create_dir(&path) {
                                 Ok(()) => {
-                                    // cd to directory
                                     let message = Message::TabMessage(tab::Message::Location(
                                         Location::Path(path),
                                     ));
@@ -1578,7 +1573,6 @@ impl Application for App {
                 return Task::batch(commands);
             }
             Message::Mouse(window_id, _button) => {
-                // Close context menu when clicking outside.
                 if self.core.main_window_id() == Some(window_id) {
                     return Task::none();
                 }
@@ -1610,7 +1604,6 @@ impl Application for App {
                                     if let Some(items) = &mut self.tab.items_opt {
                                         for item in items.iter_mut() {
                                             if item.path_opt() == Some(event_path) {
-                                                //TODO: reload more, like mime types?
                                                 match fs::metadata(event_path) {
                                                     Ok(new_metadata) => {
                                                         if let ItemMetadata::Path {
@@ -1720,7 +1713,6 @@ impl Application for App {
                 {
                     let path = tab_path.join(filename);
                     if path.is_dir() {
-                        // cd to directory
                         let message =
                             Message::TabMessage(tab::Message::Location(Location::Path(path)));
                         return self.update(message);
@@ -2288,8 +2280,7 @@ mod new_folder_tests {
 
     #[test]
     fn read_only_folder_offers_no_new_folder() {
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if rustix::process::geteuid().is_root() {
             // Permission bits do not restrict root
             return;
         }

@@ -112,7 +112,6 @@ impl ThumbnailerCache {
             }
         }
 
-        //TODO: handle directory specific behavior
         for path in thumbnailer_paths {
             let entry = match GenericEntry::from_path(&path) {
                 Ok(ok) => ok,

@@ -1015,7 +1015,6 @@ impl Window {
     }
 }
 
-// The [`App`] stores application-specific state.
 pub struct App {
     core: Core,
     about: About,
@@ -1168,7 +1167,6 @@ impl App {
                 continue;
             }
 
-            // loop through subclasses if available
             let package = mime_app::is_package(&mime);
             if let Some(mime_sub_classes) = mime_icon::parent_mime_types(&mime) {
                 // What opens the format a package is built on does not install it
@@ -1948,7 +1946,6 @@ impl App {
         let mut trash_paths = Vec::new();
 
         for path in paths {
-            //TODO: is there a smarter way to check this? (like checking for trash folders)
             let can_trash = match path.metadata() {
                 Ok(metadata) => matches!(FsKind::new(&metadata), FsKind::Local),
                 Err(err) => {
@@ -2179,7 +2176,6 @@ impl App {
         }
         self.invalidate_folder_sizes(&op_sel.selected);
         self.restart_folder_sizes();
-        // Potentially show a notification
         commands.push(self.update_notification());
         // Rescan and select based on operation
         commands.push(self.rescan_operation_selection(op_sel));
@@ -2238,7 +2234,6 @@ impl App {
                     }
                 }
 
-                // Remove from progress
                 self.progress_operations.remove(&id);
                 self.failed_operations
                     .insert(id, (op, controller, err.to_string()));
@@ -2352,7 +2347,6 @@ impl App {
         if let Some(window) = self.windows.remove(id)
             && let WindowKind::Desktop(entity) = window.kind
         {
-            // Remove the tab from the tab model
             self.tab_model.remove(entity);
         }
     }
@@ -2691,7 +2685,6 @@ impl App {
         self.update_nav_model();
         // Tabs are collected first to placate the borrowck
         let tabs: Box<[_]> = self.tab_model.iter().collect();
-        // Update main conf and each tab with the new config
         let commands = std::iter::once(cosmic::command::set_theme(self.config.app_theme.theme()))
             .chain(tabs.into_iter().map(|entity| {
                 self.update(Message::TabMessage(
@@ -3281,7 +3274,6 @@ impl App {
     fn settings(&self) -> Element<'_, Message> {
         let tab_config = self.config.tab;
 
-        // TODO: Should dialog be updated here too?
         settings::view_column(vec![
             settings::section()
                 .title(fl!("appearance"))
@@ -4205,7 +4197,6 @@ impl Application for App {
                         .or(if found {
                             None
                         } else {
-                            // TODO do we need to choose the correct mounter?
                             self.mounter_items.keys().copied().next()
                         })
                         && let Some(mounter) = MOUNTERS.get(&key)
@@ -4343,7 +4334,6 @@ impl Application for App {
 
     /// Handle application events here.
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
-        // Helper for updating config values efficiently
         macro_rules! config_set {
             ($name: ident, $value: expr) => {
                 match &self.config_handler {
@@ -4389,8 +4379,7 @@ impl Application for App {
             }
             Message::AddToSidebar(entity_opt) => {
                 let mut favorites = self.config.favorites.clone();
-                // check if the selected entity is in the current tab
-                // else just use the selected entity and check its location
+                // Without an entity, the selection of the active tab is used
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
 
                 for path in self.selected_paths(entity_opt) {
@@ -4551,7 +4540,6 @@ impl Application for App {
                 self.toasts.remove(id);
             }
             Message::CosmicSettings(arg) => {
-                //TODO: use special settings URL scheme instead?
                 let mut command = process::Command::new("cosmic-settings");
                 command.arg(arg);
                 match spawn_detached(&mut command) {
@@ -4620,7 +4608,6 @@ impl Application for App {
             Message::DesktopDialogs(show) => {
                 if matches!(self.mode, Mode::Desktop) {
                     if show {
-                        //TODO: would it be better to make this a layer surface?
                         let mut settings = window::Settings {
                             decorations: false,
                             level: window::Level::AlwaysOnTop,
@@ -4761,7 +4748,6 @@ impl Application for App {
                             uri,
                             error: _,
                         } => {
-                            //TODO: re-use mounter_key?
                             tasks.push(self.update(Message::NetworkDriveInput(uri)));
                             tasks.push(self.update(Message::NetworkDriveSubmit));
                         }
@@ -5025,7 +5011,6 @@ impl Application for App {
             }
             Message::MaybeExit => {
                 if self.core.main_window_id().is_none() && self.pending_operations.is_empty() {
-                    // Exit if window is closed and there are no pending operations
                     process::exit(0);
                 }
             }
@@ -5144,7 +5129,6 @@ impl Application for App {
                 }
             },
             Message::Mouse(window_id, _button) => {
-                // Close context menu when clicking outside.
                 if self.core.main_window_id() == Some(window_id) {
                     return Task::none();
                 }
@@ -5194,7 +5178,6 @@ impl Application for App {
                 self.network_drive_input = input;
             }
             Message::NetworkDriveSubmit => {
-                //TODO: know which mounter to use for network drives
                 if let Some((mounter_key, mounter)) = MOUNTERS.iter().next() {
                     self.network_drive_connecting =
                         Some((*mounter_key, self.network_drive_input.clone()));
@@ -5298,7 +5281,6 @@ impl Application for App {
                                         if let Some(items) = &mut tab.items_opt {
                                             for item in items.iter_mut() {
                                                 if item.path_opt() == Some(event_path) {
-                                                    //TODO: reload more, like mime types?
                                                     match fs::metadata(event_path) {
                                                         Ok(new_metadata) => {
                                                             if let ItemMetadata::Path {
@@ -5467,7 +5449,6 @@ impl Application for App {
                     task,
                 )) => {
                     let url = format!("mime:///{mime}");
-                    // TODO: Support multiple URLs
                     if let Some(mut command) =
                         app.command(&[&url]).and_then(|v| v.into_iter().next())
                     {
@@ -5648,7 +5629,6 @@ impl Application for App {
                 let base_path = to.join(&base_name);
                 let final_path = copy_unique_path(&base_path, &to);
 
-                // Write image data to file
                 match fs::write(&final_path, &contents.data) {
                     Ok(_) => {
                         log::info!("Pasted image saved to {:?}", final_path);
@@ -5683,7 +5663,6 @@ impl Application for App {
                 let base_path = to.join(&base_name);
                 let final_path = copy_unique_path(&base_path, &to);
 
-                // Write video data to file
                 match fs::write(&final_path, &contents.data) {
                     Ok(_) => {
                         log::info!("Pasted video saved to {:?}", final_path);
@@ -5709,7 +5688,6 @@ impl Application for App {
                 let base_path = to.join(&base_name);
                 let final_path = copy_unique_path(&base_path, &to);
 
-                // Write text data to file
                 match fs::write(&final_path, &contents.data) {
                     Ok(_) => {
                         log::info!("Pasted text saved to {:?}", final_path);
@@ -5968,7 +5946,6 @@ impl Application for App {
                         })
                         .collect();
                     if !selected.is_empty() {
-                        //TODO: batch rename
                         let mut last_name = String::new();
                         let tasks: Vec<_> = selected
                             .into_iter()
@@ -6140,7 +6117,6 @@ impl Application for App {
             Message::TabActivate(entity) => {
                 let mut tasks = vec![];
 
-                // Activate new tab
                 self.tab_model.activate(entity);
                 // A tab outside the split view takes the place of the focused pane's
                 self.split_sync();
@@ -6226,7 +6202,6 @@ impl Application for App {
                     }
                 }
 
-                // Remove item
                 self.tab_model.remove(entity);
 
                 tasks.push(self.update_watcher());
@@ -6315,7 +6290,6 @@ impl Application for App {
                             }
 
                             self.tab_model.text_set(entity, tab_title);
-                            // clear the prefix selection buffer when changing location
                             self.type_select_prefix.clear();
                             commands.push(Task::batch([
                                 self.update_title(),
@@ -6391,7 +6365,6 @@ impl Application for App {
                             }
                         },
                         tab::Command::OpenTrash => {
-                            //TODO: use handler for x-scheme-handler/trash and open trash:///
                             let mut command = process::Command::new("astrofarer");
                             command.arg("--trash");
                             match spawn_detached(&mut command) {
@@ -6470,7 +6443,6 @@ impl Application for App {
                                     .is_none_or(|old| old != (heading_options, direction));
 
                                 const MAX_SORT_NAMES: usize = 999;
-                                // TODO potentially configurable limit on max size?
                                 if self.state.sort_names.len() > MAX_SORT_NAMES {
                                     // truncate is not a good fit because it drops the items at the end, which are newest...
                                     self.state.sort_names = self
@@ -6591,9 +6563,7 @@ impl Application for App {
                     )));
                 }
             }
-            Message::Undo(_id) => {
-                // TODO: undo
-            }
+            Message::Undo(_id) => {}
             Message::UndoTrash(id, recently_trashed) => {
                 self.toasts.remove(id);
 
@@ -6643,7 +6613,6 @@ impl Application for App {
             }
             Message::WindowNew => match env::current_exe() {
                 Ok(exe) => {
-                    // initialize command to spawn another instance of this application
                     let mut command = process::Command::new(&exe);
 
                     // make the new window open at the same location as the currently active tab by
@@ -6671,7 +6640,6 @@ impl Application for App {
                         None => {}
                     };
 
-                    // spawn the new window
                     match command.spawn() {
                         Ok(_child) => {}
                         Err(err) => {
@@ -6835,7 +6803,6 @@ impl Application for App {
 
                 let tab_entity = self.tab_model.active();
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(tab_entity) {
-                    // Close location editing if enabled
                     tab.edit_location = None;
                 }
             }
@@ -6947,7 +6914,6 @@ impl Application for App {
                     return open_task;
                 }
 
-                // Open the selected path in a new astrofarer window.
                 NavMenuAction::OpenInNewWindow(entity) => 'open_in_new_window: {
                     if let Some(location) = self.nav_model.data::<Location>(entity) {
                         match env::current_exe() {
@@ -7073,101 +7039,95 @@ impl Application for App {
                 }
             }
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-            Message::OutputEvent(output_event, output) => {
-                match output_event {
-                    OutputEvent::Created(output_info_opt) => {
-                        let output_id = output.id();
-                        log::info!("output {output_id}: created");
+            Message::OutputEvent(output_event, output) => match output_event {
+                OutputEvent::Created(output_info_opt) => {
+                    let output_id = output.id();
+                    log::info!("output {output_id}: created");
 
-                        let surface_id = WindowId::unique();
-                        if let Some(old_surface_id) =
-                            self.surface_ids.insert(output.clone(), surface_id)
-                        {
-                            //TODO: remove old surface?
-                            log::warn!(
-                                "output {output_id}: already had surface ID {old_surface_id:?}"
-                            );
-                        }
+                    let surface_id = WindowId::unique();
+                    if let Some(old_surface_id) =
+                        self.surface_ids.insert(output.clone(), surface_id)
+                    {
+                        log::warn!("output {output_id}: already had surface ID {old_surface_id:?}");
+                    }
 
-                        let display = match output_info_opt {
-                            Some(output_info) => match output_info.name {
-                                Some(output_name) => {
-                                    self.surface_names.insert(surface_id, output_name.clone());
-                                    output_name
-                                }
-                                None => {
-                                    log::warn!("output {output_id}: no output name");
-                                    String::new()
-                                }
-                            },
+                    let display = match output_info_opt {
+                        Some(output_info) => match output_info.name {
+                            Some(output_name) => {
+                                self.surface_names.insert(surface_id, output_name.clone());
+                                output_name
+                            }
                             None => {
-                                log::warn!("output {output_id}: no output info");
+                                log::warn!("output {output_id}: no output name");
                                 String::new()
                             }
-                        };
+                        },
+                        None => {
+                            log::warn!("output {output_id}: no output info");
+                            String::new()
+                        }
+                    };
 
-                        let (entity, command) = self.open_tab_entity(
-                            Location::Desktop(crate::desktop_dir(), display, self.config.desktop),
-                            false,
-                            None,
-                            widget::Id::unique(),
-                            Some(surface_id),
-                        );
-                        self.windows
-                            .insert(surface_id, Window::new(WindowKind::Desktop(entity)));
-                        return Task::batch([
-                            command,
-                            cosmic::task::message(cosmic::Action::Surface(
-                                cosmic::surface::action::app_layer_shell(
-                                    |_| Default::default(),
-                                    move |_: &mut App| SctkLayerSurfaceSettings {
-                                        id: surface_id,
-                                        layer: Layer::Bottom,
-                                        keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                                        input_zone: None,
-                                        anchor: Anchor::TOP
-                                            | Anchor::BOTTOM
-                                            | Anchor::LEFT
-                                            | Anchor::RIGHT,
-                                        output: IcedOutput::Output(output.clone()),
-                                        namespace: "astrofarer-applet".into(),
-                                        size: Some((None, None)),
-                                        margin: IcedMargin {
-                                            top: 0,
-                                            bottom: 0,
-                                            left: 0,
-                                            right: 0,
-                                        },
-                                        exclusive_zone: 0,
-                                        size_limits: Limits::NONE.min_width(1.0).min_height(1.0),
+                    let (entity, command) = self.open_tab_entity(
+                        Location::Desktop(crate::desktop_dir(), display, self.config.desktop),
+                        false,
+                        None,
+                        widget::Id::unique(),
+                        Some(surface_id),
+                    );
+                    self.windows
+                        .insert(surface_id, Window::new(WindowKind::Desktop(entity)));
+                    return Task::batch([
+                        command,
+                        cosmic::task::message(cosmic::Action::Surface(
+                            cosmic::surface::action::app_layer_shell(
+                                |_| Default::default(),
+                                move |_: &mut App| SctkLayerSurfaceSettings {
+                                    id: surface_id,
+                                    layer: Layer::Bottom,
+                                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                                    input_zone: None,
+                                    anchor: Anchor::TOP
+                                        | Anchor::BOTTOM
+                                        | Anchor::LEFT
+                                        | Anchor::RIGHT,
+                                    output: IcedOutput::Output(output.clone()),
+                                    namespace: "astrofarer-applet".into(),
+                                    size: Some((None, None)),
+                                    margin: IcedMargin {
+                                        top: 0,
+                                        bottom: 0,
+                                        left: 0,
+                                        right: 0,
                                     },
-                                    None,
-                                ),
-                            )),
-                            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                            overlap_notify(surface_id, true),
-                        ]);
-                    }
-                    OutputEvent::Removed => {
-                        log::info!("output {}: removed", output.id());
-                        match self.surface_ids.remove(&output) {
-                            Some(surface_id) => {
-                                self.remove_window(&surface_id);
-                                self.surface_names.remove(&surface_id);
-                                return destroy_layer_surface(surface_id);
-                            }
-                            None => {
-                                log::warn!("output {}: no surface found", output.id());
-                            }
+                                    exclusive_zone: 0,
+                                    size_limits: Limits::NONE.min_width(1.0).min_height(1.0),
+                                },
+                                None,
+                            ),
+                        )),
+                        #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
+                        overlap_notify(surface_id, true),
+                    ]);
+                }
+                OutputEvent::Removed => {
+                    log::info!("output {}: removed", output.id());
+                    match self.surface_ids.remove(&output) {
+                        Some(surface_id) => {
+                            self.remove_window(&surface_id);
+                            self.surface_names.remove(&surface_id);
+                            return destroy_layer_surface(surface_id);
+                        }
+                        None => {
+                            log::warn!("output {}: no surface found", output.id());
                         }
                     }
-                    OutputEvent::InfoUpdate(_output_info) => {
-                        log::info!("output {}: info update", output.id());
-                    }
                 }
-            }
+                OutputEvent::InfoUpdate(_output_info) => {
+                    log::info!("output {}: info update", output.id());
+                }
+            },
             Message::Cosmic(cosmic) => {
-                // Forward cosmic messages
                 return Task::perform(async move { cosmic }, cosmic::action::cosmic);
             }
             Message::None => {}
@@ -7341,7 +7301,6 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        //TODO: should gallery view just be a dialog?
         let entity = self.tab_model.active();
         if let Some(tab) = self.tab_model.data::<Tab>(entity)
             && tab.gallery
@@ -7560,7 +7519,6 @@ impl Application for App {
                     widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                 ),
             DialogPage::FailedOperation(id) => {
-                //TODO: try next dialog page (making sure index is used by Dialog messages)?
                 let (operation, _, err) = self.failed_operations.get(id)?;
 
                 widget::dialog()
@@ -7654,12 +7612,10 @@ impl Application for App {
                 auth,
                 auth_tx,
             } => {
-                //TODO: use URI!
                 let mut controls = widget::column::with_capacity(4);
                 let mut id_assigned = false;
 
                 if let Some(username) = &auth.username_opt {
-                    //TODO: what should submit do?
                     let mut input = widget::text_input(fl!("username"), username)
                         .on_input(move |value| {
                             Message::DialogUpdate(DialogPage::NetworkAuth {
@@ -7681,7 +7637,6 @@ impl Application for App {
                 }
 
                 if let Some(domain) = &auth.domain_opt {
-                    //TODO: what should submit do?
                     let mut input = widget::text_input(fl!("domain"), domain)
                         .on_input(move |value| {
                             Message::DialogUpdate(DialogPage::NetworkAuth {
@@ -7703,8 +7658,6 @@ impl Application for App {
                 }
 
                 if let Some(password) = &auth.password_opt {
-                    //TODO: what should submit do?
-                    //TODO: button for showing password
                     let mut input = widget::secure_input(fl!("password"), password, None, true)
                         .on_input(move |value| {
                             Message::DialogUpdate(DialogPage::NetworkAuth {
@@ -7725,8 +7678,6 @@ impl Application for App {
                 }
 
                 if let Some(remember) = &auth.remember_opt {
-                    //TODO: what should submit do?
-                    //TODO: button for showing password
                     controls = controls.push(
                         widget::checkbox(*remember)
                             .label(fl!("remember-password"))
@@ -8486,8 +8437,6 @@ impl Application for App {
                     )
                     .map(move |message| Message::TabMessage(Some(entity), message));
                 tab_column = tab_column.push(tab_view);
-            } else {
-                //TODO
             }
         }
 
@@ -8496,8 +8445,6 @@ impl Application for App {
 
         let content: Element<_> = tab_column.into();
 
-        // Uncomment to debug layout:
-        //content.explain(cosmic::iced::Color::WHITE)
         content
     }
 
@@ -8560,7 +8507,6 @@ impl Application for App {
                 },
             },
             None => {
-                //TODO: distinct views per monitor in desktop mode
                 return self.view_main().map(|message| match message {
                     cosmic::Action::App(app) => app,
                     cosmic::Action::Cosmic(cosmic) => Message::Cosmic(cosmic),
@@ -8599,7 +8545,6 @@ impl Application for App {
         struct RecentsWatcherSubscription;
 
         let mut subscriptions = vec![
-            //TODO: filter more events by window id
             event::listen_with(|event, status, window_id| match event {
                 Event::Mouse(mouse::Event::ButtonPressed(button)) => match status {
                     event::Status::Ignored => Some(Message::Mouse(window_id, button)),
@@ -8877,8 +8822,6 @@ impl Application for App {
         }
 
         if !self.pending_operations.is_empty() {
-            //TODO: inhibit suspend/shutdown?
-
             if self.core.main_window_id().is_some() {
                 // Force refresh the UI every 100ms while an operation is active.
                 if self.progress_is_changing() {
@@ -9160,16 +9103,7 @@ pub(crate) mod test_utils {
 
         // NOTE: I don't want to change `tab::hidden_attribute` to `pub(crate)` for
         // tests without asking
-        #[cfg(not(target_os = "windows"))]
         let is_hidden = name.starts_with('.');
-
-        #[cfg(target_os = "windows")]
-        let is_hidden = {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
-            let metadata = path.metadata().expect("fetching file metadata");
-            metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN == FILE_ATTRIBUTE_HIDDEN
-        };
 
         name == item.name
             && is_dir == item.metadata.is_dir()
@@ -11414,7 +11348,6 @@ mod extract_tests {
         assert_eq!(fs::read(copy).unwrap(), b"new");
     }
 
-    #[cfg(unix)]
     #[test]
     fn move_onto_fifo_link_renders_and_skips() {
         use std::os::unix::fs::{FileTypeExt, symlink};

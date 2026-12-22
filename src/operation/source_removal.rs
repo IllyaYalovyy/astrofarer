@@ -26,13 +26,10 @@ impl SourceStamp {
     }
 
     pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
-        #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
             (metadata.dev(), metadata.ino())
         };
-        #[cfg(not(unix))]
-        let identity = (0, 0);
         Self {
             identity,
             len: metadata.len(),

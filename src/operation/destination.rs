@@ -8,6 +8,8 @@
 //! [`unanswered`]. A copy keeps what is needed to retry it when storage is [`disconnected`], and
 //! the [`mount_root`]s it used tell whether that storage is back.
 
+#[cfg(target_os = "linux")]
+use rustix::fs::{CWD, RenameFlags};
 use std::cell::OnceCell;
 use std::fs;
 use std::io;
@@ -31,14 +33,14 @@ pub(super) fn publish_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 /// `Unsupported` where the system or the filesystem cannot promise that.
 #[cfg(target_os = "linux")]
 pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    rename_with(from, to, libc::RENAME_NOREPLACE)
+    rename_with(from, to, RenameFlags::NOREPLACE)
 }
 
 /// Swap the files at `a` and `b` in one step, failing with `NotFound` if either is missing. Fails
 /// with `Unsupported` where the system or the filesystem cannot do that.
 #[cfg(target_os = "linux")]
 pub(super) fn exchange(a: &Path, b: &Path) -> io::Result<()> {
-    rename_with(a, b, libc::RENAME_EXCHANGE)
+    rename_with(a, b, RenameFlags::EXCHANGE)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -52,30 +54,12 @@ pub(super) fn exchange(_a: &Path, _b: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+fn rename_with(from: &Path, to: &Path, flags: RenameFlags) -> io::Result<()> {
+    use rustix::io::Errno;
 
-    let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes());
-    let (c_from, c_to) = (c_path(from)?, c_path(to)?);
-    // SAFETY: both paths are NUL-terminated strings that outlive the call
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            c_from.as_ptr(),
-            libc::AT_FDCWD,
-            c_to.as_ptr(),
-            flags,
-        )
-    };
-    if result == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    Err(match error.raw_os_error() {
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => io::ErrorKind::Unsupported.into(),
-        _ => error,
+    rustix::fs::renameat_with(CWD, from, CWD, to, flags).map_err(|errno| match errno {
+        Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP => io::ErrorKind::Unsupported.into(),
+        errno => errno.into(),
     })
 }
 
@@ -224,7 +208,6 @@ pub(crate) fn disconnected(error: &io::Error) -> bool {
 
 /// Whether another filesystem than that of its parent is at `path`. Unmounting leaves either
 /// nothing there or an ordinary folder.
-#[cfg(unix)]
 pub(crate) fn is_mount_point(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let device = |path: &Path| {
@@ -239,11 +222,6 @@ pub(crate) fn is_mount_point(path: &Path) -> bool {
         (Some(here), Some(above)) => here != above,
         _ => false,
     }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn is_mount_point(_path: &Path) -> bool {
-    false
 }
 
 /// The mount point below which `path` is, if that is not the root folder.

@@ -12,8 +12,6 @@ pub enum FsKind {
 impl FsKind {
     /// Kind of a filesystem from its type in the mount table.
     pub fn from_fs_type(fs_type: &str) -> FsKind {
-        // Network and distributed filesystem types
-        // Based on common remote filesystem types found in /proc/mounts
         match fs_type {
             // SMB/CIFS variants
             "cifs" | "smb" | "smb2" | "smb3" | "smbfs" => FsKind::Remote,
@@ -35,7 +33,6 @@ impl FsKind {
             // GVFS (GNOME Virtual File System)
             "fuse.gvfsd-fuse" => FsKind::Gvfs,
 
-            // Everything else is local
             _ => FsKind::Local,
         }
     }
@@ -77,7 +74,6 @@ impl FsKind {
 
     #[cfg(not(target_os = "linux"))]
     pub fn new(_metadata: &Metadata) -> FsKind {
-        //TODO: support BSD, macOS, Windows?
         FsKind::Local
     }
 }

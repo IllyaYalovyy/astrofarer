@@ -153,7 +153,7 @@ fn read_repository(
             };
             // One tracked file that cannot be opened to compare it would fail all the others
             let incomparable = kind.is_file()
-                && !crate::can_access(&path, libc::R_OK)
+                && !crate::can_access(&path, rustix::fs::Access::READ_OK)
                 && index.get_path(relative, 0).is_some();
             if kind.is_dir() || incomparable {
                 continue;

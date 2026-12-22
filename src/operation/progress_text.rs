@@ -33,7 +33,6 @@ pub fn format_remaining(left: Duration) -> String {
         let days: u64 = secs / DAY;
         return fl!("time-left-days", days = days);
     }
-    // Round to the nearest minute, counting a half as a whole
     let minutes: u64 = (secs + MINUTE / 2) / MINUTE;
     let (hours, minutes_of_hour): (u64, u64) = (minutes / 60, minutes % 60);
     if hours == 0 {

@@ -732,7 +732,7 @@ impl Checkpoint {
     /// Can be called again if it fails. Returns where an empty file may be left under the
     /// destination's name, or another file that held it while it was removed.
     pub(crate) fn discard(&self) -> io::Result<Option<PathBuf>> {
-        // Remove the record before unlinking the lock that serializes its users.
+        // The partial file goes first; the record and the lock that serializes its users go last
         remove_if(&self.partial, |there| self.is_partial(there))?;
         // That name is public, so it may be another's by the time it is removed
         let left =

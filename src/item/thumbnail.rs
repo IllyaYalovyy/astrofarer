@@ -25,9 +25,9 @@ const RENDER_POLL: Duration = Duration::from_millis(20);
 
 /// Maximum bytes of text to pass to the editor for preview; caps shaping work to avoid blocking.
 /// Files larger than this get a truncated preview (first N bytes only).
-const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024; // 256 KiB
+const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
 /// Maximum file size (bytes) to attempt text preview; files larger than this are skipped entirely.
-const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MiB
+const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MB
 
 #[derive(Debug)]
 pub enum ItemThumbnail {
@@ -151,7 +151,6 @@ impl ItemThumbnail {
             };
 
             if !dimensions_ok {
-                // Skip this image entirely since it is too large to safely decode
                 return Self::NotImage;
             }
 
@@ -194,7 +193,6 @@ impl ItemThumbnail {
                         }
                     }
                 } else {
-                    // Fallback for when thumbnail cacher isn't available.
                     let thumbnail = dyn_img
                         .thumbnail(thumbnail_size, thumbnail_size)
                         .into_rgba8();
@@ -267,7 +265,6 @@ impl ItemThumbnail {
         } else if mime.type_() == mime::TEXT && check_size("text", TEXT_PREVIEW_MAX_FILE_BYTES) {
             tried_supported_file = true;
             if size > 0 {
-                // Reuse size from metadata above; cap allocation and read
                 let read_cap = (size.min(TEXT_PREVIEW_MAX_BYTES as u64)) as usize;
                 let mut buf = vec![0u8; read_cap];
                 match File::open(path).and_then(|f| {
@@ -320,7 +317,6 @@ impl ItemThumbnail {
         thumbnail_size: u32,
         thumbnail_dir: Option<&Path>,
     ) -> Option<(Self, NamedTempFile)> {
-        // Try external thumbnailers
         for thumbnailer in thumbnailer(mime) {
             let is_evince = thumbnailer.exec.starts_with("evince-thumbnailer ");
             let prefix = if is_evince {

@@ -172,7 +172,6 @@ pub fn context_menu(
     let menu_item_disabled =
         |label: String, action: Action| menu::Item::ButtonDisabled(label, None, TabAction(action));
 
-    // Allow paste when clipboard has data and we're in a location that supports it
     let can_paste = clipboard_paste_available && tab.location.supports_paste();
 
     let (sort_name, sort_direction, _) = tab.sort_options();
@@ -194,7 +193,6 @@ pub fn context_menu(
             .filter(|&(_, column)| tab.can_sort_by(column))
             .map(sort_item)
     };
-    // Nothing where the list cannot be grouped
     let group_by_folder = || {
         tab.groups_offered()
             .then(|| menu::Item::Folder(fl!("group-by"), group_by_items(tab, TabAction)))
@@ -241,13 +239,11 @@ pub fn context_menu(
             .map(|(i, action)| menu_item(action.name.clone(), Action::RunContextAction(i)))
             .collect::<Vec<_>>()
     };
-    // Parse the desktop entry if it is the only selection
     #[cfg(feature = "desktop")]
     let selected_desktop_entry = selected_desktop_entry.and_then(|path| {
         if selected == 1 {
             let lang_id = crate::localize::LANGUAGE_LOADER.current_language();
             let language = lang_id.language.as_str();
-            // Cache?
             cosmic::desktop::load_desktop_file(&[language.into()], path.into())
         } else {
             None
@@ -379,7 +375,6 @@ pub fn context_menu(
                 children.push(menu_item(fl!("compress"), Action::Compress));
                 children.push(menu::Item::Divider);
 
-                //TODO: Print?
                 children.push(menu_item(fl!("show-details"), Action::Preview));
                 if tab.can_calculate_folder_sizes(true) {
                     children.push(menu_item(
@@ -425,8 +420,6 @@ pub fn context_menu(
                     }
                 }
             } else {
-                //TODO: need better designs for menu with no selection
-                //TODO: have things like properties but they apply to the folder?
                 if tab.location != Location::Recents {
                     children.push(menu_item(fl!("new-folder"), Action::NewFolder));
                     children.push(menu_item(fl!("new-file"), Action::NewFile));
@@ -448,7 +441,6 @@ pub fn context_menu(
                     children.push(menu_item(fl!("save-search"), Action::SaveSearch));
                 }
 
-                //TODO: only show if cosmic-settings is found?
                 if matches!(tab.mode, tab::Mode::Desktop) {
                     children.push(menu::Item::Divider);
                     children.push(menu_item(
@@ -466,7 +458,6 @@ pub fn context_menu(
                 }
 
                 children.push(menu::Item::Divider);
-                // TODO: Nested menu
                 children.extend(sort_items(false));
                 children.extend(group_by_folder());
                 if tab.can_calculate_folder_sizes(false) {
@@ -556,7 +547,6 @@ pub fn context_menu(
                 children.push(menu::Item::Divider);
                 children.push(menu_item(fl!("delete-permanently"), Action::Delete));
             } else {
-                // TODO: Nested menu
                 children.extend(sort_items(true));
                 children.extend(group_by_folder());
             }
@@ -726,7 +716,6 @@ pub fn menu_bar<'a>(
         }
     }
 
-    // Allow paste when clipboard has data and we're in a location that supports it
     let can_paste =
         clipboard_paste_available && tab_opt.is_some_and(|tab| tab.location.supports_paste());
 
@@ -949,7 +938,6 @@ pub fn menu_bar<'a>(
 }
 
 pub fn location_context_menu(ancestor_index: usize) -> Vec<menu::Tree<tab::Message>> {
-    //TODO: only add some of these when in App mode
     menu::items(
         &HashMap::new(),
         vec![

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use crate::app::Action;
 use crate::tab;
 
-//TODO: load from config
 pub fn key_binds(mode: &tab::Mode) -> HashMap<KeyBind, Action> {
     let mut key_binds = HashMap::new();
 

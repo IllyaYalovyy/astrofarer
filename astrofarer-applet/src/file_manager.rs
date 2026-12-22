@@ -8,7 +8,6 @@ use std::process;
 pub struct FileManager;
 
 impl FileManager {
-    //TODO: return error?
     fn open(&self, uris: &[&str], _startup_id: &str) {
         match process::Command::new("astrofarer").args(uris).spawn() {
             Ok(mut child) => {
@@ -34,7 +33,6 @@ impl FileManager {
     }
 }
 
-//TODO: why does &[&str] not implement Deserialize?
 #[zbus::interface(name = "org.freedesktop.FileManager1")]
 impl FileManager {
     fn ShowFolders(&self, URIs: Vec<&str>, StartupId: &str) {

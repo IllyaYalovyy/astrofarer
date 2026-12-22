@@ -33,7 +33,6 @@ async fn open(path: &Path) -> io::Result<File> {
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW);
     let file = options.open(path).await?;
     if !file.metadata().await?.is_file() {
@@ -44,12 +43,9 @@ async fn open(path: &Path) -> io::Result<File> {
 
 /// Ask for the cached data of `file`, which must have been saved, to be forgotten, so that it
 /// is read from storage again. Only advice: not every filesystem follows it.
-pub(super) fn forget_cached(file: &impl std::os::fd::AsRawFd) {
+pub(super) fn forget_cached(file: &impl std::os::fd::AsFd) {
     #[cfg(target_os = "linux")]
-    {
-        // SAFETY: the descriptor stays open for the call, which touches no memory of ours.
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    }
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
     #[cfg(not(target_os = "linux"))]
     let _ = file;
 }

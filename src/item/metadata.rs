@@ -1,5 +1,4 @@
 use std::fs::Metadata;
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 
@@ -111,7 +110,6 @@ impl ItemMetadata {
     /// Owner, which not every location reports.
     pub fn owner(&self) -> Option<Owner<'_>> {
         match self {
-            #[cfg(unix)]
             Self::Path { metadata, .. } => Some(Owner::Uid(metadata.uid())),
             #[cfg(feature = "gvfs")]
             Self::GvfsPath { owner_opt, .. } => owner_opt.as_deref().map(Owner::Reported),
@@ -123,7 +121,6 @@ impl ItemMetadata {
     /// location reports.
     pub fn permissions(&self) -> Option<u32> {
         match self {
-            #[cfg(unix)]
             Self::Path { metadata, .. } => Some(metadata.mode() & 0o7777),
             #[cfg(feature = "gvfs")]
             Self::GvfsPath { mode_opt, .. } => mode_opt.map(|mode| mode & 0o7777),

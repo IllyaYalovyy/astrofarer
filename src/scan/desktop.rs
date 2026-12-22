@@ -8,7 +8,6 @@ use crate::mounter::MOUNTERS;
 use crate::scan::scan_path;
 use crate::trash::{Trash, TrashExt};
 
-//TODO: organize desktop items based on display
 pub fn scan_desktop(
     tab_path: &PathBuf,
     _display: &str,
@@ -47,7 +46,6 @@ pub fn scan_desktop(
                 item.name = mounter_item.name();
                 item.display_name = Item::display_name(&item.name);
 
-                //TODO: use icon size for mounter item icon
                 if let Some(icon) = mounter_item.icon(false) {
                     item.icon_handle_grid.clone_from(&icon);
                     item.icon_handle_list.clone_from(&icon);

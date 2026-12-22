@@ -84,7 +84,6 @@ pub fn exec_to_command(
         .iter()
         .map(AsRef::as_ref)
         .map(Some)
-        // Add a single `None` if no path was given.
         .chain(std::iter::repeat_n(
             None,
             if path_opt.is_empty() { 1 } else { 0 },
@@ -261,7 +260,6 @@ pub struct MimeApp {
 }
 
 impl MimeApp {
-    //TODO: move to libcosmic, support multiple files
     pub fn command<O: AsRef<OsStr>>(&self, path_opt: &[O]) -> Option<Vec<process::Command>> {
         exec_to_command(
             self.exec.as_deref()?,
@@ -451,7 +449,6 @@ impl MimeAppCache {
         let mut list = cosmic_mime_apps::List::default();
         let paths = cosmic_mime_apps::list_paths();
         list.load_from_paths(&paths);
-        // The lists in the user's own configuration, as opposed to those of the system
         let mut user_list = cosmic_mime_apps::List::default();
         if let Some(config_home) = xdg::BaseDirectories::new().get_config_home() {
             let user_paths: Vec<_> = paths
@@ -711,9 +708,6 @@ impl MimeAppCache {
     }
 
     pub fn terminal(&self) -> Option<&Arc<MimeApp>> {
-        //TODO: consider rules in https://github.com/Vladimir-csp/xdg-terminal-exec
-        // The current approach works but might not adhere to the spec (yet)
-
         // Look for and return preferred terminals
         //TODO: fallback order beyond cosmic-term?
 
@@ -731,7 +725,6 @@ impl MimeAppCache {
             }
         }
 
-        // Return whatever was the first terminal found
         self.terminals.first()
     }
 

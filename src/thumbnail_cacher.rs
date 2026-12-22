@@ -4,7 +4,6 @@ use rustc_hash::FxHashMap;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -71,7 +70,6 @@ impl ThumbnailCacher {
             return CachedThumbnail::Valid((self.file_path.clone(), None));
         }
 
-        // Use cached thumbnail if it is valid.
         if self.is_thumbnail_valid(&self.thumbnail_path) {
             return CachedThumbnail::Valid((
                 self.thumbnail_path.clone(),
@@ -79,7 +77,6 @@ impl ThumbnailCacher {
             ));
         }
 
-        // Check if there is a fail marker from an earlier failure.
         if self.is_thumbnail_valid(&self.thumbnail_fail_marker_path) {
             return CachedThumbnail::Failed;
         }
@@ -92,7 +89,6 @@ impl ThumbnailCacher {
     }
 
     pub fn update_with_temp_file(&self, temp_file: NamedTempFile) -> Result<&Path, Box<dyn Error>> {
-        #[cfg(unix)]
         fs::set_permissions(temp_file.path(), fs::Permissions::from_mode(0o600))?;
         self.update_thumbnail_text_metadata(temp_file.path())?;
         fs::rename(temp_file.path(), &self.thumbnail_path)?;
@@ -127,7 +123,6 @@ impl ThumbnailCacher {
     pub fn create_fail_marker(&self) -> Result<(), Box<dyn Error>> {
         if let Some(dir) = self.thumbnail_fail_marker_path.parent() {
             fs::create_dir_all(dir)?;
-            #[cfg(unix)]
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
 

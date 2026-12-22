@@ -18,17 +18,10 @@ struct MimeIconKey {
 #[derive(Default)]
 pub struct MimeIconCache {
     cache: FxHashMap<MimeIconKey, Option<icon::Handle>>,
-    #[cfg(unix)]
     pub shared_mime_info: xdg_mime::SharedMimeInfo,
 }
 
 impl MimeIconCache {
-    #[cfg(not(unix))]
-    pub fn get(&mut self, _key: MimeIconKey) -> Option<icon::Handle> {
-        None
-    }
-
-    #[cfg(unix)]
     fn get(&mut self, key: MimeIconKey) -> Option<icon::Handle> {
         self.cache
             .entry(key)
@@ -57,16 +50,6 @@ impl MimeIconCache {
 pub static MIME_ICON_CACHE: LazyLock<Mutex<MimeIconCache>> =
     LazyLock::new(|| Mutex::new(MimeIconCache::default()));
 
-#[cfg(not(unix))]
-pub fn mime_for_path(
-    path: impl AsRef<Path>,
-    metadata_opt: Option<&fs::Metadata>,
-    remote: bool,
-) -> Mime {
-    mime_guess::from_path(path).first_or_octet_stream()
-}
-
-#[cfg(unix)]
 pub fn mime_for_path(
     path: impl AsRef<Path>,
     metadata_opt: Option<&fs::Metadata>,
@@ -78,7 +61,6 @@ pub fn mime_for_path(
     }
     let path = path.as_ref();
     let mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
-    // Try the shared mime info cache first
     let mut gb = mime_icon_cache.shared_mime_info.guess_mime_type();
     gb.zero_size(false);
     if remote {
@@ -104,7 +86,6 @@ pub fn mime_for_path(
     // The guess could also be uncertain on platforms without shared-mime-info.
     // Try mime_guess, but only if it is not one of the special mime types.
     if guess.uncertain() && (remote || !is_special_mime(guessed_mime)) {
-        // If uncertain, try mime_guess. This could happen on platforms without shared-mime-info
         mime_guess::from_path(path).first_or_octet_stream()
     } else {
         guessed_mime.clone()
@@ -122,12 +103,6 @@ pub fn mime_icon(mime: Mime, size: u16) -> icon::Handle {
     }
 }
 
-#[cfg(not(unix))]
-pub fn parent_mime_types(_mime: &Mime) -> Option<Vec<Mime>> {
-    None
-}
-
-#[cfg(unix)]
 pub fn parent_mime_types(mime: &Mime) -> Option<Vec<Mime>> {
     let mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
     mime_icon_cache.shared_mime_info.get_parents_aliased(mime)

@@ -420,22 +420,19 @@ mod tests {
         fs::write(outside.path().join("big"), vec![0u8; 100_000])?;
         fs::create_dir_all(outside.path().join("dir"))?;
         fs::write(outside.path().join("dir/inner"), vec![0u8; 5_000])?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-            symlink(outside.path().join("big"), p.join("link_file"))?;
-            symlink(outside.path().join("dir"), p.join("link_dir"))?;
-            symlink(outside.path().join("missing"), p.join("link_dangling"))?;
-            // A loop: a link back to its own ancestor, and two links to each other.
-            symlink(p, p.join("a0/b0/loop_up"))?;
-            symlink(p.join("loop_b"), p.join("loop_a"))?;
-            symlink(p.join("loop_a"), p.join("loop_b"))?;
-            // An unreadable directory (a no-op for root, which can read anything).
-            let locked = p.join("a1/locked");
-            fs::create_dir_all(&locked)?;
-            fs::write(locked.join("hidden"), vec![0u8; 9_000])?;
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
-        }
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        symlink(outside.path().join("big"), p.join("link_file"))?;
+        symlink(outside.path().join("dir"), p.join("link_dir"))?;
+        symlink(outside.path().join("missing"), p.join("link_dangling"))?;
+        // A loop: a link back to its own ancestor, and two links to each other.
+        symlink(p, p.join("a0/b0/loop_up"))?;
+        symlink(p.join("loop_b"), p.join("loop_a"))?;
+        symlink(p.join("loop_a"), p.join("loop_b"))?;
+        // An unreadable directory (a no-op for root, which can read anything).
+        let locked = p.join("a1/locked");
+        fs::create_dir_all(&locked)?;
+        fs::write(locked.join("hidden"), vec![0u8; 9_000])?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
 
         let expected = legacy_calculate_dir_size(p, Controller::default())
             .await
@@ -444,15 +441,10 @@ mod tests {
         // A root symlink is followed, as the old walk did.
         let links = tempfile::tempdir()?;
         let link = links.path().join("root_link");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(p, &link)?;
         let via_link = new_total(&link).await;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(p.join("a1/locked"), fs::Permissions::from_mode(0o755))?;
-        }
+        fs::set_permissions(p.join("a1/locked"), fs::Permissions::from_mode(0o755))?;
         assert_eq!(actual, expected);
         assert_eq!(via_link, expected);
         // The links resolve to 105 kB of files that must not be counted.

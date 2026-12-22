@@ -38,7 +38,6 @@ impl ClipboardCopy {
             ClipboardKind::Cut { .. } => "cut",
         }
         .to_string();
-        //TODO: do we have to use \r\n?
         let cr_nl = "\r\n";
         for path in paths {
             let path = path.as_ref();
@@ -52,7 +51,6 @@ impl ClipboardCopy {
                     text_plain.push_str(path_str);
                 }
                 None => {
-                    //TODO: allow non-UTF-8?
                     log::warn!(
                         "{} is not valid UTF-8, not adding to text/plain clipboard",
                         path.display()

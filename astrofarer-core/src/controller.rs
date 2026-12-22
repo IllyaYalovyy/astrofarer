@@ -255,7 +255,7 @@ impl Clone for Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        // Cancel operations if primary controller is dropped and controller is still running
+        // Dropping the primary controller cancels the operation unless it has already failed.
         if self.primary && self.state() != ControllerState::Failed {
             self.cancel();
         }

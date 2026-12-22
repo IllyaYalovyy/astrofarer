@@ -658,7 +658,6 @@ pub async fn sync_to_disk(fds: Vec<(compio::fs::File, PathBuf)>) -> Result<(), S
         // See write(2) which recommends fsync before closing to ensure write errors propagate.
         let synced = fd.sync_all().await;
         if let Err(e) = destination::acknowledge(Stage::Save, &path, synced) {
-            // Slightly ugly because borrowck wants path to be cloned.
             return Some((e, path));
         }
         // close(2) is unlikely to fail after fsync.
@@ -745,7 +744,6 @@ fn unique_paths<'a>(
     to: &'a Path,
     is_dir: bool,
 ) -> impl Iterator<Item = impl Iterator<Item = PathBuf>> + 'a {
-    // List of compound extensions to check
     const COMPOUND_EXTENSIONS: &[&str] = &[
         ".tar.gz",
         ".tar.bz2",
@@ -814,7 +812,6 @@ fn unique_paths<'a>(
 }
 
 /// `name` without its last character, or without its last byte where that is not part of one.
-#[cfg(unix)]
 fn without_last_char(name: &OsStr) -> Option<&OsStr> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -827,22 +824,14 @@ fn without_last_char(name: &OsStr) -> Option<&OsStr> {
     Some(OsStr::from_bytes(&bytes[..bytes.len() - cut]))
 }
 
-#[cfg(not(unix))]
-fn without_last_char(_name: &OsStr) -> Option<&OsStr> {
-    None
-}
-
 /// Create a hidden, uniquely named staging file in `dir` (mode `0666` minus the umask, like a
 /// normal file creation).
 fn create_staging_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
     destination::reach(Stage::Create, dir)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".astrofarer-archive-").suffix(".part");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
+    use std::os::unix::fs::PermissionsExt;
+    builder.permissions(fs::Permissions::from_mode(0o666));
     builder.tempfile_in(dir)
 }
 
@@ -1103,12 +1092,9 @@ fn write_archive(
                     zip_options = zip_options.last_modified_time(last_modified);
                 }
 
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let mode = metadata.mode();
-                    zip_options = zip_options.unix_permissions(mode);
-                }
+                use std::os::unix::fs::MetadataExt;
+                let mode = metadata.mode();
+                zip_options = zip_options.unix_permissions(mode);
 
                 if path.is_file() {
                     let total = metadata.len();
@@ -1836,7 +1822,6 @@ impl Operation {
     }
 
     pub const fn show_progress_notification(&self) -> bool {
-        // Long running operations show a progress notification
         match self {
             Self::Compress { .. }
             | Self::Copy { .. }
@@ -2068,14 +2053,12 @@ impl Operation {
                         controller.set_progress(i as f32 / count as f32);
                     }
 
-                    // Report errors at the end
                     if !errors.is_empty() {
                         log::warn!("Failed to purge {} items:", errors.len());
                         for e in &errors {
                             log::warn!("  - {e}");
                         }
 
-                        // Return an error to signal partial failure
                         return Err(OperationError::from_err(
                             format!(
                                 "Failed to delete {} of {} items. Check log for details.",
@@ -2309,20 +2292,16 @@ impl Operation {
                 let controller_clone = controller.clone();
                 compio::runtime::spawn_blocking(move || -> Result<(), OperationError> {
                     let controller = controller_clone;
-                    //TODO: what to do on non-Unix systems?
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
+                    use std::os::unix::fs::PermissionsExt;
 
-                        let mut perms = fs::metadata(&path)
-                            .map_err(|e| OperationError::from_err(e, &controller))?
-                            .permissions();
-                        let current_mode = perms.mode();
-                        let new_mode = current_mode | 0o111;
-                        perms.set_mode(new_mode);
-                        fs::set_permissions(&path, perms)
-                            .map_err(|e| OperationError::from_err(e, &controller))?;
-                    }
+                    let mut perms = fs::metadata(&path)
+                        .map_err(|e| OperationError::from_err(e, &controller))?
+                        .permissions();
+                    let current_mode = perms.mode();
+                    let new_mode = current_mode | 0o111;
+                    perms.set_mode(new_mode);
+                    fs::set_permissions(&path, perms)
+                        .map_err(|e| OperationError::from_err(e, &controller))?;
 
                     let mut command = std::process::Command::new(path);
                     spawn_detached(&mut command)
@@ -2346,14 +2325,10 @@ impl Operation {
                 compio::runtime::spawn_blocking(move || -> Result<(), OperationError> {
                     let controller = controller_clone;
                     let path = path_clone;
-                    //TODO: what to do on non-Unix systems?
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let perms = fs::Permissions::from_mode(mode);
-                        fs::set_permissions(&path, perms)
-                            .map_err(|e| OperationError::from_err(e, &controller))?;
-                    }
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = fs::Permissions::from_mode(mode);
+                    fs::set_permissions(&path, perms)
+                        .map_err(|e| OperationError::from_err(e, &controller))?;
 
                     Ok(())
                 })
@@ -2400,7 +2375,6 @@ fn wrap_compio_spawn_error(err: JoinError) -> OperationError {
     );
 
     match err {
-        // Preserve error if it's already an OperationError
         JoinError::Panicked(e) => match e.downcast() {
             Ok(op_err) => *op_err,
             Err(_) => OperationError::from_msg("compio runtime spawn failed"),
@@ -2770,7 +2744,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test(compio::test)]
     async fn extract_zip_with_files_and_symlink() -> Result<(), Box<dyn std::error::Error>> {
         let fs = tempdir()?;
@@ -2812,7 +2785,6 @@ mod tests {
     }
 
     /// Every file and folder below `root`, with the contents of the files.
-    #[cfg(unix)]
     fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
         walkdir::WalkDir::new(root)
             .min_depth(1)
@@ -2831,7 +2803,6 @@ mod tests {
 
     /// A folder and a file with names that are not Unicode text, as old drives hold them. The
     /// long ones do not fit a TAR header, and some of them start with such a byte.
-    #[cfg(unix)]
     fn names_that_are_not_unicode(root: &Path) -> io::Result<Vec<PathBuf>> {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
@@ -2852,7 +2823,6 @@ mod tests {
         Ok(vec![folder, file])
     }
 
-    #[cfg(unix)]
     #[test(compio::test)]
     async fn tar_keeps_names_that_are_not_unicode() -> Result<(), Box<dyn std::error::Error>> {
         for archive_type in [ArchiveType::Tgz, ArchiveType::TarZst] {
@@ -2895,7 +2865,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test(compio::test)]
     async fn zip_refuses_a_name_that_is_not_unicode() -> Result<(), Box<dyn std::error::Error>> {
         let fs = tempdir()?;

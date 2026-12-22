@@ -152,16 +152,8 @@ impl MoveDestinations {
 /// Inode identity can recognize an existing short name on VFAT without relying on the
 /// spelling reported by a lookup. Distinct hard links can have their own destinations.
 fn entry_id(metadata: fs::Metadata) -> Option<EntryId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.is_dir() || metadata.nlink() == 1).then(|| (metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
+    use std::os::unix::fs::MetadataExt;
+    (metadata.is_dir() || metadata.nlink() == 1).then(|| (metadata.dev(), metadata.ino()))
 }
 
 async fn read_entry_id(
@@ -210,7 +202,6 @@ mod tests {
     use crate::operation::{Operation, ReplaceResult, rename_move_items};
     use cosmic::iced::futures::StreamExt;
     use cosmic::iced::futures::channel::{mpsc, oneshot};
-    #[cfg(unix)]
     use cosmic::iced::futures::future::{Either, select};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -410,7 +401,6 @@ mod tests {
         assert_eq!(fs::read(batch.join("b")).unwrap(), b"b");
     }
 
-    #[cfg(unix)]
     #[test(compio::test)]
     async fn unrelated_move_finishes_while_a_move_dialog_is_prepared() {
         let tmp = tempfile::tempdir().unwrap();
@@ -741,7 +731,6 @@ mod tests {
         assert_eq!(pairs[2].1, directory.join(plain.file_name().unwrap()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn alias_of_a_delivered_entry_is_protected_without_its_original_spelling() {
         let temp = tempfile::tempdir().unwrap();

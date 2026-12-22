@@ -790,16 +790,10 @@ fn ensure_no_symlink_components(directory: &Path, relative: &Path) -> Result<(),
 fn ensure_symlink_target_inside(link: &Path, target: &[u8]) -> Result<(), ZipError> {
     use std::path::Component;
 
-    #[cfg(unix)]
     let target = {
         use std::os::unix::ffi::OsStrExt;
         Path::new(std::ffi::OsStr::from_bytes(target))
     };
-    #[cfg(not(unix))]
-    let target = Path::new(
-        std::str::from_utf8(target)
-            .map_err(|_| ZipError::InvalidArchive("Invalid UTF-8 as symlink target".into()))?,
-    );
 
     let escapes = || ZipError::InvalidArchive("Symlink target outside of destination".into());
     // Depth of the directory containing the link below the destination
@@ -828,19 +822,17 @@ fn make_writable_dir_all<T: AsRef<Path>>(
         target_dirs.insert(path.to_path_buf());
     }
 
-    #[cfg(unix)]
-    {
-        // Dirs must be writable until all normal files are extracted
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            path,
-            fs::Permissions::from_mode(0o700 | fs::metadata(path)?.permissions().mode()),
-        )?;
-    }
+    // Dirs must be writable until all normal files are extracted
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(0o700 | fs::metadata(path)?.permissions().mode()),
+    )?;
     Ok(())
 }
 
-// From https://docs.rs/zip/latest/zip/read/struct.ZipArchive.html#method.extract, with cancellation and progress added
+// Started from zip's `ZipArchive::extract`; adds passwords, cancellation, progress, symlink
+// checks and fsync
 fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     archive: &mut zip::ZipArchive<R>,
     directory: P,
@@ -865,11 +857,9 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             break;
         }
     }
-    // Bytes of the entries before the current one
     let mut bytes_before = 0u64;
     let mut dirty_fds = Vec::with_capacity(SYNC_BATCH);
     let mut target_dirs = HashSet::new();
-    #[cfg(unix)]
     let mut files_by_unix_mode = Vec::with_capacity(total_files);
     let mut files_by_last_modified = Vec::with_capacity(total_files);
 
@@ -916,7 +906,6 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         if file.is_dir() {
             make_writable_dir_all(&outpath, &mut target_dirs)?;
 
-            #[cfg(unix)]
             if let Some(mode) = file.unix_mode() {
                 files_by_unix_mode.push((outpath, mode));
             }
@@ -940,41 +929,11 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
                 return Err(ZipError::InvalidArchive("Symlink target too long".into()));
             }
             ensure_symlink_target_inside(&filepath, &target)?;
-            // File no longer needed, drop to allow reading target on windows
             drop(file);
 
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStringExt;
-                let target = OsString::from_vec(target);
-                std::os::unix::fs::symlink(&target, outpath.as_path())?;
-            }
-            #[cfg(windows)]
-            {
-                let Ok(target) = String::from_utf8(target) else {
-                    return Err(ZipError::InvalidArchive(
-                        "Invalid UTF-8 as symlink target".into(),
-                    ));
-                };
-                let target_is_dir_from_archive = match password {
-                    None => archive.by_name(&target),
-                    Some(pwd) => archive.by_name_decrypt(&target, pwd.as_bytes()),
-                }
-                .map_or(false, |x| x.is_dir());
-                let target_path = directory.as_ref().join(OsString::from(target.to_string()));
-                let target_is_dir = if target_is_dir_from_archive {
-                    true
-                } else if let Ok(meta) = std::fs::metadata(&target_path) {
-                    meta.is_dir()
-                } else {
-                    false
-                };
-                if target_is_dir {
-                    std::os::windows::fs::symlink_dir(target_path, outpath.as_path())?;
-                } else {
-                    std::os::windows::fs::symlink_file(target_path, outpath.as_path())?;
-                }
-            }
+            use std::os::unix::ffi::OsStringExt;
+            let target = OsString::from_vec(target);
+            std::os::unix::fs::symlink(&target, outpath.as_path())?;
 
             continue;
         }
@@ -1001,7 +960,6 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             report(entry_start.saturating_add(current.min(entry_size)));
         }
 
-        #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
             outfile.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -1018,19 +976,16 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         }
     }
     report_all_done(&controller);
-    #[cfg(unix)]
-    {
-        use std::cmp::Reverse;
-        use std::os::unix::fs::PermissionsExt;
+    use std::cmp::Reverse;
+    use std::os::unix::fs::PermissionsExt;
 
-        if files_by_unix_mode.len() > 1 {
-            // Ensure we update children's permissions before making a parent unwritable
-            files_by_unix_mode.sort_by_key(|(path, _)| Reverse(path.components().count()));
-        }
-        for (path, mode) in files_by_unix_mode {
-            check()?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-        }
+    if files_by_unix_mode.len() > 1 {
+        // Ensure we update children's permissions before making a parent unwritable
+        files_by_unix_mode.sort_by_key(|(path, _)| Reverse(path.components().count()));
+    }
+    for (path, mode) in files_by_unix_mode {
+        check()?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
     }
 
     for (path, last_modified, is_symlink) in files_by_last_modified {
@@ -1038,7 +993,6 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         if let Some(modified) = zip_date_time_to_system_time(last_modified) {
             let file_time = filetime::FileTime::from_system_time(modified);
             if is_symlink {
-                // Do not follow the link when setting its time
                 filetime::set_symlink_file_times(&path, file_time, file_time)?;
             } else {
                 filetime::set_file_mtime(&path, file_time)?;
@@ -1209,13 +1163,8 @@ fn sevenz_extract<R: Read + io::Seek>(
                 return Err(sevenz_invalid("Symlink target too long"));
             }
             ensure_symlink_target_inside(&relative, &target).map_err(sevenz_invalid)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStringExt;
-                std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &outpath)?;
-            }
-            #[cfg(not(unix))]
-            return Err(SevenZError::Unsupported("Symbolic links".into()));
+            use std::os::unix::ffi::OsStringExt;
+            std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &outpath)?;
             if let Some(modified) = modified {
                 times.push((outpath, modified, true));
             }
@@ -1237,7 +1186,6 @@ fn sevenz_extract<R: Read + io::Seek>(
             current += count as u64;
             report(bytes_before.saturating_add(current.min(entry.size)));
         }
-        #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
             // The bits that grant more than the owner's own access to others are not carried over
@@ -1273,25 +1221,19 @@ fn finish_unpacking(
     controller: &Controller,
 ) -> io::Result<()> {
     let check = || checkpoint(controller).map_err(io::Error::other);
-    #[cfg(unix)]
-    {
-        use std::cmp::Reverse;
-        use std::os::unix::fs::PermissionsExt;
+    use std::cmp::Reverse;
+    use std::os::unix::fs::PermissionsExt;
 
-        // Children come before the parent that may stop being writable
-        modes.sort_by_key(|(path, _)| Reverse(path.components().count()));
-        for (path, mode) in modes {
-            check()?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777))?;
-        }
+    // Children come before the parent that may stop being writable
+    modes.sort_by_key(|(path, _)| Reverse(path.components().count()));
+    for (path, mode) in modes {
+        check()?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777))?;
     }
-    #[cfg(not(unix))]
-    modes.clear();
     for (path, modified, is_symlink) in times {
         check()?;
         let time = filetime::FileTime::from_system_time(modified);
         if is_symlink {
-            // Do not follow the link when setting its time
             filetime::set_symlink_file_times(&path, time, time)?;
         } else {
             filetime::set_file_mtime(&path, time)?;
@@ -1520,8 +1462,7 @@ impl<'a> Rar5Fields<'a> {
 /// The number of files with data in the RAR archive read from `source` whose checksum libarchive
 /// does not check: those stored without compression, and in RAR5 those that carry none.
 ///
-/// libarchive has read the same headers without fault before, so an error here tells only that
-/// the number is unknown.
+/// An error tells only that the number is unknown.
 fn rar_unchecked_files(
     mut source: impl Read + io::Seek,
     controller: &Controller,
@@ -1703,13 +1644,10 @@ fn rar5_file_unchecked(mut fields: Rar5Fields, extra: &[u8]) -> Option<bool> {
 /// The path of a RAR entry below the destination, or `None` if it is empty, absolute or leads
 /// out.
 fn rar_enclosed_name(name: &[u8]) -> Option<PathBuf> {
-    #[cfg(unix)]
     let name = {
         use std::os::unix::ffi::OsStrExt;
         Path::new(std::ffi::OsStr::from_bytes(name))
     };
-    #[cfg(not(unix))]
-    let name = Path::new(std::str::from_utf8(name).ok()?);
     enclosed_name(name)
 }
 
@@ -1772,13 +1710,8 @@ fn rar_extract(source: impl Read, directory: &Path, controller: &Controller) -> 
                     return Err(invalid("Symlink target too long"));
                 }
                 ensure_symlink_target_inside(&relative, &target).map_err(io::Error::other)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::ffi::OsStringExt;
-                    std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &outpath)?;
-                }
-                #[cfg(not(unix))]
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "Symbolic links"));
+                use std::os::unix::ffi::OsStringExt;
+                std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &outpath)?;
                 if let Some(modified) = header.modified {
                     times.push((outpath, modified, true));
                 }
@@ -1814,12 +1747,9 @@ fn rar_extract(source: impl Read, directory: &Path, controller: &Controller) -> 
                 if header.size.is_some_and(|size| size != current) {
                     return Err(invalid("Entry is shorter than listed"));
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    // The bits that grant more than access are not carried over
-                    outfile.set_permissions(fs::Permissions::from_mode(header.mode & 0o777))?;
-                }
+                use std::os::unix::fs::PermissionsExt;
+                // The bits that grant more than access are not carried over
+                outfile.set_permissions(fs::Permissions::from_mode(header.mode & 0o777))?;
                 if let Some(modified) = header.modified {
                     outfile.set_modified(modified)?;
                 }
@@ -1960,35 +1890,20 @@ fn rar_error(
 }
 
 fn zip_date_time_to_system_time(date_time: zip::DateTime) -> Option<SystemTime> {
-    let dt = DateTime::new(
-        date_time.year() as i16,
-        date_time.month() as i8,
-        date_time.day() as i8,
-        date_time.hour() as i8,
-        date_time.minute() as i8,
-        date_time.second() as i8,
-        0,
-    )
-    .ok()?;
+    let date_time = DateTime::try_from(date_time).ok()?;
     TimeZone::system()
-        .to_ambiguous_zoned(dt)
+        .to_ambiguous_zoned(date_time)
         .later()
         .ok()
         .map(SystemTime::from)
 }
 
 pub fn system_time_to_zip_date_time(system_time: SystemTime) -> Option<zip::DateTime> {
-    let date_time = Zoned::try_from(system_time).ok()?;
-
-    zip::DateTime::from_date_and_time(
-        date_time.year() as u16,
-        date_time.month() as u8,
-        date_time.day() as u8,
-        date_time.hour() as u8,
-        date_time.minute() as u8,
-        date_time.second() as u8,
-    )
-    .ok()
+    Zoned::try_from(system_time)
+        .ok()?
+        .datetime()
+        .try_into()
+        .ok()
 }
 
 #[cfg(all(test, unix))]

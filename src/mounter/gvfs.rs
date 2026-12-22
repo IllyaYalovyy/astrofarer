@@ -37,7 +37,6 @@ unix::mode";
 
 fn resolve_uri(uri: &str) -> (String, gio::File) {
     let file = gio::File::for_uri(uri);
-    // Resolve the target-uri if it exists
     if let Ok(file_info) = file.query_info(
         TARGET_URI_ATTRIBUTE,
         gio::FileQueryInfoFlags::NONE,
@@ -61,14 +60,12 @@ fn gio_icon_to_path(icon: &gio::Icon, size: u16) -> Option<PathBuf> {
             }
         }
     }
-    //TODO: handle more gio icon types
     None
 }
 
 fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
     let mut items: MounterItems = (monitor.mounts().into_iter())
         .enumerate()
-        // Hide shadowed mounts
         .filter(|(_, mount)| !mount.is_shadowed())
         .map(|(i, mount)| {
             let root = MountExt::root(&mount);
@@ -79,7 +76,7 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
                 )
                 .ok()
                 .map(|info| info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE))
-                .unwrap_or(true); // Default to remote if query fails
+                .unwrap_or(true);
 
             MounterItem::Gvfs(GvfsItem {
                 uri: mount.root().uri().into(),
@@ -104,7 +101,6 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
                     .map(|f| f.uri().into())
                     .unwrap_or_default();
                 MounterItem::Gvfs(GvfsItem {
-                    // TODO can we get URI for volumes with no mount?
                     uri,
                     kind: ItemKind::Volume,
                     index: i,
@@ -124,7 +120,6 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
     let force_dir = uri.starts_with("network:///");
     let (_, file) = resolve_uri(uri);
 
-    // Read .hidden file if present
     let hidden_files: Box<[String]> = if let Some(path) = file.path() {
         let hidden_file_path = path.join(".hidden");
         if hidden_file_path.is_file() {
@@ -165,7 +160,6 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
 
         let uri = String::from(file.child(info.name()).uri());
 
-        //TODO: what is the best way to resolve shortcuts?
         let location = Location::Network(uri, display_name.clone(), file.child(&name).path());
 
         let metadata = if force_dir {
@@ -222,7 +216,6 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
                     )
             };
             (
-                //TODO: get mime from content_type?
                 "inode/directory".parse().unwrap(),
                 file_icon(sizes.grid()),
                 file_icon(sizes.list()),
@@ -230,7 +223,6 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             )
         };
 
-        // Check if item is hidden
         let hidden = name.starts_with('.')
             || info.boolean(gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN)
             || hidden_files.contains(&name);
@@ -249,7 +241,6 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             icon_handle_list,
             icon_handle_list_condensed,
             thumbnail_opt: Some(ItemThumbnail::NotImage),
-            //TODO: scan directory size on gvfs mounts?
             countable: false,
             state: ItemState::default(),
         });
@@ -418,7 +409,6 @@ fn monitor_trash(
 
 impl Gvfs {
     pub fn new() -> Self {
-        //TODO: switch to using gvfs-zbus which will better integrate with async rust
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = crate::channel::channel();
         let (trash_tx, trash_changes) = watch::channel(());
@@ -546,7 +536,6 @@ impl Gvfs {
                                                     let root = MountExt::root(&mount);
                                                     item.path_opt = root.path();
                                                     item.is_mounted = true;
-                                                    // Query if remote
                                                     item.is_remote = root
                                                         .query_filesystem_info(
                                                             gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE,

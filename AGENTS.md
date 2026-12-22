@@ -8,6 +8,9 @@ This fork accepts AI-assisted work under its own contribution policy.
 - Increase Astrofarer's version in `Cargo.toml` and `Cargo.lock` in every
   commit, including ktask tasks. Use a patch bump for routine changes.
 - Follow surrounding Rust style. Keep changes focused and documentation brief.
+- Document items with doc comments. A comment inside code must state what the
+  code cannot: a constraint, an outside fact, a reason. Where a comment would
+  explain what the code does, rename or restructure the code instead.
 - Validate the real event, target, state change, and rendered result. Use
   disposable fixtures for file operations; never test destructive actions on
   user data. Follow TESTING.md where relevant and report evidence gaps honestly.
