@@ -37,7 +37,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   into the other pane's folder: it names both folders and lists each target as
   new, replacing an entry or replacing a newer file. Cancel copies nothing; the
   copy asks before replacing, as any copy does, and never deletes, so entries
-  found only in the other pane are kept.
+  found only in the other pane are kept. A file cannot replace a folder of the
+  same name, nor a folder a file, so such entries are listed as not copied and
+  left out of the copy; if nothing else is selected, Copy stays disabled.
 - In split view, files dragged from one pane can be dropped on a folder in the
   other pane or on the other pane's empty area; the target is highlighted while
   the files are over it. Holding Ctrl copies them and Shift moves them, even to

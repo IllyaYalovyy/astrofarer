@@ -1461,7 +1461,7 @@ fn compared_folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (tmp, a, b)
 }
 
-/// Every entry below `dir` with its kind, size, contents and modification time.
+/// Every entry below `dir` with its kind, size, contents (a link's target) and modification time.
 fn tree(dir: &Path) -> Vec<(PathBuf, bool, u64, Vec<u8>, time::SystemTime)> {
     let mut entries = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -1472,6 +1472,10 @@ fn tree(dir: &Path) -> Vec<(PathBuf, bool, u64, Vec<u8>, time::SystemTime)> {
             let contents = if metadata.is_dir() {
                 pending.push(path.clone());
                 Vec::new()
+            } else if metadata.is_symlink() {
+                std::os::unix::ffi::OsStringExt::into_vec(
+                    fs::read_link(&path).unwrap().into_os_string(),
+                )
             } else {
                 fs::read(&path).unwrap()
             };
@@ -1868,6 +1872,25 @@ fn perform_answering(
     answer: impl Fn(&str) -> ReplaceResult,
 ) -> Vec<String> {
     let (operation, controller) = app.pending_operations[&id].clone();
+    let (questions, done) = perform_operation(operation, controller, answer);
+    let _ = app.update(Message::PendingComplete(
+        id,
+        done.expect("the copy succeeds"),
+    ));
+    questions
+}
+
+/// Performs `operation`, answering each question about replacing an entry
+/// with what `answer` gives for its name, and returns the names asked about
+/// and how it ended.
+fn perform_operation(
+    operation: Operation,
+    controller: Controller,
+    answer: impl Fn(&str) -> ReplaceResult,
+) -> (
+    Vec<String>,
+    Result<crate::operation::OperationSelection, crate::operation::OperationError>,
+) {
     let (tx, mut asked) = cosmic::iced::futures::channel::mpsc::channel(1);
     let performed = std::thread::spawn(move || {
         compio::runtime::Runtime::new().unwrap().block_on(async {
@@ -1885,10 +1908,9 @@ fn perform_answering(
         assert!(started.elapsed() < Duration::from_secs(30), "stuck");
         std::thread::sleep(Duration::from_millis(2));
     }
-    let done = performed.join().unwrap().expect("the copy succeeds");
-    let _ = app.update(Message::PendingComplete(id, done));
+    let done = performed.join().unwrap();
     questions.sort();
-    questions
+    (questions, done)
 }
 
 /// Clicks `text` in the dialog and returns what that sends.
@@ -2275,4 +2297,273 @@ fn sync_preview_shows_direction_and_targets_and_cancelling_changes_nothing() {
     }
     let _ = app.update(Action::SplitSyncPreview.message(None));
     assert!(app.dialog_pages.front().is_none());
+}
+
+#[test]
+fn sync_preview_does_not_promise_a_file_over_a_folder_or_a_folder_over_a_file() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("left"), tmp.path().join("right"));
+    fs::create_dir_all(a.join("folder-here/inner")).unwrap();
+    fs::write(a.join("file-here"), "file").unwrap();
+    fs::write(a.join("only-left.txt"), "left").unwrap();
+    // A link to a folder is copied over a file as a link, so it is a replacement
+    fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("elsewhere"), a.join("current")).unwrap();
+    fs::create_dir_all(b.join("file-here")).unwrap();
+    fs::write(b.join("current"), "file").unwrap();
+    fs::write(b.join("folder-here"), "file").unwrap();
+    let (left_before, right_before) = (tree(&a), tree(&b));
+
+    let (mut app, left, right) = split_app(&a, &b);
+    let select = |app: &mut App, pane, names: &[&str]| {
+        let tab = app.tab_model.data_mut::<Tab>(pane).unwrap();
+        for item in tab.items_opt.iter_mut().flatten() {
+            item.state.selected = names.contains(&item.name.as_str());
+        }
+    };
+    let preview = |app: &mut App| {
+        let _ = app.update(Action::SplitSyncPreview.message(None));
+        let Some(DialogPage::SyncPreview(plan)) = app.dialog_pages.front().cloned() else {
+            panic!("no preview: {:?}", app.dialog_pages.front());
+        };
+        plan
+    };
+    let entries = |plan: &compare::SyncPlan| -> Vec<_> {
+        plan.entries
+            .iter()
+            .map(|entry| (entry.relative.to_str().unwrap().to_owned(), entry.action))
+            .collect()
+    };
+
+    // A file over a folder and a folder over a file are shown as not copied
+    // and are not counted; the other entry is still a copy
+    let _ = app.update(Message::SplitFocus(left));
+    select(
+        &mut app,
+        left,
+        &["current", "file-here", "folder-here", "only-left.txt"],
+    );
+    let plan = preview(&mut app);
+    assert_eq!(
+        entries(&plan),
+        [
+            ("current".to_owned(), compare::SyncAction::Replace),
+            ("file-here".to_owned(), compare::SyncAction::FolderInTheWay),
+            ("folder-here".to_owned(), compare::SyncAction::FileInTheWay),
+            ("only-left.txt".to_owned(), compare::SyncAction::New),
+        ]
+    );
+    assert_eq!(plan.copies(), 2);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(800.0, 600.0),
+        app.dialog().expect("the preview"),
+    );
+    for text in [
+        fl!("sync-folder-in-the-way"),
+        fl!("sync-file-in-the-way"),
+        fl!("sync-new"),
+        fl!("sync-replace"),
+    ] {
+        assert!(ui.find(text.clone()).is_ok(), "{text:?} is not shown");
+    }
+    if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        ui.snapshot(&cosmic::Theme::dark())
+            .expect("render the preview")
+            .matches_image(PathBuf::from(dir).join("sync-preview-kinds.png"))
+            .expect("write the preview render");
+    }
+    drop(ui);
+
+    // Confirmed, only the two copies are made, the link asking before it replaces
+    // the file, and nothing fails
+    let id = app.pending_operation_id;
+    let _queued: Vec<_> = click_dialog(&app, &fl!("copy"))
+        .into_iter()
+        .map(|message| app.update(message))
+        .collect();
+    let Some((Operation::Copy { paths, .. }, _)) = app.pending_operations.get(&id) else {
+        panic!("no copy: {:?}", app.pending_operations.keys());
+    };
+    assert_eq!(paths, &[a.join("current"), a.join("only-left.txt")]);
+    assert_eq!(app.pending_operations.len(), 1);
+    let asked = perform_answering(&mut app, id, |_| ReplaceResult::Replace(false));
+    assert_eq!(asked, ["current"]);
+    assert!(b.join("current").is_symlink());
+    assert_eq!(fs::read_to_string(b.join("only-left.txt")).unwrap(), "left");
+    assert!(b.join("file-here").is_dir());
+    assert_eq!(fs::read_to_string(b.join("folder-here")).unwrap(), "file");
+    assert_eq!(tree(&a), left_before);
+    assert_eq!(tree(&b).len(), right_before.len() + 1);
+
+    // Only such entries: Copy is disabled and nothing can start
+    select(&mut app, left, &["file-here", "folder-here"]);
+    let plan = preview(&mut app);
+    assert_eq!(plan.copies(), 0);
+    assert!(click_dialog(&app, &fl!("copy")).is_empty());
+    assert!(app.pending_operations.is_empty());
+    let messages = click_dialog(&app, &fl!("cancel"));
+    for message in messages {
+        let _ = app.update(message);
+    }
+    assert!(app.dialog_pages.front().is_none());
+
+    // The other way round, the kinds are the opposite
+    let _ = app.update(Message::SplitFocus(right));
+    select(&mut app, right, &["file-here", "folder-here"]);
+    let plan = preview(&mut app);
+    assert_eq!(
+        entries(&plan),
+        [
+            ("file-here".to_owned(), compare::SyncAction::FileInTheWay),
+            (
+                "folder-here".to_owned(),
+                compare::SyncAction::FolderInTheWay
+            ),
+        ]
+    );
+    assert!(click_dialog(&app, &fl!("copy")).is_empty());
+    assert_eq!(tree(&b).len(), right_before.len() + 1);
+    assert_eq!(tree(&a), left_before);
+}
+
+/// Every pairing of a source and a destination entry of the kinds a name can
+/// have, planned and then copied for real: the plan must say that an entry
+/// is copied exactly when the copy succeeds, also where the destination pane
+/// does not list the entry (a search result, below the pane's folder).
+#[test]
+fn sync_plan_agrees_with_the_copy_for_every_pairing_of_kinds() {
+    use crate::config::IconSizes;
+    use std::os::unix::fs::symlink;
+
+    const SOURCES: [&str; 4] = ["file", "dir", "link-to-dir", "link-to-file"];
+    const TARGETS: [&str; 6] = [
+        "nothing",
+        "file",
+        "dir",
+        "link-to-dir",
+        "link-to-file",
+        "broken-link",
+    ];
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    // Links of the two sides lead to other entries, or the copy would see one file
+    for side in ["from", "to"] {
+        fs::create_dir_all(outside.join(side).join("dir")).unwrap();
+        fs::write(outside.join(side).join("dir/child"), "child").unwrap();
+        // Files of the two sides differ in size, so none is alike
+        fs::write(outside.join(side).join("file"), side).unwrap();
+    }
+    let make = |path: &Path, side: &str, kind: &str| {
+        let link = |to: &str| symlink(outside.join(side).join(to), path).unwrap();
+        match kind {
+            "nothing" => {}
+            "file" => fs::write(path, side).unwrap(),
+            "dir" => {
+                fs::create_dir(path).unwrap();
+                fs::write(path.join("child"), "child").unwrap();
+            }
+            "link-to-dir" => link("dir"),
+            "link-to-file" => link("file"),
+            _ => link("missing"),
+        }
+    };
+
+    for nested in [true, false] {
+        let root = tmp.path().join(if nested { "nested" } else { "listed" });
+        let (a, b) = (root.join("a"), root.join("b"));
+        // Nested, the name is below a folder of the pane and the other pane
+        // lists only that folder; listed, both panes show the entries
+        let relative = |source: &str, target: &str| {
+            if nested {
+                PathBuf::from(source).join(target)
+            } else {
+                PathBuf::from(format!("{source}-{target}"))
+            }
+        };
+        let pairs: Vec<_> = SOURCES
+            .iter()
+            .flat_map(|source| TARGETS.iter().map(move |target| (*source, *target)))
+            .collect();
+        for dir in [&a, &b] {
+            fs::create_dir_all(dir).unwrap();
+            for source in SOURCES.iter().filter(|_| nested) {
+                fs::create_dir_all(dir.join(source)).unwrap();
+            }
+        }
+        for (source, target) in &pairs {
+            make(&a.join(relative(source, target)), "from", source);
+            make(&b.join(relative(source, target)), "to", target);
+        }
+
+        let scan = |path: PathBuf| Location::Path(path).scan(IconSizes::default()).1;
+        let from: Vec<_> = if nested {
+            SOURCES.iter().flat_map(|k| scan(a.join(k))).collect()
+        } else {
+            scan(a.clone())
+        };
+        let search = Location::Search(
+            SearchLocation::Path(a.clone()),
+            "".into(),
+            false,
+            Instant::now(),
+        );
+        let from_location = if nested {
+            search
+        } else {
+            Location::Path(a.clone())
+        };
+        let to_location = Location::Path(b.clone());
+        let plan = compare::sync_plan(
+            (&from_location, &from),
+            (&to_location, &scan(b.clone())),
+            &Default::default(),
+            |_| true,
+            |_, _| false,
+        )
+        .unwrap();
+
+        let mut absent = Vec::new();
+        for (source, target) in pairs {
+            let name = relative(source, target);
+            let Some(entry) = plan.entries.iter().find(|entry| entry.relative == name) else {
+                absent.push((source, target));
+                continue;
+            };
+            let to = b.join(&name).parent().unwrap().to_path_buf();
+            let (_, done) = perform_operation(
+                Operation::Copy {
+                    paths: vec![a.join(&name)],
+                    to,
+                    verify: false,
+                },
+                Controller::default(),
+                |_| ReplaceResult::Replace(false),
+            );
+            assert_eq!(
+                entry.action.copies(),
+                done.is_ok(),
+                "{source} onto {target} (nested: {nested}): planned {:?}, copy {:?}",
+                entry.action,
+                done.as_ref().err().map(|err| err.to_string()),
+            );
+        }
+        // Only the pairings that the listing shows as two folders are not rows: as
+        // before, they have nothing to copy
+        let folder = |kind| matches!(kind, "dir" | "link-to-dir");
+        let expected: Vec<_> = if nested {
+            Vec::new()
+        } else {
+            SOURCES
+                .iter()
+                .flat_map(|source| TARGETS.iter().map(move |target| (*source, *target)))
+                .filter(|(source, target)| folder(*source) && folder(*target))
+                .collect()
+        };
+        assert_eq!(absent, expected, "nested: {nested}");
+    }
 }

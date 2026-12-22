@@ -7916,6 +7916,12 @@ impl Application for App {
                         compare::SyncAction::IntoItself => {
                             (fl!("sync-into-itself"), compare::newer_text)
                         }
+                        compare::SyncAction::FolderInTheWay => {
+                            (fl!("sync-folder-in-the-way"), compare::newer_text)
+                        }
+                        compare::SyncAction::FileInTheWay => {
+                            (fl!("sync-file-in-the-way"), compare::newer_text)
+                        }
                     };
                     widget::row::with_children(vec![
                         widget::text::body(entry.relative.display().to_string())

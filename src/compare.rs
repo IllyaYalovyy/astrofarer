@@ -291,6 +291,10 @@ pub enum SyncAction {
     MissingFolder,
     /// Not copied: it is or holds the destination folder
     IntoItself,
+    /// Not copied: a file cannot replace the destination's folder of its name
+    FolderInTheWay,
+    /// Not copied: a folder cannot replace the destination's file of its name
+    FileInTheWay,
 }
 
 impl SyncAction {
@@ -346,12 +350,36 @@ impl SyncPlan {
     }
 }
 
+/// What stops the copy of `source` onto `target`, if anything: a file cannot
+/// replace a folder nor a folder a file. This is the copy operation's rule
+/// (`OpKind::Mkdir` and `Op::conflict` in `operation/recursive.rs`): the source
+/// is judged as itself, so a link is copied as a link, and then the target is
+/// judged as that operation meets it. A folder is created wherever the name
+/// leads to a folder, also through a link, and fails at any other entry. A file
+/// or link replaces any entry that is not a folder itself, also a link to one.
+fn in_the_way(source: &Path, target: &Path) -> Option<SyncAction> {
+    let is_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if is_folder(source) {
+        let leads_to_folder = fs::metadata(target).map(|m| m.is_dir());
+        match leads_to_folder {
+            Ok(true) => None,
+            Ok(false) => Some(SyncAction::FileInTheWay),
+            Err(_) => fs::symlink_metadata(target)
+                .is_ok()
+                .then_some(SyncAction::FileInTheWay),
+        }
+    } else {
+        is_folder(target).then_some(SyncAction::FolderInTheWay)
+    }
+}
+
 /// A copy of the entries of the `from` pane for which `selected` holds and
 /// which differ from the `to` pane's, into the folder of the `to` pane, or
 /// `None` when either pane does not show a folder or its search. Entries are
 /// matched and compared as [`compare`] does; `into_itself` tells whether a
-/// source is or holds a folder. Only the destination is looked up, to tell
-/// whether a target or its folder exists; nothing is changed.
+/// source is or holds a folder. Each source and target is looked up, to tell
+/// whether the target or its folder exists and whether the copy could go
+/// through (see [`in_the_way`]); nothing is changed.
 pub fn sync_plan(
     (from_location, from): (&Location, &[Item]),
     (to_location, to): (&Location, &[Item]),
@@ -377,6 +405,8 @@ pub fn sync_plan(
                 SyncAction::IntoItself
             } else if folder != to_base && !folder.is_dir() {
                 SyncAction::MissingFolder
+            } else if let Some(in_the_way) = in_the_way(&source, &target) {
+                in_the_way
             } else if other.is_none() && fs::symlink_metadata(&target).is_err() {
                 SyncAction::New
             } else if other.is_some_and(|other| {
@@ -867,6 +897,12 @@ mod tests {
         file(&b, "size.txt", "much longer", now, 100);
         file(&a, "kind", "file", now, 100);
         fs::create_dir_all(b.join("kind")).unwrap();
+        // A link to a folder and a file replace each other: a link is copied as a link
+        fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), a.join("current")).unwrap();
+        file(&b, "current", "file", now, 100);
+        file(&a, "pointer", "file", now, 100);
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), b.join("pointer")).unwrap();
         file(&a, "unselected.txt", "left", now, 100);
 
         let (left_location, right_location) =
@@ -888,18 +924,21 @@ mod tests {
         assert_eq!(
             plan_entries(&plan),
             [
+                ("current".into(), SyncAction::Replace),
                 ("folder".into(), SyncAction::New),
-                ("kind".into(), SyncAction::Replace),
+                ("kind".into(), SyncAction::FolderInTheWay),
                 ("newer.txt".into(), SyncAction::Replace),
                 ("older.txt".into(), SyncAction::ReplaceNewer),
                 ("only-left.txt".into(), SyncAction::New),
+                ("pointer".into(), SyncAction::Replace),
                 ("size.txt".into(), SyncAction::Replace),
             ]
         );
-        assert_eq!(plan.copies(), 6);
+        assert_eq!(plan.copies(), 7);
         let mut sources = vec![
+            a.join("current"),
             a.join("folder"),
-            a.join("kind"),
+            a.join("pointer"),
             a.join("newer.txt"),
             a.join("older.txt"),
             a.join("only-left.txt"),
@@ -921,9 +960,11 @@ mod tests {
         assert_eq!(
             plan_entries(&plan),
             [
-                ("kind".into(), SyncAction::Replace),
+                ("current".into(), SyncAction::Replace),
+                ("kind".into(), SyncAction::FileInTheWay),
                 ("older.txt".into(), SyncAction::Replace),
                 ("only-right.txt".into(), SyncAction::New),
+                ("pointer".into(), SyncAction::Replace),
                 ("size.txt".into(), SyncAction::Replace),
             ]
         );

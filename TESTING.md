@@ -29,6 +29,8 @@ This document provides a regression testing checklist for Astrofarer.
       pane: the preview names the focused pane's folder as the source, the other as the destination, and lists each
       selected difference as new or replacing. Cancel: no file changes (`stat`). Again and Copy: the replace question
       appears for each existing entry, and entries found only in the destination are still there.
+      With a file in one folder and a folder of the same name in the other, the entry is listed as not copied, in
+      both directions, and is left out of the count; with only such entries selected, Copy is disabled.
 - [ ] In split view, drag a file from one pane onto a folder in the other pane, then onto that pane's empty area:
       the target is highlighted and the file is moved. Repeat holding Ctrl (copied) and Shift (moved), and press
       Ctrl only once over the target. Drop a folder onto a folder inside it or onto a link to one: a message says it
