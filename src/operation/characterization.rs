@@ -4013,6 +4013,89 @@ fn two_file_tar() -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
+fn gzip_member(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[cfg(feature = "bzip2")]
+fn bzip_stream(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), Default::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// `tar` compressed as two parts with `compress`, the second starting at `at`, and joined as
+/// parallel compressors do.
+fn in_parts(tar: &[u8], at: usize, compress: fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    [compress(&tar[..at]), compress(&tar[at..])].concat()
+}
+
+#[test(compio::test)]
+async fn archive_compressed_in_parts_extracts_every_file_wherever_it_is_split() {
+    let tar = two_file_tar();
+    let mut kinds: Vec<(&str, fn(&[u8]) -> Vec<u8>)> = vec![("tar.gz", gzip_member)];
+    #[cfg(feature = "bzip2")]
+    kinds.push(("tar.bz2", bzip_stream));
+    // In a header, at a block boundary, in the data of each file, among the end blocks
+    for (extension, compress) in kinds {
+        // The last case is a single part followed by zeros, as a backup to fixed-size records has
+        let splits = [
+            1,
+            100,
+            512,
+            700,
+            1536,
+            1700,
+            2048,
+            4000,
+            6144,
+            7000,
+            tar.len() - 1,
+        ];
+        let padded = [compress(&tar), vec![0; 20_000]].concat();
+        let archives = (splits.into_iter())
+            .map(|at| (at, in_parts(&tar, at, compress)))
+            .chain([(tar.len(), padded)]);
+        for (at, bytes) in archives {
+            let tmp = tempdir().unwrap();
+            let name = format!("parts.{extension}");
+            let archive = tmp.path().join(&name);
+            fs::write(&archive, bytes).unwrap();
+            let out = tmp.path().join("out");
+            fs::create_dir(&out).unwrap();
+
+            perform(extract_op(&archive, &out, None)).await.ok();
+
+            let files = snapshot(&out);
+            let contents: Vec<_> = files
+                .iter()
+                .filter_map(|(path, entry)| match entry {
+                    Entry::File { data, .. } => Some((path.clone(), data.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(contents.len(), 2, "{name} split at {at}: {files:?}");
+            assert!(contents[0].0.ends_with("one") && contents[1].0.ends_with("two"));
+            assert_eq!(
+                contents[0].1,
+                "1".repeat(600).into_bytes(),
+                "{name} at {at}"
+            );
+            assert_eq!(
+                contents[1].1,
+                "2".repeat(4000).into_bytes(),
+                "{name} at {at}"
+            );
+        }
+    }
+}
+
 /// Archives that fail only after at least one of their files has been written, and some only
 /// after all of them have.
 fn damaged_archives() -> Vec<(&'static str, Vec<u8>)> {
@@ -4043,6 +4126,22 @@ fn damaged_archives() -> Vec<(&'static str, Vec<u8>)> {
         ("no-trailer.tar.gz", gzip[..gzip.len() - 8].to_vec()),
         ("cut.tar", tar[..3000].to_vec()),
     ];
+    // A later part that is cut short or damaged, after all the files are written
+    let gz_parts = in_parts(&tar, 6144, gzip_member);
+    archives.push(("cut-part.tar.gz", gz_parts[..gz_parts.len() - 12].to_vec()));
+    let mut flipped = gz_parts.clone();
+    let at = flipped.len() - 5;
+    flipped[at] ^= 1;
+    archives.push(("part-checksum.tar.gz", flipped));
+    #[cfg(feature = "bzip2")]
+    {
+        let bz_parts = in_parts(&tar, 6144, bzip_stream);
+        archives.push(("cut-part.tar.bz2", bz_parts[..bz_parts.len() - 12].to_vec()));
+        let mut flipped = bz_parts.clone();
+        let at = flipped.len() - 3;
+        flipped[at] ^= 0x10;
+        archives.push(("part-checksum.tar.bz2", flipped));
+    }
     #[cfg(feature = "bzip2")]
     {
         let mut bzip = bzip2::write::BzEncoder::new(Vec::new(), Default::default());

@@ -227,7 +227,7 @@ pub fn extract(
             let invalid = || fl!("extract-invalid-gzip-tar", name = name());
             // Look at the first header before anything is created in the destination
             check_gzip_tar(path).map_err(|e| read_error(e, invalid, controller))?;
-            let mut reader = flate2::read::GzDecoder::new(open()?);
+            let mut reader = GzipMembers::new(open()?);
             unpack(&mut reader, &|e| read_error(e, invalid, controller))
         }
         "application/x-zstd-compressed-tar" => {
@@ -319,7 +319,8 @@ pub fn extract(
         | "application/x-bzip-compressed-tar"
         | "application/x-bzip2"
         | "application/x-bzip2-compressed-tar" => {
-            unpack(&mut bzip2::read::BzDecoder::new(open()?), &plain)
+            // Parallel compressors join several streams
+            unpack(&mut BzipStreams::new(open()?), &plain)
         }
         #[cfg(feature = "lzma-rust2")]
         "application/x-xz" | "application/x-xz-compressed-tar" => {
@@ -577,27 +578,65 @@ fn consume(
     }
 }
 
-/// Decompresses every member of a gzip file, which checks the checksum and length of each. Zeros
-/// after the last member are padding; anything else there is damage.
-struct GzipMembers<R>(Option<flate2::bufread::GzDecoder<R>>);
+/// One part of compressed data that parallel compressors join: a gzip member or a bzip2 stream.
+/// Each part ends with its own checksum.
+trait Part: Read + Sized {
+    /// The first byte of every part.
+    const MAGIC: u8;
+    type Inner: BufRead;
+    fn start(reader: Self::Inner) -> Self;
+    /// What follows the part, once it has been read to its end.
+    fn into_inner(self) -> Self::Inner;
+}
 
-impl<R: BufRead> GzipMembers<R> {
-    fn new(reader: R) -> Self {
-        Self(Some(flate2::bufread::GzDecoder::new(reader)))
+impl<R: BufRead> Part for flate2::bufread::GzDecoder<R> {
+    const MAGIC: u8 = 0x1f;
+    type Inner = R;
+    fn start(reader: R) -> Self {
+        Self::new(reader)
+    }
+    fn into_inner(self) -> R {
+        Self::into_inner(self)
     }
 }
 
-impl<R: BufRead> Read for GzipMembers<R> {
+#[cfg(feature = "bzip2")]
+impl<R: BufRead> Part for bzip2::bufread::BzDecoder<R> {
+    const MAGIC: u8 = b'B';
+    type Inner = R;
+    fn start(reader: R) -> Self {
+        Self::new(reader)
+    }
+    fn into_inner(self) -> R {
+        Self::into_inner(self)
+    }
+}
+
+/// Decompresses every part of the data, which checks the checksum of each. Zeros after the last
+/// part are padding; anything else there is damage.
+struct Parts<D>(Option<D>);
+
+type GzipMembers<R> = Parts<flate2::bufread::GzDecoder<R>>;
+#[cfg(feature = "bzip2")]
+type BzipStreams<R> = Parts<bzip2::bufread::BzDecoder<R>>;
+
+impl<D: Part> Parts<D> {
+    fn new(reader: D::Inner) -> Self {
+        Self(Some(D::start(reader)))
+    }
+}
+
+impl<D: Part> Read for Parts<D> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while let Some(member) = &mut self.0 {
-            let count = member.read(buf)?;
+        while let Some(part) = &mut self.0 {
+            let count = part.read(buf)?;
             if count > 0 || buf.is_empty() {
                 return Ok(count);
             }
-            let Some(mut rest) = self.0.take().map(flate2::bufread::GzDecoder::into_inner) else {
+            let Some(mut rest) = self.0.take().map(D::into_inner) else {
                 break;
             };
-            if rest.fill_buf()?.first() == Some(&0x1f) {
+            if rest.fill_buf()?.first() == Some(&D::MAGIC) {
                 *self = Self::new(rest);
                 continue;
             }
@@ -609,7 +648,7 @@ impl<R: BufRead> Read for GzipMembers<R> {
                 if padding.iter().any(|&byte| byte != 0) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "data after the end of the gzip stream",
+                        "data after the end of the compressed stream",
                     ));
                 }
                 let len = padding.len();
@@ -635,7 +674,7 @@ fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> i
 /// Fails unless `path` starts like a gzip-compressed TAR.
 fn check_gzip_tar(path: &Path) -> io::Result<()> {
     let file = fs::File::open(path)?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(file)));
+    let mut archive = tar::Archive::new(GzipMembers::new(io::BufReader::new(file)));
     archive.entries()?.next().transpose()?;
     Ok(())
 }

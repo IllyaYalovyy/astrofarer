@@ -184,6 +184,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Extract** now unpacks a .tar.gz or .tar.bz2 whose compressed data is
+  several parts joined together, as fast parallel compressors such as pbzip2
+  make, wherever the split is. Previously only the first part was read, so the
+  archive was called damaged or only some of the files appeared while the job
+  reported success. If a later part is damaged or cut short, extraction fails
+  and no folder is created. Archives that failed or came out incomplete can be
+  extracted again.
 - **Keep both** now works for files and folders whose names are already as long
   as the drive allows, such as some saved web pages and downloads, and so does
   pasting one into its own folder. The end of the name is cut to make room for
