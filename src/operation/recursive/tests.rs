@@ -1107,6 +1107,70 @@ async fn a_failed_gio_copy_leaves_its_file_and_says_where_to_check() {
     }
 }
 
+/// A service cancellation reply at a remote destination confirms the reported cancellation,
+/// but does not establish whether outstanding writes have finished.
+#[cfg(feature = "gvfs")]
+#[test]
+fn gio_cancellation_reply_describes_the_remote_uncertainty() {
+    let (_tmp, from, to) = fixture();
+    let (op, _) = lone_move(&from, &to);
+    let reply = glib::Error::new(gio::IOErrorEnum::Cancelled, "cancelled");
+    let GioCopyError::Controller(error) = op.gio_stopped(Some(Err(reply)), true) else {
+        panic!("missing cancellation outcome");
+    };
+    let OperationErrorType::Unconfirmed(message) = error.kind else {
+        panic!("{error}");
+    };
+    assert!(message.contains(&to.display().to_string()), "{message}");
+    assert!(message.contains(&from.display().to_string()), "{message}");
+    assert!(
+        message.contains("destination may still change"),
+        "{message}"
+    );
+    assert!(message.contains("Check it before retrying"), "{message}");
+}
+
+#[cfg(feature = "gvfs")]
+#[test(compio::test)]
+async fn cancelling_gio_replacement_leaves_the_original_and_the_staged_file() {
+    for method in [Method::Copy, MOVE] {
+        let (_tmp, from, to) = fixture();
+        let controller = Controller::default();
+        let stopped = controller.clone();
+        let staged = Arc::new(std::sync::Mutex::new(None));
+        let staging_path = staged.clone();
+        let mut ctx = replacing_context(controller).on_progress(move |op, progress| {
+            if progress.total_bytes.is_some() {
+                *staging_path.lock().unwrap() = Some(op.to.clone());
+            }
+        });
+        ctx.force_gio_copy = true;
+        let worker_path = staged.clone();
+        ctx.before_gio_start = Some(Box::new(move |cancellable| {
+            // Leave a file at the staging name at the point the service takes over.
+            let path = worker_path.lock().unwrap().clone().unwrap();
+            fs::write(&path, b"possible partial").unwrap();
+            stopped.cancel();
+            let start = Instant::now();
+            while !cancellable.is_cancelled() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+
+        let error = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], method)
+            .await
+            .err()
+            .expect("the replacement must stop");
+        let staged = staged.lock().unwrap().clone().unwrap();
+        assert!(error.to_string().contains(&staged.display().to_string()));
+        assert_eq!(fs::read(staged).unwrap(), b"possible partial");
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+    }
+}
+
 /// A move whose replacement GIO did not confirm keeps its source and the staged copy.
 #[cfg(feature = "gvfs")]
 #[test(compio::test)]
@@ -1240,19 +1304,31 @@ async fn a_renamed_file_that_is_not_saved_is_reported_as_moved() {
 #[cfg(feature = "gvfs")]
 #[test(compio::test)]
 async fn a_failed_gio_replacement_keeps_the_old_file_and_leaves_nothing() {
-    for method in [Method::Copy, MOVE] {
-        let (_tmp, from, to) = fixture();
-        let mut ctx = replacing_context(Controller::default());
-        ctx.force_gio_copy = true;
-        ctx.gio_error = Some(gio::IOErrorEnum::NoSpace);
+    for refusal in [gio::IOErrorEnum::NoSpace, gio::IOErrorEnum::NotSupported] {
+        for method in [Method::Copy, MOVE] {
+            let (_tmp, from, to) = fixture();
+            let mut ctx = replacing_context(Controller::default());
+            ctx.force_gio_copy = true;
+            ctx.gio_error = Some(refusal);
 
-        let result = ctx
-            .recursive_copy_or_move([(from.clone(), to.clone())], method)
-            .await;
+            let error = ctx
+                .recursive_copy_or_move([(from.clone(), to.clone())], method)
+                .await
+                .err()
+                .expect("the file service refused the replacement");
 
-        assert!(result.is_err());
-        assert_untouched(&to);
-        assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+            if refusal == gio::IOErrorEnum::NotSupported {
+                let path = to.display().to_string();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&fl!("gio-copy-unsupported", path = path)),
+                    "{error}"
+                );
+            }
+            assert_untouched(&to);
+            assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
+        }
     }
 }
 

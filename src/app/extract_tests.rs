@@ -53,6 +53,205 @@ fn leftover_of_a_cancelled_operation_is_still_shown() {
     assert!(app.failed_operations[&id].2.contains(".left.part"));
 }
 
+/// Cancel the queued copy through its real panel button while the GIO worker has not sent
+/// any progress. Exercise both an actual cancellation reply and a missing reply.
+#[cfg(feature = "gvfs")]
+#[test]
+fn gio_copy_cancels_without_progress_and_reports_the_reply() {
+    use crate::operation::recursive::{Context, Method};
+    use gio::prelude::CancellableExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    for answer in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("photo.jpg");
+        let destination = tmp.path().join("phone");
+        fs::create_dir(&destination).unwrap();
+        fs::write(&source, b"original").unwrap();
+        let target = destination.join("photo.jpg");
+        let mut app = app_in(tmp.path());
+        let id = app.pending_operation_id;
+        let _queued = app.update(Message::PasteContents(
+            destination,
+            ClipboardPaste {
+                kind: ClipboardKind::Copy,
+                paths: vec![source.clone()],
+            },
+        ));
+        let (_, controller) = app.pending_operations[&id].clone();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let (from, to) = (source.clone(), target.clone());
+        let worker = std::thread::spawn(move || {
+            let mut ctx = Context::new(controller);
+            ctx.force_gio_copy = true;
+            ctx.before_gio_start = Some(Box::new(move |cancellable| {
+                entered.send(()).unwrap();
+                let start = std::time::Instant::now();
+                while !cancellable.is_cancelled() {
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !answer {
+                    // Hold the real GIO call beyond the cancellation deadline.
+                    held.recv_timeout(Duration::from_secs(15)).unwrap();
+                }
+            }));
+            let error = compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(ctx.recursive_copy_or_move([(from, to)], Method::Copy))
+                .err()
+                .expect("cancellation must stop the copy job");
+            done.send(error).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        if !answer {
+            // Another writer may leave data under the requested name while the job waits.
+            fs::write(&target, b"possible partial").unwrap();
+        }
+        let pause = click_below_title(&app, id, 72.0, PANEL.height).unwrap();
+        assert!(matches!(pause, Message::PendingPause(sent, true) if sent == id));
+        let _ = app.update(pause);
+        assert_eq!(
+            app.pending_operations[&id].1.status(),
+            ControllerStatus::Pausing
+        );
+        let cancel = click_below_title(&app, id, 36.0, PANEL.height).unwrap();
+        assert!(matches!(cancel, Message::PendingCancel(sent) if sent == id));
+        let _ = app.update(cancel);
+        if !answer {
+            panel_text(&app, &fl!("job-cancelling"));
+            render_panel(&app, "gio-cancelling");
+        }
+        let error = result.recv_timeout(Duration::from_secs(12)).unwrap();
+        if answer {
+            assert!(
+                matches!(error.kind, OperationErrorType::LeftBehind(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains("confirmed cancellation"));
+        } else {
+            assert!(
+                matches!(error.kind, OperationErrorType::Unconfirmed(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains("destination may still change"));
+            assert!(error.to_string().contains("Check it before retrying"));
+            assert_eq!(fs::read(&target).unwrap(), b"possible partial");
+            release.send(()).unwrap();
+        }
+        worker.join().unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert!(error.to_string().contains(&target.display().to_string()));
+        assert!(error.to_string().contains(&source.display().to_string()));
+        let _ = app.update(Message::PendingError(id, error));
+        assert!(
+            matches!(app.dialog_pages.front(), Some(DialogPage::FailedOperations(ids)) if ids == &[id])
+        );
+        assert_eq!(
+            app.failed_operations[&id].1.1,
+            if answer {
+                ControllerStatus::Cancelled
+            } else {
+                ControllerStatus::Failed
+            }
+        );
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            let name = if answer {
+                "gio-cancel-confirmed.png"
+            } else {
+                "gio-cancel-unconfirmed.png"
+            };
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                Size::new(700.0, 420.0),
+                Application::dialog(&app).expect("the cancellation result is shown"),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .expect("render the dialog")
+            .matches_image(PathBuf::from(artifacts).join(name))
+            .expect("write the dialog render");
+        }
+    }
+}
+
+/// The service can reject an operation even if it has written a file. Its refusal and the
+/// advice about the partial copy must both survive to the dialog.
+#[cfg(feature = "gvfs")]
+#[test]
+fn gio_unsupported_copy_explains_refusal_and_safe_next_step() {
+    use crate::operation::recursive::{Context, Method};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("photo.jpg");
+    let destination = tmp.path().join("phone");
+    fs::create_dir(&destination).unwrap();
+    fs::write(&source, b"original").unwrap();
+    let target = destination.join("photo.jpg");
+
+    let mut app = app_in(tmp.path());
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        destination,
+        ClipboardPaste {
+            kind: ClipboardKind::Copy,
+            paths: vec![source.clone()],
+        },
+    ));
+    let (_, controller) = app.pending_operations[&id].clone();
+    let mut ctx = Context::new(controller);
+    ctx.force_gio_copy = true;
+    ctx.gio_error = Some(gio::IOErrorEnum::NotSupported);
+    let error = compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(ctx.recursive_copy_or_move([(source.clone(), target.clone())], Method::Copy))
+        .err()
+        .expect("the file service refused the copy");
+    assert!(matches!(error.kind, OperationErrorType::LeftBehind(_)));
+    assert_eq!(fs::read(&source).unwrap(), b"original");
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+
+    let _ = app.update(Message::PendingError(id, error));
+    assert!(
+        matches!(app.dialog_pages.front(), Some(DialogPage::FailedOperations(ids)) if ids == &[id])
+    );
+    let cause = &app.failed_operations[&id].2;
+    let path = target.display().to_string();
+    assert!(
+        cause.contains(&fl!("gio-copy-unsupported", path = path.clone())),
+        "{cause}"
+    );
+    assert!(
+        cause.contains("Try copying to a different location."),
+        "{cause}"
+    );
+    assert!(
+        cause.contains(&fl!("partial-left-behind", path = path)),
+        "{cause}"
+    );
+    if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(700.0, 420.0),
+            Application::dialog(&app).expect("the refusal is shown"),
+        )
+        .snapshot(&cosmic::Theme::dark())
+        .expect("render the dialog")
+        .matches_image(PathBuf::from(artifacts).join("gio-copy-unsupported.png"))
+        .expect("write the dialog render");
+    }
+}
+
 /// Root of the fixture of [`interrupted_copy_child`].
 const INTERRUPTED_VAR: &str = "ASTROFARER_TEST_INTERRUPTED_COPY";
 const INTERRUPTED_LEN: usize = 2 * 1024 * 1024;

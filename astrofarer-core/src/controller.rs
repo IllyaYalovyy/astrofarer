@@ -239,6 +239,20 @@ impl Controller {
         }
     }
 
+    /// Wait for cancellation or failure without acknowledging a pending pause.
+    pub async fn until_stopped(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            if matches!(
+                self.state(),
+                ControllerState::Cancelled | ControllerState::Failed
+            ) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn unpause(&self) {
         self.set_state(ControllerState::Running);
     }

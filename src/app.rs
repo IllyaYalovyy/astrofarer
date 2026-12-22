@@ -86,8 +86,8 @@ use crate::operation::progress_text::{
 };
 use crate::operation::progress_view::{footer_body, interrupted_row, pending_row, search_row};
 use crate::operation::{
-    Controller, InterruptedCopy, Operation, OperationError, OperationErrorType, OperationSelection,
-    Password, ReplaceResult, copy_unique_path, overlapping_move,
+    Controller, ControllerStatus, InterruptedCopy, Operation, OperationError, OperationErrorType,
+    OperationSelection, Password, ReplaceResult, copy_unique_path, overlapping_move,
 };
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
@@ -938,7 +938,7 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     progress_trackers: BTreeMap<u64, ProgressTracker>,
     complete_operations: BTreeMap<u64, Operation>,
-    failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
+    failed_operations: BTreeMap<u64, (Operation, (f32, ControllerStatus), String)>,
     archive_tests: BTreeMap<u64, ArchiveTest>,
     /// Archive tests whose verdicts have not been put in a dialog yet
     unshown_tests: BTreeSet<u64>,
@@ -2098,6 +2098,11 @@ impl App {
                     Operation::Verify { path, .. } => Some(path),
                     _ => None,
                 };
+                let status = if matches!(err.kind, OperationErrorType::Unconfirmed(_)) {
+                    ControllerStatus::Failed
+                } else {
+                    controller.status()
+                };
                 match err.kind {
                     // A test has its verdict from cancelling, or is still waiting for one
                     OperationErrorType::PasswordRequired
@@ -2139,7 +2144,7 @@ impl App {
 
                 self.progress_operations.remove(&id);
                 self.failed_operations
-                    .insert(id, (op, controller, err.to_string()));
+                    .insert(id, (op, (controller.progress(), status), err.to_string()));
             }
         }
         self.restart_folder_sizes();
@@ -3050,13 +3055,12 @@ impl App {
 
         if self.failed_operations.values().any(|(op, ..)| !is_test(op)) {
             let mut section = widget::settings::section().title(fl!("failed"));
-            for (op, controller, error) in self.failed_operations.values().rev() {
+            for (op, (progress, status), error) in self.failed_operations.values().rev() {
                 if is_test(op) {
                     continue;
                 }
-                let progress = controller.progress();
                 section = section.add(widget::column::with_children([
-                    widget::text::body(op.pending_text(progress, controller.status())).into(),
+                    widget::text::body(op.pending_text(*progress, *status)).into(),
                     widget::text::body(error).into(),
                 ]));
             }

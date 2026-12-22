@@ -184,6 +184,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cancelling a file-service copy requests cancellation even if progress stalls.
+  If storage may still be writing, the message identifies the destination to
+  check before retrying. The source and any possible partial copy are kept.
+  If the service rejects a copy as unsupported, the message suggests another
+  destination even when a partial file remains.
+
 - **Apply to all** in the Replace question of a copy or move now counts only
   the conflicts still left, so it goes down after each answered question
   instead of keeping the starting number.

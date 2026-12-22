@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.14.18"
+version = "1.14.19"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -130,7 +130,7 @@ default = [
 dbus-config = ["libcosmic/dbus-config"]
 desktop = ["libcosmic/desktop", "dep:cosmic-mime-apps", "dep:xdg"]
 desktop-applet = []
-gvfs = ["dep:gio", "dep:glib"]
+gvfs = ["dep:gio", "dep:glib", "compio/time"]
 io-uring = ["compio/io-uring"]
 jemalloc = ["dep:tikv-jemallocator"]
 notify = ["dep:notify-rust"]

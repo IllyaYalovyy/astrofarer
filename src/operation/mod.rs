@@ -1377,8 +1377,8 @@ pub enum OperationErrorType {
     /// An archive test read the archive and found it damaged. Any other error leaves the test
     /// incomplete.
     Damaged(String),
-    /// A move that does not know whether the destination is complete. The message asks what
-    /// to check before retrying, so it is shown even after a cancellation.
+    /// An operation whose destination outcome is uncertain. The message asks what to check
+    /// before retrying, so it is shown even after a cancellation.
     Unconfirmed(String),
 }
 #[derive(Clone, Debug)]

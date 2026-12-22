@@ -20,7 +20,8 @@ use compio::driver::ToSharedFd;
 use compio::driver::op::AsyncifyFd;
 use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
-use futures::{FutureExt, StreamExt};
+#[cfg(feature = "gvfs")]
+use futures::FutureExt;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
@@ -37,7 +38,7 @@ use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 #[cfg(feature = "gvfs")]
-use gio::prelude::FileExtManual;
+use gio::prelude::{CancellableExt, FileExt, FileExtManual};
 
 #[derive(thiserror::Error, Debug)]
 pub enum GioCopyError {
@@ -1134,7 +1135,7 @@ pub struct Context {
     fail_sync: bool,
     /// Bypass hard links and make the first native write fall back to GIO.
     #[cfg(all(test, feature = "gvfs"))]
-    force_gio_copy: bool,
+    pub(crate) force_gio_copy: bool,
     /// Runs between stamping the source and linking it or reading its target.
     #[cfg(test)]
     between_source_stamp_and_link: Option<Box<dyn FnOnce()>>,
@@ -1152,9 +1153,12 @@ pub struct Context {
     /// Fail the next native creation of a destination as storage that does not support it.
     #[cfg(all(test, feature = "gvfs"))]
     refuse_create: bool,
+    /// Runs on the GIO worker before starting the asynchronous copy.
+    #[cfg(all(test, feature = "gvfs"))]
+    pub(crate) before_gio_start: Option<GioStartHook>,
     /// Fail GIO copies with this error once they are done.
     #[cfg(all(test, feature = "gvfs"))]
-    gio_error: Option<gio::IOErrorEnum>,
+    pub(crate) gio_error: Option<gio::IOErrorEnum>,
 }
 
 #[cfg(test)]
@@ -1163,6 +1167,8 @@ type HardLinkFault = Box<dyn FnOnce(&Path) -> io::Result<()>>;
 type DirectoryProbe = Box<dyn FnOnce(&Path) -> bool>;
 #[cfg(test)]
 type PathHook = Box<dyn FnOnce(&Path)>;
+#[cfg(all(test, feature = "gvfs"))]
+type GioStartHook = Box<dyn FnOnce(&gio::Cancellable) + Send>;
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
 impl<F> OnProgress for F where F: Fn(&Op, &Progress) + 'static {}
@@ -1240,6 +1246,8 @@ impl Context {
             refuse_create: false,
             #[cfg(all(test, feature = "gvfs"))]
             gio_error: None,
+            #[cfg(all(test, feature = "gvfs"))]
+            before_gio_start: None,
         }
     }
 
@@ -1720,17 +1728,32 @@ impl Context {
             }
             let result = op.run(self, progress, protected).await.map_err(|err| {
                 self.interrupts(err.as_ref());
-                let error = if let Some(Unconfirmed(cause)) = err.downcast_ref() {
-                    self.unconfirmed(&op.to, cause, Some(&op.from))
-                } else {
-                    let message = format!(
-                        "failed to {:?} {} to {}: {}",
-                        op.kind,
-                        op.from.display(),
-                        op.to.display(),
-                        err
-                    );
-                    OperationError::from_err(message, &self.controller)
+                let error = match err.downcast_ref::<GioCopyError>() {
+                    Some(GioCopyError::Controller(error)) => error.clone(),
+                    #[cfg(feature = "gvfs")]
+                    Some(GioCopyError::GLib(cause))
+                        if cause.matches(gio::IOErrorEnum::NotSupported) =>
+                    {
+                        let path = op.to.display().to_string();
+                        OperationError::from_err(
+                            fl!("gio-copy-unsupported", path = path),
+                            &self.controller,
+                        )
+                    }
+                    _ => {
+                        if let Some(Unconfirmed(cause)) = err.downcast_ref() {
+                            self.unconfirmed(&op.to, cause, Some(&op.from))
+                        } else {
+                            let message = format!(
+                                "failed to {:?} {} to {}: {}",
+                                op.kind,
+                                op.from.display(),
+                                op.to.display(),
+                                err
+                            );
+                            OperationError::from_err(message, &self.controller)
+                        }
+                    }
                 };
                 match self.note.take() {
                     Some(note) => with_note(error, note),
@@ -2946,7 +2969,8 @@ impl Op {
             let uncertain = matches!(&result, Err(err) if err.is::<Unconfirmed>());
             #[cfg(test)]
             let uncertain = uncertain || destination::connected(&self.to).is_err();
-            if result.is_err() {
+            let stopped_gio = matches!(&result, Err(err) if matches!(err.downcast_ref(), Some(GioCopyError::Controller(_))));
+            if result.is_err() && !stopped_gio {
                 let left = if uncertain {
                     // The final name is in the message already
                     if overwrite {
@@ -3368,6 +3392,46 @@ impl Op {
         Ok(OpResult::continue_with(Some(to_file)))
     }
 
+    /// Report what GIO answered without treating an outstanding remote write as stopped.
+    #[cfg(feature = "gvfs")]
+    fn gio_stopped(&self, result: Option<Result<(), glib::Error>>, remote: bool) -> GioCopyError {
+        let path = self.to.display().to_string();
+        let source = self.from.display().to_string();
+        let kind = match result {
+            Some(Err(err)) if err.matches(gio::IOErrorEnum::Cancelled) && !remote => {
+                OperationErrorType::LeftBehind(fl!(
+                    "gio-copy-cancelled",
+                    path = path,
+                    source = source
+                ))
+            }
+            Some(Err(err)) if err.matches(gio::IOErrorEnum::Cancelled) => {
+                OperationErrorType::Unconfirmed(fl!(
+                    "gio-copy-cancel-unconfirmed",
+                    path = path,
+                    source = source
+                ))
+            }
+            Some(Ok(())) => OperationErrorType::Unconfirmed(fl!(
+                "gio-copy-finished-before-cancel",
+                path = path,
+                source = source
+            )),
+            Some(Err(err)) => OperationErrorType::Unconfirmed(fl!(
+                "gio-copy-stop-error",
+                path = path,
+                source = source,
+                error = err.to_string()
+            )),
+            None => OperationErrorType::Unconfirmed(fl!(
+                "gio-copy-stop-no-response",
+                path = path,
+                source = source
+            )),
+        };
+        GioCopyError::Controller(OperationError { kind })
+    }
+
     /// Fallback mechanism in the event that unsupported I/O error errors occur.
     /// Fixes unsupported errors when copying large files over MTP.
     /// TODO: Find what Gio.File does to work around this.
@@ -3381,7 +3445,6 @@ impl Op {
         temporary: bool,
     ) -> Result<OpResult, Box<dyn Error>> {
         let flags = gio::FileCopyFlags::ALL_METADATA;
-        // Also once this stops waiting for it, as GIO can go on writing for a while
         ctx.written = if temporary {
             Written::Temporary(None)
         } else {
@@ -3390,58 +3453,69 @@ impl Op {
 
         let from = gio::File::for_path(&self.from);
         let to = gio::File::for_path(&self.to);
+        let remote = !from.is_native()
+            || !to.is_native()
+            || is_gvfs_fuse_path(&self.from)
+            || is_gvfs_fuse_path(&self.to);
+        let cancellable = gio::Cancellable::new();
+        if matches!(
+            ctx.controller.state(),
+            ControllerState::Cancelled | ControllerState::Failed
+        ) {
+            cancellable.cancel();
+        }
+        let worker_cancellable = cancellable.clone();
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tx, rx) = tokio::sync::oneshot::channel();
 
-        let task = compio::runtime::spawn_blocking(move || {
+        #[cfg(test)]
+        let before_gio_start = ctx.before_gio_start.take();
+        let _task = compio::runtime::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(before_start) = before_gio_start {
+                before_start(&worker_cancellable);
+            }
             let glib_context = glib::MainContext::new();
             let glib_loop = glib::MainLoop::new(Some(&glib_context), false);
             glib_context.with_thread_default(move || {
-                let glib_loop2 = glib_loop.clone();
-                glib::MainContext::ref_thread_default().spawn_local(async move {
-                    let (gio_copy_fut, mut progress_stream) =
-                        from.copy_future(&to, flags, glib::Priority::LOW);
-
-                    let mut copy_fut = gio_copy_fut
-                        .map(|result| result.map_err(GioCopyError::GLib))
-                        .fuse();
-
-                    let progress_fut = std::pin::pin!(async {
-                        while let Some((current_bytes, _)) = progress_stream.next().await {
-                            _ = progress_tx.send(current_bytes);
-                        }
-
-                        drop(progress_tx);
-                        futures::future::pending::<()>().await;
-                    });
-
-                    let mut progress_fut = progress_fut.fuse();
-
-                    loop {
-                        futures::select! {
-                            _ = &mut progress_fut => {},
-
-                            result = &mut copy_fut => {
-                                _ = tx.send(result.map(|_| ()));
-                                glib_loop2.quit();
-                                return;
-                            }
-                        }
-                    }
-                });
-
+                let completion_loop = glib_loop.clone();
+                from.copy_async(
+                    &to,
+                    flags,
+                    glib::Priority::LOW,
+                    Some(&worker_cancellable),
+                    Some(Box::new(move |current_bytes, _| {
+                        _ = progress_tx.send(current_bytes);
+                    })),
+                    move |result| {
+                        _ = tx.send(result);
+                        completion_loop.quit();
+                    },
+                );
                 glib_loop.run();
             })
         });
 
         let mut last_progress_update = Instant::now();
-        let mut task = task.fuse();
         let mut rx = rx.fuse();
-
-        // GIO has no way to pause a copy it is making, so this neither waits nor lets the
-        // controller say it is paused. The pause takes effect at the next checkpoint.
-        loop {
-            futures::select! {
+        // GIO cannot pause a copy. Request cancellation independently of its progress,
+        // including while a pause is pending. A service that never answers must not keep
+        // the job waiting indefinitely.
+        let stopped = async {
+            ctx.controller.until_stopped().await;
+            cancellable.cancel();
+            compio::time::sleep(Duration::from_secs(5)).await;
+        }
+        .fuse();
+        let mut stopped = std::pin::pin!(stopped);
+        let result = loop {
+            futures::select_biased! {
+                result = rx => {
+                    break result.ok();
+                },
+                _ = stopped => {
+                    break None;
+                },
                 value = progress_rx.recv().fuse() => {
                     if let Some(current_bytes) = value {
                         progress.current_bytes = current_bytes as u64;
@@ -3449,49 +3523,56 @@ impl Op {
                         if current.duration_since(last_progress_update).as_millis() > 49 {
                             last_progress_update = current;
                             (ctx.on_progress)(self, &progress);
-                            let state = ctx.controller.state();
-                            if matches!(state, ControllerState::Cancelled | ControllerState::Failed)
-                            {
-                                tracing::warn!(
-                                    "operation to copy from {:?} to {:?} cancelled",
-                                    self.from,
-                                    self.to
-                                );
-                                return Err(GioCopyError::Controller(
-                                    OperationError::from_state(state, &ctx.controller),
-                                ).into());
-                            }
                         }
                     }
-                }
-
-                result = rx => {
-                    let result = result.unwrap();
-                    #[cfg(test)]
-                    let result = match ctx.gio_error {
-                        Some(kind) => result.and(Err(GioCopyError::GLib(glib::Error::new(
-                            kind,
-                            "injected failure",
-                        )))),
-                        None => result,
-                    };
-                    if let Err(err) = result {
-                        let nothing = matches!(fs::symlink_metadata(&self.to), Err(err)
-                            if err.kind() == io::ErrorKind::NotFound);
-                        if already_exists(&err) {
-                            ctx.written = Written::Nothing;
-                        } else if nothing {
-                            ctx.written = Written::Nothing;
-                            let path = self.to.display().to_string();
-                            ctx.note = Some(Note::Advice(fl!("copy-not-created", path = path)));
-                        }
-                        return Err(err.into());
-                    }
-                    break;
                 },
-
-                _ = task => (),
             }
+        };
+
+        #[cfg(test)]
+        let result = match ctx.gio_error {
+            Some(kind) => {
+                result.map(|result| result.and(Err(glib::Error::new(kind, "injected failure"))))
+            }
+            None => result,
+        };
+
+        if matches!(
+            ctx.controller.state(),
+            ControllerState::Cancelled | ControllerState::Failed
+        ) || matches!(&result, Some(Err(err)) if err.matches(gio::IOErrorEnum::Cancelled))
+        {
+            // A service can report cancellation before outstanding remote writes finish.
+            // Even a completed copy must stay under its current name after a cancellation.
+            ctx.written = Written::Unknown;
+            if let (Some(tree), Some(planned)) = (&mut ctx.tree, &ctx.planned) {
+                tree.taken(&self.from, planned, &self.to);
+            }
+            let error = self.gio_stopped(result, remote);
+            ctx.controller.cancel();
+            return Err(error.into());
+        }
+
+        let result = result.ok_or_else(|| {
+            GioCopyError::GLib(glib::Error::new(
+                gio::IOErrorEnum::Failed,
+                "GIO copy ended without a response",
+            ))
+        });
+        if let Err(err) = result.and_then(|result| result.map_err(GioCopyError::GLib)) {
+            let nothing = matches!(fs::symlink_metadata(&self.to), Err(err)
+                if err.kind() == io::ErrorKind::NotFound);
+            if already_exists(&err) {
+                ctx.written = Written::Nothing;
+            } else if nothing {
+                ctx.written = Written::Nothing;
+                if !matches!(&err, GioCopyError::GLib(cause) if cause.matches(gio::IOErrorEnum::NotSupported))
+                {
+                    let path = self.to.display().to_string();
+                    ctx.note = Some(Note::Advice(fl!("copy-not-created", path = path)));
+                }
+            }
+            return Err(err.into());
         }
 
         if !ctx.moving {

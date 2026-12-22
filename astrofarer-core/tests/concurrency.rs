@@ -73,14 +73,42 @@ fn cancellation_releases_all_waiters() {
             controller.pause();
             let first = controller.clone();
             let second = controller.clone();
+            let service = controller.clone();
             let first = future::spawn(async move { first.check().await });
             let second = future::spawn(async move { second.until_unpaused().await });
+            let service = future::spawn(async move { service.until_stopped().await });
             let cancel = thread::spawn(move || controller.cancel());
             future::block_on(async {
                 assert_eq!(first.await.unwrap(), Err(ControllerState::Cancelled));
                 second.await.unwrap();
+                service.await.unwrap();
             });
             cancel.join().unwrap();
+        },
+        1000,
+    );
+}
+
+#[test]
+fn file_service_waiter_observes_cancellation_with_or_without_pause() {
+    check_random(
+        || {
+            for pause in [false, true] {
+                let controller = Arc::new(Controller::default());
+                let waiter = controller.clone();
+                let task = future::spawn(async move {
+                    waiter.until_stopped().await;
+                    assert_eq!(waiter.state(), ControllerState::Cancelled);
+                });
+                if pause {
+                    controller.pause();
+                    thread::yield_now();
+                    assert_eq!(controller.status(), ControllerStatus::Pausing);
+                }
+                controller.cancel();
+                future::block_on(task).unwrap();
+                assert_eq!(controller.state(), ControllerState::Cancelled);
+            }
         },
         1000,
     );
