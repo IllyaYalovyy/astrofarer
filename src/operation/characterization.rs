@@ -26,7 +26,8 @@ use super::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, Password,
     ReplaceResult,
 };
-use crate::app::{ArchiveType, CompressionLevel, CompressionThreads, DialogPage, Message};
+use crate::app::{DialogPage, Message};
+use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::fl;
 
 type Selection = Result<OperationSelection, OperationError>;

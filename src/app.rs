@@ -57,6 +57,7 @@ use tokio::sync::{mpsc, watch};
 #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
 use wayland_client::{Proxy, protocol::wl_output::WlOutput};
 
+pub use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::clipboard::{
     ClipboardCache, ClipboardCopy, ClipboardKind, ClipboardPaste, ClipboardPasteImage,
     ClipboardPasteText, ClipboardPasteVideo,
@@ -608,112 +609,6 @@ pub enum ContextPage {
     NetworkDrive,
     Preview(Option<Entity>, PreviewKind),
     Settings,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum ArchiveType {
-    Tgz,
-    TarZst,
-    #[default]
-    Zip,
-}
-
-impl ArchiveType {
-    pub const fn all() -> &'static [Self] {
-        &[Self::Tgz, Self::TarZst, Self::Zip]
-    }
-
-    pub const fn extension(&self) -> &str {
-        match self {
-            Self::Tgz => ".tgz",
-            Self::TarZst => ".tar.zst",
-            Self::Zip => ".zip",
-        }
-    }
-
-    /// Whether the creation dialog offers a [`CompressionLevel`] for this type.
-    pub const fn has_levels(&self) -> bool {
-        matches!(self, Self::Tgz | Self::Zip)
-    }
-
-    /// Whether the creation dialog offers [`CompressionThreads`]: only the zstd writer of a
-    /// tar.zst archive compresses on several threads.
-    pub const fn has_threads(&self) -> bool {
-        matches!(self, Self::TarZst)
-    }
-}
-
-/// How many threads may compress a tar.zst archive. With one, the operation's own thread does
-/// it, as without a choice; more are zstd worker threads.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct CompressionThreads(u32);
-
-impl Default for CompressionThreads {
-    fn default() -> Self {
-        Self(1)
-    }
-}
-
-impl CompressionThreads {
-    /// The most zstd takes on every platform
-    pub const MAX: u32 = 64;
-
-    /// `count` threads, kept within 1 and [`Self::MAX`].
-    pub fn new(count: u32) -> Self {
-        Self(count.clamp(1, Self::MAX))
-    }
-
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// The zstd `NbWorkers` parameter: none compresses in the calling thread.
-    pub const fn zstd_workers(self) -> u32 {
-        if self.0 > 1 { self.0 } else { 0 }
-    }
-
-    /// The choices offered: one up to the processors this process may use.
-    fn choices() -> Vec<Self> {
-        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let most = u32::try_from(available).unwrap_or(Self::MAX);
-        (1..=most.clamp(1, Self::MAX)).map(Self).collect()
-    }
-}
-
-/// How hard a ZIP or tar.gz archive is compressed. Both use Deflate.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum CompressionLevel {
-    Fast,
-    #[default]
-    Normal,
-    High,
-}
-
-impl CompressionLevel {
-    pub const ALL: [Self; 3] = [Self::Fast, Self::Normal, Self::High];
-
-    /// The Deflate level, from 1 (fastest) to 9 (smallest). Normal is the writers' default.
-    pub const fn deflate_level(self) -> u32 {
-        match self {
-            Self::Fast => 1,
-            Self::Normal => 6,
-            Self::High => 9,
-        }
-    }
-
-    fn label(self) -> String {
-        match self {
-            Self::Fast => fl!("compression-fast"),
-            Self::Normal => fl!("compression-normal"),
-            Self::High => fl!("compression-high"),
-        }
-    }
-}
-
-impl AsRef<str> for ArchiveType {
-    fn as_ref(&self) -> &str {
-        self.extension()
-    }
 }
 
 /// Outcome of testing one archive.

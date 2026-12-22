@@ -14,9 +14,8 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
-use crate::app::{
-    ArchiveType, CompressionLevel, CompressionThreads, DialogPage, Message, REPLACE_BUTTON_ID,
-};
+use crate::app::{DialogPage, Message, REPLACE_BUTTON_ID};
+use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::config::IconSizes;
 use crate::item::{get_filename_from_path, item_from_entry, item_from_path};
 use crate::spawn_detached::spawn_detached;

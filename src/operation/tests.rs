@@ -16,8 +16,8 @@ use crate::app::test_utils::{
     NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
     simple_fs,
 };
-use crate::app::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::app::{DialogPage, Message};
+use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::fl;
 
 /// A seekable sink that fails once `fail` is set, like a full disk or a file-size limit.
