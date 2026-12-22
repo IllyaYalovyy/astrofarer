@@ -253,11 +253,6 @@ pub(crate) fn changed_by(operation: &Operation) -> Vec<PathBuf> {
         | Operation::SetExecutableAndLaunch { path }
         | Operation::SetPermissions { path, .. } => vec![path.clone()],
         Operation::PermanentlyDelete { paths } => paths.to_vec(),
-        // Either one changes what its folder holds
-        Operation::DiscardCopy(copy) | Operation::ResumeCopy(copy) => match &copy.tree {
-            Some(tree) => tree.destinations.clone(),
-            None => vec![copy.destination.clone()],
-        },
         Operation::Rename { from, to } => vec![from.clone(), to.clone()],
         Operation::NewFromTemplate { template, to } => inside(std::slice::from_ref(template), to),
         Operation::RemoveFromRecents { .. } | Operation::Verify { .. } => Vec::new(),

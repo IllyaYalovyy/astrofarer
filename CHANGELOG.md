@@ -99,20 +99,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   actually stopped, then **Paused**, and **Resuming** until it goes on again.
   Progress stays where it was. A file that GVFS copies by itself cannot be
   paused part way: the job stays **Pausing** until that file is done.
-- A copy of a large file (64 MiB or more) that was cut short because
-  Astrofarer or the computer stopped is listed in the operations panel after a
-  restart. **Resume** continues it and **Discard** removes only its partial
-  data. While such a file is copied its name holds an empty file, and the
-  content appears there once it is complete. Moves and replaced files are not
-  continued this way.
-- An interrupted copy of a folder or of several files is listed there too, as
-  one job. **Resume** compares the files already there with their sources, skips
-  the matching ones, and copies those that are missing or whose source changed.
-  It asks before replacing a file that differs and may not be its own.
-- A copy that fails because its network share or drive was disconnected is kept
-  under **Interrupted copies**. Reconnect and choose **Resume**: large files
-  continue where they were last saved. The message says when a file has to start
-  again. Moves are not kept.
+- While a large file (64 MiB or more) is copied to a new name, that name
+  holds an empty file and the content appears there once it is complete.
 - A status bar below the files shows the number of items and selected items,
   their size, and the available space of the drive when it is known. Folders add
   to the size only once something else has counted them; `≥` marks a total
@@ -179,6 +167,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Removed
 
+- Copy progress stays within the running job. Pause and Resume remain available
+  while that job is active. Saved copy records and the Interrupted copies panel
+  have been removed.
 - RPM and DEB packages no longer include `astrofarer-applet`. COSMIC's
   desktop applet handles desktop icons and the file manager D-Bus service.
 
@@ -261,14 +252,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   of failing after a conflict, and a copy over a link that leads nowhere asks first.
 - A copy of a file of 64 MiB or more now fails, naming the file, when another
   program replaces, writes to or touches the empty file holding its name. That
-  file is left as it is, and the copy is not counted as done. Resuming an
-  interrupted folder copy asks before replacing such a file, even one that
-  matches the source, and discarding the copy leaves it.
+  file is left as it is, and the copy is not counted as done.
 - Retrying an interrupted move with **Replace** finishes moving files already
   linked at the destination. Dragging across mount points keeps the sources.
 - Moves that fall back to GIO save the copied file before removing the source.
-- Interrupted copies can be listed, resumed, or discarded while Astrofarer
-  starts helper programs.
 - Files dragged across the tab bar no longer switch to a tab they only passed
   over; only resting on a tab shows it. A folder scrolled partly out of view no
   longer takes drops meant for the location bar or status bar over it.

@@ -6,7 +6,7 @@ use crate::operation::verify::tamper::{Tamper, flip_a_byte};
 use std::cell::RefCell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::time::SystemTime;
-use tempfile::{tempdir, tempdir_in};
+use tempfile::tempdir;
 use test_log::test;
 
 const BIG: usize = 1024 * 1024;
@@ -24,289 +24,24 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// What a process leaves that stops while writing the second of two small files.
-fn cut_off_tree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let [from, to, store] = ["from", "to", "store"].map(|name| root.join(name));
-    fs::create_dir(&from).unwrap();
-    fs::create_dir(&to).unwrap();
-    fs::write(from.join("cut"), "whole content").unwrap();
-    fs::write(from.join("same"), "copied, not recorded").unwrap();
-    fs::write(to.join("cut"), "whole").unwrap();
-    fs::write(to.join("same"), "copied, not recorded").unwrap();
-    let mut record = TreeRecord::create(&store, &[(from.clone(), to.clone())], false).unwrap();
-    for name in ["cut", "same"] {
-        record.writing(&from.join(name), &to.join(name), &to.join(name));
-    }
-    (from, to, store)
-}
-
-fn tree_record(store: &Path) -> TreeRecord {
-    let found = tree_checkpoint::all(store);
-    assert_eq!(found.len(), 1);
-    TreeRecord::open(&found[0].path).unwrap()
-}
-
 #[test(compio::test)]
-async fn resuming_rewrites_a_cut_off_file_without_asking_and_stays_if_it_fails() {
-    let tmp = tempdir().unwrap();
-    let (from, to, store) = cut_off_tree(tmp.path());
-    let items = vec![(from.clone(), to.clone())];
-    let same = fs::metadata(to.join("same")).unwrap().ino();
-
-    // The first try fails part way; nothing may be asked, as asking cancels here
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store));
-    context.fail_copy_after = Some(1);
-    assert!(
-        context
-            .recursive_copy_or_move(items.clone(), Method::Copy)
-            .await
-            .is_err()
-    );
-    assert!(!to.join("cut").exists());
-
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store));
-    let flow = context
-        .recursive_copy_or_move(items, Method::Copy)
-        .await
-        .unwrap();
-
-    assert!(flow == OpFlow::Continue);
-    assert_eq!(fs::read_to_string(to.join("cut")).unwrap(), "whole content");
-    assert_eq!(fs::metadata(to.join("same")).unwrap().ino(), same);
-    assert_eq!(names(&store), [] as [&str; 0]);
-}
-
-#[test(compio::test)]
-async fn resuming_asks_before_replacing_a_file_that_it_only_found_to_match() {
-    let tmp = tempdir().unwrap();
-    let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
-    fs::create_dir(&from).unwrap();
-    fs::create_dir(&to).unwrap();
-    // Copied in this order, so that the last one can fail after the others were looked at
-    let names_in_order = ["found", "taken", "edited", "written", "last", "later"];
-    let items = names_in_order.map(|name| (from.join(name), to.join(name)));
-    let large = "n".repeat(BIG);
-    for name in names_in_order {
-        let content = if name == "taken" { &large } else { name };
-        fs::write(from.join(name), content).unwrap();
-    }
-    let mut record = TreeRecord::create(&store, &items, false).unwrap();
-    let writing = |record: &mut TreeRecord, name: &str| {
-        record.writing(&from.join(name), &to.join(name), &to.join(name));
-    };
-    // There before the job, which never wrote it
-    fs::write(to.join("found"), "found").unwrap();
-    // A large file whose held name another file took
-    writing(&mut record, "taken");
-    drop(Checkpoint::create(&store, &from.join("taken"), &to.join("taken"), false).unwrap());
-    fs::remove_file(to.join("taken")).unwrap();
-    fs::write(to.join("taken"), &large).unwrap();
-    // Copied by the job, then edited, and the source given the same edit
-    writing(&mut record, "edited");
-    fs::write(to.join("edited"), "as copied").unwrap();
-    record.copied(&from.join("edited"), &to.join("edited"), &to.join("edited"));
-    fs::write(to.join("edited"), "edited").unwrap();
-    // There before the job, and asked about only after the edited one
-    fs::write(to.join("later"), "old").unwrap();
-    // Written by the job, which stopped before recording it as copied
-    writing(&mut record, "written");
-    fs::write(to.join("written"), "written").unwrap();
-    drop(record);
-
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store));
-    context.fail_copy_after = Some(1);
-    assert!(
-        context
-            .recursive_copy_or_move(items.clone(), Method::Copy)
-            .await
-            .is_err()
-    );
-    for name in ["found", "taken", "edited", "written"] {
-        fs::write(from.join(name), "changed since").unwrap();
-    }
-
-    let asked = Rc::new(RefCell::new(Vec::new()));
-    let counts = Rc::new(RefCell::new(Vec::new()));
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store))
-        .on_replace({
-            let (asked, counts) = (asked.clone(), counts.clone());
-            move |op, remaining| {
-                asked.borrow_mut().push(op.to.clone());
-                counts.borrow_mut().push(remaining);
-                Box::pin(async { ReplaceResult::Skip(false) })
-            }
-        });
-    context
-        .recursive_copy_or_move(items, Method::Copy)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        asked.take(),
-        ["found", "taken", "edited", "later"].map(|name| to.join(name))
-    );
-    // Each question counts its own file, also one the first count left out
-    assert_eq!(*counts.borrow(), [2, 2, 2, 1]);
-    for (name, content) in [
-        ("found", "found"),
-        ("taken", large.as_str()),
-        ("edited", "edited"),
-        ("later", "old"),
-        // The job's own copy is replaced as before
-        ("written", "changed since"),
-        ("last", "last"),
-    ] {
-        assert_eq!(
-            fs::read_to_string(to.join(name)).unwrap(),
-            content,
-            "{name}"
-        );
-    }
-    assert_eq!(names(&store), [] as [&str; 0]);
-}
-
-#[test(compio::test)]
-async fn resuming_keeps_both_without_taking_a_later_same_named_items_name() {
-    let tmp = tempdir().unwrap();
-    let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
-    for dir in [from.join("a"), from.join("b"), to.clone()] {
-        fs::create_dir_all(dir).unwrap();
-    }
-    fs::write(from.join("big.bin"), "b".repeat(BIG)).unwrap();
-    fs::write(from.join("a/report.txt"), "first").unwrap();
-    fs::write(from.join("b/report.txt"), "second").unwrap();
-    fs::write(from.join("x.txt"), "new x").unwrap();
-    fs::write(to.join("report.txt"), "old").unwrap();
-    fs::write(to.join("x.txt"), "old x").unwrap();
-    // As planned for the job: the second report.txt has a numbered name of its own
-    let numbered = |n| to.join(format!("report ({} {n}).txt", fl!("copy_noun")));
-    let items = vec![
-        (from.join("big.bin"), to.join("big.bin")),
-        (from.join("a/report.txt"), to.join("report.txt")),
-        (from.join("x.txt"), to.join("x.txt")),
-        (from.join("b/report.txt"), numbered(1)),
-    ];
-    drop(TreeRecord::create(&store, &items, false).unwrap());
-
-    // Interrupted while writing big.bin, before any question
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store));
-    context.fail_copy_after = Some(1);
-    assert!(
-        context
-            .recursive_copy_or_move(items.clone(), Method::Copy)
-            .await
-            .is_err()
-    );
-
-    // Resumed: Keep both for the first report.txt, then Replace for all for x.txt
-    let asked = Rc::new(Cell::new(0));
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store))
-        .on_replace({
-            let asked = asked.clone();
-            move |_, _| {
-                let n = asked.replace(asked.get() + 1);
-                let answer = [ReplaceResult::KeepBoth(false), ReplaceResult::Replace(true)][n];
-                Box::pin(async move { answer })
-            }
-        });
-    context
-        .recursive_copy_or_move(items, Method::Copy)
-        .await
-        .unwrap();
-
-    assert_eq!(asked.get(), 2);
-    for (path, content) in [
-        (to.join("report.txt"), "old"),
-        (numbered(2), "first"),
-        (numbered(1), "second"),
-        (to.join("x.txt"), "new x"),
-    ] {
-        assert_eq!(fs::read_to_string(&path).unwrap(), content, "{path:?}");
-    }
-    assert_eq!(fs::read(to.join("big.bin")).unwrap().len(), BIG);
-    assert_eq!(names(&store), [] as [&str; 0]);
-}
-
-#[test(compio::test)]
-async fn a_copy_of_several_files_records_each_while_it_runs_and_keeps_no_record() {
-    for cancel in [false, true] {
-        let tmp = tempdir().unwrap();
-        let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
-        fs::create_dir(&from).unwrap();
-        for name in ["a", "b", "c"] {
-            fs::write(from.join(name), name).unwrap();
-        }
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let controller = Controller::default();
-        let mut context = Context::new(controller.clone())
-            .with_recovery(Some(store.clone()))
-            .on_progress({
-                let (seen, store) = (seen.clone(), store.clone());
-                move |_, progress| {
-                    for found in tree_checkpoint::all(&store) {
-                        seen.borrow_mut().push(found.journal.copied());
-                    }
-                    if cancel && progress.files_done == 2 {
-                        controller.cancel();
-                    }
-                }
-            });
-
-        let result = context
-            .recursive_copy_or_move([(from, to)], Method::Copy)
-            .await;
-
-        assert_eq!(result.is_err(), cancel);
-        let mut seen = seen.take();
-        seen.dedup();
-        assert_eq!(
-            seen,
-            if cancel {
-                vec![0, 1, 2]
-            } else {
-                vec![0, 1, 2, 3]
-            }
-        );
-        assert_eq!(names(&store), [] as [&str; 0]);
-    }
-}
-
-#[test(compio::test)]
-async fn a_copy_with_a_checkpoint_ends_like_any_other_and_keeps_none() {
+async fn a_staged_copy_publishes_contents_and_metadata() {
     for verify in [false, true] {
         let tmp = tempdir().unwrap();
-        let (from, to, store) = (
-            tmp.path().join("big"),
-            tmp.path().join("dst"),
-            tmp.path().join("store"),
-        );
+        let (from, to) = (tmp.path().join("big"), tmp.path().join("dst"));
         fs::write(&from, vec![b'n'; BIG]).unwrap();
         fs::set_permissions(&from, fs::Permissions::from_mode(0o400)).unwrap();
         fs::create_dir(&to).unwrap();
+        let _stage = super::super::active_copy::SmallFixture::new(&to);
         let to = to.join("big");
         let seen = Rc::new(RefCell::new(Vec::new()));
         let mut context = Context::new(Controller::default())
             .with_verify(verify)
-            .with_recovery(Some(store.clone()))
             .on_progress({
-                let (seen, to, store) = (seen.clone(), to.clone(), store.clone());
+                let (seen, to) = (seen.clone(), to.clone());
                 move |_, progress| {
-                    let records = copy_checkpoint::saved(&store).len();
                     let held = fs::metadata(&to).map(|there| there.len()).ok();
-                    seen.borrow_mut()
-                        .push((progress.current_bytes, held, records));
+                    seen.borrow_mut().push((progress.current_bytes, held));
                 }
             });
 
@@ -315,15 +50,14 @@ async fn a_copy_with_a_checkpoint_ends_like_any_other_and_keeps_none() {
             .await
             .unwrap();
 
-        // Recorded while it ran, with its name taken but nothing in it before the end
+        // The destination name is held until the copy is complete
         assert!(
             seen.borrow()
                 .iter()
-                .any(|&(bytes, held, records)| bytes > 0 && held == Some(0) && records == 1)
+                .any(|&(bytes, held)| bytes > 0 && held == Some(0))
         );
         assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
         assert_eq!(names(to.parent().unwrap()), ["big"]);
-        assert_eq!(names(&store), [] as [&str; 0]);
         let metadata = |path: &Path| fs::metadata(path).unwrap();
         assert_eq!(metadata(&to).permissions().mode() & 0o777, 0o400);
         assert_eq!(
@@ -335,23 +69,18 @@ async fn a_copy_with_a_checkpoint_ends_like_any_other_and_keeps_none() {
 }
 
 #[test(compio::test)]
-async fn a_failed_or_cancelled_copy_removes_its_checkpoint() {
+async fn a_failed_or_cancelled_staged_copy_removes_its_files() {
     for cancel in [false, true] {
         let tmp = tempdir().unwrap();
-        let (from, to, store) = (
-            tmp.path().join("big"),
-            tmp.path().join("copy"),
-            tmp.path().join("store"),
-        );
+        let (from, to) = (tmp.path().join("big"), tmp.path().join("copy"));
         fs::write(&from, vec![b'n'; BIG]).unwrap();
+        let _stage = super::super::active_copy::SmallFixture::new(tmp.path());
         let controller = Controller::default();
-        let mut context = Context::new(controller.clone())
-            .with_recovery(Some(store.clone()))
-            .on_progress(move |_, progress| {
-                if cancel && progress.current_bytes >= BIG as u64 / 2 {
-                    controller.cancel();
-                }
-            });
+        let mut context = Context::new(controller.clone()).on_progress(move |_, progress| {
+            if cancel && progress.current_bytes >= BIG as u64 / 2 {
+                controller.cancel();
+            }
+        });
         if !cancel {
             context.fail_copy_after = Some(BIG as u64 / 2);
         }
@@ -361,143 +90,85 @@ async fn a_failed_or_cancelled_copy_removes_its_checkpoint() {
             .await;
 
         assert!(result.is_err());
-        assert_eq!(names(tmp.path()), ["big", "store"]);
-        assert_eq!(names(&store), [] as [&str; 0]);
+        assert_eq!(names(tmp.path()), ["big"]);
     }
 }
 
-/// Nothing reports a lost connection here: the folder is just not there any more.
 #[test(compio::test)]
-async fn a_destination_that_goes_away_keeps_the_copy_until_it_is_back() {
-    let shm = Path::new("/dev/shm");
-    let _mount = destination::fault::MockMount::at(shm);
-    let tmp = tempdir_in(shm).unwrap();
-    let [from, to, away, store] = ["from", "to", "away", "store"].map(|name| tmp.path().join(name));
-    for dir in [&from, &to] {
-        fs::create_dir(dir).unwrap();
+async fn staged_batch_delivers_every_file_before_reporting_folder_save_failure() {
+    let tmp = tempdir().unwrap();
+    let to = tmp.path().join("drop");
+    fs::create_dir(&to).unwrap();
+    let data = vec![b'n'; BIG];
+    let pairs: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let from = tmp.path().join(name);
+            fs::write(&from, &data).unwrap();
+            (from, to.join(name))
+        })
+        .collect();
+    let _stage = super::super::active_copy::SmallFixture::new(&to);
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o300)).unwrap();
+    let cannot_read = fs::File::open(&to).is_err();
+
+    let mut context = Context::new(Controller::default());
+    let result = context
+        .recursive_copy_or_move(pairs.clone(), Method::Copy)
+        .await;
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).unwrap();
+
+    if cannot_read {
+        let error = result.err().expect("folder saving should fail").to_string();
+        assert!(
+            error.contains("failed to open parent directory to sync"),
+            "{error}"
+        );
+        assert!(error.contains(&to.display().to_string()), "{error}");
+    } else {
+        assert!(result.is_ok());
     }
-    let items = ["a", "b"].map(|name| (from.join(name), to.join(name)));
-    for (source, _) in &items {
-        fs::write(source, "content").unwrap();
+    assert_eq!(context.totals.files_done, 2);
+    assert_eq!(names(&to), ["first", "second"]);
+    for (from, to) in pairs {
+        assert_eq!(fs::read(from).unwrap(), data);
+        assert_eq!(fs::read(to).unwrap(), data);
     }
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .on_progress({
-            let (to, away) = (to.clone(), away.clone());
-            move |_, progress| {
-                if progress.files_done == 1 && to.exists() {
-                    fs::rename(&to, &away).unwrap();
-                }
+}
+
+#[test(compio::test)]
+async fn staged_copy_cleanup_does_not_require_no_replace_rename_for_private_data() {
+    use crate::operation::destination::fault::UnsupportedRename;
+    for cancel in [false, true] {
+        let tmp = tempdir().unwrap();
+        let from = tmp.path().join("big");
+        let to = tmp.path().join("copy");
+        let data = vec![b'n'; BIG];
+        fs::write(&from, &data).unwrap();
+        let _stage = super::super::active_copy::SmallFixture::new(tmp.path());
+        let _unsupported = UnsupportedRename::in_folder(tmp.path());
+        let controller = Controller::default();
+        let mut context = Context::new(controller.clone()).on_progress(move |_, progress| {
+            if cancel && progress.current_bytes >= BIG as u64 / 2 {
+                controller.cancel();
             }
         });
-
-    let error = context
-        .recursive_copy_or_move(items.clone(), Method::Copy)
-        .await
-        .err()
-        .expect("the folder is gone")
-        .to_string();
-
-    let kept = fl!("copy-kept-for-retry", error = "");
-    let kept = kept.lines().last().unwrap();
-    assert!(error.contains(kept), "{error}");
-    let tree = tree_record(&store);
-    assert_eq!(tree.journal.items, items);
-    assert_eq!(tree.journal.mounts, [PathBuf::from("/dev/shm")]);
-    // The first file was not saved yet, so it is not counted as copied for sure
-    assert_eq!(tree.journal.copied(), 0);
-
-    fs::rename(&away, &to).unwrap();
-    let first = fs::metadata(&items[0].1).unwrap().ino();
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree);
-    context
-        .recursive_copy_or_move(items.clone(), Method::Copy)
-        .await
-        .unwrap();
-    for (_, copy) in &items {
-        assert_eq!(fs::read_to_string(copy).unwrap(), "content");
-    }
-    // What had arrived whole was not written again
-    assert_eq!(fs::metadata(&items[0].1).unwrap().ino(), first);
-    assert_eq!(names(&store), [] as [&str; 0]);
-}
-
-#[test(compio::test)]
-async fn a_disconnect_while_saving_records_the_copy_but_not_a_move() {
-    for moving in [false, true] {
-        let tmp = tempdir().unwrap();
-        let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
-        fs::write(&from, "content").unwrap();
-        let method = if moving {
-            Method::Move {
-                cross_device_copy: false,
-            }
-        } else {
-            Method::Copy
-        };
-        let gone = Disconnect::at(Stage::Save, tmp.path());
-        let result = Context::new(Controller::default())
-            .with_recovery(Some(store.clone()))
-            .recursive_copy_or_move([(from.clone(), to.clone())], method)
-            .await;
-        assert!(result.is_err() && gone.happened());
-        drop(gone);
-
-        if moving {
-            assert!(!store.exists());
-            assert!(from.exists());
-            continue;
+        if !cancel {
+            context.fail_copy_after = Some(BIG as u64 / 2);
         }
-        // Saving failed, so what arrived may be only the start
-        fs::write(&to, "cont").unwrap();
-        let tree = tree_record(&store);
-        Context::new(Controller::default())
-            .with_recovery(Some(store.clone()))
-            .with_resumed(tree)
-            .recursive_copy_or_move([(from, to.clone())], Method::Copy)
-            .await
-            .unwrap();
-        assert_eq!(fs::read_to_string(&to).unwrap(), "content");
-        assert_eq!(names(&store), [] as [&str; 0]);
+
+        let result = context
+            .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+            .await;
+        let error = result.err().expect("copy stopped").to_string();
+        assert!(error.contains(&to.display().to_string()), "{error}");
+        // The public empty name cannot be removed safely without no-replace rename.
+        assert_eq!(names(tmp.path()), ["big", "copy"]);
+        assert_eq!(fs::read(&to).unwrap(), b"");
+        assert_eq!(fs::read(&from).unwrap(), data);
     }
 }
 
-#[test(compio::test)]
-async fn moves_replacements_and_small_files_get_no_checkpoint() {
-    let (tmp, from, existing) = fixture();
-    let store = tmp.path().join("store");
-    let small = tmp.path().join("small");
-    fs::write(&small, "little").unwrap();
-    let moved = tmp.path().join("moved");
-    let big = tmp.path().join("big");
-    fs::write(&big, vec![b'n'; BIG]).unwrap();
-
-    for (from, to, method) in [
-        (from.clone(), existing.clone(), Method::Copy),
-        (small, tmp.path().join("small copy"), Method::Copy),
-        (
-            big,
-            moved.clone(),
-            Method::Move {
-                cross_device_copy: false,
-            },
-        ),
-    ] {
-        replacing_context(Controller::default())
-            .with_recovery(Some(store.clone()))
-            .recursive_copy_or_move([(from, to)], method)
-            .await
-            .unwrap();
-    }
-
-    assert!(!store.exists());
-    assert_eq!(fs::read(existing).unwrap(), vec![b'n'; BIG]);
-    assert!(moved.exists());
-}
-
-/// `<tmp>/src/a.txt` holding `BIG` bytes and `<tmp>/dst/a.txt` holding "old".
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let tmp = tempdir().unwrap();
     let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
@@ -615,7 +286,7 @@ enum Route {
     RenamedMove,
     Copy,
     /// Large enough to hold the name with an empty file while it runs
-    CheckpointedCopy,
+    StagedCopy,
     #[cfg(feature = "gvfs")]
     GioCopy,
     #[cfg(feature = "gvfs")]
@@ -627,7 +298,7 @@ const ROUTES: &[Route] = &[
     Route::LinkedMove,
     Route::RenamedMove,
     Route::Copy,
-    Route::CheckpointedCopy,
+    Route::StagedCopy,
     #[cfg(feature = "gvfs")]
     Route::GioCopy,
     #[cfg(feature = "gvfs")]
@@ -652,6 +323,8 @@ async fn with_late_arrival(
     });
     let mut pairs = vec![(from.to_path_buf(), to.to_path_buf())];
     let mut method = MOVE;
+    let _stage = (route == Route::StagedCopy)
+        .then(|| super::super::active_copy::SmallFixture::new(to.parent().unwrap()));
     match route {
         Route::QuickMove => {
             let late = Cell::new(Some(late));
@@ -685,20 +358,18 @@ async fn with_late_arrival(
             method = Method::Copy;
             ctx.before_copy_open = Some(Box::new(late));
         }
-        Route::CheckpointedCopy => {
+        Route::StagedCopy => {
             method = Method::Copy;
             let (late, to) = (Cell::new(Some(late)), to.to_path_buf());
-            ctx = ctx
-                .with_recovery(Some(from.with_file_name("store")))
-                .on_progress(move |_, progress| {
-                    if progress.current_bytes > 0
-                        && let Some(late) = late.take()
-                    {
-                        assert_eq!(fs::metadata(&to).unwrap().len(), 0);
-                        fs::remove_file(&to).unwrap();
-                        late(&to);
-                    }
-                });
+            ctx = ctx.on_progress(move |_, progress| {
+                if progress.current_bytes > 0
+                    && let Some(late) = late.take()
+                {
+                    assert_eq!(fs::metadata(&to).unwrap().len(), 0);
+                    fs::remove_file(&to).unwrap();
+                    late(&to);
+                }
+            });
         }
         #[cfg(feature = "gvfs")]
         Route::GioCopy | Route::GioMove => {
@@ -719,9 +390,9 @@ async fn with_late_arrival(
 #[test(compio::test)]
 async fn a_file_that_takes_the_name_late_is_asked_about_and_kept() {
     for &route in ROUTES {
-        // A name held by a checkpoint is lost to the copy: see
+        // A name held by a staged copy is lost to the copy: see
         // `a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file`
-        if route == Route::CheckpointedCopy {
+        if route == Route::StagedCopy {
             continue;
         }
         for answer in [
@@ -759,7 +430,7 @@ async fn a_file_that_takes_the_name_late_is_asked_about_and_kept() {
                 let copy = to.with_file_name(numbered);
                 assert_eq!(fs::read(copy).unwrap(), vec![b'n'; BIG], "{what}");
             }
-            let copies = matches!(route, Route::Copy | Route::CheckpointedCopy);
+            let copies = matches!(route, Route::Copy | Route::StagedCopy);
             #[cfg(feature = "gvfs")]
             let copies = copies || route == Route::GioCopy;
             assert_eq!(from.exists(), copies || !delivered, "{what}");
@@ -771,8 +442,8 @@ async fn a_file_that_takes_the_name_late_is_asked_about_and_kept() {
 async fn keep_both_takes_the_next_name_when_the_numbered_one_is_taken_late() {
     for &route in ROUTES {
         // A quick move is not tried for a name that is taken from the start, and the empty
-        // file of a checkpoint is looked up under the first name
-        if matches!(route, Route::QuickMove | Route::CheckpointedCopy) {
+        // file of a staged copy is looked up under the first name
+        if matches!(route, Route::QuickMove | Route::StagedCopy) {
             continue;
         }
         let (_tmp, from, to) = fixture();
@@ -808,7 +479,7 @@ async fn a_folder_that_takes_the_name_late_stops_with_an_explanation() {
             .to_string();
         if route != Route::QuickMove {
             let path = to.display().to_string();
-            let expected = if route == Route::CheckpointedCopy {
+            let expected = if route == Route::StagedCopy {
                 fl!("copy-name-lost", path = path)
             } else {
                 fl!("destination-name-taken", path = path)
@@ -866,15 +537,15 @@ async fn a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file()
         for verify in [false, true] {
             let what = format!("{taking:?} verify={verify}");
             let tmp = tempdir().unwrap();
-            let [from, to, store] = ["from", "to", "store"].map(|n| tmp.path().join(n));
+            let [from, to] = ["from", "to"].map(|n| tmp.path().join(n));
             fs::create_dir(&from).unwrap();
             fs::write(from.join("big"), vec![b'n'; BIG]).unwrap();
             let source = fs::metadata(from.join("big")).unwrap();
+            let _stage = super::super::active_copy::SmallFixture::new(&to);
             let copy = to.join("big");
             let left = Rc::new(RefCell::new(None));
             let mut context = Context::new(Controller::default())
                 .with_verify(verify)
-                .with_recovery(Some(store.clone()))
                 .on_replace(|_, _| panic!("asked about a name the copy held"))
                 .on_progress({
                     let (copy, left) = (copy.clone(), left.clone());
@@ -901,7 +572,6 @@ async fn a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file()
             let left = left.take().expect("the name was taken");
             assert_eq!(fs::read(&copy).unwrap(), left, "{what}");
             assert_eq!(names(&to), ["big"], "{what}");
-            assert_eq!(names(&store), [] as [&str; 0], "{what}");
             let now = fs::metadata(from.join("big")).unwrap();
             assert_eq!(
                 fs::read(from.join("big")).unwrap(),
@@ -919,139 +589,6 @@ async fn a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file()
             assert_eq!(context.op_sel.verified, 0, "{what}");
         }
     }
-}
-
-#[test(compio::test)]
-async fn a_cancelled_resume_leaves_no_claim_on_a_name_it_only_held() {
-    let tmp = tempdir().unwrap();
-    let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
-    fs::create_dir(&from).unwrap();
-    fs::create_dir(&to).unwrap();
-    let large = vec![b'n'; BIG];
-    fs::write(from.join("big"), &large).unwrap();
-    let items = vec![(from.clone(), to.clone())];
-    drop(TreeRecord::create(&store, &items, false).unwrap());
-
-    // Cancelled while the large file is copied, with its name held
-    let controller = Controller::default();
-    let mut context = Context::new(controller.clone())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store))
-        .on_progress(move |_, progress| {
-            if progress.current_bytes > 0 {
-                controller.cancel();
-            }
-        });
-    assert!(!matches!(
-        context
-            .recursive_copy_or_move(items.clone(), Method::Copy)
-            .await,
-        Ok(OpFlow::Continue)
-    ));
-    assert_eq!(names(&to), [] as [&str; 0]);
-    // Then another program puts the start of the source there
-    fs::write(to.join("big"), &large[..BIG / 2]).unwrap();
-
-    let asked = Rc::new(Cell::new(0));
-    let mut context = Context::new(Controller::default())
-        .with_recovery(Some(store.clone()))
-        .with_resumed(tree_record(&store))
-        .on_replace({
-            let asked = asked.clone();
-            move |_, _| {
-                asked.set(asked.get() + 1);
-                Box::pin(async { ReplaceResult::Cancel })
-            }
-        });
-    _ = context
-        .recursive_copy_or_move(items.clone(), Method::Copy)
-        .await;
-    assert_eq!(asked.get(), 1);
-    assert_eq!(fs::read(to.join("big")).unwrap(), &large[..BIG / 2]);
-
-    let record = tree_checkpoint::all(&store).remove(0).path;
-    assert_eq!(tree_checkpoint::discard(&record).unwrap(), None);
-    assert_eq!(fs::read(to.join("big")).unwrap(), &large[..BIG / 2]);
-    assert_eq!(names(&to), ["big"]);
-    assert_eq!(names(&store), [] as [&str; 0]);
-}
-
-#[test(compio::test)]
-async fn resuming_asks_before_replacing_a_file_that_took_a_held_name() {
-    let tmp = tempdir().unwrap();
-    let [from, to, store] = ["from", "to", "store"].map(|name| tmp.path().join(name));
-    fs::create_dir(&from).unwrap();
-    fs::create_dir(&to).unwrap();
-    let large = vec![b'n'; BIG];
-    // Placed there by another program: nothing, the start, the whole source, and a touch
-    let taken = ["empty", "start", "same", "touched"];
-    let items = taken
-        .iter()
-        .chain(&["last"])
-        .map(|name| (from.join(name), to.join(name)))
-        .collect::<Vec<_>>();
-    let mut record = TreeRecord::create(&store, &items, false).unwrap();
-    for (name, content) in [
-        ("empty", &b""[..]),
-        ("start", &large[..BIG / 2]),
-        ("same", &large),
-        ("touched", b""),
-    ] {
-        let (source, copy) = (from.join(name), to.join(name));
-        fs::write(&source, &large).unwrap();
-        record.holding(&source, &copy, &copy);
-        drop(Checkpoint::create(&store, &source, &copy, false).unwrap());
-        if name == "touched" {
-            take_name(Taking::Touched, &copy);
-        } else {
-            let theirs = to.join("theirs");
-            fs::write(&theirs, content).unwrap();
-            fs::rename(&theirs, &copy).unwrap();
-        }
-    }
-    fs::write(from.join("last"), "last").unwrap();
-    drop(record);
-    let contents = || taken.map(|name| fs::read(to.join(name)).unwrap());
-    let before = contents();
-
-    let resume = async |fail| {
-        let asked = Rc::new(RefCell::new(Vec::new()));
-        let mut context = Context::new(Controller::default())
-            .with_recovery(Some(store.clone()))
-            .with_resumed(tree_record(&store))
-            .on_replace({
-                let asked = asked.clone();
-                move |op, _| {
-                    asked.borrow_mut().push(op.to.clone());
-                    Box::pin(async { ReplaceResult::Skip(false) })
-                }
-            });
-        context.fail_copy_after = fail;
-        let result = context
-            .recursive_copy_or_move(items.clone(), Method::Copy)
-            .await;
-        (result, asked.take())
-    };
-    // Stops at the last file, so that the record of the job stays
-    let (result, asked) = resume(Some(1)).await;
-    assert!(result.is_err());
-    assert_eq!(
-        asked,
-        ["empty", "start", "touched"].map(|name| to.join(name))
-    );
-    assert_eq!(contents(), before);
-    assert_eq!(copy_checkpoint::saved(&store), []);
-
-    // Nothing there is the job's own now, also not the file that matched
-    for name in taken {
-        fs::write(from.join(name), "changed since").unwrap();
-    }
-    let (result, asked) = resume(None).await;
-    result.unwrap();
-    assert_eq!(asked, taken.map(|name| to.join(name)));
-    assert_eq!(contents(), before);
-    assert_eq!(fs::read_to_string(to.join("last")).unwrap(), "last");
-    assert_eq!(names(&store), [] as [&str; 0]);
 }
 
 #[test(compio::test)]
@@ -1240,19 +777,18 @@ async fn a_destination_that_refuses_new_files_says_how_to_go_on() {
 
 /// A large copy that cannot remove its partial data names where it is.
 #[test(compio::test)]
-async fn a_failed_checkpointed_copy_names_partial_data_it_could_not_remove() {
+async fn a_failed_staged_copy_names_partial_data_it_could_not_remove() {
     use std::os::unix::fs::PermissionsExt;
-    let (tmp, from, to) = fixture();
+    let (_tmp, from, to) = fixture();
     fs::remove_file(&to).unwrap();
     let folder = to.parent().unwrap().to_path_buf();
+    let _stage = super::super::active_copy::SmallFixture::new(&folder);
     let locked = folder.clone();
-    let mut ctx = Context::new(Controller::default())
-        .with_recovery(Some(tmp.path().join("store")))
-        .on_progress(move |_, progress| {
-            if progress.current_bytes > 0 {
-                fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-            }
-        });
+    let mut ctx = Context::new(Controller::default()).on_progress(move |_, progress| {
+        if progress.current_bytes > 0 {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    });
     ctx.fail_copy_after = Some(256 * 1024);
 
     let result = ctx

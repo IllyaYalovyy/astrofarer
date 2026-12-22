@@ -79,22 +79,9 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Settings -> turn on Verify copied files. Copy a disposable folder: the job says `Copying and
       verifying` and ends as `Copied and verified`. Move it to another device: the sources go only after
       their copies were compared. Cancel one while a large file is copied: its source stays.
-- [ ] Copy a disposable file of a few hundred MB and kill Astrofarer (`pkill -9 astrofarer`) part way: the
-      destination holds an empty file under that name. Start it again: a message offers `Details`, and the
-      operations panel (also Edit -> History) lists the copy under `Interrupted copies`. **Resume** completes
-      it byte for byte. Repeat and **Discard**: only the hidden partial file and the empty one go. A second window
-      opened while a copy runs does not list it. Pasting the file twice into its own folder while the first
-      copy runs makes two copies with their own names.
-- [ ] Copy a disposable folder of a few hundred MB in many files and kill Astrofarer part way. After a
-      restart the copy is listed once with the number of files copied. Delete one copied file, change the
-      source of another and edit a third copy, then **Resume**: only the edited copy is asked about, the
-      other two are copied again, and untouched copies keep their change time (`stat`). Repeat and
-      **Discard**: whole files stay, partial data goes.
-- [ ] Copy a disposable folder with a file of a few hundred MB to a mounted share or USB drive, and
-      disconnect it part way: the error says the copy is kept, and it is listed under `Interrupted copies`.
-      **Resume** while still disconnected: it says what is missing and writes nothing. Reconnect and
-      **Resume**: the copy completes byte for byte. Repeat with SMB or SFTP opened in Astrofarer (GVFS),
-      where the cut off file starts again, and say so for every kind of connection tried.
+- [ ] Paste a disposable large file into its own folder. Open a second window while the copy runs:
+      the copy is listed only in the first window. Paste the file into its own folder a second time
+      while the first copy runs: the two copies have their own names and finish byte for byte.
 - [ ] Normal right-click shows `Move to trash` option.
 - [ ] Shift right-click, and right-click followed by Shift, both show `Permanently delete` option.
 

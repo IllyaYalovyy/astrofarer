@@ -80,13 +80,12 @@ use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
 };
 use crate::name_check::NameCheck;
-use crate::operation::copy_checkpoint;
 use crate::operation::progress_text::{
     ProgressTracker, Rates, combined_rate_text, combined_status,
 };
-use crate::operation::progress_view::{footer_body, interrupted_row, pending_row, search_row};
+use crate::operation::progress_view::{footer_body, pending_row, search_row};
 use crate::operation::{
-    Controller, ControllerStatus, InterruptedCopy, Operation, OperationError, OperationErrorType,
+    Controller, ControllerStatus, Operation, OperationError, OperationErrorType,
     OperationSelection, Password, ReplaceResult, copy_unique_path, overlapping_move,
 };
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
@@ -487,11 +486,6 @@ pub enum Message {
     ClipboardCached(ClipboardCache),
     PendingCancel(u64),
     PendingCancelAll,
-    /// The interrupted copies that were found, and whether to point the user to them
-    InterruptedCopies(Vec<InterruptedCopy>, bool),
-    ShowInterruptedCopies(widget::ToastId),
-    ResumeCopy(InterruptedCopy),
-    DiscardCopy(InterruptedCopy),
     PendingComplete(u64, OperationSelection),
     PendingDismiss,
     PendingError(u64, OperationError),
@@ -934,7 +928,6 @@ pub struct App {
     overlap: FxHashMap<String, (window::Id, Rectangle)>,
     pending_operation_id: u64,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
-    interrupted_copies: Vec<InterruptedCopy>,
     progress_operations: BTreeSet<u64>,
     progress_trackers: BTreeMap<u64, ProgressTracker>,
     complete_operations: BTreeMap<u64, Operation>,
@@ -1903,32 +1896,6 @@ impl App {
         })
     }
 
-    /// Looks for copies that were interrupted, by this process or an earlier one.
-    fn find_interrupted_copies(&self, offer: bool) -> Task<Message> {
-        let Some(store) = copy_checkpoint::store() else {
-            return Task::none();
-        };
-        Task::future(async move {
-            let copies =
-                tokio::task::spawn_blocking(move || copy_checkpoint::interrupted(&store)).await;
-            cosmic::action::app(Message::InterruptedCopies(
-                copies.unwrap_or_default(),
-                offer,
-            ))
-        })
-    }
-
-    /// Whether `copy` is being resumed or discarded.
-    fn is_recovering(&self, copy: &InterruptedCopy) -> bool {
-        self.pending_operations.values().any(|(operation, _)| {
-            matches!(
-                operation,
-                Operation::ResumeCopy(other) | Operation::DiscardCopy(other)
-                    if other.record == copy.record
-            )
-        })
-    }
-
     fn operation(&mut self, operation: Operation) -> Task<Message> {
         let id = self.pending_operation_id;
         let controller = Controller::default();
@@ -2059,12 +2026,6 @@ impl App {
                     self.finish_test(id, path, TestVerdict::Passed, None);
                 }
 
-                if let Operation::ResumeCopy(copy) | Operation::DiscardCopy(copy) = &op {
-                    self.interrupted_copies
-                        .retain(|other| other.record != copy.record);
-                    commands.push(self.find_interrupted_copies(false));
-                }
-
                 self.complete_operations.insert(id, op);
             }
         }
@@ -2174,8 +2135,6 @@ impl App {
         tasks.push(self.show_test_results());
         // A failed or cancelled operation may have written or removed something
         tasks.push(self.query_all_available_space());
-        // A resumed copy stays interrupted, and a copy may not have removed its partial file
-        tasks.push(self.find_interrupted_copies(false));
         Task::batch(tasks)
     }
 
@@ -3036,19 +2995,6 @@ impl App {
             children.push(section.into());
         }
 
-        let interrupted: Vec<_> = self
-            .interrupted_copies
-            .iter()
-            .filter(|copy| !self.is_recovering(copy))
-            .collect();
-        if !interrupted.is_empty() {
-            let mut section = widget::settings::section().title(fl!("interrupted-copies"));
-            for copy in interrupted {
-                section = section.add(interrupted_row(copy));
-            }
-            children.push(section.into());
-        }
-
         // Archive tests are listed by verdict instead of as failed or complete operations
         let is_test = |op: &Operation| matches!(op, Operation::Verify { .. });
 
@@ -3747,7 +3693,6 @@ impl Application for App {
             overlap: FxHashMap::default(),
             pending_operation_id: 0,
             pending_operations: BTreeMap::new(),
-            interrupted_copies: Vec::new(),
             progress_operations: BTreeSet::new(),
             progress_trackers: BTreeMap::new(),
             complete_operations: BTreeMap::new(),
@@ -3790,9 +3735,6 @@ impl Application for App {
             app.update(Message::CheckClipboard),
             app.refresh_trash_state(),
         ];
-        if matches!(app.mode, Mode::App) {
-            commands.push(app.find_interrupted_copies(true));
-        }
 
         for location in flags.locations {
             if let Some(path) = location.path_opt()
@@ -5630,38 +5572,6 @@ impl Application for App {
             Message::PendingCancel(id) => {
                 self.cancel_operation(id);
             }
-            Message::InterruptedCopies(copies, offer) => {
-                self.interrupted_copies = copies;
-                if offer && !self.interrupted_copies.is_empty() {
-                    let count = self.interrupted_copies.len();
-                    return self
-                        .toasts
-                        .push(
-                            widget::toaster::Toast::new(fl!(
-                                "interrupted-copies-found",
-                                count = count
-                            ))
-                            .action(fl!("details"), Message::ShowInterruptedCopies)
-                            .duration(widget::toaster::Duration::Long),
-                        )
-                        .map(cosmic::Action::App);
-                }
-            }
-            Message::ShowInterruptedCopies(toast) => {
-                self.toasts.remove(toast);
-                self.context_page = ContextPage::EditHistory;
-                self.set_show_context(true);
-            }
-            Message::ResumeCopy(copy) => {
-                if !self.is_recovering(&copy) {
-                    return self.operation(Operation::ResumeCopy(copy));
-                }
-            }
-            Message::DiscardCopy(copy) => {
-                if !self.is_recovering(&copy) {
-                    return self.operation(Operation::DiscardCopy(copy));
-                }
-            }
             Message::PendingCancelAll => {
                 let ids: Vec<_> = self.pending_operations.keys().copied().collect();
                 for id in ids {
@@ -6412,10 +6322,6 @@ impl Application for App {
                     self.set_show_context(true);
                 }
                 self.context_page = context_page;
-                // Another window may have left or finished some since they were last looked for
-                if matches!(self.context_page, ContextPage::EditHistory) {
-                    return self.find_interrupted_copies(false);
-                }
                 // Preview status is preserved across restarts
                 if matches!(self.context_page, ContextPage::Preview(_, _)) {
                     return cosmic::task::message(cosmic::action::app(Message::SetShowDetails(

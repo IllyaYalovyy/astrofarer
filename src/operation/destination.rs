@@ -5,8 +5,7 @@
 //! nothing appears under the final name before it is complete, so the operation can be run again.
 //!
 //! A move removes sources, so it also has to tell a refusal from an answer that never came: see
-//! [`unanswered`]. A copy keeps what is needed to retry it when storage is [`disconnected`], and
-//! the [`mount_root`]s it used tell whether that storage is back.
+//! [`unanswered`].
 
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, RenameFlags};
@@ -33,6 +32,8 @@ pub(super) fn publish_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 /// `Unsupported` where the system or the filesystem cannot promise that.
 #[cfg(target_os = "linux")]
 pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault::check_rename_new(from)?;
     rename_with(from, to, RenameFlags::NOREPLACE)
 }
 
@@ -211,41 +212,6 @@ pub(crate) fn unanswered(error: &io::Error) -> bool {
     )
 }
 
-/// Whether `error` tells that storage went away, so that the same step may work once it is back.
-pub(crate) fn disconnected(error: &io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    if matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) {
-        return true;
-    }
-    unanswered(error)
-}
-
-/// Whether another filesystem than that of its parent is at `path`. Unmounting leaves either
-/// nothing there or an ordinary folder.
-pub(crate) fn is_mount_point(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let device = |path: &Path| {
-        let metadata = fs::metadata(path).ok()?;
-        #[cfg(test)]
-        if let Some(mount) = fault::MOCK_MOUNT.get() {
-            return Some(u64::from(path.starts_with(mount)));
-        }
-        Some(metadata.dev())
-    };
-    match (device(path), path.parent().and_then(device)) {
-        (Some(here), Some(above)) => here != above,
-        _ => false,
-    }
-}
-
-/// The mount point below which `path` is, if that is not the root folder.
-pub(crate) fn mount_root(path: &Path) -> Option<std::path::PathBuf> {
-    let path = fs::canonicalize(path).ok()?;
-    path.ancestors()
-        .find(|ancestor| is_mount_point(ancestor))
-        .map(Path::to_path_buf)
-}
-
 /// The failure of a move that cannot know whether `destination` is complete.
 pub(crate) fn unconfirmed(
     destination: &Path,
@@ -399,29 +365,43 @@ pub(crate) fn acknowledge<T>(_stage: Stage, _path: &Path, answer: io::Result<T>)
 /// Simulates storage that is disconnected while an operation uses it.
 #[cfg(test)]
 pub(crate) mod fault {
-    use std::cell::Cell;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::Stage;
 
-    thread_local! {
-        pub(super) static MOCK_MOUNT: Cell<Option<&'static Path>> = const { Cell::new(None) };
-    }
+    static UNSUPPORTED_RENAMES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-    pub(crate) struct MockMount(Option<&'static Path>);
+    /// Refuse atomic no-replace renames under a disposable folder.
+    pub(crate) struct UnsupportedRename(PathBuf);
 
-    impl MockMount {
-        pub(crate) fn at(path: &'static Path) -> Self {
-            Self(MOCK_MOUNT.replace(Some(path)))
+    impl UnsupportedRename {
+        pub(crate) fn in_folder(dir: &Path) -> Self {
+            UNSUPPORTED_RENAMES.lock().unwrap().push(dir.to_path_buf());
+            Self(dir.to_path_buf())
         }
     }
 
-    impl Drop for MockMount {
+    impl Drop for UnsupportedRename {
         fn drop(&mut self) {
-            MOCK_MOUNT.set(self.0);
+            UNSUPPORTED_RENAMES
+                .lock()
+                .unwrap()
+                .retain(|dir| *dir != self.0);
         }
+    }
+
+    pub(super) fn check_rename_new(path: &Path) -> io::Result<()> {
+        if UNSUPPORTED_RENAMES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|dir| path.starts_with(dir))
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(())
     }
 
     /// A folder, the stage that finds it gone, and whether that has happened.
@@ -524,17 +504,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_that_went_away_is_disconnected_and_a_refusal_is_not() {
-        let code = io::Error::from_raw_os_error;
-        for gone in [libc::ENOTCONN, libc::EIO, libc::ENODEV, libc::ENXIO] {
-            assert!(disconnected(&code(gone)), "{}", code(gone));
-        }
-        for refused in [libc::ENOSPC, libc::EACCES, libc::EROFS, libc::ENOENT] {
-            assert!(!disconnected(&code(refused)), "{}", code(refused));
-        }
-    }
-
-    #[test]
     fn only_the_own_file_is_removed_even_if_another_takes_the_name_meanwhile() {
         let tmp = tempfile::tempdir().unwrap();
         let (path, theirs) = (tmp.path().join("a"), tmp.path().join("theirs"));
@@ -593,18 +562,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(fs::read(&left).unwrap(), b"theirs");
         assert_eq!(fs::read(&path).unwrap(), b"newer");
-    }
-
-    #[test]
-    fn a_mount_root_is_found_and_an_ordinary_folder_is_not_one() {
-        let shm = Path::new("/dev/shm");
-        let _mount = fault::MockMount::at(shm);
-        let tmp = tempfile::tempdir_in(shm).unwrap();
-
-        assert_eq!(mount_root(tmp.path()).as_deref(), Some(shm));
-        assert!(is_mount_point(shm));
-        assert!(!is_mount_point(tmp.path()));
-        assert!(!is_mount_point(&tmp.path().join("missing")));
     }
 
     #[test]
