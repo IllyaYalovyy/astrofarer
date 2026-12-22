@@ -184,6 +184,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The dialogs for a new file, a new folder and a new name now say that a name
+  is taken when a link that leads nowhere has it, instead of offering to go on.
 - **Rename** no longer replaces another item that took the new name after the
   dialog was shown: it fails and both items stay as they were.
 - **New file** no longer empties a file that took the same name after the

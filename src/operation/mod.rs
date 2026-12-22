@@ -1040,7 +1040,7 @@ fn write_archive(
     archive_type: ArchiveType,
     level: CompressionLevel,
     threads: CompressionThreads,
-    password: &Option<String>,
+    password: &Option<Password>,
     controller: &Controller,
 ) -> Result<(), OperationError> {
     let written = FirstError::default();
@@ -1100,9 +1100,8 @@ fn write_archive(
                 report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
 
                 let mut zip_options = zip::write::SimpleFileOptions::default();
-                if password.is_some() {
-                    zip_options =
-                        zip_options.with_aes_encryption(Aes256, password.as_deref().unwrap());
+                if let Some(Password(password)) = password {
+                    zip_options = zip_options.with_aes_encryption(Aes256, password);
                 }
                 let mut file =
                     fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
@@ -1269,7 +1268,17 @@ pub struct OperationSelection {
     pub verified: u64,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+/// The password of an archive, which debug output does not reveal.
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+pub struct Password(pub String);
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("*")
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Operation {
     /// Compress files
     Compress {
@@ -1280,7 +1289,7 @@ pub enum Operation {
         level: CompressionLevel,
         /// Only tar.zst compresses on several threads
         threads: CompressionThreads,
-        password: Option<String>,
+        password: Option<Password>,
     },
     /// Copy items
     Copy {
@@ -1305,7 +1314,7 @@ pub enum Operation {
     Extract {
         paths: Box<[PathBuf]>,
         to: PathBuf,
-        password: Option<String>,
+        password: Option<Password>,
     },
     /// Move items
     Move {
@@ -1355,111 +1364,8 @@ pub enum Operation {
     /// Check an archive for damage without extracting it
     Verify {
         path: PathBuf,
-        password: Option<String>,
+        password: Option<Password>,
     },
-}
-
-/// Shows whether a password is set without revealing it.
-struct RedactedPassword<'a>(&'a Option<String>);
-
-impl fmt::Debug for RedactedPassword<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.0.is_some() { "Some(*)" } else { "None" })
-    }
-}
-
-// Custom debug for Operation to hide archive passwords
-impl fmt::Debug for Operation {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Compress {
-                paths,
-                to,
-                archive_type,
-                level,
-                threads,
-                password,
-            } => f
-                .debug_struct("Compress")
-                .field("paths", paths)
-                .field("to", to)
-                .field("archive_type", archive_type)
-                .field("level", level)
-                .field("threads", threads)
-                .field("password", &RedactedPassword(password))
-                .finish(),
-            Self::Copy { paths, to, verify } => f
-                .debug_struct("Copy")
-                .field("paths", paths)
-                .field("to", to)
-                .field("verify", verify)
-                .finish(),
-            Self::Delete { paths } => f.debug_struct("Delete").field("paths", paths).finish(),
-            Self::DeleteTrash { items } => {
-                f.debug_struct("DeleteTrash").field("items", items).finish()
-            }
-            Self::DiscardCopy(copy) => f.debug_tuple("DiscardCopy").field(copy).finish(),
-            Self::ResumeCopy(copy) => f.debug_tuple("ResumeCopy").field(copy).finish(),
-            Self::EmptyTrash => f.write_str("EmptyTrash"),
-            Self::Extract {
-                paths,
-                to,
-                password,
-            } => f
-                .debug_struct("Extract")
-                .field("paths", paths)
-                .field("to", to)
-                .field("password", &RedactedPassword(password))
-                .finish(),
-            Self::Move {
-                paths,
-                to,
-                cross_device_copy,
-                verify,
-            } => f
-                .debug_struct("Move")
-                .field("paths", paths)
-                .field("to", to)
-                .field("cross_device_copy", cross_device_copy)
-                .field("verify", verify)
-                .finish(),
-            Self::NewFile { path } => f.debug_struct("NewFile").field("path", path).finish(),
-            Self::NewFolder { path } => f.debug_struct("NewFolder").field("path", path).finish(),
-            Self::NewFromTemplate { template, to } => f
-                .debug_struct("NewFromTemplate")
-                .field("template", template)
-                .field("to", to)
-                .finish(),
-            Self::PermanentlyDelete { paths } => f
-                .debug_struct("PermanentlyDelete")
-                .field("paths", paths)
-                .finish(),
-            Self::RemoveFromRecents { paths } => f
-                .debug_struct("RemoveFromRecents")
-                .field("paths", paths)
-                .finish(),
-            Self::Rename { from, to } => f
-                .debug_struct("Rename")
-                .field("from", from)
-                .field("to", to)
-                .finish(),
-            Self::Restore { items } => f.debug_struct("Restore").field("items", items).finish(),
-            Self::SetExecutableAndLaunch { path } => f
-                .debug_struct("SetExecutableAndLaunch")
-                .field("path", path)
-                .finish(),
-            Self::SetPermissions { path, mode } => f
-                .debug_struct("SetPermissions")
-                .field("path", path)
-                .field("mode", mode)
-                .finish(),
-            Self::Verify { path, password } => f
-                .debug_struct("Verify")
-                .field("path", path)
-                .field("password", &RedactedPassword(password))
-                .finish(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -2107,6 +2013,7 @@ impl Operation {
                 compio::runtime::spawn(async move {
                     let op_sel = compio::runtime::spawn_blocking(move || {
                         let controller = controller_clone;
+                        let password = password.map(|Password(text)| text);
                         let total_paths = paths.len();
                         let mut op_sel = OperationSelection::default();
                         for (i, path) in paths.iter().enumerate() {
@@ -2376,7 +2283,7 @@ impl Operation {
                         current_path: Some(path.clone()),
                         ..ProgressSnapshot::default()
                     });
-                    archive::verify(&path, &password, &controller)?;
+                    archive::verify(&path, &password.map(|Password(text)| text), &controller)?;
                     // Nothing was changed, so the view and its selection stay as they are
                     Ok(OperationSelection::default())
                 })

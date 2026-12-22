@@ -23,7 +23,8 @@ use super::destination::{Stage, fault::Disconnect};
 use super::reader::throttle::Throttle;
 use super::test_support::dir_on_another_device;
 use super::{
-    Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
+    Controller, Operation, OperationError, OperationErrorType, OperationSelection, Password,
+    ReplaceResult,
 };
 use crate::app::{ArchiveType, CompressionLevel, CompressionThreads, DialogPage, Message};
 use crate::fl;
@@ -2513,7 +2514,7 @@ fn extract_op(archive: &Path, to: &Path, password: Option<&str>) -> Operation {
     Operation::Extract {
         paths: Box::new([archive.to_path_buf()]),
         to: to.to_path_buf(),
-        password: password.map(str::to_owned),
+        password: password.map(|text| Password(text.to_owned())),
     }
 }
 
@@ -3139,7 +3140,7 @@ async fn zip_with_password_requires_that_password_to_extract() {
         archive_type: ArchiveType::Zip,
         level: CompressionLevel::default(),
         threads: CompressionThreads::default(),
-        password: Some("s3cret".into()),
+        password: Some(Password("s3cret".into())),
     })
     .await
     .ok();
@@ -4387,7 +4388,7 @@ async fn failed_encrypted_operations_show_action_item_and_cause_only() {
         archive_type: ArchiveType::Zip,
         level: CompressionLevel::default(),
         threads: CompressionThreads::default(),
-        password: Some(PASSWORD.into()),
+        password: Some(Password(PASSWORD.into())),
     };
     assert_eq!(plain(&compress.failed_text()), "Couldn't compress \"proj\"");
     perform(compress).await.ok();
@@ -4411,10 +4412,8 @@ async fn failed_encrypted_operations_show_action_item_and_cause_only() {
     for forbidden in [PASSWORD, "Extract {", "password", "paths:", "Some("] {
         assert!(!text.contains(forbidden), "{forbidden:?} in {text}");
     }
-    for debug in [format!("{op:?}"), format!("{op:#?}")] {
-        assert!(!debug.contains(PASSWORD), "{debug}");
-        assert!(debug.contains("password: Some(*)"), "{debug}");
-    }
+    assert!(format!("{op:?}").contains("password: Some(*)"), "{op:?}");
+    assert!(!format!("{op:?}{op:#?}").contains(PASSWORD), "{op:#?}");
 }
 
 #[test]

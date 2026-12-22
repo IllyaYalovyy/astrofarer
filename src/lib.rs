@@ -48,6 +48,7 @@ mod mime_app;
 pub mod mime_icon;
 mod mounter;
 mod mouse_area;
+mod name_check;
 pub mod operation;
 pub mod scan;
 mod sidebar;

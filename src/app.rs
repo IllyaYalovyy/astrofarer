@@ -78,6 +78,7 @@ use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
 use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
 };
+use crate::name_check::NameCheck;
 use crate::operation::copy_checkpoint;
 use crate::operation::progress_text::{
     ProgressTracker, Rates, combined_rate_text, combined_status,
@@ -85,7 +86,7 @@ use crate::operation::progress_text::{
 use crate::operation::progress_view::{footer_body, interrupted_row, pending_row, search_row};
 use crate::operation::{
     Controller, InterruptedCopy, Operation, OperationError, OperationErrorType, OperationSelection,
-    ReplaceResult, copy_unique_path, overlapping_move,
+    Password, ReplaceResult, copy_unique_path, overlapping_move,
 };
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
@@ -744,16 +745,6 @@ impl ArchiveTest {
             Some(reason) => format!("{verdict}\n{reason}"),
             None => verdict,
         }
-    }
-}
-
-/// A password being typed into a dialog, which debug output does not reveal.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct Password(String);
-
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("*")
     }
 }
 
@@ -4691,7 +4682,7 @@ impl Application for App {
                                 archive_type,
                                 level,
                                 threads,
-                                password: encrypt.then_some(password),
+                                password: encrypt.then_some(Password(password)),
                             }));
                         }
                         DialogPage::EmptyTrash => {
@@ -4713,11 +4704,11 @@ impl Application for App {
                                 Operation::Extract { to, paths, .. } => Operation::Extract {
                                     to: to.clone(),
                                     paths: paths.clone(),
-                                    password: Some(password),
+                                    password: Some(Password(password)),
                                 },
                                 Operation::Verify { path, .. } => Operation::Verify {
                                     path: path.clone(),
-                                    password: Some(password),
+                                    password: Some(Password(password)),
                                 },
                                 _ => unreachable!(),
                             };
@@ -7329,33 +7320,13 @@ impl Application for App {
             } => {
                 let mut dialog = widget::dialog().title(fl!("create-archive"));
 
-                let complete_maybe = if name.is_empty() {
-                    None
-                } else if name == "." || name == ".." {
-                    dialog = dialog.tertiary_action(widget::text::body(fl!(
-                        "name-invalid",
-                        filename = name.as_str()
-                    )));
-                    None
-                } else if name.contains('/') {
-                    dialog = dialog.tertiary_action(widget::text::body(fl!("name-no-slashes")));
-                    None
-                } else {
-                    let extension = archive_type.extension();
-                    let name = format!("{name}{extension}");
-                    let path = to.join(&name);
-                    // A broken link also takes the name
-                    if path.symlink_metadata().is_ok() {
-                        dialog =
-                            dialog.tertiary_action(widget::text::body(fl!("file-already-exists")));
-                        None
-                    } else {
-                        if name.starts_with('.') {
-                            dialog = dialog.tertiary_action(widget::text::body(fl!("name-hidden")));
-                        }
-                        Some(Message::DialogComplete)
-                    }
-                };
+                let name_check = NameCheck::of(to, name, archive_type.extension(), None);
+                if let Some(note) = name_check.note(name) {
+                    dialog = dialog.tertiary_action(widget::text::body(note));
+                }
+                let complete_maybe = name_check
+                    .allows_the_name()
+                    .then_some(Message::DialogComplete);
                 // A mistyped password would lock the files away, so it is caught here
                 let complete_maybe = if complete_maybe.is_some()
                     && passwords_differ(*archive_type, password, confirm)
@@ -7749,35 +7720,13 @@ impl Application for App {
                     fl!("create-new-file")
                 });
 
-                let complete_maybe = if name.is_empty() {
-                    None
-                } else if name == "." || name == ".." {
-                    dialog = dialog.tertiary_action(widget::text::body(fl!(
-                        "name-invalid",
-                        filename = name.as_str()
-                    )));
-                    None
-                } else if name.contains('/') {
-                    dialog = dialog.tertiary_action(widget::text::body(fl!("name-no-slashes")));
-                    None
-                } else {
-                    let path = parent.join(name);
-                    if path.exists() {
-                        if path.is_dir() {
-                            dialog = dialog
-                                .tertiary_action(widget::text::body(fl!("folder-already-exists")));
-                        } else {
-                            dialog = dialog
-                                .tertiary_action(widget::text::body(fl!("file-already-exists")));
-                        }
-                        None
-                    } else {
-                        if name.starts_with('.') {
-                            dialog = dialog.tertiary_action(widget::text::body(fl!("name-hidden")));
-                        }
-                        Some(Message::DialogComplete)
-                    }
-                };
+                let name_check = NameCheck::of(parent, name, "", None);
+                if let Some(note) = name_check.note(name) {
+                    dialog = dialog.tertiary_action(widget::text::body(note));
+                }
+                let complete_maybe = name_check
+                    .allows_the_name()
+                    .then_some(Message::DialogComplete);
 
                 dialog
                     .primary_action(
@@ -7987,42 +7936,19 @@ impl Application for App {
                 name,
                 dir,
             } => {
-                //TODO: combine logic with NewItem
                 let mut dialog = widget::dialog().title(if *dir {
                     fl!("rename-folder")
                 } else {
                     fl!("rename-file")
                 });
 
-                let complete_maybe = if name.is_empty() {
-                    None
-                } else if name == "." || name == ".." {
-                    dialog = dialog.tertiary_action(widget::text::body(fl!(
-                        "name-invalid",
-                        filename = name.as_str()
-                    )));
-                    None
-                } else if name.contains('/') {
-                    dialog = dialog.tertiary_action(widget::text::body(fl!("name-no-slashes")));
-                    None
-                } else {
-                    let path = parent.join(name);
-                    if *from != path && path.exists() {
-                        if path.is_dir() {
-                            dialog = dialog
-                                .tertiary_action(widget::text::body(fl!("folder-already-exists")));
-                        } else {
-                            dialog = dialog
-                                .tertiary_action(widget::text::body(fl!("file-already-exists")));
-                        }
-                        None
-                    } else {
-                        if name.starts_with('.') {
-                            dialog = dialog.tertiary_action(widget::text::body(fl!("name-hidden")));
-                        }
-                        Some(Message::DialogComplete)
-                    }
-                };
+                let name_check = NameCheck::of(parent, name, "", Some(from));
+                if let Some(note) = name_check.note(name) {
+                    dialog = dialog.tertiary_action(widget::text::body(note));
+                }
+                let complete_maybe = name_check
+                    .allows_the_name()
+                    .then_some(Message::DialogComplete);
 
                 dialog
                     .primary_action(
