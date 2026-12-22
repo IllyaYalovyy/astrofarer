@@ -1246,15 +1246,15 @@ pub struct Context {
     between_source_stamp_and_link: Option<Box<dyn FnOnce()>>,
     /// Simulates a hard-link request that gets an error before creating the entry.
     #[cfg(test)]
-    pub(super) before_hard_link: Option<Box<dyn FnOnce(&Path) -> io::Result<()>>>,
+    pub(super) before_hard_link: Option<HardLinkFault>,
     #[cfg(test)]
-    pub(super) fat_directory: Option<Box<dyn FnOnce(&Path) -> bool>>,
+    pub(super) fat_directory: Option<DirectoryProbe>,
     /// Runs once a move has made a link, before the link counts as committed.
     #[cfg(test)]
     pub(super) after_link: Option<Box<dyn Fn()>>,
     /// Runs after selecting the staging path and before opening either file.
     #[cfg(test)]
-    before_copy_open: Option<Box<dyn FnOnce(&Path)>>,
+    before_copy_open: Option<PathHook>,
     /// Fail the next native creation of a destination as storage that does not support it.
     #[cfg(all(test, feature = "gvfs"))]
     refuse_create: bool,
@@ -1262,6 +1262,13 @@ pub struct Context {
     #[cfg(all(test, feature = "gvfs"))]
     gio_error: Option<gio::IOErrorEnum>,
 }
+
+#[cfg(test)]
+type HardLinkFault = Box<dyn FnOnce(&Path) -> io::Result<()>>;
+#[cfg(test)]
+type DirectoryProbe = Box<dyn FnOnce(&Path) -> bool>;
+#[cfg(test)]
+type PathHook = Box<dyn FnOnce(&Path)>;
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
 impl<F> OnProgress for F where F: Fn(&Op, &Progress) + 'static {}
@@ -5745,7 +5752,6 @@ mod tests {
                 },
             )
             .await
-            .ok()
             .expect("a cross-device move must not fail, e.g. with 'Directory not empty'");
 
         assert!(flow == OpFlow::Continue);

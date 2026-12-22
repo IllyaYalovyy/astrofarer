@@ -318,6 +318,8 @@ fn mount_op(
     mount_op
 }
 
+type DirInfoReply = (String, String, Option<PathBuf>);
+
 enum Cmd {
     Items(IconSizes, mpsc::Sender<MounterItems>),
     Rescan,
@@ -327,10 +329,7 @@ enum Cmd {
     ),
     NetworkDrive(String, tokio::sync::oneshot::Sender<anyhow::Result<()>>),
     NetworkScan(String, IconSizes, mpsc::Sender<Result<Vec<Item>, String>>),
-    DirInfo(
-        String,
-        mpsc::Sender<Result<(String, String, Option<PathBuf>), glib::Error>>,
-    ),
+    DirInfo(String, mpsc::Sender<Result<DirInfoReply, glib::Error>>),
     Unmount(MounterItem),
 }
 

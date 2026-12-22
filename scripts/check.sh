@@ -23,9 +23,8 @@ stage_fmt() {
 }
 
 stage_clippy() {
-    cargo clippy --locked --package astrofarer-core --all-targets -- -D warnings
-    cargo clippy --locked --workspace --all-targets --all-features -- \
-        -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref
+    cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --locked --package astrofarer --no-default-features --all-targets -- -D warnings
 }
 
 stage_test() {

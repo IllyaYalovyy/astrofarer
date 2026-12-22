@@ -104,16 +104,26 @@ pub(crate) static SORT_OPTION_FALLBACK: LazyLock<FxHashMap<String, (HeadingOptio
         }))
     });
 
-fn button_appearance(
-    theme: &theme::Theme,
+/// The state an item's button is drawn in.
+#[derive(Clone, Copy)]
+struct ItemLook {
     selected: bool,
     highlighted: bool,
     cut: bool,
-    focused: bool,
     accent: bool,
     condensed_radius: bool,
     desktop: bool,
-) -> widget::button::Style {
+}
+
+fn button_appearance(theme: &theme::Theme, look: ItemLook, focused: bool) -> widget::button::Style {
+    let ItemLook {
+        selected,
+        highlighted,
+        cut,
+        accent,
+        condensed_radius,
+        desktop,
+    } = look;
     let cosmic = theme.cosmic();
     let mut appearance = widget::button::Style::new();
     if selected {
@@ -181,55 +191,19 @@ fn button_style(
     desktop: bool,
 ) -> theme::Button {
     //TODO: move to libcosmic?
+    let look = ItemLook {
+        selected,
+        highlighted,
+        cut,
+        accent,
+        condensed_radius,
+        desktop,
+    };
     theme::Button::Custom {
-        active: Box::new(move |focused, theme| {
-            button_appearance(
-                theme,
-                selected,
-                highlighted,
-                cut,
-                focused,
-                accent,
-                condensed_radius,
-                desktop,
-            )
-        }),
-        disabled: Box::new(move |theme| {
-            button_appearance(
-                theme,
-                selected,
-                highlighted,
-                cut,
-                false,
-                accent,
-                condensed_radius,
-                desktop,
-            )
-        }),
-        hovered: Box::new(move |focused, theme| {
-            button_appearance(
-                theme,
-                selected,
-                highlighted,
-                cut,
-                focused,
-                accent,
-                condensed_radius,
-                desktop,
-            )
-        }),
-        pressed: Box::new(move |focused, theme| {
-            button_appearance(
-                theme,
-                selected,
-                highlighted,
-                cut,
-                focused,
-                accent,
-                condensed_radius,
-                desktop,
-            )
-        }),
+        active: Box::new(move |focused, theme| button_appearance(theme, look, focused)),
+        disabled: Box::new(move |theme| button_appearance(theme, look, false)),
+        hovered: Box::new(move |focused, theme| button_appearance(theme, look, focused)),
+        pressed: Box::new(move |focused, theme| button_appearance(theme, look, focused)),
     }
 }
 

@@ -4025,7 +4025,8 @@ fn in_parts(tar: &[u8], at: usize, compress: fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
 #[test(compio::test)]
 async fn archive_compressed_in_parts_extracts_every_file_wherever_it_is_split() {
     let tar = two_file_tar();
-    let mut kinds: Vec<(&str, fn(&[u8]) -> Vec<u8>)> = vec![("tar.gz", gzip_member)];
+    type Compress = fn(&[u8]) -> Vec<u8>;
+    let mut kinds: Vec<(&str, Compress)> = vec![("tar.gz", gzip_member)];
     #[cfg(feature = "bzip2")]
     kinds.push(("tar.bz2", bzip_stream));
     // In a header, at a block boundary, in the data of each file, among the end blocks

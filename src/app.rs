@@ -7222,11 +7222,10 @@ impl Application for App {
             }
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             Message::Focused(id) => {
-                if let Some(w) = self.windows.get(&id) {
-                    match &w.kind {
-                        WindowKind::Desktop(entity) => self.tab_model.activate(*entity),
-                        _ => {}
-                    };
+                if let Some(w) = self.windows.get(&id)
+                    && let WindowKind::Desktop(entity) = &w.kind
+                {
+                    self.tab_model.activate(*entity);
                 }
                 // Check clipboard when window gains focus
                 // HACK: Wait a moment for the data to be available.

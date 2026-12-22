@@ -1,6 +1,12 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+// A build without some default features leaves what only they use unused.
+#![cfg_attr(
+    not(all(feature = "desktop", feature = "gvfs", feature = "wayland")),
+    allow(unused_imports, unused_variables, unused_mut, dead_code)
+)]
+
 use cosmic::app::Settings;
 use cosmic::iced::Limits;
 use std::io::IsTerminal;
