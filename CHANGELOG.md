@@ -184,6 +184,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A 7z archive that fails to extract or test with a password given is no longer
+  reported as "password required" when the cause is something else: a full or
+  lost destination now says so, a damaged archive without encryption is
+  reported as damaged and Cancel never turns into a password question. A wrong
+  or missing password for an encrypted archive still asks for it.
 - Archive password prompts name the archive and its location. Extraction resumes
   at the archive asking for a password, keeping previously extracted folders.
 

@@ -12,7 +12,7 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use mime_guess::Mime;
 use rustc_hash::FxHashMap;
-use sevenz_rust2::{ArchiveEntry, ArchiveReader, Error as SevenZError, Password};
+use sevenz_rust2::{Archive, ArchiveEntry, ArchiveReader, Error as SevenZError, Password};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
@@ -379,19 +379,18 @@ pub fn extract(
                 new_dir,
                 controller,
             )
-            .map_err(|e| match e {
-                SevenZError::Io(ref cause, _)
-                    if let Some(error) = write_failure(cause, &source, destination, controller) =>
-                {
-                    error
-                }
-                e => sevenz_error(
-                    e,
-                    invalid,
-                    &name(),
-                    password.is_some() && encrypted.get(),
-                    controller,
-                ),
+            .map_err(|e| {
+                sevenz_io(&e)
+                    .and_then(|cause| write_failure(cause, &source, destination, controller))
+                    .unwrap_or_else(|| {
+                        sevenz_error(
+                            e,
+                            invalid,
+                            &name(),
+                            password.is_some() && encrypted.get(),
+                            controller,
+                        )
+                    })
             })
         }
         rar if RAR_TYPES.contains(&rar) => {
@@ -1146,17 +1145,51 @@ const SEVENZ_MEMORY_LIMIT_KB: usize = 1 << 20;
 /// Set in the attributes of a 7z entry that carries a Unix mode in their upper half.
 const SEVENZ_UNIX_EXTENSION: u32 = 0x8000;
 
-/// Opens the 7z archive in `source`. `encrypted` is set to whether any entry is encrypted.
+/// Opens the 7z archive in `source`. `encrypted` is set to whether the headers or any entry is
+/// encrypted.
 fn open_7z<R: Read + io::Seek>(
-    source: R,
+    mut source: R,
     password: Option<&str>,
     encrypted: &Cell<bool>,
 ) -> Result<ArchiveReader<R>, SevenZError> {
+    // Given a password, the library blames it for every failure to read the headers. Without
+    // one, only encrypted headers ask for it.
+    if password.is_some() {
+        match Archive::read_with_memory_limit(
+            &mut source,
+            &Password::empty(),
+            SEVENZ_MEMORY_LIMIT_KB,
+        ) {
+            Err(SevenZError::PasswordRequired) => encrypted.set(true),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
     let password = password.map_or_else(Password::empty, Password::new);
     let reader = ArchiveReader::new_with_memory_limit(source, password, SEVENZ_MEMORY_LIMIT_KB)?;
     let archive = reader.archive();
-    encrypted.set((0..archive.files.len()).any(|i| archive.is_file_encrypted(i)));
+    encrypted
+        .set(encrypted.get() || (0..archive.files.len()).any(|i| archive.is_file_encrypted(i)));
     Ok(reader)
+}
+
+/// Explains a refusal to unpack an entry to its path. What the system reported stays an I/O error,
+/// as it says nothing about the archive.
+fn sevenz_path_error(error: ZipError) -> SevenZError {
+    match error {
+        ZipError::Io(cause) => cause.into(),
+        other => sevenz_invalid(other),
+    }
+}
+
+/// The I/O error that `error` carries, also when the library took it for a wrong password.
+fn sevenz_io(error: &SevenZError) -> Option<&io::Error> {
+    match error {
+        SevenZError::Io(cause, _)
+        | SevenZError::FileOpen(cause, _)
+        | SevenZError::MaybeBadPassword(cause) => Some(cause),
+        _ => None,
+    }
 }
 
 /// The bytes of the entries that hold data, and the number of entries that are not folders.
@@ -1251,7 +1284,7 @@ fn sevenz_extract<R: Read + io::Seek>(
             .ok_or_else(|| sevenz_invalid("Invalid file path"))?;
         let outpath = directory.join(&relative);
         // Never write through a symlink, whether it came from this archive or already existed
-        ensure_no_symlink_components(directory, &relative).map_err(sevenz_invalid)?;
+        ensure_no_symlink_components(directory, &relative).map_err(sevenz_path_error)?;
         let modified = sevenz_modified(entry);
         let mode = sevenz_unix_mode(entry);
 
@@ -1431,7 +1464,8 @@ fn check_7z<R: Read + io::Seek>(
 }
 
 /// Explains an error met while reading a 7z archive. `ambiguous` is whether a password was given
-/// for encrypted data, which makes a wrong password look like damage.
+/// for encrypted data, which makes a wrong password look like damage. Without it the password
+/// cannot be the reason, whatever the library says.
 fn sevenz_error(
     error: SevenZError,
     invalid: impl FnOnce() -> String,
@@ -1440,7 +1474,20 @@ fn sevenz_error(
     controller: &Controller,
 ) -> OperationError {
     let explain = |message: String| OperationError::from_err(message, controller);
+    let error = match error {
+        SevenZError::MaybeBadPassword(cause) if !ambiguous => cause.into(),
+        error => error,
+    };
+    // The library's own text for an I/O error repeats a guess about the password
+    let shown = sevenz_io(&error).map_or_else(|| error.to_string(), ToString::to_string);
     match error {
+        _ if controller.is_cancelled() => OperationError::from_err(shown, controller),
+        // The system's own errors are not the archive's fault, nor the password's
+        _ if sevenz_io(&error)
+            .is_some_and(|cause| controller.is_failed() || system_cause(cause).is_some()) =>
+        {
+            OperationError::from_err(shown, controller)
+        }
         SevenZError::PasswordRequired | SevenZError::MaybeBadPassword(_) => {
             OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
         }
@@ -1464,20 +1511,11 @@ fn sevenz_error(
             log::warn!("unsupported 7z archive: {error:?}");
             explain(fl!("extract-unsupported-7z", name = name))
         }
-        // The system's own errors, and a stopped operation, are not the archive's fault
-        SevenZError::Io(ref cause, _) | SevenZError::FileOpen(ref cause, _)
-            if controller.is_cancelled()
-                || controller.is_failed()
-                || system_cause(cause).is_some() =>
-        {
-            OperationError::from_err(error, controller)
-        }
         // A wrong password can also look like damage, so then neither is claimed
-        _ if ambiguous && !controller.is_cancelled() => {
+        _ if ambiguous => {
             log::warn!("encrypted 7z failed: {error:?}");
             explain(fl!("test-password-or-damage"))
         }
-        _ if controller.is_cancelled() => OperationError::from_err(error, controller),
         _ => {
             log::warn!("invalid archive: {error:?}");
             explain(invalid())

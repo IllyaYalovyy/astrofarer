@@ -1,4 +1,5 @@
 use super::*;
+use crate::operation::destination::fault::Disconnect;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -426,6 +427,205 @@ fn cancelled_7z_unpack_reports_the_stop() {
     assert!(controller.is_cancelled());
 }
 
+/// A 7z archive of `entries` whose data is encrypted with `password`, and whose headers are too
+/// if `headers`.
+fn sevenz_encrypted(entries: &[Entry], password: &str, headers: bool) -> Vec<u8> {
+    use sevenz_rust2::encoder_options::AesEncoderOptions;
+    let mut writer = sevenz_rust2::ArchiveWriter::new(io::Cursor::new(Vec::new())).unwrap();
+    writer.set_content_methods(vec![
+        AesEncoderOptions::new(Password::new(password)).into(),
+        sevenz_rust2::EncoderMethod::LZMA2.into(),
+    ]);
+    writer.set_encrypt_header(headers);
+    for &(name, data, _) in entries {
+        let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        writer.push_archive_entry(entry, data).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+/// Extracts and tests `bytes` as 7z archives, and gives the two failures.
+fn fail_7z(
+    bytes: &[u8],
+    password: Option<&str>,
+    dest: &Path,
+    root: &Path,
+) -> (OperationError, OperationError) {
+    let password = password.map(str::to_owned);
+    let extracted = extract_7z_with(root, bytes, dest, &password).unwrap_err();
+    let kept = tempfile::tempdir().unwrap();
+    let archive = kept.path().join("archive.7z");
+    fs::write(&archive, bytes).unwrap();
+    let tested = verify(&archive, &password, &Controller::default()).unwrap_err();
+    (extracted, tested)
+}
+
+fn asks_for_password(error: &OperationError) -> bool {
+    matches!(error.kind, OperationErrorType::PasswordRequired)
+}
+
+#[test]
+fn encrypted_7z_that_cannot_be_written_is_not_a_password_question() {
+    // The second name is refused by the drive before anything is written for it
+    let long = "n".repeat(300);
+    let (root, _outside, dest) = setup();
+    for second in ["b.txt", long.as_str()] {
+        let entries: [Entry; 2] = [
+            ("a.txt", Some(b"first"), None),
+            (second, Some(b"second"), None),
+        ];
+        let lost = |bytes: &[u8], password: &str| {
+            let kept = tempfile::tempdir().unwrap();
+            let archive = kept.path().join("archive.7z");
+            fs::write(&archive, bytes).unwrap();
+            // A write is refused too when the name is, so only the first case needs the fault
+            let _storage = (second == "b.txt").then(|| Disconnect::at(Stage::Write, &dest));
+            let password = Some(password.to_owned());
+            let error = extract(
+                &archive,
+                &dest,
+                root.path(),
+                &password,
+                &Controller::default(),
+            )
+            .unwrap_err();
+            assert_eq!(fs::read(&archive).unwrap(), bytes);
+            error
+        };
+        let expected = lost(&sevenz_lzma2(&entries), "password").to_string();
+        assert!(expected.starts_with("Writing to"), "{expected}");
+        for headers in [false, true] {
+            let error = lost(&sevenz_encrypted(&entries, "password", headers), "password");
+            assert!(!asks_for_password(&error), "{headers}: {error:?}");
+            assert_eq!(error.to_string(), expected, "{headers}");
+        }
+    }
+}
+
+#[test]
+fn damaged_7z_without_encryption_is_damaged_even_with_a_password() {
+    let (root, _outside, dest) = setup();
+    let bytes = include_bytes!("../../samples/archive/fixture.7z");
+    let mut data = bytes.to_vec();
+    data[33] ^= 0xff;
+    let mut headers = bytes.to_vec();
+    let last = headers.len() - 10;
+    headers[last] ^= 0xff;
+    for (what, damaged) in [
+        ("data", data),
+        ("headers", headers),
+        ("cut", bytes[..bytes.len() - 10].to_vec()),
+    ] {
+        for password in [None, Some("password")] {
+            let (extracted, tested) = fail_7z(&damaged, password, &dest, root.path());
+            for error in [extracted, tested] {
+                assert!(!asks_for_password(&error), "{what}: {error:?}");
+                assert!(
+                    error.to_string().contains("damaged or is not a valid 7z"),
+                    "{what} {password:?}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wrong_or_missing_password_for_7z_is_asked_for() {
+    let (root, _outside, dest) = setup();
+    let entries: [Entry; 1] = [("a.txt", Some(b"first"), None)];
+    for headers in [false, true] {
+        let encrypted = sevenz_encrypted(&entries, "password", headers);
+        for password in [None, Some("wrong")] {
+            let (extracted, tested) = fail_7z(&encrypted, password, &dest, root.path());
+            assert!(
+                asks_for_password(&extracted),
+                "{headers} {password:?}: {extracted:?}"
+            );
+            assert!(
+                asks_for_password(&tested),
+                "{headers} {password:?}: {tested:?}"
+            );
+        }
+    }
+    let fixture = include_bytes!("../../samples/archive/fixture-encrypted.7z");
+    let (extracted, tested) = fail_7z(fixture, Some("wrong"), &dest, root.path());
+    assert!(asks_for_password(&extracted), "{extracted:?}");
+    assert!(asks_for_password(&tested), "{tested:?}");
+}
+
+/// Runs `at_data` when the packed data of a 7z archive is first read, which starts right after
+/// the start header, while the headers are read from the end. Its error fails that read.
+struct AtData {
+    archive: io::Cursor<Vec<u8>>,
+    at_data: Box<dyn Fn() -> io::Result<()>>,
+}
+
+impl Read for AtData {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.archive.position() == 32 {
+            (self.at_data)()?;
+        }
+        self.archive.read(buf)
+    }
+}
+
+impl io::Seek for AtData {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.archive.seek(pos)
+    }
+}
+
+/// A source of `bytes` that cancels `controller` when the packed data is first read.
+fn cancelling_at_data(bytes: Vec<u8>, controller: &Controller) -> AtData {
+    let controller = controller.clone();
+    AtData {
+        archive: io::Cursor::new(bytes),
+        at_data: Box::new(move || {
+            controller.cancel();
+            Ok(())
+        }),
+    }
+}
+
+#[test]
+fn cancelled_encrypted_7z_is_neither_a_password_question_nor_a_pass() {
+    let entries: [Entry; 3] = [
+        ("a.txt", Some(b"first"), None),
+        ("b.txt", Some(b"second"), None),
+        ("c.txt", Some(b"third"), None),
+    ];
+    let (_root, _outside, dest) = setup();
+    for headers in [false, true] {
+        let bytes = sevenz_encrypted(&entries, "password", headers);
+        let kept = tempfile::tempdir().unwrap();
+        let archive = kept.path().join("archive.7z");
+        fs::write(&archive, &bytes).unwrap();
+        let controller = Controller::default();
+        let cancelling = cancelling_at_data(bytes.clone(), &controller);
+        let encrypted = Cell::new(false);
+        let source = Controlled::new(cancelling, controller.clone());
+        let error =
+            sevenz_extract(source, Some("password"), &encrypted, &dest, &controller).unwrap_err();
+        assert!(
+            encrypted.get() && controller.is_cancelled(),
+            "{headers} {error:?} {}",
+            encrypted.get()
+        );
+        let error = sevenz_error(error, || "damaged".into(), "archive.7z", true, &controller);
+        assert!(!asks_for_password(&error), "{headers}: {error:?}");
+
+        let controller = Controller::default();
+        let cancelling = cancelling_at_data(bytes, &controller);
+        let source = Controlled::new(cancelling, controller.clone());
+        let error = check_7z(source, Some("password"), &Cell::new(false), &controller).unwrap_err();
+        let error = sevenz_error(error, || "damaged".into(), "archive.7z", true, &controller);
+        assert!(!asks_for_password(&error), "{headers}: {error:?}");
+        assert!(controller.is_cancelled());
+        // The test reports a stop, never that the archive passed
+        assert!(verify(&archive, &Some("password".into()), &controller).is_err());
+    }
+}
+
 /// Cancels the operation when the bytes `marker` are read while `armed`.
 struct CancelAt {
     zip: io::Cursor<Vec<u8>>,
@@ -780,4 +980,37 @@ fn symlink_with_lying_declared_size_fails_cleanly() {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
     assert!(zip_extract(&mut archive, &dest, None, Controller::default()).is_err());
     assert!(dest.join("link").symlink_metadata().is_err());
+}
+
+#[test]
+fn encrypted_7z_that_cannot_be_read_names_the_drive_not_the_password() {
+    let entries: [Entry; 1] = [("a.txt", Some(b"first"), None)];
+    let (_root, _outside, dest) = setup();
+    for headers in [false, true] {
+        let bytes = sevenz_encrypted(&entries, "password", headers);
+        let failing = || AtData {
+            archive: io::Cursor::new(bytes.clone()),
+            at_data: Box::new(|| Err(io::Error::from_raw_os_error(libc::EIO))),
+        };
+        let controller = Controller::default();
+        let error = sevenz_extract(
+            failing(),
+            Some("password"),
+            &Cell::new(false),
+            &dest,
+            &controller,
+        )
+        .unwrap_err();
+        let extracted = sevenz_error(error, || "damaged".into(), "archive.7z", true, &controller);
+        let controller = Controller::default();
+        let error =
+            check_7z(failing(), Some("password"), &Cell::new(false), &controller).unwrap_err();
+        let tested = sevenz_error(error, || "damaged".into(), "archive.7z", true, &controller);
+        for error in [extracted, tested] {
+            let shown = error.to_string();
+            assert!(!asks_for_password(&error), "{headers}: {shown}");
+            assert!(shown.contains("Input/output error"), "{headers}: {shown}");
+            assert!(!shown.contains("MaybeBadPassword"), "{headers}: {shown}");
+        }
+    }
 }
