@@ -184,6 +184,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A RAR archive made with the "encrypt file names" option is no longer called
+  damaged when extracted: it says that encrypted RAR archives cannot be read,
+  asks for no password and leaves no folder, and Test archive still reports it
+  as encrypted.
 - A 7z archive that fails to extract or test with a password given is no longer
   reported as "password required" when the cause is something else: a full or
   lost destination now says so, a damaged archive without encryption is

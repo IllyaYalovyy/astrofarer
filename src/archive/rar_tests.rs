@@ -415,6 +415,91 @@ fn encrypted_rar_is_not_unpacked_or_called_damaged() {
     }
 }
 
+/// A RAR 4 archive made with encrypted file names: the archive header carries the password flag
+/// and everything after it is ciphertext, of which this has the salt and what reads as a header
+/// that reaches beyond the end.
+fn rar4_encrypted_names() -> Vec<u8> {
+    let mut bytes = RAR4[..7].to_vec();
+    let mut header = vec![0, 0, 0x73, 0x80, 0x00, 13, 0, 0, 0, 0, 0, 0, 0];
+    let crc = crc32(&header[2..]) as u16;
+    header[..2].copy_from_slice(&crc.to_le_bytes());
+    bytes.extend(header);
+    bytes.extend([0x5a; 8]);
+    bytes.extend([0xff; 24]);
+    bytes
+}
+
+/// A RAR 5 archive made with encrypted file names: the encryption header, then ciphertext that
+/// reads as a header that reaches beyond the end.
+fn rar5_encrypted_names() -> Vec<u8> {
+    let mut bytes = RAR5[..8].to_vec();
+    // The size of the header, then its type, flags, version, flags, the logarithm of the key
+    // derivation count and the salt
+    let mut header = vec![21, 4, 0, 0, 0, 15];
+    header.extend([0x5a; 16]);
+    bytes.extend(crc32(&header).to_le_bytes());
+    bytes.extend(header);
+    bytes.extend([0, 0, 0, 0, 0x7f]);
+    bytes.extend([0xaa; 8]);
+    bytes
+}
+
+#[test]
+fn rar_with_encrypted_file_names_is_not_called_damaged() {
+    for (name, bytes) in [
+        ("rar4.rar", rar4_encrypted_names()),
+        ("rar5.rar", rar5_encrypted_names()),
+    ] {
+        // The scan stops at the encryption instead of reading ciphertext as headers
+        let scan = rar_unchecked_files(io::Cursor::new(&bytes), &Controller::default());
+        assert!(rar_reports_encrypted(&scan.unwrap_err()), "{name}");
+
+        let (tmp, result) = extract_rar(&bytes);
+        let error = result.expect_err(name);
+        assert!(
+            !matches!(
+                error.kind,
+                OperationErrorType::PasswordRequired | OperationErrorType::Damaged(_)
+            ),
+            "{name}: {error:?}"
+        );
+        let error = error.to_string();
+        assert!(
+            error.contains("encrypted RAR archives cannot be read"),
+            "{name}: {error}"
+        );
+        assert_eq!(fs::read_dir(tmp.path().join("dest")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "{name}");
+
+        let error = check(name, &bytes).expect_err(name);
+        assert!(
+            !matches!(error.kind, OperationErrorType::Damaged(_)),
+            "{name}: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("encrypted RAR archives cannot be read"),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn rar_cut_short_is_still_called_damaged_before_anything_is_written() {
+    for (name, bytes) in [("rar4.rar", RAR4), ("rar5.rar", RAR5)] {
+        let cut = &bytes[..bytes.len() - 20];
+        let (tmp, result) = extract_rar(cut);
+        let error = result.expect_err(name).to_string();
+        assert!(
+            error.contains("is damaged or is not a valid RAR"),
+            "{name}: {error}"
+        );
+        assert_eq!(fs::read_dir(tmp.path().join("dest")).unwrap().count(), 0);
+        fails(name, cut);
+    }
+}
+
 #[test]
 fn hostile_rar_does_not_escape() {
     for (name, bytes) in [

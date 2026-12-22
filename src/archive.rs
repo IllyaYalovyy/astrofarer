@@ -402,6 +402,9 @@ pub fn extract(
             // followed to the end first
             let file = fs::File::open(path).map_err(plain)?;
             match rar_unchecked_files(Controlled::new(file, controller.clone()), controller) {
+                Err(e) if rar_reports_encrypted(&e) => {
+                    return Err(rar_error(e, invalid, &name(), controller));
+                }
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     return Err(read_error(e, invalid, controller));
                 }
@@ -1627,7 +1630,8 @@ impl<'a> Rar5Fields<'a> {
 /// The number of files with data in the RAR archive read from `source` whose checksum libarchive
 /// does not check: those stored without compression, and in RAR5 those that carry none.
 ///
-/// An error tells only that the number is unknown.
+/// An error tells only that the number is unknown, except [`rar_encrypted`], which tells that the
+/// headers after the first are encrypted, so that nothing more can be read of them.
 fn rar_unchecked_files(
     mut source: impl Read + io::Seek,
     controller: &Controller,
@@ -1668,6 +1672,9 @@ fn rar_unchecked_files(
         // Blocks with data after them say how much in their first field
         let mut data = if flags & 0x8000 != 0 { field(7)? } else { 0 };
         match kind {
+            // The archive header, whose password flag means that every header after it is
+            // encrypted, so that what follows is not made of headers
+            0x73 if flags & 0x0080 != 0 => return Err(rar_encrypted()),
             // A file. The high halves of its sizes are kept after its attributes if it is large.
             0x74 => {
                 let large = flags & 0x0100 != 0;
@@ -1749,6 +1756,8 @@ fn rar5_unchecked_files(
             return Err(malformed());
         };
         match kind {
+            // The encryption of the archive, after which every header is encrypted
+            4 => return Err(rar_encrypted()),
             // A file
             2 => {
                 let extra = header
@@ -1814,6 +1823,14 @@ fn rar_enclosed_name(name: &[u8]) -> Option<PathBuf> {
         Path::new(std::ffi::OsStr::from_bytes(name))
     };
     enclosed_name(name)
+}
+
+/// Whether `error` says that what was read is encrypted, which libarchive cannot read.
+fn rar_reports_encrypted(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<libarchive::ArchiveError>())
+        .is_some_and(|reported| reported.encrypted)
 }
 
 /// An error for an entry that libarchive could tell is encrypted, which it cannot read.
