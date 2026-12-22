@@ -673,3 +673,50 @@ fn collisions_reach_the_failure_dialog_and_keep_existing_files() {
     assert_eq!(fs::read(dir.join("photos.zip")).unwrap(), b"keep me");
     assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
 }
+
+#[test]
+fn a_special_file_is_named_in_the_failure_dialog() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    for (name, render) in [
+        ("socket", "compress-socket.png"),
+        ("pipe", "compress-pipe.png"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let settings = dir.join("settings");
+        fs::create_dir(&settings).unwrap();
+        fs::write(settings.join("plain.txt"), "plain").unwrap();
+        let _socket;
+        if name == "socket" {
+            _socket = std::os::unix::net::UnixListener::bind(settings.join(name)).unwrap();
+        } else {
+            let pipe =
+                std::ffi::CString::new(settings.join(name).as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `pipe` is a valid NUL-terminated string.
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        }
+        let mut app = app_in(dir);
+
+        let body = fail_to_compress(&mut app, dir, &[settings], render);
+
+        let item = format!("settings/{name}");
+        let expected = if name == "pipe" {
+            fl!("archive-zip-pipe", name = item.as_str())
+        } else {
+            fl!("archive-zip-special", name = item.as_str())
+        };
+        let expected = format!("Couldn't compress \"settings\"\n{expected}");
+        assert_eq!(body, expected.replace(['\u{2068}', '\u{2069}'], ""));
+        assert!(!dir.join("photos.zip").exists());
+        let mut left: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["settings"]);
+    }
+}

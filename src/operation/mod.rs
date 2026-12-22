@@ -941,7 +941,7 @@ fn append_path<W: io::Write>(
     let bytes = name.as_os_str().as_encoded_bytes();
     let mut header = tar::Header::new_gnu();
     if name.to_str().is_some() || bytes.len() <= header.as_old().name.len() {
-        return archive.append_path_with_name(path, name);
+        return append_entry(archive, path, name);
     }
     // A longer name goes into an entry of its own, ahead of the one it names. `tar` writes that
     // itself only if the name starts as Unicode text, which it also wants in the second header.
@@ -956,7 +956,28 @@ fn append_path<W: io::Write>(
     header.set_cksum();
     archive.append(&header, bytes.chain(&[0][..]))?;
     // Readers take the name from the entry above, not this one
-    archive.append_path_with_name(path, "long-name")
+    append_entry(archive, path, Path::new("long-name"))
+}
+
+/// Adds `path` to the TAR `archive` under the entry name `name`. A named pipe is written here
+/// because `tar` names its entry after `path`, which it then refuses as absolute.
+fn append_entry<W: io::Write>(
+    archive: &mut tar::Builder<W>,
+    path: &Path,
+    name: &Path,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    match fs::metadata(path) {
+        Ok(stat) if stat.file_type().is_fifo() => {
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata_in_mode(&stat, tar::HeaderMode::Complete);
+            header.set_entry_type(tar::EntryType::Fifo);
+            header.set_size(0);
+            archive.append_data(&mut header, name, io::empty())
+        }
+        _ => archive.append_path_with_name(path, name),
+    }
 }
 
 /// Adds each of `paths`, named relative to `base`, to the TAR `archive`.
@@ -1083,20 +1104,38 @@ fn write_archive(
                 .map_err(|e| Stage::Save.error(to, &e, controller))?;
         }
         ArchiveType::Zip => {
-            // ZIP names are text. Refuse the first that is not before compressing anything.
+            // Refuse the first item a ZIP cannot hold before compressing anything: opening a
+            // named pipe to read it waits for a writer that never comes.
+            use std::os::unix::fs::FileTypeExt;
             let names = paths
                 .iter()
                 .map(|path| {
                     let name = path
                         .strip_prefix(base)
                         .map_err(|e| OperationError::from_err(e, controller))?;
-                    name.to_str().ok_or_else(|| {
+                    let text = name.to_str().ok_or_else(|| {
                         let name = name.to_string_lossy();
                         OperationError::from_err(
                             fl!("archive-zip-name", name = name.as_ref()),
                             controller,
                         )
-                    })
+                    })?;
+                    checkpoint(controller)?;
+                    // A link is judged by what it leads to, as it is read through. What cannot
+                    // be examined is left to the open below.
+                    if let Ok(meta) = fs::metadata(path)
+                        && !meta.is_file()
+                        && !meta.is_dir()
+                    {
+                        // Only a pipe can be written to a TAR archive
+                        let message = if meta.file_type().is_fifo() {
+                            fl!("archive-zip-pipe", name = text)
+                        } else {
+                            fl!("archive-zip-special", name = text)
+                        };
+                        return Err(OperationError::from_err(message, controller));
+                    }
+                    Ok(text)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut archive = zip::ZipWriter::new(io::BufWriter::new(output));

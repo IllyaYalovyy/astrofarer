@@ -184,6 +184,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Creating a ZIP of a folder that holds a named pipe, socket or device, or a
+  link to one, no longer hangs: it fails at once, naming the item, and leaves
+  no archive behind. Creating a TGZ or TAR.ZST of a folder with a named pipe,
+  which used to fail, now stores the pipe.
 - Copying or moving onto an existing file whose name is not valid Unicode text,
   as old archives and drives can leave behind, now asks whether to replace it,
   showing replacement marks for what cannot be read. Previously the job was

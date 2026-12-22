@@ -508,3 +508,144 @@ async fn zip_refuses_a_name_that_is_not_unicode() -> Result<(), Box<dyn std::err
     assert_eq!(fs::read_dir(&out)?.count(), 0);
     Ok(())
 }
+
+/// The result of `work`, which fails the test if it takes over ten seconds. The clock is a thread
+/// because the async runtime has no timer in every build.
+async fn comes_to_an_end<T>(work: impl std::future::Future<Output = T>) -> T {
+    let (tx, late) = cosmic::iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let _ = tx.send(());
+    });
+    match future::select(std::pin::pin!(work), late).await {
+        future::Either::Left((result, _)) => result,
+        future::Either::Right(_) => panic!("the work did not come to an end"),
+    }
+}
+
+/// A folder `settings` with a plain file and, under the given names, a named pipe (`pipe`), a
+/// socket (`socket`), a link to a pipe beside the folder (`pipe-link`) and a link to a device
+/// (`device-link`). Returns the folder and the sockets, which must outlive the test.
+fn folder_with_special_files(
+    root: &Path,
+    names: &[&str],
+) -> io::Result<(PathBuf, Vec<std::os::unix::net::UnixListener>)> {
+    let make_pipe = |path: &Path| {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: `c_path` is a valid NUL-terminated string.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    let folder = root.join("settings");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("plain.txt"), "plain")?;
+    let mut sockets = Vec::new();
+    for name in names {
+        let path = folder.join(name);
+        match *name {
+            "pipe" => make_pipe(&path)?,
+            "socket" => sockets.push(std::os::unix::net::UnixListener::bind(&path)?),
+            "pipe-link" => {
+                make_pipe(&root.join("outside-pipe"))?;
+                std::os::unix::fs::symlink("../outside-pipe", &path)?;
+            }
+            "device-link" => std::os::unix::fs::symlink("/dev/null", &path)?,
+            _ => unreachable!(),
+        }
+    }
+    Ok((folder, sockets))
+}
+
+#[test(compio::test)]
+async fn zip_refuses_special_files_and_leaves_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    // Each folder holds one special item, so the item named does not depend on the drive's
+    // listing order.
+    for (name, pipe) in [
+        ("pipe", true),
+        ("socket", false),
+        ("pipe-link", true),
+        ("device-link", false),
+    ] {
+        let fs = tempdir()?;
+        let (folder, _sockets) = folder_with_special_files(fs.path(), &[name])?;
+        let out = fs.path().join("out");
+        fs::create_dir(&out)?;
+
+        let (tx, _rx) = mpsc::channel(1);
+        let msg_tx = std::sync::Arc::new(sync::Mutex::new(tx));
+        let compress = Operation::Compress {
+            paths: vec![folder],
+            to: out.join("settings.zip"),
+            archive_type: ArchiveType::Zip,
+            level: CompressionLevel::default(),
+            threads: CompressionThreads::default(),
+            password: None,
+        }
+        .perform(&msg_tx, Controller::default());
+        let error = comes_to_an_end(compress).await.unwrap_err().to_string();
+
+        let item = format!("settings/{name}");
+        let expected = if pipe {
+            fl!("archive-zip-pipe", name = item.as_str())
+        } else {
+            fl!("archive-zip-special", name = item.as_str())
+        };
+        assert_eq!(error, expected, "{name}");
+        assert_eq!(fs::read_dir(&out)?.count(), 0, "{name}");
+    }
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn tar_keeps_a_named_pipe() -> Result<(), Box<dyn std::error::Error>> {
+    for archive_type in [ArchiveType::Tgz, ArchiveType::TarZst] {
+        let fs = tempdir()?;
+        let (folder, _sockets) = folder_with_special_files(fs.path(), &["pipe", "pipe-link"])?;
+        let archive = fs
+            .path()
+            .join(format!("settings{}", archive_type.extension()));
+
+        let (tx, _rx) = mpsc::channel(1);
+        let msg_tx = std::sync::Arc::new(sync::Mutex::new(tx));
+        let compress = Operation::Compress {
+            paths: vec![folder],
+            to: archive.clone(),
+            archive_type,
+            level: CompressionLevel::default(),
+            threads: CompressionThreads::default(),
+            password: None,
+        }
+        .perform(&msg_tx, Controller::default());
+        comes_to_an_end(compress).await?;
+
+        let reader: Box<dyn io::Read> = match archive_type {
+            ArchiveType::Tgz => Box::new(flate2::read::GzDecoder::new(File::open(&archive)?)),
+            _ => Box::new(zstd::stream::read::Decoder::new(File::open(&archive)?)?),
+        };
+        let mut kinds = tar::Archive::new(reader)
+            .entries()?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((
+                    entry.path()?.to_string_lossy().into_owned(),
+                    entry.header().entry_type().is_fifo(),
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            [
+                ("settings".to_string(), false),
+                ("settings/pipe".to_string(), true),
+                ("settings/pipe-link".to_string(), true),
+                ("settings/plain.txt".to_string(), false),
+            ]
+        );
+        // Beside the folder, the pipe it links to and the archive: no staging file
+        assert_eq!(fs::read_dir(fs.path())?.count(), 3);
+    }
+    Ok(())
+}
