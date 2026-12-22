@@ -1311,8 +1311,8 @@ fn menu_offers(app: &App, action: Action, render: Option<&str>) -> bool {
     })
 }
 
-/// Runs the queued operations from `first` on and hands their results to the app.
-fn run_queued(app: &mut App, first: u64) {
+/// Runs the queued operations from `first` on and returns the tasks from their results.
+fn run_queued(app: &mut App, first: u64) -> Task<Message> {
     let compio = compio::runtime::Runtime::new().unwrap();
     let (mut completed, mut errors) = (Vec::new(), Vec::new());
     for (id, (operation, controller)) in app.pending_operations.clone() {
@@ -1326,7 +1326,7 @@ fn run_queued(app: &mut App, first: u64) {
             Err(err) => errors.push((id, err)),
         }
     }
-    let _ = app.update(Message::PendingResults(completed, errors));
+    app.update(Message::PendingResults(completed, errors))
 }
 
 /// Selects exactly `names` among the items of the active tab.
@@ -1409,7 +1409,7 @@ fn testing_from_the_menu_gives_each_selection_a_verdict_and_creates_nothing() {
     let first = app.pending_operation_id;
     let _queued = app.update(Action::VerifyArchive.message(None));
     assert_eq!(app.pending_operations.len(), 4);
-    run_queued(&mut app, first);
+    let _ = run_queued(&mut app, first);
 
     assert!(app.pending_operations.is_empty());
     assert_eq!(
@@ -1477,7 +1477,7 @@ fn testing_rar_archives_reports_what_libarchive_cannot_check() {
     let first = app.pending_operation_id;
     let _queued = app.update(Action::VerifyArchive.message(None));
     assert_eq!(app.pending_operations.len(), 4);
-    run_queued(&mut app, first);
+    let _ = run_queued(&mut app, first);
 
     assert_eq!(
         close_results(&mut app, Some("test-rar-results.png")),
@@ -1519,7 +1519,7 @@ fn a_cancelled_test_is_incomplete_even_if_its_work_was_done() {
     let first = app.pending_operation_id;
     let _queued = app.update(Message::VerifyArchive(None));
     let _ = app.update(Message::PendingCancelAll);
-    run_queued(&mut app, first);
+    let _ = run_queued(&mut app, first);
     assert_eq!(close_results(&mut app, None), cancelled);
 
     // Cancelled after the work succeeded, before the result arrived
@@ -1541,7 +1541,7 @@ fn a_cancelled_test_is_incomplete_even_if_its_work_was_done() {
     // Running again after that gives a fresh verdict
     let first = app.pending_operation_id;
     let _queued = app.update(Message::VerifyArchive(None));
-    run_queued(&mut app, first);
+    let _ = run_queued(&mut app, first);
     assert_eq!(
         close_results(&mut app, None),
         ["Passed: \"a.zip\"", "Passed: \"b.zip\""]
@@ -1988,9 +1988,9 @@ fn a_running_archive_test_and_a_copy_are_told_apart_and_cancelled_alone() {
 }
 
 /// Types `typed` into the password prompt in front and presses Enter, then runs the test
-/// this queued. The prompt is drawn and saved to `KTASK_ARTIFACT_DIR` as `render` when set,
-/// as it looks before Enter.
-fn answer_password(app: &mut App, typed: &str, render: Option<&str>) {
+/// this queued and returns the tasks from its result. When set, `render` saves the
+/// prompt as it looks before Enter to `KTASK_ARTIFACT_DIR`.
+fn answer_password(app: &mut App, typed: &str, render: Option<&str>) -> Task<Message> {
     let field = app.dialog_text_input.clone();
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
@@ -2016,7 +2016,7 @@ fn answer_password(app: &mut App, typed: &str, render: Option<&str>) {
     assert_eq!(app.pending_operations.len(), 1, "{shown}");
     let queued = format!("{:?}", app.pending_operations);
     assert!(typed.is_empty() || !queued.contains(typed), "{queued}");
-    run_queued(app, first);
+    run_queued(app, first)
 }
 
 #[test]
@@ -2030,22 +2030,17 @@ fn verifying_an_encrypted_zip_asks_for_the_password_and_runs_again() {
     let _runtime = runtime.enter();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let mut writer = zip::ZipWriter::new(fs::File::create(dir.join("a.zip")).unwrap());
-    let options =
-        zip::write::SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, RIGHT);
-    writer.start_file("secret", options).unwrap();
-    writer.write_all(b"secret").unwrap();
-    writer.finish().unwrap();
+    encrypted_zip(&dir.join("a.zip"), RIGHT);
     let mut app = app_in(dir);
     select(&mut app, dir, "a.zip");
 
     let first = app.pending_operation_id;
     let _queued = app.update(Message::VerifyArchive(None));
-    run_queued(&mut app, first);
+    let _ = run_queued(&mut app, first);
 
     // No password and a wrong one bring back an empty prompt, without a verdict
     for (typed, render) in [("", None), (WRONG, Some("test-password-typed.png"))] {
-        answer_password(&mut app, typed, render);
+        let _ = answer_password(&mut app, typed, render);
         let Some(DialogPage::ExtractPassword { password, .. }) = app.dialog_pages.front() else {
             panic!("no password dialog: {:?}", app.dialog_pages.front());
         };
@@ -2059,7 +2054,7 @@ fn verifying_an_encrypted_zip_asks_for_the_password_and_runs_again() {
         assert!(!failed.contains(WRONG), "{failed}");
     }
 
-    answer_password(&mut app, RIGHT, None);
+    let _ = answer_password(&mut app, RIGHT, None);
     assert_eq!(close_results(&mut app, None), ["Passed: \"a.zip\""]);
     assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
 
@@ -2067,7 +2062,7 @@ fn verifying_an_encrypted_zip_asks_for_the_password_and_runs_again() {
     for escape in [false, true] {
         let first = app.pending_operation_id;
         let _queued = app.update(Message::VerifyArchive(None));
-        run_queued(&mut app, first);
+        let _ = run_queued(&mut app, first);
         assert!(matches!(
             app.dialog_pages.front(),
             Some(DialogPage::ExtractPassword { .. })
@@ -2082,6 +2077,176 @@ fn verifying_an_encrypted_zip_asks_for_the_password_and_runs_again() {
             ["Incomplete: \"a.zip\"\nNo password was given."]
         );
     }
+}
+
+/// Checks the rendered password question against the archive that needs it.
+fn check_password_prompt(app: &App, path: &Path) {
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(640.0, 520.0),
+        Application::dialog(app).expect("the password prompt is shown"),
+    );
+    ui.find(fl!(
+        "extract-password-archive",
+        name = path.to_string_lossy()
+    ))
+    .expect("the prompt names the archive and its location");
+}
+
+/// Creates a small encrypted ZIP for password retry tests.
+fn encrypted_zip(path: &Path, password: &str) {
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default()
+        .with_aes_encryption(zip::AesMode::Aes256, password);
+    writer.start_file("secret", options).unwrap();
+    writer.write_all(b"secret").unwrap();
+    writer.finish().unwrap();
+}
+
+#[test]
+fn extraction_password_resumes_only_the_unfinished_archives() {
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    for (third, cancel) in [(false, false), (true, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("a.zip"), ZIP).unwrap();
+        encrypted_zip(&dir.join("b.zip"), "secret-password");
+        if third {
+            fs::write(dir.join("c.zip"), ZIP).unwrap();
+        }
+        let mut app = app_in(dir);
+        select_all(&mut app, dir, &["a.zip", "b.zip", "c.zip"]);
+        let first = app.pending_operation_id;
+        let _queued = app.update(Message::ExtractHere(None));
+        let _ = run_queued(&mut app, first);
+
+        check_password_prompt(&app, &dir.join("b.zip"));
+        let before = fs::metadata(dir.join("a")).unwrap();
+        let original = contents(&dir.join("a"));
+        let initial_count = fs::read_dir(dir).unwrap().count();
+        assert_eq!(initial_count, if third { 4 } else { 3 });
+        let _ = answer_password(
+            &mut app,
+            "wrong-password",
+            (third && !cancel).then_some("extract-password-retry.png"),
+        );
+        check_password_prompt(&app, &dir.join("b.zip"));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), initial_count);
+
+        if cancel {
+            let _ = app.update(Message::DialogCancel);
+            assert_eq!(fs::read_dir(dir).unwrap().count(), initial_count);
+        } else {
+            let id = app.pending_operation_id;
+            let completion = answer_password(&mut app, "secret-password", None);
+            let mut actions = cosmic::iced::runtime::task::into_stream(completion).unwrap();
+            use cosmic::iced::futures::StreamExt;
+            let scan = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(action) = actions.next().await {
+                        if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ Message::TabRescan(..),
+                        )) = action
+                        {
+                            return message;
+                        }
+                    }
+                    panic!("successful extraction did not rescan the folder");
+                })
+                .await
+                .expect("successful extraction did not rescan the folder")
+            });
+            let _ = app.update(scan);
+            let mut selected: Vec<_> = app.selected_paths(None).collect();
+            selected.sort();
+            let expected = if third {
+                vec![dir.join("a"), dir.join("b"), dir.join("c")]
+            } else {
+                vec![dir.join("a"), dir.join("b")]
+            };
+            assert_eq!(selected, expected);
+
+            let operation = &app.complete_operations[&id];
+            let text = operation.completed_text();
+            let plain_text = text.replace(['\u{2068}', '\u{2069}'], "");
+            assert!(
+                plain_text.starts_with(&format!("Extracted {} items", expected.len())),
+                "{plain_text}"
+            );
+            assert_eq!(operation.toast().as_deref(), Some(text.as_str()));
+            assert!(panel_shows(&app, &text), "{text}");
+            assert_eq!(fs::read(dir.join("b/secret")).unwrap(), b"secret");
+            if third {
+                let expected: Vec<_> = original
+                    .iter()
+                    .map(|(path, bytes)| {
+                        (
+                            dir.join("c")
+                                .join(path.strip_prefix(dir.join("a")).unwrap()),
+                            bytes.clone(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(contents(&dir.join("c")), expected);
+            }
+            assert_eq!(
+                fs::read_dir(dir).unwrap().count(),
+                if third { 6 } else { 4 }
+            );
+        }
+
+        assert!(app.dialog_pages.front().is_none());
+        assert_eq!(contents(&dir.join("a")), original);
+        let after = fs::metadata(dir.join("a")).unwrap();
+        assert_eq!(
+            (before.ino(), before.ctime(), before.ctime_nsec()),
+            (after.ino(), after.ctime(), after.ctime_nsec())
+        );
+    }
+}
+
+#[test]
+fn password_prompts_for_same_named_archives_identify_each_location() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut app = app_in(dir);
+    let first = app.pending_operation_id;
+    let mut queued = Vec::new();
+    let paths: Vec<_> = ["first", "second"]
+        .iter()
+        .map(|folder| {
+            let parent = dir.join(folder);
+            fs::create_dir(&parent).unwrap();
+            let path = parent.join("same.zip");
+            encrypted_zip(&path, "secret-password");
+            queued.push(app.operation(Operation::Verify {
+                path: path.clone(),
+                password: None,
+            }));
+            path
+        })
+        .collect();
+    let _ = run_queued(&mut app, first);
+    check_password_prompt(&app, &paths[0]);
+    let _ = app.update(Message::DialogCancel);
+    check_password_prompt(&app, &paths[1]);
+    let _ = answer_password(
+        &mut app,
+        "secret-password",
+        Some("test-password-location.png"),
+    );
+    assert_eq!(
+        close_results(&mut app, None),
+        [
+            "Incomplete: \"same.zip\"\nNo password was given.",
+            "Passed: \"same.zip\""
+        ]
+    );
 }
 
 /// Extracts the selection here and runs the queued operation, handing an error to the app.

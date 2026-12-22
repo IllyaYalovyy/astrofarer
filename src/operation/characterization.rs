@@ -23,8 +23,8 @@ use super::destination::{Stage, fault::Disconnect};
 use super::reader::throttle::Throttle;
 use super::test_support::dir_on_another_device;
 use super::{
-    Controller, Operation, OperationError, OperationErrorType, OperationSelection, Password,
-    ReplaceResult,
+    Controller, ExtractionProgress, Operation, OperationError, OperationErrorType,
+    OperationSelection, Password, ReplaceResult,
 };
 use crate::app::{DialogPage, Message};
 use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
@@ -2585,6 +2585,7 @@ fn extract_op(archive: &Path, to: &Path, password: Option<&str>) -> Operation {
         paths: Box::new([archive.to_path_buf()]),
         to: to.to_path_buf(),
         password: password.map(|text| Password(text.to_owned())),
+        progress: Default::default(),
     }
 }
 
@@ -3139,7 +3140,10 @@ async fn encrypted_7z_requires_its_password_to_extract() {
         assert!(matches!(
             outcome.result,
             Err(OperationError {
-                kind: OperationErrorType::PasswordRequired
+                kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
+                    next_archive: 0,
+                    ..
+                })
             })
         ));
         assert!(snapshot(&out).is_empty());
@@ -3219,14 +3223,20 @@ async fn zip_with_password_requires_that_password_to_extract() {
     assert!(matches!(
         missing.result,
         Err(OperationError {
-            kind: OperationErrorType::PasswordRequired
+            kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
+                next_archive: 0,
+                ..
+            })
         })
     ));
     let wrong = perform(extract_op(&archive, &out, Some("wrong"))).await;
     assert!(matches!(
         wrong.result,
         Err(OperationError {
-            kind: OperationErrorType::PasswordRequired
+            kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
+                next_archive: 0,
+                ..
+            })
         })
     ));
 
@@ -4273,6 +4283,7 @@ async fn damaged_archive_keeps_the_complete_ones_before_it() {
         paths: Box::new([good, bad]),
         to: out.clone(),
         password: None,
+        progress: Default::default(),
     })
     .await
     .err();

@@ -1310,7 +1310,7 @@ fn paths_parent_name(paths: &[PathBuf]) -> Cow<'_, str> {
     file_name(parent)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct OperationSelection {
     // Paths to ignore if they are already selected
     pub ignored: Vec<PathBuf>,
@@ -1318,6 +1318,15 @@ pub struct OperationSelection {
     pub selected: Vec<PathBuf>,
     /// Copied files that were read back with the same content as their source
     pub verified: u64,
+}
+
+/// In-memory progress of an extraction batch waiting for a password.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct ExtractionProgress {
+    /// Index of the next archive in the original selection.
+    pub next_archive: usize,
+    /// Source and output paths of the archives already published.
+    pub selection: OperationSelection,
 }
 
 /// The password of an archive, which debug output does not reveal.
@@ -1367,6 +1376,7 @@ pub enum Operation {
         paths: Box<[PathBuf]>,
         to: PathBuf,
         password: Option<Password>,
+        progress: ExtractionProgress,
     },
     /// Move items
     Move {
@@ -1424,6 +1434,8 @@ pub enum Operation {
 pub enum OperationErrorType {
     Generic(String),
     PasswordRequired,
+    /// The unfinished extraction batch and its published outputs.
+    ExtractPasswordRequired(ExtractionProgress),
     /// A failure or cancellation that could not remove its temporary data. The message names
     /// what remains, so it is shown even after a cancellation.
     LeftBehind(String),
@@ -1483,7 +1495,8 @@ impl std::fmt::Display for OperationError {
             | OperationErrorType::LeftBehind(s)
             | OperationErrorType::Damaged(s)
             | OperationErrorType::Unconfirmed(s) => s.fmt(f),
-            OperationErrorType::PasswordRequired => f.write_str("Password required"),
+            OperationErrorType::PasswordRequired
+            | OperationErrorType::ExtractPasswordRequired(_) => f.write_str("Password required"),
         }
     }
 }
@@ -1537,11 +1550,7 @@ impl Operation {
                 to = parent_name(&copy.destination),
                 progress = progress()
             ),
-            Self::Extract {
-                paths,
-                to,
-                password: _,
-            } => fl!(
+            Self::Extract { paths, to, .. } => fl!(
                 "extracting",
                 items = paths.len(),
                 from = paths_parent_name(paths),
@@ -1743,11 +1752,7 @@ impl Operation {
                 from = parent_name(&copy.source),
                 to = parent_name(&copy.destination)
             ),
-            Self::Extract {
-                paths,
-                to,
-                password: _,
-            } => fl!(
+            Self::Extract { paths, to, .. } => fl!(
                 "extracted",
                 items = paths.len(),
                 from = paths_parent_name(paths),
@@ -2060,6 +2065,7 @@ impl Operation {
                 paths,
                 to,
                 password,
+                progress,
             } => {
                 let controller_clone = controller.clone();
                 compio::runtime::spawn(async move {
@@ -2067,8 +2073,11 @@ impl Operation {
                         let controller = controller_clone;
                         let password = password.map(|Password(text)| text);
                         let total_paths = paths.len();
-                        let mut op_sel = OperationSelection::default();
-                        for (i, path) in paths.iter().enumerate() {
+                        let ExtractionProgress {
+                            next_archive,
+                            selection: mut op_sel,
+                        } = progress;
+                        for (i, path) in paths.iter().enumerate().skip(next_archive) {
                             futures::executor::block_on(async {
                                 controller
                                     .check()
@@ -2091,7 +2100,25 @@ impl Operation {
                                     get_directory_name(file_name),
                                     &controller,
                                     |dir| archive::extract(path, dir, &to, &password, &controller),
-                                )?;
+                                );
+                                let new_dir = match new_dir {
+                                    Ok(dir) => dir,
+                                    Err(mut error) => {
+                                        if matches!(
+                                            error.kind,
+                                            OperationErrorType::PasswordRequired
+                                        ) {
+                                            error.kind =
+                                                OperationErrorType::ExtractPasswordRequired(
+                                                    ExtractionProgress {
+                                                        next_archive: i,
+                                                        selection: op_sel,
+                                                    },
+                                                );
+                                        }
+                                        return Err(error);
+                                    }
+                                };
 
                                 op_sel.ignored.push(path.clone());
                                 op_sel.selected.push(new_dir);

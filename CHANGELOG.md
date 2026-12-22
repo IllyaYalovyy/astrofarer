@@ -184,6 +184,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Archive password prompts name the archive and its location. Extraction resumes
+  at the archive asking for a password, keeping previously extracted folders.
+
 - Creating a ZIP of a folder that holds a named pipe, socket or device, or a
   link to one, no longer hangs: it fails at once, naming the item, and leaves
   no archive behind. Creating a TGZ or TAR.ZST of a folder with a named pipe,

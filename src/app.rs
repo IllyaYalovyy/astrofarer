@@ -2091,7 +2091,7 @@ impl App {
         let mut tasks = Vec::new();
         let mut failed = Vec::new();
         for (id, err) in errors.into_iter() {
-            if let Some((op, controller)) = self.pending_operations.remove(&id) {
+            if let Some((mut op, controller)) = self.pending_operations.remove(&id) {
                 // A failed or cancelled operation may have done part of its work
                 self.invalidate_folder_sizes(&folder_size::changed_by(&op));
                 let test = match &op {
@@ -2103,6 +2103,7 @@ impl App {
                 } else {
                     controller.status()
                 };
+                let error_text = err.to_string();
                 match err.kind {
                     // A test has its verdict from cancelling, or is still waiting for one
                     OperationErrorType::PasswordRequired
@@ -2121,7 +2122,7 @@ impl App {
                         let reason = if controller.is_cancelled() {
                             fl!("test-cancelled")
                         } else {
-                            err.to_string()
+                            error_text.clone()
                         };
                         self.finish_test(id, path, verdict, Some(reason));
                     }
@@ -2131,10 +2132,16 @@ impl App {
                     }
                     // Only show dialog if not cancelled
                     _ if controller.is_cancelled() => {}
-                    OperationErrorType::Generic(_) | OperationErrorType::Damaged(_) => {
+                    OperationErrorType::Generic(_)
+                    | OperationErrorType::Damaged(_)
+                    | OperationErrorType::PasswordRequired => {
                         failed.push(id);
                     }
-                    OperationErrorType::PasswordRequired => {
+                    OperationErrorType::ExtractPasswordRequired(resume) => {
+                        let Operation::Extract { progress, .. } = &mut op else {
+                            unreachable!();
+                        };
+                        *progress = resume;
                         tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
                             password: Password::default(),
@@ -2144,7 +2151,7 @@ impl App {
 
                 self.progress_operations.remove(&id);
                 self.failed_operations
-                    .insert(id, (op, (controller.progress(), status), err.to_string()));
+                    .insert(id, (op, (controller.progress(), status), error_text));
             }
         }
         self.restart_folder_sizes();
@@ -4593,23 +4600,20 @@ impl Application for App {
                             log::warn!("TODO: retry operations");
                         }
                         DialogPage::TestResults(_ids) => {}
-                        DialogPage::ExtractPassword {
-                            id,
-                            password: Password(password),
-                        } => {
+                        DialogPage::ExtractPassword { id, password } => {
                             let (operation, _, _err) = self.failed_operations.get(&id).unwrap();
-                            let new_op = match &operation {
-                                Operation::Extract { to, paths, .. } => Operation::Extract {
-                                    to: to.clone(),
-                                    paths: paths.clone(),
-                                    password: Some(Password(password)),
-                                },
-                                Operation::Verify { path, .. } => Operation::Verify {
-                                    path: path.clone(),
-                                    password: Some(Password(password)),
-                                },
+                            let mut new_op = operation.clone();
+                            match &mut new_op {
+                                Operation::Extract {
+                                    password: saved, ..
+                                }
+                                | Operation::Verify {
+                                    password: saved, ..
+                                } => {
+                                    *saved = Some(password);
+                                }
                                 _ => unreachable!(),
-                            };
+                            }
                             tasks.push(self.operation(new_op));
                         }
                         DialogPage::MountError {
@@ -4771,6 +4775,7 @@ impl Application for App {
                             paths: paths.into(),
                             to,
                             password: None,
+                            progress: Default::default(),
                         })
                         .collect();
                     // Joined: completing one at a time, each would find the other's archive
@@ -4788,6 +4793,7 @@ impl Application for App {
                         paths,
                         to,
                         password: None,
+                        progress: Default::default(),
                     });
                 }
             }
@@ -7399,31 +7405,45 @@ impl Application for App {
                             .on_press(Message::DialogCancel),
                     )
             }
-            DialogPage::ExtractPassword { id, password } => widget::dialog()
-                .title(fl!("extract-password-required"))
-                .icon(icon::from_name("dialog-error").size(64))
-                .control(
-                    widget::text_input("", &password.0)
-                        .password()
-                        .on_input(move |password| {
-                            Message::DialogUpdate(DialogPage::ExtractPassword {
-                                id: *id,
-                                password: Password(password),
+            DialogPage::ExtractPassword { id, password } => {
+                let (operation, ..) = self.failed_operations.get(id)?;
+                let path = match operation {
+                    Operation::Extract {
+                        paths, progress, ..
+                    } => &paths[progress.next_archive],
+                    Operation::Verify { path, .. } => path,
+                    _ => unreachable!(),
+                };
+                widget::dialog()
+                    .title(fl!("extract-password-required"))
+                    .body(fl!(
+                        "extract-password-archive",
+                        name = path.to_string_lossy()
+                    ))
+                    .icon(icon::from_name("dialog-error").size(64))
+                    .control(
+                        widget::text_input("", &password.0)
+                            .password()
+                            .on_input(move |password| {
+                                Message::DialogUpdate(DialogPage::ExtractPassword {
+                                    id: *id,
+                                    password: Password(password),
+                                })
                             })
+                            .on_submit(|_| Message::DialogComplete)
+                            .id(self.dialog_text_input.clone()),
+                    )
+                    .primary_action(
+                        widget::button::suggested(match self.failed_operations.get(id) {
+                            Some((Operation::Verify { .. }, ..)) => fl!("verify-archive"),
+                            _ => fl!("extract-here"),
                         })
-                        .on_submit(|_| Message::DialogComplete)
-                        .id(self.dialog_text_input.clone()),
-                )
-                .primary_action(
-                    widget::button::suggested(match self.failed_operations.get(id) {
-                        Some((Operation::Verify { .. }, ..)) => fl!("verify-archive"),
-                        _ => fl!("extract-here"),
-                    })
-                    .on_press(Message::DialogComplete),
-                )
-                .secondary_action(
-                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                ),
+                        .on_press(Message::DialogComplete),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
             DialogPage::MountError {
                 mounter_key: _,
                 item: _,

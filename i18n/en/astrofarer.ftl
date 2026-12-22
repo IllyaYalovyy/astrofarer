@@ -127,6 +127,7 @@ copy-to-button-label = Copy
 
 ## Extract Dialog
 extract-password-required = Password required
+extract-password-archive = Enter the password for "{$name}".
 extract-to = Extract To...
 extract-to-title = Extract to folder
 extract-invalid-zip = "{$name}" is damaged or is not a valid ZIP archive.

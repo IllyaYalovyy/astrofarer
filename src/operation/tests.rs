@@ -379,6 +379,7 @@ async fn extract_zip_with_files_and_symlink() -> Result<(), Box<dyn std::error::
         paths: Box::new([archive_path]),
         to: fs.path().to_path_buf(),
         password: None,
+        progress: Default::default(),
     }
     .perform(&sync::Mutex::new(tx).into(), Controller::default())
     .await?;
@@ -467,6 +468,7 @@ async fn tar_keeps_names_that_are_not_unicode() -> Result<(), Box<dyn std::error
             paths: Box::new([archive]),
             to: out.clone(),
             password: None,
+            progress: Default::default(),
         }
         .perform(&msg_tx, Controller::default())
         .await?;
