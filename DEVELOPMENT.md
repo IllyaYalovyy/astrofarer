@@ -3,13 +3,16 @@
 `scripts/check.sh` is shared by local checks, CI, and ktask. With no argument it
 runs every stage and checks the version against the base revision when ktask
 supplies one. CI runs `fmt`, `clippy`, and `test` separately. The script checks formatting,
-Clippy, property tests, 5,000 Shuttle schedules, the application's three feature
-configurations, the tests of the thumbnailer and applet crates, and all workspace
-targets. Core Clippy warnings fail the check;
+Clippy, property tests, 5,000 Shuttle schedules, the application's tests with and
+without default features, the tests of the thumbnailer and applet crates, and all
+workspace targets with all features (which add only `jemalloc` and `desktop-applet`,
+so they are compiled but their tests are not run a third time). Core Clippy warnings fail the check;
 workspace-wide lock/RefCell guards held across await also fail it. Other existing
 application warnings remain visible. It builds with `CARGO_INCREMENTAL=0`, so
 its many variants do not pile up incremental caches in `target`; `cargo build`
-and `cargo test` run outside the script stay incremental.
+and `cargo test` run outside the script stay incremental. A run of every stage
+first removes the workspace's own build artifacts and incremental caches that are
+older than six hours, because each version bump gives them a new name.
 
 ## Headless UI tests
 
@@ -20,13 +23,15 @@ git source as `iced` (no `rev`, so Cargo.lock keeps pinning one commit, currentl
 `tab::tests::simulator_click_on_item_text_emits_click_message` builds `Tab::view`
 for a temporary directory, finds an item by its text, clicks it, and asserts that
 the emitted message is `Message::Click(Some(index))` for that item. It runs in
-`scripts/check.sh` with no `DISPLAY` or `WAYLAND_DISPLAY`, in all three feature
-configurations.
+`scripts/check.sh` with no `DISPLAY` or `WAYLAND_DISPLAY`, with and without
+default features.
 
 - `cosmic::Theme` and `cosmic::Renderer` satisfy the `Simulator` bounds.
 - Displayed names contain a zero-width space after dots (`bravo.\u{200b}txt`);
   select on that text.
-- The renderer tries wgpu and falls back to tiny-skia. Tests should assert on
+- `scripts/check.sh` selects the software renderer (`ICED_TEST_BACKEND=tiny-skia`).
+  Without that variable the renderer tries wgpu first and creates a GPU device
+  for every render, which made the UI tests take minutes. Tests should assert on
   messages and widget text. Snapshot assertions are not used because the
   rendered pixels depend on the backend chosen at run time.
 
