@@ -403,13 +403,6 @@ fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
 fn mount_id(path: &Path) -> io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
 
-    #[cfg(test)]
-    if std::env::var_os("ASTROFARER_TEST_MOVE_NO_MOUNT_ID").is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "mount ID unavailable",
-        ));
-    }
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: the path is nul-terminated and stat points to writable storage of the right size.
@@ -3620,6 +3613,7 @@ mod tests {
     use super::*;
     use crate::operation::OperationErrorType;
     use crate::operation::destination::fault::{Disconnect, LostAck};
+    use crate::operation::test_support::dir_on_another_device;
     use crate::operation::verify::tamper::{Tamper, flip_a_byte};
     use std::cell::RefCell;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -5006,17 +5000,8 @@ mod tests {
     /// As to a mounted drive: the move copies, and the answer to saving the copy is lost.
     #[test(compio::test)]
     async fn lost_ack_of_a_copy_keeps_the_source_and_the_move_can_be_retried() {
-        use std::os::unix::fs::MetadataExt;
         let (_tmp, from, _) = fixture();
-        let Ok(dst) = tempdir_in("/dev/shm") else {
-            eprintln!("skipped: no /dev/shm");
-            return;
-        };
-        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
-        if dev(&from) == dev(dst.path()) {
-            eprintln!("skipped: the temporary directory and /dev/shm share one device");
-            return;
-        }
+        let dst = dir_on_another_device(&from);
         let to = dst.path().join("a.txt");
 
         let lost = LostAck::at(Stage::Save, dst.path());
@@ -5360,18 +5345,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[ignore = "needs a case-insensitive TMPDIR"]
     #[test(compio::test)]
     async fn replace_move_refuses_case_alias() {
         let tmp = tempdir().unwrap();
         let (from, to) = (tmp.path().join("File"), tmp.path().join("file"));
         fs::write(&from, "precious").unwrap();
-        if !to.try_exists().unwrap() {
-            assert!(
-                std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none(),
-                "the alias fixture requires a case-insensitive TMPDIR"
-            );
-            return;
-        }
+        assert!(
+            to.try_exists().unwrap(),
+            "the alias fixture requires a case-insensitive TMPDIR"
+        );
         fs::hard_link(&from, tmp.path().join("other")).unwrap();
         assert!(is_same_file(&from, &to).unwrap());
 
@@ -5389,12 +5372,9 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored bind_mount"]
     #[test(compio::test)]
     async fn replace_move_refuses_file_bind_mount() {
-        // Run this fixture in a private mount namespace via unshare.
-        if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
-            return;
-        }
         use std::process::Command;
 
         let (tmp, from, to) = fixture();
@@ -5425,14 +5405,8 @@ mod tests {
 
     #[test(compio::test)]
     async fn replace_same_target_symlink_is_refused_when_move_is_planned_as_copy() {
-        let (Ok(src), Ok(dst)) = (tempdir(), tempdir_in("/dev/shm")) else {
-            eprintln!("skipped: no temporary directories on two filesystems");
-            return;
-        };
-        if fs::metadata(src.path()).unwrap().dev() == fs::metadata(dst.path()).unwrap().dev() {
-            eprintln!("skipped: the temporary directory and /dev/shm share one device");
-            return;
-        }
+        let src = tempdir().unwrap();
+        let dst = dir_on_another_device(src.path());
         let target = src.path().join("file");
         fs::write(&target, "contents").unwrap();
         let (from, to) = (src.path().join("tree"), dst.path().join("tree"));
@@ -5757,18 +5731,8 @@ mod tests {
     #[test(compio::test)]
     async fn cross_device_move_copies_and_keeps_source_tree() {
         use std::os::unix::fs::MetadataExt;
-        let (src_root, dst_root) = match (tempdir(), tempdir_in("/dev/shm")) {
-            (Ok(src), Ok(dst)) => (src, dst),
-            _ => {
-                eprintln!("skipped: no temporary directories on two filesystems");
-                return;
-            }
-        };
-        let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
-        if dev(src_root.path()) == dev(dst_root.path()) {
-            eprintln!("skipped: the temporary directory and /dev/shm share one device");
-            return;
-        }
+        let src_root = tempdir().unwrap();
+        let dst_root = dir_on_another_device(src_root.path());
         let from = make_tree(src_root.path());
         let to = dst_root.path().join("tree");
 
@@ -5923,19 +5887,8 @@ mod tests {
 
     #[test(compio::test)]
     async fn cross_device_move_reports_bytes_copied() {
-        use std::os::unix::fs::MetadataExt;
-        let (src_root, dst_root) = match (tempdir(), tempdir_in("/dev/shm")) {
-            (Ok(src), Ok(dst)) => (src, dst),
-            _ => {
-                eprintln!("skipped: no temporary directories on two filesystems");
-                return;
-            }
-        };
-        let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
-        if dev(src_root.path()) == dev(dst_root.path()) {
-            eprintln!("skipped: the temporary directory and /dev/shm share one device");
-            return;
-        }
+        let src_root = tempdir().unwrap();
+        let dst_root = dir_on_another_device(src_root.path());
         let (from, total) = make_mixed(src_root.path());
         let to = dst_root.path().join("mixed");
         let controller = Controller::default();
@@ -6077,6 +6030,7 @@ mod tests {
             .ok()
             .unwrap();
         let seen = seen.borrow();
+        assert!(!seen.is_empty());
         assert!(
             seen.iter()
                 .all(|(s, _)| s.total_bytes == Some(0) && s.total_files == Some(0))
@@ -6454,15 +6408,8 @@ mod tests {
         fs::create_dir(&archive).unwrap();
         fs::write(from.join("file"), "original").unwrap();
         let alternate = shared.join("archive");
-        let to = if alternate.is_dir() {
-            alternate.join("Incoming")
-        } else {
-            assert!(
-                std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none(),
-                "expected a case-folded ancestor"
-            );
-            archive.join("Incoming")
-        };
+        let case_folded = alternate.is_dir();
+        let to = if case_folded { alternate } else { archive }.join("Incoming");
         let controller = Controller::default();
         let cancel = controller.clone();
         let first = move_interrupted(&from, &to, controller, move || cancel.cancel()).await;
@@ -6508,18 +6455,6 @@ mod tests {
                 fs::metadata(to.join("link")).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
             );
-        }
-
-        // The inode-limited tmpfs fixture opts in. Keep even a misconfigured run small.
-        if std::env::var_os("ASTROFARER_TEST_MOVE_NO_INODES").is_some() {
-            for i in 0..64 {
-                if let Err(err) = fs::File::create(tmp.path().join(format!("filler-{i}"))) {
-                    assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
-                    break;
-                }
-            }
-            let err = symlink(&target, tmp.path().join("probe")).unwrap_err();
-            assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
         }
 
         let retry = move_interrupted(&from, &to, Controller::default(), || {}).await;
@@ -6577,19 +6512,8 @@ mod tests {
     #[test(compio::test)]
     async fn move_by_copying_removes_only_a_source_not_written_to_since() {
         use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
-        let (src_root, dst_root) = match (tempdir(), tempdir_in("/dev/shm")) {
-            (Ok(src), Ok(dst)) => (src, dst),
-            _ => {
-                eprintln!("skipped: no temporary directories on two filesystems");
-                return;
-            }
-        };
-        let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
-        if dev(src_root.path()) == dev(dst_root.path()) {
-            eprintln!("skipped: the temporary directory and /dev/shm share one device");
-            return;
-        }
+        let src_root = tempdir().unwrap();
+        let dst_root = dir_on_another_device(src_root.path());
         for written in [false, true] {
             let from = src_root.path().join("a.txt");
             let to = dst_root.path().join(format!("{written}.txt"));
@@ -6835,21 +6759,12 @@ mod tests {
 
     /// `fixture` with the destination on another device, so that a move has to copy. The second
     /// element is the existing file there.
-    fn across_devices() -> Option<(tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf)> {
-        use std::os::unix::fs::MetadataExt;
+    fn across_devices() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf) {
         let (tmp, from, _) = fixture();
-        let Ok(dst) = tempdir_in("/dev/shm") else {
-            eprintln!("skipped: no /dev/shm");
-            return None;
-        };
-        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
-        if dev(&from) == dev(dst.path()) {
-            eprintln!("skipped: the temporary directory and /dev/shm share one device");
-            return None;
-        }
+        let dst = dir_on_another_device(&from);
         let to = dst.path().join("a.txt");
         fs::write(&to, "old").unwrap();
-        Some((tmp, dst, from, to))
+        (tmp, dst, from, to)
     }
 
     fn verifying_context(controller: Controller) -> Context {
@@ -6861,9 +6776,7 @@ mod tests {
     #[test(compio::test)]
     async fn a_changed_destination_fails_verification_and_keeps_the_move_source() {
         for replacing in [false, true] {
-            let Some((_tmp, dst, from, to)) = across_devices() else {
-                return;
-            };
+            let (_tmp, dst, from, to) = across_devices();
             if !replacing {
                 fs::remove_file(&to).unwrap();
             }
@@ -6903,9 +6816,7 @@ mod tests {
     /// No source of the move is removed, including those whose copies passed.
     #[test(compio::test)]
     async fn one_changed_destination_keeps_every_source_of_the_move() {
-        let Some((tmp, dst, ..)) = across_devices() else {
-            return;
-        };
+        let (tmp, dst, ..) = across_devices();
         let (from, to) = (make_tree(tmp.path()), dst.path().join("tree"));
         let _tamper = Tamper::in_dir(&to, |copy| {
             if copy.ends_with("nested/deeper/leaf.txt") {
@@ -6925,9 +6836,7 @@ mod tests {
     /// Changed after it passed, while it waits for the removal of the source.
     #[test(compio::test)]
     async fn a_destination_changed_after_verification_keeps_the_move_source() {
-        let Some((_tmp, _dst, from, to)) = across_devices() else {
-            return;
-        };
+        let (_tmp, _dst, from, to) = across_devices();
         let copy = to.clone();
 
         let result = verifying_context(Controller::default())
@@ -6947,9 +6856,7 @@ mod tests {
     /// The removal checks the name the copy ended up under, not the one first planned.
     #[test(compio::test)]
     async fn verified_move_keeping_both_removes_the_source() {
-        let Some((_tmp, dst, from, to)) = across_devices() else {
-            return;
-        };
+        let (_tmp, dst, from, to) = across_devices();
 
         Context::new(Controller::default())
             .with_verify(true)
@@ -6966,9 +6873,7 @@ mod tests {
 
     #[test(compio::test)]
     async fn cancelling_while_verifying_keeps_the_source_and_discards_the_copy() {
-        let Some((_tmp, dst, from, to)) = across_devices() else {
-            return;
-        };
+        let (_tmp, dst, from, to) = across_devices();
         let controller = Controller::default();
         let cancel = controller.clone();
         let tamper = Tamper::in_dir(dst.path(), move |_| cancel.cancel());
@@ -6987,9 +6892,7 @@ mod tests {
     /// Saving comes before reading back, and its answer is as unknown as without verification.
     #[test(compio::test)]
     async fn lost_ack_of_saving_a_copy_to_verify_keeps_the_source() {
-        let Some((_tmp, dst, from, to)) = across_devices() else {
-            return;
-        };
+        let (_tmp, dst, from, to) = across_devices();
         fs::remove_file(&to).unwrap();
         let _lost = LostAck::at(Stage::Save, dst.path());
 

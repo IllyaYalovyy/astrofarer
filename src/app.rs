@@ -9193,32 +9193,6 @@ pub(crate) mod test_utils {
             path.display()
         );
     }
-
-    /// Assert that tab's items are equal to a path's entries.
-    pub fn assert_eq_tab_path_contents(tab: &Tab, path: &Path) {
-        let Some(tab_path) = tab.location.path_opt() else {
-            panic!("Expected tab's location to be a path");
-        };
-
-        // Tab items are sorted so paths from read_dir must be too
-        let entries = read_dir_sorted(path).expect("should be able to read paths from temp dir");
-
-        // Check lengths.
-        // `items_opt` is optional and the directory at `path` may have zero entries
-        // Therefore, this doesn't panic if `items_opt` is None
-        let items_len = tab.items_opt().map(Vec::len).unwrap_or_default();
-        assert_eq!(entries.len(), items_len);
-
-        assert!(
-            entries
-                .into_iter()
-                .zip(tab.items_opt().map_or([].as_slice(), Vec::as_slice))
-                .all(|(a, b)| eq_path_item(&a, b)),
-            "Path ({}) and Tab path ({}) don't have equal contents",
-            path.display(),
-            tab_path.display()
-        );
-    }
 }
 
 #[cfg(test)]
@@ -9316,6 +9290,7 @@ mod open_with_tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_cancel_launches_nothing_and_writes_nothing() {
             let Some(sandbox) = Sandbox::new() else {
                 return;
@@ -9331,6 +9306,7 @@ mod open_with_tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_open_with_checkbox_on_launches_then_writes_default() {
             let Some(sandbox) = Sandbox::new() else {
                 return;
@@ -9352,6 +9328,7 @@ mod open_with_tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_open_with_checkbox_off_or_failed_launch_writes_nothing() {
             let Some(sandbox) = Sandbox::new() else {
                 return;
@@ -10187,6 +10164,7 @@ mod open_archive_tests {
     }
 
     #[test]
+    #[ignore = "runs only in the child process that its parent test starts"]
     fn sandboxed_child_opening_archives_launches_their_handler() {
         let Some(sandbox) = Sandbox::new() else {
             return;
@@ -10218,6 +10196,7 @@ mod open_archive_tests {
     }
 
     #[test]
+    #[ignore = "runs only in the child process that its parent test starts"]
     fn sandboxed_child_an_archive_only_astrofarer_claims_asks_for_an_application() {
         let Some(sandbox) = Sandbox::new() else {
             return;
@@ -10370,6 +10349,7 @@ mod open_package_tests {
     }
 
     #[test]
+    #[ignore = "runs only in the child process that its parent test starts"]
     fn sandboxed_child_opening_packages_hands_them_to_the_installer() {
         let Some(sandbox) = Sandbox::new() else {
             return;
@@ -10403,6 +10383,7 @@ mod open_package_tests {
     }
 
     #[test]
+    #[ignore = "runs only in the child process that its parent test starts"]
     fn sandboxed_child_a_package_without_an_installer_asks_for_an_application() {
         let Some(sandbox) = Sandbox::new() else {
             return;
@@ -10580,6 +10561,7 @@ mod extract_tests {
     /// and stays half way until it is killed. With a folder `source/tree`, that and
     /// `source/after.txt` are pasted before and after it.
     #[test]
+    #[ignore = "runs only in the child process that its parent test starts"]
     fn interrupted_copy_child() {
         use crate::operation::copy_checkpoint::test_store::Recording;
         use crate::operation::reader::throttle::Throttle;
@@ -10644,7 +10626,11 @@ mod extract_tests {
         }
 
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "app::extract_tests::interrupted_copy_child"])
+            .args([
+                "--ignored",
+                "--exact",
+                "app::extract_tests::interrupted_copy_child",
+            ])
             .env(INTERRUPTED_VAR, root)
             .stdout(std::process::Stdio::null())
             .spawn()
@@ -12920,7 +12906,6 @@ mod extract_tests {
     #[test]
     fn verification_chosen_in_settings_keeps_the_source_of_a_changed_move() {
         use crate::operation::verify::tamper::{Tamper, flip_a_byte};
-        use std::os::unix::fs::MetadataExt;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -12929,15 +12914,7 @@ mod extract_tests {
         let _runtime = runtime.enter();
 
         let tmp = tempfile::tempdir().unwrap();
-        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
-            eprintln!("skipped: no /dev/shm");
-            return;
-        };
-        let device = |path: &Path| fs::metadata(path).unwrap().dev();
-        if device(tmp.path()) == device(other.path()) {
-            eprintln!("skipped: the temporary directory and /dev/shm share one device");
-            return;
-        }
+        let other = crate::operation::test_support::dir_on_another_device(tmp.path());
         let source = tmp.path().join("report.txt");
         fs::write(&source, "the only original").unwrap();
         let mut app = app_in(tmp.path());

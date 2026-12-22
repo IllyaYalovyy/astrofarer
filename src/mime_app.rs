@@ -876,7 +876,7 @@ pub(crate) mod test_support {
         )
         .unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--test-threads=1", "--nocapture", CHILD_FILTER])
+            .args(["--ignored", "--test-threads=1", "--nocapture", CHILD_FILTER])
             .env(ROOT_VAR, root.path())
             .env("PATH", path)
             .env("XDG_CONFIG_HOME", root.path().join("config-home"))
@@ -1347,6 +1347,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_checkbox_on_writes_default_and_keeps_the_rest() {
             let Some(sandbox) = Sandbox::new() else {
                 return;
@@ -1368,6 +1369,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_checkbox_off_writes_nothing() {
             let Some(sandbox) = Sandbox::new() else {
                 return;
@@ -1416,6 +1418,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_new_default_is_used_for_a_declared_type() {
             let Some(_sandbox) = installed() else {
                 return;
@@ -1425,6 +1428,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_new_default_is_used_for_a_type_no_app_declares() {
             let Some(_sandbox) = installed() else {
                 return;
@@ -1440,6 +1444,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "runs only in the child process that its parent test starts"]
         fn sandboxed_child_failed_launch_writes_nothing() {
             let Some(sandbox) = Sandbox::new() else {
                 return;

@@ -54,10 +54,11 @@ builds 17,280 files in 258 nested folders (every test tree stays under 20,000
 entries), then times the previous
 single-threaded `WalkDir` walk (kept in the test module) against the new one
 on a warm cache, five alternating runs each, and asserts equal totals and a
-faster median. It runs as part of `scripts/check.sh`; to see the timings:
+faster median. It is `#[ignore]`d, because a wall-clock verdict depends on the
+load of the machine; run it and see the timings with:
 
 ```
-cargo test --package astrofarer --lib dir_size::tests::bench -- --nocapture
+cargo test --package astrofarer --lib dir_size::tests::bench -- --ignored --nocapture
 ```
 
 `DIR_SIZE_BENCH_DIR` chooses where the fixture is built (default: the system

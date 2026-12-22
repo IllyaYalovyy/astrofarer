@@ -55,6 +55,8 @@ pub mod progress_view;
 
 #[cfg(test)]
 mod progress_evidence;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use self::recursive::{Context, Method, Op, Progress};
 pub mod recursive;
@@ -2717,6 +2719,9 @@ mod tests {
             .and_then(|name| name.to_str())
             .expect("File name exists and is valid");
 
+        fs::write(&first_file, "from the first folder")?;
+        fs::write(second_dir.join(base_name), "already in the second folder")?;
+
         debug!(
             "Copying {} to {}",
             first_file.display(),
@@ -2729,13 +2734,15 @@ mod tests {
                 "because we're copying to different directories ",
                 "without replacement"
             ));
-        assert!(
-            first_dir.join(base_name).exists(),
-            "First file should still exist"
+        assert_eq!(
+            fs::read_to_string(&first_file)?,
+            "from the first folder",
+            "First file should be unchanged"
         );
-        assert!(
-            second_dir.join(base_name).exists(),
-            "Second file should still exist"
+        assert_eq!(
+            fs::read_to_string(second_dir.join(base_name))?,
+            "already in the second folder",
+            "Second file should not have been replaced"
         );
 
         Ok(())

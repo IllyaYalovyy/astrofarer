@@ -712,6 +712,7 @@ mod tests {
     const LOCK_CHILD_ROOT: &str = "ASTROFARER_TEST_CHECKPOINT_LOCK_CHILD_ROOT";
 
     #[test]
+    #[ignore = "runs only in the child process that its parent test starts"]
     fn checkpoint_lock_child() {
         let Some(root) = std::env::var_os(LOCK_CHILD_ROOT).map(PathBuf::from) else {
             return;
@@ -794,6 +795,7 @@ mod tests {
         let mut holder = Holder(
             Command::new(std::env::current_exe().unwrap())
                 .args([
+                    "--ignored",
                     "--exact",
                     "operation::tree_checkpoint::tests::checkpoint_lock_child",
                 ])

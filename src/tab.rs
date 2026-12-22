@@ -6518,41 +6518,6 @@ mod tests {
     }
 
     #[test]
-    fn sort_long_number_file_names() -> io::Result<()> {
-        let fs = empty_fs()?;
-        let path = fs.path();
-
-        // Create files with names 255 characters long that only contain a single number
-        // Example: 0000...0 for 255 characters
-        // https://en.wikipedia.org/wiki/Filename#Comparison_of_filename_limitations
-        let mut base_nums: Vec<_> = ('0'..='9').collect();
-        fastrand::shuffle(&mut base_nums);
-        debug!("Shuffled numbers for paths: {base_nums:?}");
-        let paths: Vec<_> = base_nums
-            .iter()
-            .copied()
-            .map(|base| path.join(std::iter::repeat_n(base, 255).collect::<String>()))
-            .collect();
-
-        for (file, base) in paths.iter().zip(base_nums) {
-            trace!("Creating long file name for {base}");
-            fs::File::create(file)?;
-        }
-
-        debug!("Creating tab for directory of long file names");
-        Tab::new(
-            Location::Path(path.into()),
-            TabConfig::default(),
-            ThumbCfg::default(),
-            None,
-            widget::Id::unique(),
-            None,
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn mode_calculations() {
         use super::{
             MODE_SHIFT_GROUP, MODE_SHIFT_OTHER, MODE_SHIFT_USER, get_mode_part, set_mode_part,

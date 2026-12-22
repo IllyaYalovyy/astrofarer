@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::futures::{StreamExt, future};
-use tempfile::{TempDir, tempdir, tempdir_in};
+use tempfile::{TempDir, tempdir};
 use test_log::test;
 use tokio::sync::Mutex as TokioMutex;
 use walkdir::WalkDir;
 
 use super::destination::{Stage, fault::Disconnect};
 use super::reader::throttle::Throttle;
+use super::test_support::dir_on_another_device;
 use super::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
 };
@@ -393,35 +394,15 @@ async fn move_refuses_a_folder_selected_with_items_inside_it() {
 
 #[test(compio::test)]
 async fn move_by_copying_refuses_a_folder_selected_with_items_inside_it() {
-    use std::os::unix::fs::MetadataExt;
-
     let (_tmp, src, _) = src_dst();
-    let Ok(dst) = tempdir_in("/dev/shm") else {
-        eprintln!("skipped: no /dev/shm");
-        return;
-    };
-    let device = |path: &Path| fs::metadata(path).unwrap().dev();
-    if device(&src) == device(dst.path()) {
-        eprintln!("skipped: the temporary directory and /dev/shm share one device");
-        return;
-    }
+    let dst = dir_on_another_device(&src);
     assert_overlapping_moves_are_refused(&src, dst.path()).await;
 }
 
 #[test(compio::test)]
 async fn drag_to_another_device_still_copies_a_folder_and_an_item_inside_it() {
-    use std::os::unix::fs::MetadataExt;
-
     let (_tmp, src, _) = src_dst();
-    let Ok(dst) = tempdir_in("/dev/shm") else {
-        eprintln!("skipped: no /dev/shm");
-        return;
-    };
-    let device = |path: &Path| fs::metadata(path).unwrap().dev();
-    if device(&src) == device(dst.path()) {
-        eprintln!("skipped: the temporary directory and /dev/shm share one device");
-        return;
-    }
+    let dst = dir_on_another_device(&src);
     let [_, report, file, ..] = overlap_fixture(&src);
     let before = snapshot(&src);
 
@@ -708,12 +689,9 @@ async fn move_replaces_destination_symlinks_to_a_sibling_in_the_source_tree() {
 }
 
 #[cfg(target_os = "linux")]
+#[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored bind_mount"]
 #[test(compio::test)]
 async fn move_drag_keeps_source_files_and_symlinks_across_a_bind_mount() {
-    // Run this fixture in a private mount namespace via unshare.
-    if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
-        return;
-    }
     use std::os::unix::fs::MetadataExt;
     use std::process::Command;
 
@@ -776,12 +754,9 @@ async fn move_drag_keeps_source_files_and_symlinks_across_a_bind_mount() {
 }
 
 #[cfg(target_os = "linux")]
+#[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored bind_mount"]
 #[test(compio::test)]
 async fn drag_across_a_bind_mount_copies_a_folder_and_an_item_inside_it() {
-    // Run this fixture in a private mount namespace via unshare.
-    if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
-        return;
-    }
     use std::process::Command;
 
     let (tmp, src, dst) = src_dst();
@@ -875,11 +850,9 @@ async fn move_uses_a_hard_link_destination_vacated_by_its_own_cleanup() {
 }
 
 #[cfg(target_os = "linux")]
+#[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored bind_mount"]
 #[test(compio::test)]
 async fn move_drag_keeps_a_folder_with_a_link_into_its_source_across_a_bind_mount() {
-    if std::env::var_os("ASTROFARER_TEST_MOVE_ALIASES").is_none() {
-        return;
-    }
     use std::os::unix::fs::MetadataExt;
     use std::process::Command;
 
@@ -1760,7 +1733,12 @@ mod trash {
         fs::create_dir(root.path().join("fixture")).unwrap();
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--test-threads=1", "--nocapture", "private_trash_child_"])
+            .args([
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+                "private_trash_child_",
+            ])
             .env(ROOT_VAR, root.path())
             .env("HOME", root.path())
             .env("XDG_DATA_HOME", root.path().join("data"))
@@ -1807,6 +1785,7 @@ mod trash {
 
     /// Only meaningful inside the child process started above; a no-op otherwise.
     #[test(compio::test)]
+    #[ignore = "runs only in the child process that its parent test starts"]
     async fn private_trash_child_delete() {
         let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) else {
             return;
@@ -1874,6 +1853,7 @@ mod trash {
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
+                "--ignored",
                 "--test-threads=1",
                 "--nocapture",
                 "private_trash_same_named_child",
@@ -1928,6 +1908,7 @@ mod trash {
 
     /// Only meaningful inside the child process started above; a no-op otherwise.
     #[test(compio::test)]
+    #[ignore = "runs only in the child process that its parent test starts"]
     async fn private_trash_same_named_child() {
         let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) else {
             return;
@@ -2791,6 +2772,9 @@ async fn permanent_delete_reports_files_and_no_bytes() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let seen = seen_by_thread.join().unwrap();
 
+    for name in &names {
+        assert!(!name.exists(), "{} was not deleted", name.display());
+    }
     let end = controller.snapshot();
     assert_eq!((end.files_done, end.total_files), (3, Some(3)));
     assert_eq!((end.bytes_done, end.total_bytes), (0, None));
@@ -3554,7 +3538,7 @@ mod final_write_failure {
     /// Runs `child` in a copy of this test binary, with `path` and `limit` in its environment.
     fn run_limited(child: &str, path: &Path, limit: u64) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--test-threads=1", "--nocapture", child])
+            .args(["--ignored", "--test-threads=1", "--nocapture", child])
             .env(ARCHIVE_VAR, path)
             .env(LIMIT_VAR, limit.to_string())
             .output()
@@ -3616,6 +3600,7 @@ mod final_write_failure {
 
     /// Only meaningful inside the child process started above; a no-op otherwise.
     #[test(compio::test)]
+    #[ignore = "runs only in the child process that its parent test starts"]
     async fn size_limited_child_extract() {
         let Some(archive) = std::env::var_os(ARCHIVE_VAR).map(PathBuf::from) else {
             return;
@@ -3636,6 +3621,7 @@ mod final_write_failure {
 
     /// Only meaningful inside the child process started above; a no-op otherwise.
     #[test(compio::test)]
+    #[ignore = "runs only in the child process that its parent test starts"]
     async fn size_limited_child_compress() {
         let Some(archive) = std::env::var_os(ARCHIVE_VAR).map(PathBuf::from) else {
             return;

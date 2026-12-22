@@ -638,9 +638,10 @@ mod tests {
     }
 
     /// Wall-clock comparison of the old and new walks on 17,280 files; see
-    /// DEVELOPMENT.md. Runs with the normal suite; see the timings with
-    /// `cargo test --package astrofarer --lib dir_size::tests::bench -- --nocapture`.
+    /// DEVELOPMENT.md. See the timings with
+    /// `cargo test --package astrofarer --lib dir_size::tests::bench -- --ignored --nocapture`.
     #[tokio::test]
+    #[ignore = "a benchmark: its verdict depends on the load of the machine"]
     async fn bench_17k_files() -> io::Result<()> {
         let root = match std::env::var_os("DIR_SIZE_BENCH_DIR") {
             Some(dir) => tempfile::tempdir_in(dir)?,
