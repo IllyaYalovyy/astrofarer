@@ -5,13 +5,12 @@
 //! Name always fills the space the other columns leave, so a column's divider is at its left
 //! edge: dragging it moves the boundary with the cursor and Name gives or takes the difference.
 
+use crate::pass_to_content::pass_to_content;
 use cosmic::iced::core::event::Event;
 use cosmic::iced::core::mouse::{self, click};
 use cosmic::iced::core::renderer::{self, Quad, Renderer as _};
-use cosmic::iced::core::widget::{Operation, Tree, tree};
-use cosmic::iced::core::{
-    Clipboard, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget, layout, overlay,
-};
+use cosmic::iced::core::widget::{Tree, tree};
+use cosmic::iced::core::{Clipboard, Layout, Point, Rectangle, Shell, Size, Widget};
 use cosmic::{Element, Renderer, Theme};
 use serde::{Deserialize, Serialize};
 
@@ -327,47 +326,14 @@ impl<'a, Message> ResizableHeader<'a, Message> {
 }
 
 impl<Message: Clone> Widget<Message, Theme, Renderer> for ResizableHeader<'_, Message> {
+    pass_to_content!(row: children, diff, size, layout, operate, overlay);
+
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
 
     fn state(&self) -> tree::State {
         tree::State::new(State::default())
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.row)]
-    }
-
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.row));
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.row.as_widget().size()
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.row
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        self.row
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
     fn update(
@@ -515,23 +481,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for ResizableHeader<'_, Me
                 cosmic::iced::Color::from(theme.cosmic().accent_color()),
             );
         }
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.row.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
     }
 }
 

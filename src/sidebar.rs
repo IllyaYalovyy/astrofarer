@@ -8,16 +8,15 @@
 //! libcosmic's segmented button can only reorder all of its items, so [`FavoriteRows`]
 //! wraps it and limits the drag to the favorite rows.
 
+use crate::pass_to_content::pass_to_content;
 use cosmic::iced::clipboard::dnd::{
     DndDestinationRectangle, DndEvent, DndSurface, OfferEvent, SourceEvent,
 };
 use cosmic::iced::core::clipboard::DndDestinationRectangles;
 use cosmic::iced::core::keyboard::{self, Key, Location, Modifiers, key};
-use cosmic::iced::core::widget::{Operation, Tree, tree};
-use cosmic::iced::core::{
-    Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
-};
-use cosmic::iced::{Border, Event, Length, Point, Rectangle, Size, Vector};
+use cosmic::iced::core::widget::{Tree, tree};
+use cosmic::iced::core::{Clipboard, Layout, Renderer as _, Shell, Widget, mouse, renderer};
+use cosmic::iced::{Border, Event, Point, Rectangle};
 use cosmic::widget::segmented_button::Entity;
 use cosmic::{Element, Renderer, Theme};
 
@@ -366,47 +365,14 @@ impl<Message> FavoriteRows<'_, Message> {
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for FavoriteRows<'_, Message> {
+    pass_to_content!(content: children, diff, size, layout, operate, overlay);
+
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
 
     fn state(&self) -> tree::State {
         tree::State::new(State::default())
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
     fn update(
@@ -656,23 +622,6 @@ impl<Message> Widget<Message, Theme, Renderer> for FavoriteRows<'_, Message> {
             },
             cosmic::iced::Color::from(theme.cosmic().accent_color()),
         );
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
     }
 
     fn drag_destinations(

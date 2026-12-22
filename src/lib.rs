@@ -50,6 +50,7 @@ mod mounter;
 mod mouse_area;
 mod name_check;
 pub mod operation;
+mod pass_to_content;
 pub mod scan;
 mod sidebar;
 mod spawn_detached;
