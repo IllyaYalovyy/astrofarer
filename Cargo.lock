@@ -391,7 +391,7 @@ checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
 name = "astrofarer"
-version = "1.14.30"
+version = "1.14.31"
 dependencies = [
  "anyhow",
  "astrofarer-core",
@@ -433,6 +433,7 @@ dependencies = [
  "percent-encoding",
  "png 0.18.1",
  "procfs",
+ "rayon",
  "recently-used-xbel",
  "regex",
  "rust-embed",

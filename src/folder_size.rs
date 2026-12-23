@@ -18,8 +18,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Semaphore;
 
-use crate::dir_size::{Skips, Total, WalkOptions, calculate_dir_size_with};
-use crate::item::{DirProgress, FsKind};
+use crate::dir_size::{MountKind, MountTable, Skips, Total, WalkOptions, calculate_dir_size_with};
+use crate::item::DirProgress;
 use crate::operation::{Controller, Operation};
 use crate::tab::Message;
 use crate::{fl, size_label};
@@ -130,79 +130,6 @@ pub(crate) fn compare_sizes(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MountKind {
-    Local,
-    /// Network storage, or something that may mount it when looked at.
-    Remote,
-    /// Kernel and desktop interfaces, which take up no storage.
-    Virtual,
-}
-
-fn mount_kind(fs_type: &str) -> MountKind {
-    match fs_type {
-        "proc" | "sysfs" | "devtmpfs" | "devpts" | "cgroup" | "cgroup2" | "securityfs"
-        | "debugfs" | "tracefs" | "configfs" | "pstore" | "bpf" | "mqueue" | "hugetlbfs"
-        | "fusectl" | "binfmt_misc" | "rpc_pipefs" | "efivarfs" | "selinuxfs" | "nsfs"
-        | "fuse.portal" => MountKind::Virtual,
-        "autofs" | "9p" | "virtiofs" | "fuse.curlftpfs" | "fuse.smbnetfs" | "fuse.jmtpfs"
-        | "fuse.simple-mtpfs" => MountKind::Remote,
-        _ if FsKind::from_fs_type(fs_type) == FsKind::Local => MountKind::Local,
-        _ => MountKind::Remote,
-    }
-}
-
-/// Mount points in mount order.
-#[derive(Debug, Default)]
-struct MountTable(Vec<(PathBuf, MountKind)>);
-
-impl MountTable {
-    /// The mounts of this moment. Reading them does not touch any of them.
-    #[cfg(target_os = "linux")]
-    fn current() -> Self {
-        match procfs::process::Process::myself().and_then(|process| process.mountinfo()) {
-            Ok(mounts) => Self(
-                mounts
-                    .into_iter()
-                    .map(|mount| (mount.mount_point, mount_kind(&mount.fs_type)))
-                    .collect(),
-            ),
-            Err(err) => {
-                // Without the table nothing is known to be local, so nothing is counted.
-                log::warn!("failed to get mount info: {err}");
-                Self(vec![(PathBuf::from("/"), MountKind::Remote)])
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn current() -> Self {
-        Self::default()
-    }
-
-    /// Kind of the filesystem holding `path`: that of the innermost mount, and the
-    /// latest of several on the same point.
-    fn kind_of(&self, path: &Path) -> MountKind {
-        self.0
-            .iter()
-            .filter(|(point, _)| path.starts_with(point))
-            .max_by_key(|(point, _)| point.components().count())
-            .map_or(MountKind::Local, |&(_, kind)| kind)
-    }
-
-    /// Mount points below `root` that a walk must not enter.
-    fn skips_below(&self, root: &Path) -> Skips {
-        self.0
-            .iter()
-            .filter(|(point, _)| point != root && point.starts_with(root))
-            .filter_map(|(point, _)| match self.kind_of(point) {
-                MountKind::Local => None,
-                kind => Some((point.clone(), kind == MountKind::Remote)),
-            })
-            .collect()
-    }
-}
-
 /// What may be counted at one location.
 #[derive(Debug)]
 struct Scope {
@@ -210,7 +137,7 @@ struct Scope {
     /// The location is on local storage and outside the trash.
     countable: bool,
     /// Mount points below the location that are not local storage.
-    skips: Arc<Skips>,
+    skips: Skips,
 }
 
 impl Scope {
@@ -220,7 +147,7 @@ impl Scope {
         Self {
             location: location.to_path_buf(),
             countable,
-            skips: Arc::new(mounts.skips_below(location)),
+            skips: mounts.skips_below(location),
         }
     }
 }
@@ -317,7 +244,14 @@ impl FolderSizes {
             self.stop();
         }
         self.scope
-            .get_or_insert_with(|| Scope::new(location, &MountTable::current()))
+            .get_or_insert_with(|| match MountTable::current() {
+                Some(mounts) => Scope::new(location, &mounts),
+                None => Scope {
+                    location: location.to_path_buf(),
+                    countable: false,
+                    skips: Skips::default(),
+                },
+            })
     }
 
     /// Whether folders at `location` are counted.
@@ -515,11 +449,8 @@ impl FolderSizes {
                 id: job.id,
                 path: job.path.clone(),
                 controller: job.controller.clone(),
-                skips: self
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.skips.clone())
-                    .unwrap_or_default(),
+                #[cfg(test)]
+                mounts: None,
                 slots: self.slots.clone(),
                 throttle: self.throttle,
                 started: self.walks_started.clone(),
@@ -534,7 +465,8 @@ struct Walk {
     id: u64,
     path: PathBuf,
     controller: Controller,
-    skips: Arc<Skips>,
+    #[cfg(test)]
+    mounts: Option<Arc<MountTable>>,
     slots: Arc<Semaphore>,
     throttle: Duration,
     started: Arc<AtomicU64>,
@@ -581,7 +513,8 @@ async fn count(walk: Walk, on_progress: impl FnMut(DirProgress) -> bool) -> Opti
         _ => return Some(FolderSize::Unknown),
     }
     let options = WalkOptions {
-        skips: walk.skips,
+        #[cfg(test)]
+        mounts: walk.mounts,
         max_workers: MAX_WORKERS,
         throttle: walk.throttle,
     };
@@ -607,6 +540,7 @@ async fn count(walk: Walk, on_progress: impl FnMut(DirProgress) -> bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dir_size::mount_kind;
     use notify_debouncer_full::notify::{self, RecursiveMode};
     use notify_debouncer_full::{DebounceEventResult, new_debouncer};
     use std::{fs, io};
@@ -774,20 +708,20 @@ mod tests {
         Ok(())
     }
 
-    fn walk_of(path: &Path, skips: Skips) -> Walk {
+    fn walk_of(path: &Path, mounts: MountTable) -> Walk {
         Walk {
             id: 0,
             path: path.to_path_buf(),
             controller: Controller::default(),
-            skips: Arc::new(skips),
+            mounts: Some(Arc::new(mounts)),
             slots: Arc::new(Semaphore::new(1)),
             throttle: Duration::ZERO,
             started: Arc::default(),
         }
     }
 
-    async fn counted(path: &Path, skips: Skips) -> FolderSize {
-        count(walk_of(path, skips), |_| true)
+    async fn counted(path: &Path, mounts: MountTable) -> FolderSize {
+        count(walk_of(path, mounts), |_| true)
             .await
             .expect("not cancelled")
     }
@@ -814,11 +748,11 @@ mod tests {
         lock(0o000)?;
         // Root reads anything, so there is nothing to report to it.
         let privileged = fs::read_dir(root.join("locked")).is_ok();
-        let whole = counted(&root.join("whole"), Skips::default()).await;
-        let partial = counted(&root.join("partial"), Skips::default()).await;
-        let locked = counted(&root.join("locked"), Skips::default()).await;
-        let link = counted(&root.join("link"), Skips::default()).await;
-        let missing = counted(&root.join("missing"), Skips::default()).await;
+        let whole = counted(&root.join("whole"), MountTable::default()).await;
+        let partial = counted(&root.join("partial"), MountTable::default()).await;
+        let locked = counted(&root.join("locked"), MountTable::default()).await;
+        let link = counted(&root.join("link"), MountTable::default()).await;
+        let missing = counted(&root.join("missing"), MountTable::default()).await;
         lock(0o755)?;
 
         assert_eq!(whole, FolderSize::Complete(300));
@@ -832,19 +766,158 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn walks_do_not_enter_skipped_mounts() -> io::Result<()> {
+    async fn both_counts_obey_mount_boundaries() -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
         let dir = tempfile::tempdir()?;
-        let root = dir.path().canonicalize()?;
-        for folder in ["remote", "virtual"] {
+        let root = dir
+            .path()
+            .canonicalize()?
+            .join(std::ffi::OsStr::from_bytes(b"parent \xff"));
+        fs::create_dir(&root)?;
+        for (folder, bytes) in [
+            ("Team Share\\040", 5000),
+            ("auto\tmount", 4000),
+            ("virtual\nmount", 3000),
+            ("local", 2000),
+        ] {
             fs::create_dir(root.join(folder))?;
-            fs::write(root.join(folder).join("big"), [0; 5000])?;
+            fs::write(root.join(folder).join("file"), vec![0; bytes])?;
         }
         fs::write(root.join("own"), [0; 10])?;
+        let mounts = |entries: &[(&str, &str)]| {
+            // An unrelated non-UTF-8 mount must not prevent any other count.
+            let mut table = b"9 1 0:9 / /outside-\xff rw - nfs4 host:/ rw\n".to_vec();
+            for (index, (name, kind)) in entries.iter().enumerate() {
+                table.extend(format!("{} 1 0:10 / ", index + 10).bytes());
+                for byte in root.join(name).as_os_str().as_bytes() {
+                    match byte {
+                        b' ' => table.extend(b"\\040"),
+                        b'\t' => table.extend(b"\\011"),
+                        b'\n' => table.extend(b"\\012"),
+                        b'\\' => table.extend(b"\\134"),
+                        byte => table.push(*byte),
+                    }
+                }
+                table.extend(format!(" rw shared:2 - {kind} none rw\n").bytes());
+            }
+            MountTable::from_mountinfo(&table).expect("Linux mount table")
+        };
+        let cases = [
+            (root.clone(), vec![], 14010, 5, false),
+            (
+                root.clone(),
+                vec![("virtual\nmount", "proc"), ("local", "ext4")],
+                11010,
+                4,
+                false,
+            ),
+            (
+                root.clone(),
+                vec![
+                    ("Team Share\\040", "nfs4"),
+                    ("virtual\nmount", "proc"),
+                    ("local", "ext4"),
+                ],
+                6010,
+                3,
+                true,
+            ),
+            (
+                root.clone(),
+                vec![
+                    ("auto\tmount", "autofs"),
+                    ("virtual\nmount", "proc"),
+                    ("local", "ext4"),
+                ],
+                7010,
+                3,
+                true,
+            ),
+            (
+                root.clone(),
+                vec![
+                    ("Team Share\\040", "nfs4"),
+                    ("auto\tmount", "autofs"),
+                    ("virtual\nmount", "proc"),
+                    ("local", "ext4"),
+                ],
+                2010,
+                2,
+                true,
+            ),
+            (
+                root.join("Team Share\\040"),
+                vec![("Team Share\\040", "nfs4")],
+                5000,
+                1,
+                false,
+            ),
+        ];
+        for (path, entries, bytes, files, incomplete) in cases {
+            let total = calculate_dir_size_with(
+                &path,
+                Controller::default(),
+                Duration::ZERO,
+                WalkOptions {
+                    mounts: Some(Arc::new(mounts(&entries))),
+                    ..WalkOptions::default()
+                },
+                |_| true,
+                &Arc::new(Semaphore::new(1)),
+            )
+            .await
+            .expect("details count");
+            assert_eq!(
+                total,
+                Total {
+                    progress: DirProgress { bytes, files },
+                    incomplete
+                }
+            );
+            assert_eq!(
+                counted(&path, mounts(&entries)).await,
+                FolderSize::from(total)
+            );
+        }
+        Ok(())
+    }
 
-        let skips = Skips::from_iter([(root.join("virtual"), false)]);
-        assert_eq!(counted(&root, skips).await, FolderSize::Complete(5010));
-        let skips = Skips::from_iter([(root.join("virtual"), false), (root.join("remote"), true)]);
-        assert_eq!(counted(&root, skips).await, FolderSize::Partial(10));
+    #[tokio::test]
+    async fn listable_folder_with_only_links_keeps_an_exact_count() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let locked = root.join("list-only");
+        fs::create_dir(&locked)?;
+        fs::write(root.join("own"), [0; 13])?;
+        symlink("../own", locked.join("link"))?;
+        symlink("missing", locked.join("dangling"))?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o400))?;
+
+        // A directory listing can supply symlink types without search permission.
+        let details = crate::dir_size::calculate_dir_size(
+            &root,
+            Controller::default(),
+            Duration::ZERO,
+            |_| true,
+        )
+        .await;
+        let list = counted(&root, MountTable::default()).await;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+
+        assert_eq!(
+            details.expect("details count"),
+            Total {
+                progress: DirProgress {
+                    bytes: 13,
+                    files: 1
+                },
+                incomplete: false,
+            }
+        );
+        assert_eq!(list, FolderSize::Complete(13));
         Ok(())
     }
 

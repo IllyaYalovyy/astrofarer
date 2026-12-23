@@ -177,6 +177,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Folder counts in Details omit network, automatic and virtual mounts below
+  the selected folder, just as list-view sizes do. Skipping network or automatic
+  mounts marks the count as partial. Local mounted drives are still counted.
+
 - Details and the status bar forget folder counts when a change to the folder
   is detected. Calculate again to get the new size and file count.
 

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::item::DirProgress;
+use crate::item::{DirProgress, FsKind};
 use crate::operation::{Controller, ControllerState, OperationError};
 
 /// Most threads that walk one folder. Directory walks are bound by file system
@@ -41,10 +41,123 @@ fn worker_count() -> usize {
 /// leaving one out makes the total incomplete.
 pub(crate) type Skips = FxHashMap<PathBuf, bool>;
 
-/// How one walk differs from the default of counting everything as fast as it can.
+/// How a mounted filesystem contributes to a folder count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MountKind {
+    Local,
+    /// Network storage, or something that may mount it when looked at.
+    Remote,
+    /// Kernel and desktop interfaces, which take up no storage.
+    Virtual,
+}
+
+/// Classifies the filesystem type reported by the mount table.
+pub(crate) fn mount_kind(fs_type: &str) -> MountKind {
+    match fs_type {
+        "proc" | "sysfs" | "devtmpfs" | "devpts" | "cgroup" | "cgroup2" | "securityfs"
+        | "debugfs" | "tracefs" | "configfs" | "pstore" | "bpf" | "mqueue" | "hugetlbfs"
+        | "fusectl" | "binfmt_misc" | "rpc_pipefs" | "efivarfs" | "selinuxfs" | "nsfs"
+        | "fuse.portal" => MountKind::Virtual,
+        "autofs" | "9p" | "virtiofs" | "fuse.curlftpfs" | "fuse.smbnetfs" | "fuse.jmtpfs"
+        | "fuse.simple-mtpfs" => MountKind::Remote,
+        _ if FsKind::from_fs_type(fs_type) == FsKind::Local => MountKind::Local,
+        _ => MountKind::Remote,
+    }
+}
+
+/// Mount points in mount order.
+#[derive(Debug, Default)]
+pub(crate) struct MountTable(pub(crate) Vec<(PathBuf, MountKind)>);
+
+impl MountTable {
+    /// The mounts of this moment. Reading them does not touch any of them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current() -> Option<Self> {
+        match std::fs::read("/proc/self/mountinfo").and_then(|bytes| Self::from_mountinfo(&bytes)) {
+            Ok(mounts) => Some(mounts),
+            Err(err) => {
+                log::warn!("failed to get mount info: {err}");
+                None
+            }
+        }
+    }
+
+    /// Linux mountinfo escapes four path bytes but otherwise preserves the
+    /// original filename bytes, including paths that are not UTF-8.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn from_mountinfo(bytes: &[u8]) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStringExt;
+
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid mountinfo");
+        let mut mounts = Vec::new();
+        for line in bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let mut fields = line.split(|&byte| byte == b' ');
+            let point = fields.nth(4).ok_or_else(invalid)?;
+            fields.find(|&field| field == b"-").ok_or_else(invalid)?;
+            let fs_type = fields.next().ok_or_else(invalid)?;
+
+            let mut path = Vec::with_capacity(point.len());
+            let mut remaining = point;
+            while let Some((&byte, rest)) = remaining.split_first() {
+                if byte == b'\\' {
+                    let decoded = match rest.get(..3) {
+                        Some(b"040") => b' ',
+                        Some(b"011") => b'\t',
+                        Some(b"012") => b'\n',
+                        Some(b"134") => b'\\',
+                        _ => return Err(invalid()),
+                    };
+                    path.push(decoded);
+                    remaining = &rest[3..];
+                } else {
+                    path.push(byte);
+                    remaining = rest;
+                }
+            }
+            mounts.push((
+                PathBuf::from(std::ffi::OsString::from_vec(path)),
+                mount_kind(&String::from_utf8_lossy(fs_type)),
+            ));
+        }
+        Ok(Self(mounts))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn current() -> Option<Self> {
+        Some(Self::default())
+    }
+
+    /// Kind of the filesystem holding `path`: that of the innermost mount, and the
+    /// latest of several on the same point.
+    pub(crate) fn kind_of(&self, path: &Path) -> MountKind {
+        self.0
+            .iter()
+            .filter(|(point, _)| path.starts_with(point))
+            .max_by_key(|(point, _)| point.components().count())
+            .map_or(MountKind::Local, |&(_, kind)| kind)
+    }
+
+    /// Mount points below `root` that a walk must not enter.
+    pub(crate) fn skips_below(&self, root: &Path) -> Skips {
+        self.0
+            .iter()
+            .filter(|(point, _)| point != root && point.starts_with(root))
+            .filter_map(|(point, _)| match self.kind_of(point) {
+                MountKind::Local => None,
+                kind => Some((point.clone(), kind == MountKind::Remote)),
+            })
+            .collect()
+    }
+}
+
+/// How one walk differs from the default of counting as fast as it can.
 #[derive(Clone, Debug)]
 pub(crate) struct WalkOptions {
-    pub skips: Arc<Skips>,
+    #[cfg(test)]
+    pub mounts: Option<Arc<MountTable>>,
     /// Further limit below [`MAX_WORKERS`].
     pub max_workers: usize,
     /// Pause before each entry, so that tests can keep a small walk running.
@@ -54,7 +167,8 @@ pub(crate) struct WalkOptions {
 impl Default for WalkOptions {
     fn default() -> Self {
         Self {
-            skips: Arc::default(),
+            #[cfg(test)]
+            mounts: None,
             max_workers: MAX_WORKERS,
             throttle: Duration::ZERO,
         }
@@ -65,7 +179,7 @@ impl Default for WalkOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Total {
     pub progress: DirProgress,
-    /// Something below the root could not be read, so the totals are a lower bound.
+    /// Storage below the root was skipped or could not be read.
     pub incomplete: bool,
 }
 
@@ -138,41 +252,80 @@ impl Shared {
         }
     }
 
-    /// Counts one walked entry, if a regular file. Symlinks are not followed.
-    fn visit(
-        &self,
-        entry_res: Result<ignore::DirEntry, ignore::Error>,
-        tx: &mpsc::UnboundedSender<DirProgress>,
-    ) -> ignore::WalkState {
+    /// Counts a directory entry after the mount check has been made.
+    fn visit<'scope>(
+        &'scope self,
+        path: PathBuf,
+        file_type: std::fs::FileType,
+        skips: &'scope Skips,
+        tx: &'scope mpsc::UnboundedSender<DirProgress>,
+        scope: &rayon::Scope<'scope>,
+    ) {
         if !self.keep_going() {
-            return ignore::WalkState::Quit;
+            return;
         }
         if !self.options.throttle.is_zero() {
             thread::sleep(self.options.throttle);
         }
-        match entry_res {
-            Ok(entry) if entry.depth() > 0 => {
-                if entry.file_type().is_some_and(|t| t.is_file()) {
-                    match entry.metadata() {
-                        Ok(metadata) => {
-                            self.files.fetch_add(1, Ordering::Relaxed);
-                            self.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
-                        }
-                        Err(err) => self.unreadable(err.io_error()),
-                    }
+        if file_type.is_file() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    self.files.fetch_add(1, Ordering::Relaxed);
+                    self.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
                 }
-                self.report(tx);
+                Ok(_) => {}
+                Err(err) => self.unreadable(Some(&err)),
             }
-            Ok(_) => {}
-            Err(err) => self.unreadable(err.io_error()),
+        } else if file_type.is_dir() {
+            self.walk_dir(&path, skips, tx, scope);
         }
-        ignore::WalkState::Continue
+        self.report(tx);
     }
 
-    /// Counts everything below `path`; runs on a blocking thread.
+    /// Compares entry names before any metadata lookup, even on filesystems
+    /// whose directory entries do not contain a file type.
+    fn walk_dir<'scope>(
+        &'scope self,
+        path: &Path,
+        skips: &'scope Skips,
+        tx: &'scope mpsc::UnboundedSender<DirProgress>,
+        scope: &rayon::Scope<'scope>,
+    ) {
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(err) => return self.unreadable(Some(&err)),
+        };
+        for entry in entries {
+            if !self.keep_going() {
+                return;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    self.unreadable(Some(&err));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if let Some(&incomplete) = skips.get(&path) {
+                if incomplete {
+                    self.incomplete.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) => {
+                    self.unreadable(Some(&err));
+                    continue;
+                }
+            };
+            scope.spawn(move |scope| self.visit(path, file_type, skips, tx, scope));
+        }
+    }
+
+    /// Counts regular files below the selected root on blocking threads.
     fn walk(self: &Arc<Self>, path: &Path, tx: mpsc::UnboundedSender<DirProgress>) {
-        // Like the root of a `WalkDir`, a root symlink is followed. `ignore`
-        // does not, so it gets the resolved path.
         let root = match std::fs::metadata(path) {
             Ok(metadata) if metadata.is_file() => {
                 self.files.store(1, Ordering::Relaxed);
@@ -186,27 +339,28 @@ impl Shared {
             Ok(_) => return,
             Err(_) => return self.unreadable(None),
         };
-        // No filters: hidden and ignored files take up space too.
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder
-            .standard_filters(false)
-            .threads(worker_count().min(self.options.max_workers));
-        if !self.options.skips.is_empty() {
-            let shared = self.clone();
-            builder.filter_entry(move |entry| match shared.options.skips.get(entry.path()) {
-                Some(&incomplete) => {
-                    if incomplete {
-                        shared.incomplete.store(true, Ordering::Relaxed);
-                    }
-                    false
-                }
-                None => true,
-            });
-        }
-        builder.build_parallel().run(|| {
-            let tx = tx.clone();
-            Box::new(move |entry_res| self.visit(entry_res, &tx))
-        });
+        let mounts = MountTable::current();
+        #[cfg(test)]
+        let mounts = self.options.mounts.as_deref().or(mounts.as_ref());
+        #[cfg(not(test))]
+        let mounts = mounts.as_ref();
+        let Some(mounts) = mounts else {
+            // A walk cannot safely distinguish storage from mount points.
+            return self.unreadable(None);
+        };
+        let skips = mounts.skips_below(&root);
+
+        let pool = match rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_count().min(self.options.max_workers))
+            .build()
+        {
+            Ok(pool) => pool,
+            Err(err) => {
+                log::warn!("failed to start directory size workers: {err}");
+                return self.unreadable(None);
+            }
+        };
+        pool.scope(|scope| self.walk_dir(&root, &skips, &tx, scope));
     }
 }
 
