@@ -3143,7 +3143,8 @@ async fn encrypted_7z_requires_its_password_to_extract() {
                 kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
                     next_archive: 0,
                     ..
-                })
+                }),
+                ..
             })
         ));
         assert!(snapshot(&out).is_empty());
@@ -3226,7 +3227,8 @@ async fn zip_with_password_requires_that_password_to_extract() {
             kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
                 next_archive: 0,
                 ..
-            })
+            }),
+            ..
         })
     ));
     let wrong = perform(extract_op(&archive, &out, Some("wrong"))).await;
@@ -3236,7 +3238,8 @@ async fn zip_with_password_requires_that_password_to_extract() {
             kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
                 next_archive: 0,
                 ..
-            })
+            }),
+            ..
         })
     ));
 

@@ -177,6 +177,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Details and the status bar forget folder counts when a change to the folder
+  is detected. Calculate again to get the new size and file count.
+
 - Content searches show direct file matches while LocalSearch is still answering,
   then include its indexed matches without duplicates.
 

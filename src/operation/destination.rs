@@ -160,6 +160,7 @@ pub(crate) fn left_behind(error: OperationError, path: &Path) -> OperationError 
     let note = fl!("temporary-left-behind", path = path.display().to_string());
     OperationError {
         kind: OperationErrorType::LeftBehind(format!("{error}\n{note}")),
+        changed: error.changed,
     }
 }
 

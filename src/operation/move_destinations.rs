@@ -384,9 +384,14 @@ mod tests {
         let controller = Controller::default();
         let pairs = vec![(a, batch.join("a")), (b, batch.join("b"))];
         let mut destinations = MoveDestinations::default();
-        let moves = rename_move_items(pairs, &mut destinations, &controller, async |from, to| {
-            compio::fs::rename(from, to).await
-        });
+        let mut changed = Vec::new();
+        let moves = rename_move_items(
+            pairs,
+            &mut destinations,
+            &mut changed,
+            &controller,
+            async |from, to| compio::fs::rename(from, to).await,
+        );
         let other = async {
             started_rx.await.unwrap();
             move_job(vec![c.clone()], unrelated.clone(), Controller::default())
@@ -547,6 +552,7 @@ mod tests {
                 let result = rename_move_items(
                     vec![a.clone(), b.clone()],
                     &mut MoveDestinations::default(),
+                    &mut Vec::new(),
                     &controller,
                     async |from, to| {
                         let result = compio::fs::rename(from, to).await;
@@ -769,16 +775,21 @@ mod tests {
                 .await
                 .unwrap();
             let numbered = pairs[1].1.clone();
-            let (renamed, pending) =
-                rename_move_items(pairs, &mut destinations, &controller, async |from, to| {
+            let (renamed, pending) = rename_move_items(
+                pairs,
+                &mut destinations,
+                &mut Vec::new(),
+                &controller,
+                async |from, to| {
                     if from == x {
                         Err(io::Error::from_raw_os_error(libc::EXDEV))
                     } else {
                         compio::fs::rename(from, to).await
                     }
-                })
-                .await
-                .unwrap();
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(renamed, 1);
             assert_eq!(pending, [(x.clone(), to.join("a"))]);
             let mut context = Context::new(controller)
@@ -833,12 +844,15 @@ mod tests {
             .await
             .unwrap();
         let numbered = pairs[1].1.clone();
-        let (renamed, pending) =
-            rename_move_items(pairs, &mut destinations, &controller, async |from, to| {
-                compio::fs::rename(from, to).await
-            })
-            .await
-            .unwrap();
+        let (renamed, pending) = rename_move_items(
+            pairs,
+            &mut destinations,
+            &mut Vec::new(),
+            &controller,
+            async |from, to| compio::fs::rename(from, to).await,
+        )
+        .await
+        .unwrap();
         assert_eq!(renamed, 1);
         assert_eq!(pending, [(first.clone(), mount.clone())]);
 

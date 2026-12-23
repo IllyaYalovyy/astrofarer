@@ -331,6 +331,7 @@ async fn with_late_arrival(
             let (renamed, pending) = crate::operation::rename_move_items(
                 pairs,
                 &mut MoveDestinations::default(),
+                &mut Vec::new(),
                 &Controller::default(),
                 async |from, to| {
                     late.take().unwrap()(to);
@@ -1501,12 +1502,15 @@ async fn start_ancestor_merge(
         .await
         .unwrap();
     let numbered = pairs[1].1.clone();
-    let (renamed, pending) =
-        super::super::rename_move_items(pairs, &mut destinations, &controller, async |from, to| {
-            compio::fs::rename(from, to).await
-        })
-        .await
-        .unwrap();
+    let (renamed, pending) = super::super::rename_move_items(
+        pairs,
+        &mut destinations,
+        &mut Vec::new(),
+        &controller,
+        async |from, to| compio::fs::rename(from, to).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(renamed, 1);
     assert_eq!(pending, [(first.to_owned(), dest.join("d"))]);
     let mut context = Context::new(controller)

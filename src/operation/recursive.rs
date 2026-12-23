@@ -105,7 +105,10 @@ fn with_note(error: OperationError, note: Note) -> OperationError {
         }
         (kind, _) => kind,
     };
-    OperationError { kind }
+    OperationError {
+        kind,
+        changed: error.changed,
+    }
 }
 
 /// What the current write left under the name it was given.
@@ -899,6 +902,14 @@ impl OpResult {
         }
     }
 
+    /// A successful step that used an existing entry without changing it.
+    const fn unchanged() -> Self {
+        Self {
+            flow: OpFlow::Continue,
+            sync_file: None,
+        }
+    }
+
     const fn skip() -> Self {
         Self {
             flow: OpFlow::Skip,
@@ -941,6 +952,9 @@ pub struct Context {
     verify: bool,
     /// What the current write left, which tells what may be removed if it fails.
     written: Written,
+    /// Which sides of the current step may have been changed.
+    destination_touched: bool,
+    source_touched: bool,
     /// What to tell with the failure of the current step.
     note: Option<Note>,
     /// Whether the name chosen for the current file was taken after it was checked.
@@ -1033,6 +1047,8 @@ impl Context {
             move_destinations: None,
             verify: false,
             written: Written::Nothing,
+            destination_touched: false,
+            source_touched: false,
             note: None,
             name_taken: false,
             keeping_both: false,
@@ -1360,6 +1376,7 @@ impl Context {
             }
         };
         let mut remaining_items = items.len();
+        let mut changed_paths: HashSet<_> = self.op_sel.changed.iter().cloned().collect();
         for (current_ops, (item, mut op)) in ops.into_iter().enumerate() {
             self.controller
                 .check()
@@ -1434,7 +1451,23 @@ impl Context {
                     .await
                     .map_err(|s| OperationError::from_state(s, &self.controller))?;
             }
-            let result = op.run(self, progress, protected).await.map_err(|err| {
+            self.destination_touched = false;
+            self.source_touched = false;
+            let result = op.run(self, progress, protected).await;
+            if self.source_touched && changed_paths.insert(from_root.clone()) {
+                self.op_sel.changed.push(from_root.clone());
+            }
+            if self.destination_touched {
+                let destination = if is_root {
+                    &op.to
+                } else {
+                    redirected.get(&item).unwrap_or(to_root)
+                };
+                if changed_paths.insert(destination.clone()) {
+                    self.op_sel.changed.push(destination.clone());
+                }
+            }
+            let result = result.map_err(|err| {
                 let error = match err.downcast_ref::<GioCopyError>() {
                     Some(GioCopyError::Controller(error)) => error.clone(),
                     #[cfg(feature = "gvfs")]
@@ -1552,7 +1585,9 @@ impl Context {
                         self.op_sel.selected.push(op.to);
                     }
                 }
-                OpFlow::Cancelled => return Ok(OpFlow::Cancelled),
+                OpFlow::Cancelled => {
+                    return Ok(OpFlow::Cancelled);
+                }
             }
         }
 
@@ -1664,7 +1699,7 @@ impl Context {
     }
 
     /// Stage large new copies while holding the destination name.
-    async fn stage_copy(&self, from: &Path, to: &Path) -> Option<ActiveCopy> {
+    async fn stage_copy(&mut self, from: &Path, to: &Path) -> Option<ActiveCopy> {
         #[cfg(feature = "gvfs")]
         if is_gvfs_fuse_path(from) || is_gvfs_fuse_path(to) {
             return None;
@@ -1674,9 +1709,15 @@ impl Context {
             return None;
         }
         let to = to.to_path_buf();
-        compio::runtime::spawn_blocking(move || ActiveCopy::create(&to, source))
-            .await
-            .ok()?
+        let (result, touched) = compio::runtime::spawn_blocking(move || {
+            let mut touched = false;
+            let result = ActiveCopy::create(&to, source, &mut touched);
+            (result, touched)
+        })
+        .await
+        .ok()?;
+        self.destination_touched |= touched;
+        result
             .inspect_err(|err| log::warn!("copying without staging: {err}"))
             .ok()
     }
@@ -1834,7 +1875,7 @@ impl Context {
                         // A cross-mount copy must have independent file contents.
                         return Ok(ControlFlow::Continue((op.to.clone(), true)));
                     }
-                    return Ok(ControlFlow::Break(OpResult::continue_with(None)));
+                    return Ok(ControlFlow::Break(OpResult::unchanged()));
                 }
                 Ok(ControlFlow::Continue((op.to.clone(), true)))
             }
@@ -2016,7 +2057,7 @@ impl Op {
             return Ok(OpResult::skip());
         }
         if self.is_cleanup && matches!(self.skipped.commit.get(), Commit::Renamed) {
-            return Ok(OpResult::continue_with(None));
+            return Ok(OpResult::unchanged());
         }
         if self.is_cleanup
             && ctx.has_reused_destination
@@ -2104,7 +2145,10 @@ impl Op {
                     compio::fs::hard_link(&self.from, &link).await
                 }
                 .await;
-                match destination::acknowledge(Stage::Publish, &link, linked) {
+                let linked = destination::acknowledge(Stage::Publish, &link, linked);
+                ctx.destination_touched |=
+                    linked.is_ok() || linked.as_ref().is_err_and(destination::unanswered);
+                match linked {
                     Ok(()) => {
                         if overwrite {
                             self.rename_into_place(ctx, &link).await?;
@@ -2170,14 +2214,24 @@ impl Op {
                 })
                 .await
                 .map_err(super::wrap_compio_spawn_error)?;
-                destination::acknowledge(Stage::Publish, &self.to, renamed)
-                    .map_err(|err| ctx.commit_error(err))?;
+                let renamed = destination::acknowledge(Stage::Publish, &self.to, renamed);
+                ctx.destination_touched |=
+                    renamed.is_ok() || renamed.as_ref().is_err_and(destination::unanswered);
+                renamed.map_err(|err| ctx.commit_error(err))?;
             }
             OpKind::Mkdir => {
                 ctx.check_move().await?;
-                compio::fs::create_dir_all(&self.to)
+                let existed = compio::fs::metadata(&self.to)
                     .await
-                    .map_err(|err| ctx.commit_error(err))?;
+                    .is_ok_and(|metadata| metadata.is_dir());
+                ctx.check_move().await?;
+                let created = compio::fs::create_dir_all(&self.to).await;
+                ctx.destination_touched |= !existed
+                    && (created.is_ok() || created.as_ref().is_err_and(destination::unanswered));
+                created.map_err(|err| ctx.commit_error(err))?;
+                if existed {
+                    return Ok(OpResult::unchanged());
+                }
             }
             OpKind::Remove => {
                 if let Some(reused) = self.skipped.reused.get()
@@ -2206,10 +2260,16 @@ impl Op {
                                 the move, or the move was stopped"
                         .into());
                 }
-                compio::fs::remove_file(&self.from).await?;
+                let removed = compio::fs::remove_file(&self.from).await;
+                ctx.source_touched |=
+                    removed.is_ok() || removed.as_ref().is_err_and(destination::unanswered);
+                removed?;
             }
             OpKind::Rmdir => {
-                compio::fs::remove_dir(&self.from).await?;
+                let removed = compio::fs::remove_dir(&self.from).await;
+                ctx.source_touched |=
+                    removed.is_ok() || removed.as_ref().is_err_and(destination::unanswered);
+                removed?;
             }
             OpKind::Symlink { ref target, .. } => {
                 let target = target.clone();
@@ -2231,8 +2291,10 @@ impl Op {
                 let listed = fs::read_link(&self.from)? == target;
                 ctx.check_move().await?;
                 let linked = std::os::unix::fs::symlink(&target, &link);
-                destination::acknowledge(Stage::Publish, &link, linked)
-                    .map_err(|err| self.create_error(ctx, err, overwrite))?;
+                let linked = destination::acknowledge(Stage::Publish, &link, linked);
+                ctx.destination_touched |=
+                    linked.is_ok() || linked.as_ref().is_err_and(destination::unanswered);
+                linked.map_err(|err| self.create_error(ctx, err, overwrite))?;
                 if overwrite {
                     self.rename_into_place(ctx, &link).await?;
                 }
@@ -2319,7 +2381,12 @@ impl Op {
         })
         .await
         .map_err(super::wrap_compio_spawn_error)?;
-        match destination::acknowledge(Stage::Publish, &self.to, renamed) {
+        let renamed = destination::acknowledge(Stage::Publish, &self.to, renamed);
+        if renamed.is_ok() || renamed.as_ref().is_err_and(destination::unanswered) {
+            ctx.source_touched = true;
+            ctx.destination_touched = true;
+        }
+        match renamed {
             Ok(()) => {
                 self.skipped.commit.set(Commit::Renamed);
                 // The source is gone, so this file is moved whatever fails later
@@ -2613,6 +2680,10 @@ impl Op {
         } else {
             to_file_open_result
         };
+        ctx.destination_touched |= to_file_open_result.is_ok()
+            || to_file_open_result
+                .as_ref()
+                .is_err_and(destination::unanswered);
         // The destination may have been created even if the source open failed.
         if saved.is_none()
             && let Ok(file) = &to_file_open_result
@@ -2857,7 +2928,10 @@ impl Op {
                 source = source
             )),
         };
-        GioCopyError::Controller(OperationError { kind })
+        GioCopyError::Controller(OperationError {
+            kind,
+            changed: Vec::new(),
+        })
     }
 
     /// Fallback mechanism in the event that unsupported I/O error errors occur.
@@ -2973,6 +3047,8 @@ impl Op {
             // A service can report cancellation before outstanding remote writes finish.
             // Even a completed copy must stay under its current name after a cancellation.
             ctx.written = Written::Unknown;
+            ctx.destination_touched |=
+                !matches!(&result, Some(Err(err)) if err.matches(gio::IOErrorEnum::Exists));
             let error = self.gio_stopped(result, remote);
             ctx.controller.cancel();
             return Err(error.into());
@@ -2997,9 +3073,12 @@ impl Op {
                     ctx.note = Some(Note::Advice(fl!("copy-not-created", path = path)));
                 }
             }
+            ctx.destination_touched |=
+                !already_exists(&err) && (!nothing || progress.current_bytes > 0);
             return Err(err.into());
         }
 
+        ctx.destination_touched = true;
         if !ctx.moving {
             return Ok(OpResult::continue_with(None));
         }

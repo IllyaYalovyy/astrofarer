@@ -21,7 +21,8 @@ fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
 /// Lists the folder a tab shows, as its rescan would.
 fn scan(app: &mut App, entity: Entity) {
     let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
-    let (_, mut items) = tab.location.scan(IconSizes::default());
+    let (parent, mut items) = tab.location.scan(IconSizes::default());
+    tab.parent_item_opt = parent;
     items.sort_by(|a, b| a.name.cmp(&b.name));
     tab.set_items(items);
 }
@@ -1886,7 +1887,7 @@ fn perform_answering(
 fn perform_operation(
     operation: Operation,
     controller: Controller,
-    answer: impl Fn(&str) -> ReplaceResult,
+    mut answer: impl FnMut(&str) -> ReplaceResult,
 ) -> (
     Vec<String>,
     Result<crate::operation::OperationSelection, crate::operation::OperationError>,
@@ -2565,5 +2566,562 @@ fn sync_plan_agrees_with_the_copy_for_every_pairing_of_kinds() {
                 .collect()
         };
         assert_eq!(absent, expected, "nested: {nested}");
+    }
+}
+
+#[test]
+fn details_counts_follow_operations_and_external_notifications() {
+    use crate::item::{DirProgress, DirSize};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (tmp, a, b) = folders();
+    let mut app = app_in(tmp.path());
+    let entity = app.tab_model.active();
+    scan(&mut app, entity);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = new_debouncer(
+        Duration::from_millis(50),
+        None,
+        move |events: notify_debouncer_full::DebounceEventResult| {
+            tx.send(events).ok();
+        },
+    )
+    .unwrap();
+    let _ = app.update(Message::NotifyWatcher(WatcherWrapper {
+        watcher_opt: Some(watcher),
+    }));
+
+    let count = |app: &mut App, path: &Path| {
+        let _ = app.update(Message::TabMessage(
+            Some(entity),
+            tab::Message::CalculateDirSizes(vec![path.to_path_buf()]),
+        ));
+        let tab = app.tab_model.data::<Tab>(entity).unwrap();
+        let item = tab
+            .items_opt()
+            .unwrap()
+            .iter()
+            .find(|item| item.path_opt().is_some_and(|p| p == path))
+            .unwrap();
+        let Some(DirSize::Calculating(id, _)) = tab.dir_size(item) else {
+            panic!("a walk should be started");
+        };
+        let id = *id;
+        let total = runtime
+            .block_on(crate::dir_size::calculate_dir_size(
+                path,
+                Controller::default(),
+                Duration::ZERO,
+                |_| true,
+            ))
+            .unwrap();
+        let _ = app.update(Message::TabMessage(
+            Some(entity),
+            tab::Message::DirectorySize(
+                id,
+                DirSize::Directory {
+                    counted: total.progress,
+                    partial: total.incomplete,
+                },
+            ),
+        ));
+    };
+    let size = |app: &App, path: &Path| {
+        let tab = app.tab_model.data::<Tab>(entity).unwrap();
+        let item = tab
+            .items_opt()
+            .unwrap()
+            .iter()
+            .find(|item| item.path_opt().is_some_and(|p| p == path))
+            .unwrap();
+        tab.dir_size(item).cloned()
+    };
+
+    count(&mut app, &a);
+    count(&mut app, &b);
+    let original = size(&app, &a);
+    let previous = size(&app, &b);
+
+    // Same-folder paste chooses a numbered destination, not the source.
+    let duplicate = crate::operation::copy_unique_path(&a, tmp.path());
+    let id = app.pending_operation_id;
+    let _duplicate_task = app.operation(Operation::Copy {
+        paths: vec![a.clone()],
+        to: tmp.path().to_path_buf(),
+        verify: false,
+    });
+    perform_answering(&mut app, id, |_| ReplaceResult::Replace(false));
+    assert!(duplicate.join("apple.txt").is_file());
+    assert_eq!(size(&app, &a), original);
+    assert_eq!(size(&app, &b), previous);
+
+    // Linux provides a separate tmpfs for a real cross-device drag.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let destination = tempfile::tempdir_in("/dev/shm").unwrap();
+        assert_ne!(
+            fs::metadata(&a).unwrap().dev(),
+            fs::metadata(destination.path()).unwrap().dev(),
+            "the drag must cross devices"
+        );
+        let id = app.pending_operation_id;
+        let _drag_task = app.operation(Operation::Move {
+            paths: vec![a.clone()],
+            to: destination.path().to_path_buf(),
+            cross_device_copy: true,
+            verify: false,
+        });
+        perform_answering(&mut app, id, |_| ReplaceResult::Replace(false));
+        assert_eq!(
+            fs::read(destination.path().join("a/apple.txt")).unwrap(),
+            fs::read(a.join("apple.txt")).unwrap()
+        );
+        assert_eq!(size(&app, &a), original);
+        assert_eq!(size(&app, &b), previous);
+    }
+
+    let copy = Operation::Copy {
+        paths: vec![b.join("banana.txt")],
+        to: a.clone(),
+        verify: false,
+    };
+    let id = app.pending_operation_id;
+    let _copy_task = app.operation(copy);
+    perform_answering(&mut app, id, |_| ReplaceResult::Replace(false));
+    assert!(a.join("banana.txt").is_file());
+    assert_eq!(size(&app, &a), None);
+    assert_eq!(size(&app, &b), previous);
+    count(&mut app, &a);
+    assert_eq!(
+        size(&app, &a),
+        Some(DirSize::Directory {
+            counted: DirProgress {
+                bytes: 30,
+                files: 3
+            },
+            partial: false,
+        })
+    );
+
+    let id = app.pending_operation_id;
+    let _move_task = app.operation(Operation::Move {
+        paths: vec![a.join("banana.txt")],
+        to: tmp.path().to_path_buf(),
+        cross_device_copy: false,
+        verify: false,
+    });
+    perform_answering(&mut app, id, |_| ReplaceResult::Replace(false));
+    assert!(!a.join("banana.txt").exists());
+    assert_eq!(size(&app, &a), None);
+    assert_eq!(size(&app, &b), previous);
+
+    // A different program writes directly inside the counted folder. Deliver
+    // the real notification from the watcher, including its actual path.
+    let external = b.join("external.txt");
+    fs::write(&external, b"external").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap()
+            .unwrap();
+        let events: Vec<_> = events
+            .into_iter()
+            .filter(|event| !event.kind.is_access())
+            .collect();
+        let external_noticed = events.iter().any(|event| event.paths.contains(&external));
+        let _ = app.update(Message::NotifyEvents(events));
+        if external_noticed {
+            break;
+        }
+    }
+    assert_eq!(size(&app, &b), None);
+    count(&mut app, &b);
+    assert_eq!(
+        size(&app, &b),
+        Some(DirSize::Directory {
+            counted: DirProgress {
+                bytes: 18,
+                files: 2
+            },
+            partial: false,
+        })
+    );
+}
+
+#[test]
+fn details_search_results_keep_the_selection_after_a_counted_folder_changes() {
+    use crate::item::{DirProgress, DirSize};
+    use cosmic::iced::advanced::subscription::into_recipes;
+    use cosmic::iced::futures::StreamExt;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("album-a");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(tmp.path().join("album-b")).unwrap();
+    fs::write(folder.join("first"), [0; 1000]).unwrap();
+    let mut app = app_in(tmp.path());
+    let entity = app.tab_model.active();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = new_debouncer(
+        Duration::from_millis(50),
+        None,
+        move |events: notify_debouncer_full::DebounceEventResult| {
+            let _ = tx.send(events);
+        },
+    )
+    .unwrap();
+    let _ = app.update(Message::NotifyWatcher(WatcherWrapper {
+        watcher_opt: Some(watcher),
+    }));
+
+    let task = app.search_set(entity, Some("album".into()), None);
+    for message in run_task(&runtime, task) {
+        let _ = app.update(message);
+    }
+    let subscriptions = app.tab_model.data::<Tab>(entity).unwrap().subscription();
+    runtime.block_on(async {
+        let streams = into_recipes(subscriptions)
+            .into_iter()
+            .map(|recipe| recipe.stream(futures::stream::empty().boxed()));
+        let mut messages = futures::stream::select_all(streams);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let message = messages.next().await.unwrap();
+                let finished = matches!(message, tab::Message::SearchReady(true));
+                let _ = app.update(Message::TabMessage(Some(entity), message));
+                if finished {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    });
+    select(&mut app, entity, "album-a");
+    let search = app.tab_model.data::<Tab>(entity).unwrap().location.clone();
+    assert_eq!(
+        app.tab_model
+            .data::<Tab>(entity)
+            .unwrap()
+            .items_opt()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let _ = app.update(Message::TabMessage(
+        Some(entity),
+        tab::Message::CalculateDirSizes(vec![folder.clone()]),
+    ));
+    let tab = app.tab_model.data::<Tab>(entity).unwrap();
+    let item = tab
+        .items_opt()
+        .unwrap()
+        .iter()
+        .find(|item| item.path_opt() == Some(&folder))
+        .unwrap();
+    let Some(DirSize::Calculating(id, _)) = tab.dir_size(item) else {
+        panic!("count should run")
+    };
+    let id = *id;
+    let total = runtime
+        .block_on(crate::dir_size::calculate_dir_size(
+            &folder,
+            Controller::default(),
+            Duration::ZERO,
+            |_| true,
+        ))
+        .unwrap();
+    assert_eq!(
+        total.progress,
+        DirProgress {
+            bytes: 1000,
+            files: 1
+        }
+    );
+    let _ = app.update(Message::TabMessage(
+        Some(entity),
+        tab::Message::DirectorySize(
+            id,
+            DirSize::Directory {
+                counted: total.progress,
+                partial: false,
+            },
+        ),
+    ));
+
+    let external = folder.join("external");
+    fs::write(&external, [0; 3000]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .unwrap();
+        let events: Vec<_> = events
+            .into_iter()
+            .filter(|event| !event.kind.is_access())
+            .collect();
+        let noticed = events.iter().any(|event| event.paths.contains(&external));
+        let _ = app.update(Message::NotifyEvents(events));
+        if noticed {
+            break;
+        }
+    }
+    let tab = app.tab_model.data::<Tab>(entity).unwrap();
+    assert_eq!(tab.location, search);
+    assert_eq!(tab.items_opt().unwrap().len(), 2);
+    assert_eq!(selected_names(&app, entity), ["album-a"]);
+    let item = tab
+        .items_opt()
+        .unwrap()
+        .iter()
+        .find(|item| item.path_opt() == Some(&folder))
+        .unwrap();
+    assert_eq!(tab.dir_size(item), None);
+}
+
+/// The same operation outcomes must invalidate only folders that received changes.
+#[test]
+fn details_counts_follow_copy_and_move_on_every_ending() {
+    use crate::item::DirSize;
+    use crate::operation::destination::{
+        Stage,
+        fault::{Disconnect, LostAck},
+    };
+    use crate::operation::reader::throttle::Throttle;
+    use std::sync::atomic::Ordering;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+
+    for scenario in ["paste", "duplicate", "move", "drag"] {
+        for ending in ["success", "cancel", "failure"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let source = root.join("source");
+            let target = root.join("target");
+            let other = root.join("other");
+            for folder in [&source, &target, &other] {
+                fs::create_dir(folder).unwrap();
+            }
+            let first = source.join("first");
+            let second = source.join("second");
+            fs::write(&first, [0; 1024]).unwrap();
+            fs::write(&second, [1; 1024]).unwrap();
+            let cross = (scenario == "drag").then(|| tempfile::tempdir_in("/dev/shm").unwrap());
+            let destination = match scenario {
+                "duplicate" => root.to_owned(),
+                "drag" => cross.as_ref().unwrap().path().to_owned(),
+                _ => target.clone(),
+            };
+            if scenario == "move" && ending != "failure" {
+                fs::write(target.join("second"), b"existing").unwrap();
+            }
+            let mut app = app_in(root);
+            let entity = app.tab_model.active();
+            scan(&mut app, entity);
+            let destination_entity = if scenario == "drag" {
+                let (entity, _task) = app.open_tab_entity(
+                    Location::Path(destination.clone()),
+                    false,
+                    None,
+                    widget::Id::unique(),
+                    None,
+                );
+                scan(&mut app, entity);
+                entity
+            } else {
+                entity
+            };
+            let (other_entity, _task) = app.open_tab_entity(
+                Location::Path(other.clone()),
+                false,
+                None,
+                widget::Id::unique(),
+                None,
+            );
+            scan(&mut app, other_entity);
+            let item = |path: &Path| {
+                crate::item::item_from_path(path.to_owned(), IconSizes::default()).unwrap()
+            };
+            let size = |app: &App, entity, path: &Path| {
+                app.tab_model
+                    .data::<Tab>(entity)
+                    .unwrap()
+                    .dir_size(&item(path))
+                    .cloned()
+            };
+            for (tab, path) in [
+                (entity, &source),
+                (entity, &other),
+                (other_entity, &other),
+                (destination_entity, &destination),
+            ] {
+                let _ = app.update(Message::TabMessage(
+                    Some(tab),
+                    tab::Message::CalculateDirSizes(vec![path.clone()]),
+                ));
+                let Some(DirSize::Calculating(id, _)) = size(&app, tab, path) else {
+                    panic!("missing count")
+                };
+                let total = runtime
+                    .block_on(crate::dir_size::calculate_dir_size(
+                        path,
+                        Controller::default(),
+                        Duration::ZERO,
+                        |_| true,
+                    ))
+                    .unwrap();
+                let _ = app.update(Message::TabMessage(
+                    Some(tab),
+                    tab::Message::DirectorySize(
+                        id,
+                        DirSize::Directory {
+                            counted: total.progress,
+                            partial: total.incomplete,
+                        },
+                    ),
+                ));
+            }
+            let original = size(&app, entity, &source);
+            let untouched = size(&app, entity, &other);
+            let untouched_current = size(&app, other_entity, &other);
+            let operation = match scenario {
+                "paste" => Operation::Copy {
+                    paths: vec![first.clone()],
+                    to: destination.clone(),
+                    verify: false,
+                },
+                "duplicate" => Operation::Copy {
+                    paths: vec![source.clone()],
+                    to: destination.clone(),
+                    verify: false,
+                },
+                "move" => Operation::Move {
+                    paths: vec![first.clone(), second.clone()],
+                    to: destination.clone(),
+                    cross_device_copy: false,
+                    verify: false,
+                },
+                "drag" => Operation::Move {
+                    paths: vec![source.clone()],
+                    to: destination.clone(),
+                    cross_device_copy: true,
+                    verify: false,
+                },
+                _ => unreachable!(),
+            };
+            let fault = (ending == "failure" && scenario != "move").then(|| {
+                Disconnect::at(
+                    if scenario == "paste" {
+                        Stage::Write
+                    } else {
+                        Stage::Save
+                    },
+                    &destination,
+                )
+            });
+            let lost = (ending == "failure" && scenario == "move")
+                .then(|| LostAck::at(Stage::Publish, &target.join("second")));
+            let throttle =
+                (ending == "cancel" && scenario != "move").then(|| Throttle::holding(&source, 0));
+            let id = app.pending_operation_id;
+            let _task = app.operation(operation);
+            let (operation, controller) = app.pending_operations[&id].clone();
+            let done = if let Some(throttle) = &throttle {
+                let count = throttle.checkpoints();
+                let worker = std::thread::spawn(move || {
+                    perform_operation(operation, controller, |_| ReplaceResult::Replace(false)).1
+                });
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while count.load(Ordering::SeqCst) == 0 {
+                    assert!(
+                        !worker.is_finished() && Instant::now() < deadline,
+                        "copy did not reach a write: {scenario}"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = app.update(Message::PendingCancel(id));
+                worker.join().unwrap()
+            } else {
+                perform_operation(operation, controller, |_| {
+                    if ending == "cancel" {
+                        let _ = app.update(Message::PendingCancel(id));
+                    }
+                    ReplaceResult::Replace(false)
+                })
+                .1
+            };
+            if let Some(fault) = &fault {
+                assert!(fault.happened(), "{scenario}");
+            }
+            drop(fault);
+            drop(lost);
+            match done {
+                Ok(selection) => {
+                    assert_eq!(ending, "success", "{scenario}");
+                    let _ = app.update(Message::PendingComplete(id, selection));
+                }
+                Err(error) => {
+                    assert_ne!(ending, "success", "{scenario}: {error}");
+                    let _ = app.update(Message::PendingError(id, error));
+                }
+            }
+            assert_eq!(
+                size(&app, destination_entity, &destination),
+                None,
+                "{scenario} {ending}: destination"
+            );
+            assert_eq!(
+                size(&app, entity, &source),
+                if scenario == "move" { None } else { original },
+                "{scenario} {ending}: source"
+            );
+            assert_eq!(
+                size(&app, entity, &other),
+                untouched,
+                "{scenario} {ending}: unrelated folder"
+            );
+            // Deliver a real rescan in the other open folder, where nothing changed.
+            let location = Location::Path(other.clone());
+            let (parent, items) = location.scan(IconSizes::default());
+            let _ = app.update(Message::TabRescan(
+                other_entity,
+                location,
+                parent,
+                items,
+                None,
+            ));
+            assert_eq!(
+                size(&app, other_entity, &other),
+                untouched_current,
+                "{scenario} {ending}: unrelated open folder"
+            );
+            scan(&mut app, entity);
+            assert_eq!(
+                size(&app, entity, &other),
+                untouched,
+                "{scenario} {ending}: rescan"
+            );
+            assert!(
+                app.tab_model
+                    .data::<Tab>(entity)
+                    .unwrap()
+                    .dir_size_subscriptions()
+                    .next()
+                    .is_none()
+            );
+            if scenario == "move" {
+                assert!(!first.exists() && target.join("first").exists(), "{ending}");
+            } else {
+                assert!(first.exists(), "{scenario} {ending}");
+            }
+        }
     }
 }

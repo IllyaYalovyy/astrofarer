@@ -1973,10 +1973,14 @@ impl App {
         let mut op_sel = OperationSelection::default();
         for (id, op_sel_pending) in completed {
             op_sel.ignored.extend(op_sel_pending.ignored);
-            op_sel.selected.extend(op_sel_pending.selected);
             if let Some((mut op, _)) = self.pending_operations.remove(&id) {
                 op.report_verified(op_sel_pending.verified);
-                self.invalidate_folder_sizes(&folder_size::changed_by(&op));
+                if matches!(op, Operation::Copy { .. } | Operation::Move { .. }) {
+                    self.invalidate_folder_sizes(&op_sel_pending.changed);
+                } else {
+                    self.invalidate_folder_sizes(&folder_size::changed_by(&op));
+                    self.invalidate_folder_sizes(&op_sel_pending.selected);
+                }
                 // Show toast for some operations
                 if let Some(description) = op.toast() {
                     if let Operation::Delete { ref paths } = op {
@@ -2027,7 +2031,10 @@ impl App {
                 }
 
                 self.complete_operations.insert(id, op);
+            } else {
+                self.invalidate_folder_sizes(&op_sel_pending.selected);
             }
+            op_sel.selected.extend(op_sel_pending.selected);
         }
         commands.push(self.show_test_results());
         // Close progress notification if all relevant operations are finished
@@ -2038,7 +2045,6 @@ impl App {
         {
             self.progress_operations.clear();
         }
-        self.invalidate_folder_sizes(&op_sel.selected);
         self.restart_folder_sizes();
         commands.push(self.update_notification());
         // Rescan and select based on operation
@@ -2054,7 +2060,11 @@ impl App {
         for (id, err) in errors.into_iter() {
             if let Some((mut op, controller)) = self.pending_operations.remove(&id) {
                 // A failed or cancelled operation may have done part of its work
-                self.invalidate_folder_sizes(&folder_size::changed_by(&op));
+                if matches!(op, Operation::Copy { .. } | Operation::Move { .. }) {
+                    self.invalidate_folder_sizes(&err.changed);
+                } else {
+                    self.invalidate_folder_sizes(&folder_size::changed_by(&op));
+                }
                 let test = match &op {
                     Operation::Verify { path, .. } => Some(path),
                     _ => None,
@@ -2200,19 +2210,25 @@ impl App {
 
     /// Makes every tab forget the folder sizes that changes of `paths` affect.
     fn invalidate_folder_sizes(&mut self, paths: &[PathBuf]) {
-        self.for_each_folder_sizes(|sizes| paths.iter().for_each(|path| sizes.invalidate(path)));
+        self.for_each_tab(|tab| {
+            for path in paths {
+                tab.folder_sizes.get_mut().invalidate(path);
+                tab.invalidate_dir_sizes(path);
+            }
+        });
+        let _ = self.update_watcher();
     }
 
     /// Makes every tab count again what changed while it was being counted.
     fn restart_folder_sizes(&mut self) {
-        self.for_each_folder_sizes(folder_size::FolderSizes::restart_outdated);
+        self.for_each_tab(|tab| tab.folder_sizes.get_mut().restart_outdated());
     }
 
-    fn for_each_folder_sizes(&mut self, mut apply: impl FnMut(&mut folder_size::FolderSizes)) {
+    fn for_each_tab(&mut self, mut apply: impl FnMut(&mut Tab)) {
         let entities: Box<[_]> = self.tab_model.iter().collect();
         for entity in entities {
             if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
-                apply(tab.folder_sizes.get_mut());
+                apply(tab);
             }
         }
     }
@@ -2806,9 +2822,13 @@ impl App {
             let new_paths: FxHashSet<_> = self
                 .tab_model
                 .iter()
-                .filter_map(|entity| {
-                    let tab = self.tab_model.data::<Tab>(entity)?;
-                    tab.location.path_opt().cloned()
+                .filter_map(|entity| self.tab_model.data::<Tab>(entity))
+                .flat_map(|tab| {
+                    tab.location
+                        .path_opt()
+                        .into_iter()
+                        .chain(tab.dir_size_watch_paths())
+                        .cloned()
                 })
                 .collect();
 
@@ -5057,55 +5077,51 @@ impl Application for App {
             Message::NotifyEvents(events) => {
                 log::debug!("{events:?}");
 
-                self.for_each_folder_sizes(|sizes| sizes.invalidate_events(&events));
+                self.for_each_tab(|tab| {
+                    tab.folder_sizes.get_mut().invalidate_events(&events);
+                    tab.invalidate_dir_size_events(&events);
+                });
 
                 let mut needs_reload = Vec::new();
                 // Files whose contents changed affect the available space and Git badges too
                 let mut changed_in_place = Vec::new();
                 let entities: Box<[_]> = self.tab_model.iter().collect();
+                let listing_paths: FxHashSet<_> = entities
+                    .iter()
+                    .filter_map(|entity| {
+                        self.tab_model
+                            .data::<Tab>(*entity)?
+                            .location
+                            .path_opt()
+                            .cloned()
+                    })
+                    .collect();
                 for entity in entities {
-                    if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
-                        && let Some(path) = tab.location.path_opt()
-                    {
+                    if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                        let Some(path) = tab.location.path_opt().cloned() else {
+                            continue;
+                        };
                         let mut contains_change = false;
                         let mut touched = false;
                         for event in &events {
                             for event_path in &event.paths {
-                                if event_path.starts_with(path) {
+                                // Watches added for Details must not restart a search.
+                                if matches!(tab.location, Location::Search(..))
+                                    && !listing_paths.contains(event_path)
+                                    && !event_path
+                                        .parent()
+                                        .is_some_and(|parent| listing_paths.contains(parent))
+                                {
+                                    continue;
+                                }
+                                if event_path.starts_with(&path) {
                                     touched = true;
                                     if let notify::EventKind::Modify(
                                         notify::event::ModifyKind::Metadata(_)
                                         | notify::event::ModifyKind::Data(_),
                                     ) = event.kind
                                     {
-                                        // If metadata or data changed, find the matching item and reload it
-                                        //TODO: this could be further optimized by looking at what exactly changed
-                                        if let Some(items) = &mut tab.items_opt {
-                                            for item in items.iter_mut() {
-                                                if item.path_opt() == Some(event_path) {
-                                                    match fs::metadata(event_path) {
-                                                        Ok(new_metadata) => {
-                                                            if let ItemMetadata::Path {
-                                                                metadata,
-                                                                ..
-                                                            } = &mut item.metadata
-                                                            {
-                                                                *metadata = new_metadata;
-                                                            }
-                                                        }
-
-                                                        Err(err) => {
-                                                            log::warn!(
-                                                                "failed to reload metadata for {}: {}",
-                                                                path.display(),
-                                                                err
-                                                            );
-                                                        }
-                                                    }
-                                                    //TODO item.thumbnail_opt =
-                                                }
-                                            }
-                                        }
+                                        tab.refresh_notified_item(event_path);
                                     } else {
                                         // Any other events reload the whole tab
                                         contains_change = true;
@@ -5125,7 +5141,7 @@ impl Application for App {
                     }
                 }
 
-                let mut commands = Vec::new();
+                let mut commands = vec![self.update_watcher()];
                 for entity in changed_in_place {
                     commands.push(self.query_available_space(entity));
                     commands.push(self.want_git_badges(entity));
@@ -6014,12 +6030,16 @@ impl Application for App {
                     self.templates.refresh();
                 }
 
+                let counting_details = matches!(tab_message, tab::Message::CalculateDirSizes(_));
                 let tab_commands = match self.tab_model.data_mut::<Tab>(entity) {
                     Some(tab) => tab.update(tab_message, self.modifiers),
                     _ => Vec::new(),
                 };
 
                 let mut commands = Vec::new();
+                if counting_details {
+                    commands.push(self.update_watcher());
+                }
                 if right_click {
                     commands.push(self.update(Message::CheckClipboard));
                 }
@@ -6286,6 +6306,7 @@ impl Application for App {
                             }))
                         }));
 
+                        tasks.push(self.update_watcher());
                         return Task::batch(tasks);
                     }
                 }

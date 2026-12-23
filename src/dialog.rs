@@ -37,7 +37,7 @@ use crate::app::{
 use crate::config::{
     Config, DialogConfig, State, TIME_CONFIG_ID, ThumbCfg, TimeConfig, TypeToSearch,
 };
-use crate::item::{Item, ItemMetadata, folder_icon_symbolic};
+use crate::item::{Item, folder_icon_symbolic};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
@@ -975,6 +975,8 @@ impl App {
                 new_paths.insert((*path).clone());
             }
 
+            new_paths.extend(self.tab.dir_size_watch_paths().cloned());
+
             // Unwatch paths no longer used
             for path in &old_paths {
                 if !new_paths.contains(path) {
@@ -1569,43 +1571,27 @@ impl Application for App {
             }
             Message::NotifyEvents(events) => {
                 log::debug!("{events:?}");
+                self.tab.invalidate_dir_size_events(&events);
+                let _ = self.update_watcher();
 
-                if let Some(path) = self.tab.location.path_opt() {
+                if let Some(path) = self.tab.location.path_opt().cloned() {
                     let mut contains_change = false;
                     for event in &events {
                         for event_path in &event.paths {
-                            if event_path.starts_with(path) {
+                            // The additional Details watches do not change the search listing.
+                            if matches!(self.tab.location, Location::Search(..))
+                                && event_path != &path
+                                && event_path.parent() != Some(path.as_path())
+                            {
+                                continue;
+                            }
+                            if event_path.starts_with(&path) {
                                 if let notify::EventKind::Modify(
                                     notify::event::ModifyKind::Metadata(_)
                                     | notify::event::ModifyKind::Data(_),
                                 ) = event.kind
                                 {
-                                    // If metadata or data changed, find the matching item and reload it
-                                    //TODO: this could be further optimized by looking at what exactly changed
-                                    if let Some(items) = &mut self.tab.items_opt {
-                                        for item in items.iter_mut() {
-                                            if item.path_opt() == Some(event_path) {
-                                                match fs::metadata(event_path) {
-                                                    Ok(new_metadata) => {
-                                                        if let ItemMetadata::Path {
-                                                            metadata, ..
-                                                        } = &mut item.metadata
-                                                        {
-                                                            *metadata = new_metadata;
-                                                        }
-                                                    }
-                                                    Err(err) => {
-                                                        log::warn!(
-                                                            "failed to reload metadata for {}: {}",
-                                                            path.display(),
-                                                            err
-                                                        );
-                                                    }
-                                                }
-                                                //TODO item.thumbnail_opt =
-                                            }
-                                        }
-                                    }
+                                    self.tab.refresh_notified_item(event_path);
                                 } else {
                                     // Any other events reload the whole tab
                                     contains_change = true;
@@ -1773,6 +1759,7 @@ impl Application for App {
                     _ => None,
                 };
 
+                let counting_details = matches!(tab_message, tab::Message::CalculateDirSizes(_));
                 let tab_commands = self.tab.update(tab_message, self.modifiers);
 
                 // Update filename box when anything is selected
@@ -1787,6 +1774,9 @@ impl Application for App {
                 }
 
                 let mut commands = Vec::new();
+                if counting_details {
+                    commands.push(self.update_watcher());
+                }
                 for tab_command in tab_commands {
                     match tab_command {
                         tab::Command::Action(action) => {
@@ -1855,6 +1845,7 @@ impl Application for App {
             }
             Message::TabRescan(location, parent_item_opt, mut items, selection_paths) => {
                 if location == self.tab.location {
+                    self.tab.record_dir_size_scan(&items);
                     // Filter
                     if let Some(filter_i) = self.filter_selected
                         && let Some(filter) = self.filters.get(filter_i)
@@ -1905,9 +1896,9 @@ impl Application for App {
                     }
 
                     self.tab.parent_item_opt = parent_item_opt;
-                    self.tab.set_items(items);
+                    self.tab.set_filtered_items(items);
 
-                    let mut tasks = Vec::with_capacity(3);
+                    let mut tasks = vec![self.update_watcher()];
                     if let Some(mut selection_paths) = selection_paths {
                         if !self.flags.kind.multiple() {
                             selection_paths.truncate(1);

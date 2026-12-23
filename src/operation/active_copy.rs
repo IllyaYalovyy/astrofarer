@@ -23,9 +23,15 @@ pub(super) struct ActiveCopy {
 
 impl ActiveCopy {
     /// Reserve the target and create its private staging file.
-    pub(super) fn create(destination: &Path, source: Metadata) -> io::Result<Self> {
+    pub(super) fn create(
+        destination: &Path,
+        source: Metadata,
+        touched: &mut bool,
+    ) -> io::Result<Self> {
         let folder = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let held = File::create_new(destination)?;
+        let held = File::create_new(destination);
+        *touched |= held.is_ok() || held.as_ref().is_err_and(destination::unanswered);
+        let held = held?;
         let placeholder = held.metadata()?;
         let result = tempfile::Builder::new()
             .prefix(".astrofarer-")

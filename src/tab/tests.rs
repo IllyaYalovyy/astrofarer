@@ -3858,3 +3858,214 @@ async fn folder_sizes_render_counted_counting_and_unreadable_rows() -> io::Resul
     subscriptions.ended().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn details_forget_changed_counts_and_ignore_late_results() -> io::Result<()> {
+    let dir = size_fixture(&[("a", 1, 1000), ("b", 1, 2000)])?;
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let mut tab = size_tab(dir.path(), TabConfig::default());
+    let mut subscriptions = Subscriptions::new();
+    click_item(&mut tab, "a", Modifiers::empty());
+    let click = press_in_details(
+        &tab,
+        &crate::fl!("calculate"),
+        &[size_line(crate::fl!("dir-size-not-calculated"))],
+        "task24-before-count",
+    );
+    tab.update(click, Modifiers::empty());
+    finish_details(&mut subscriptions, &mut tab).await;
+    let original = tab.dir_size(item_named(&tab, "a")).unwrap().clone();
+    assert_eq!(status(&tab), "2 items · 1 selected (1.0 KB)");
+    assert_status_bar(&tab, None, "task24-counted-status");
+
+    // A different folder changed and the user refreshed the listing.
+    fs::write(b.join("extra"), [1; 7])?;
+    tab.invalidate_dir_sizes(&b.join("extra"));
+    tab.update(Message::Reload, Modifiers::empty());
+    rescan(&mut tab);
+    click_item(&mut tab, "a", Modifiers::empty());
+    assert_eq!(tab.dir_size(item_named(&tab, "a")), Some(&original));
+    assert!(tab.dir_size_subscriptions().next().is_none());
+
+    fs::write(a.join("extra"), [1; 3000])?;
+    tab.invalidate_dir_sizes(&a.join("extra"));
+    assert_eq!(status(&tab), "2 items · 1 selected");
+    assert_status_bar(&tab, None, "task24-invalidated-status");
+    let click = press_in_details(
+        &tab,
+        &crate::fl!("calculate"),
+        &[size_line(crate::fl!("dir-size-not-calculated"))],
+        "task24-invalidated-details",
+    );
+    assert!(tab.dir_size_subscriptions().next().is_none());
+
+    tab.update(click, Modifiers::empty());
+    let id = match tab.dir_size(item_named(&tab, "a")) {
+        Some(DirSize::Calculating(id, _)) => *id,
+        other => panic!("expected walk, got {other:?}"),
+    };
+    subscriptions.track(tab.subscription());
+    fs::remove_file(a.join("extra"))?;
+    tab.invalidate_dir_sizes(&a.join("extra"));
+    subscriptions.track(tab.subscription());
+    subscriptions.ended().await;
+    tab.update(Message::DirectorySize(id, original), Modifiers::empty());
+    assert_eq!(tab.dir_size(item_named(&tab, "a")), None);
+    assert!(tab.dir_size_subscriptions().next().is_none());
+
+    fs::write(a.join("new"), [0; 3000])?;
+    tab.update(
+        Message::CalculateDirSizes(vec![a.clone()]),
+        Modifiers::empty(),
+    );
+    finish_details(&mut subscriptions, &mut tab).await;
+    let result = DirSize::Directory {
+        counted: DirProgress {
+            bytes: 4000,
+            files: 2,
+        },
+        partial: false,
+    };
+    assert_eq!(tab.dir_size(item_named(&tab, "a")), Some(&result));
+    assert_eq!(status(&tab), "2 items · 1 selected (4.0 KB)");
+    assert_status_bar(&tab, None, "task24-recounted-status");
+    press_in_details(
+        &tab,
+        &crate::fl!("recalculate"),
+        &[size_line(result.label())],
+        "task24-recounted-details",
+    );
+
+    // A changed folder discovered on explicit reload also loses its count.
+    fs::remove_file(a.join("new"))?;
+    tab.update(Message::Reload, Modifiers::empty());
+    rescan(&mut tab);
+    assert_eq!(tab.dir_size(item_named(&tab, "a")), None);
+    assert!(tab.dir_size_subscriptions().next().is_none());
+    Ok(())
+}
+
+#[test]
+fn details_counts_survive_refreshing_the_same_search() -> io::Result<()> {
+    let dir = size_fixture(&[("a", 1, 1000), ("b", 1, 2000)])?;
+    let mut tab = size_tab(dir.path(), TabConfig::default());
+    let search = |term: &str| {
+        Location::Search(
+            SearchLocation::Path(dir.path().to_path_buf()),
+            term.to_owned(),
+            false,
+            std::time::Instant::now(),
+        )
+    };
+    let folder = item_named(&tab, "a").clone();
+    tab.change_location(&search("a"), None);
+    tab.update(
+        Message::CalculateDirSizes(vec![dir.path().join("a")]),
+        Modifiers::empty(),
+    );
+    let running = tab.dir_size(&folder).unwrap().clone();
+    tab.invalidate_dir_sizes(&dir.path().join("b"));
+    tab.change_location(&search("a"), None);
+    assert_eq!(tab.dir_size(&folder), Some(&running));
+    tab.change_location(&search("b"), None);
+    assert_eq!(tab.dir_size(&folder), None);
+    Ok(())
+}
+
+#[test]
+fn details_counts_survive_a_rescan_through_a_folder_link() -> io::Result<()> {
+    let dir = size_fixture(&[("a", 1, 1000), ("b", 1, 2000)])?;
+    let links = TempDir::new()?;
+    let alias = links.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias)?;
+    let mut tab = size_tab(dir.path(), TabConfig::default());
+    // The initial scan from open_tab_entity uses the supplied location.
+    let (parent, items) = Location::Path(alias.clone()).scan(IconSizes::default());
+    tab.parent_item_opt = parent;
+    tab.set_items(items);
+    tab.update(
+        Message::CalculateDirSizes(vec![alias.join("a")]),
+        Modifiers::empty(),
+    );
+    let running = tab.dir_size(item_named(&tab, "a")).unwrap().clone();
+    rescan(&mut tab);
+    assert_eq!(tab.dir_size(item_named(&tab, "a")), Some(&running));
+    tab.invalidate_dir_sizes(&dir.path().join("a/f0"));
+    assert_eq!(tab.dir_size(item_named(&tab, "a")), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn details_current_folder_count_checks_the_refreshed_child_listing() -> io::Result<()> {
+    let dir = size_fixture(&[("photos", 1, 1000)])?;
+    fs::write(dir.path().join(".hidden-file"), [])?;
+    let mut tab = size_tab(dir.path(), TabConfig::default());
+    let links = TempDir::new()?;
+    let alias = links.path().join("project");
+    std::os::unix::fs::symlink(dir.path(), &alias)?;
+    // The first scan can still use the shortcut even though the tab is canonical.
+    let (parent, items) = Location::Path(alias.clone()).scan(IconSizes::default());
+    tab.parent_item_opt = parent;
+    tab.set_items(items);
+    tab.update(Message::CalculateDirSizes(vec![alias]), Modifiers::empty());
+    let mut subscriptions = Subscriptions::new();
+    finish_details(&mut subscriptions, &mut tab).await;
+    let original = tab
+        .dir_size(tab.parent_item_opt.as_ref().unwrap())
+        .unwrap()
+        .clone();
+
+    tab.update(Message::Reload, Modifiers::empty());
+    let (parent, items) = tab.location.scan(IconSizes::default());
+    tab.parent_item_opt = parent;
+    tab.set_items(items);
+    assert_eq!(
+        tab.dir_size(tab.parent_item_opt.as_ref().unwrap()),
+        Some(&original)
+    );
+
+    for show_hidden in [true, false] {
+        let mut config = tab.config;
+        config.show_hidden = show_hidden;
+        tab.update(Message::Config(config), Modifiers::empty());
+        tab.update(
+            Message::ToggleSort(HeadingOptions::Name),
+            Modifiers::empty(),
+        );
+        rescan(&mut tab);
+        assert_eq!(
+            tab.dir_size(tab.parent_item_opt.as_ref().unwrap()),
+            Some(&original)
+        );
+        assert!(tab.dir_size_subscriptions().next().is_none());
+    }
+
+    // The root's own date stays the same when a child folder gains an item.
+    let modified = fs::metadata(dir.path())?.modified()?;
+    fs::write(dir.path().join("photos/new"), [0; 3000])?;
+    assert_eq!(fs::metadata(dir.path())?.modified()?, modified);
+    tab.update(Message::Reload, Modifiers::empty());
+    let (parent, items) = tab.location.scan(IconSizes::default());
+    tab.parent_item_opt = parent;
+    tab.set_items(items);
+    assert_eq!(tab.dir_size(tab.parent_item_opt.as_ref().unwrap()), None);
+    assert!(tab.dir_size_subscriptions().next().is_none());
+
+    tab.update(
+        Message::CalculateDirSizes(vec![dir.path().to_owned()]),
+        Modifiers::empty(),
+    );
+    finish_details(&mut subscriptions, &mut tab).await;
+    assert_eq!(
+        tab.dir_size(tab.parent_item_opt.as_ref().unwrap()),
+        Some(&DirSize::Directory {
+            counted: DirProgress {
+                bytes: 4000,
+                files: 3
+            },
+            partial: false,
+        })
+    );
+    Ok(())
+}

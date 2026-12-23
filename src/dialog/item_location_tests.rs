@@ -322,3 +322,292 @@ fn item_location_scrolls_the_selected_result_into_view_after_layout() {
         assert!(rect.y >= offset && rect.y + rect.height <= offset + viewport_height + 0.5);
     }
 }
+
+/// Draw the chooser's actual list and Details drawer together.
+fn details_ui(app: &App) -> iced_test::Simulator<'_, Message, cosmic::Theme, cosmic::Renderer> {
+    let drawer = app.context_drawer().expect("Details is open");
+    iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(1100.0, 800.0),
+        widget::row::with_children([
+            widget::container(app.view()).width(Length::Fill).into(),
+            widget::container(drawer.content)
+                .width(Length::Fixed(360.0))
+                .into(),
+        ]),
+    )
+}
+
+fn details_click(app: &mut App, label: &str) {
+    let mut ui = details_ui(app);
+    ui.click(label)
+        .unwrap_or_else(|err| panic!("missing {label}: {err:?}"));
+    let messages: Vec<_> = ui.into_messages().collect();
+    assert!(!messages.is_empty(), "click should send a message");
+    for message in messages {
+        let _ = app.update(message);
+    }
+}
+
+fn details_render(app: &App, expected: &str, button: &str, name: &str) {
+    let mut ui = details_ui(app);
+    let size = fl!("item-size", size = expected.to_string());
+    assert!(ui.find(size.as_str()).is_ok(), "{size}");
+    assert!(ui.find(button).is_ok(), "{button}");
+    if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        ui.snapshot(&cosmic::Theme::dark())
+            .unwrap()
+            .matches_image(PathBuf::from(dir).join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+async fn finish_details_count(app: &mut App) {
+    let streams = into_recipes(Subscription::batch(app.tab.dir_size_subscriptions()))
+        .into_iter()
+        .map(|recipe| recipe.stream(futures::stream::empty().boxed()));
+    let mut messages = futures::stream::select_all(streams);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let message = messages.next().await.unwrap();
+            let finished = matches!(message, tab::Message::DirectorySize(..));
+            if finished || matches!(message, tab::Message::DirectorySizeProgress(..)) {
+                let _ = app.update(Message::TabMessage(message));
+            }
+            if finished {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn details_search_results_can_be_recounted_in_open_and_save_choosers() {
+    use crate::item::{DirProgress, DirSize};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    for (name, kind) in [
+        ("open", DialogKind::OpenFile),
+        (
+            "save",
+            DialogKind::SaveFile {
+                filename: "new.txt".into(),
+            },
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let a = root.join("album-a");
+        let b = root.join("album-b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("first"), [0; 1000]).unwrap();
+        fs::write(b.join("second"), [0; 2000]).unwrap();
+
+        let mut app = chooser(root, kind);
+        let shortcut = || {
+            Message::Key(
+                Modifiers::CTRL,
+                Key::Character(" ".into()),
+                Physical::Code(Code::Space),
+                None,
+            )
+        };
+        if app.core.window.show_context {
+            let _ = app.update(shortcut());
+            assert!(!app.core.window.show_context);
+        }
+        let _ = app.update(shortcut());
+        assert!(app.core.window.show_context);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = new_debouncer(
+            Duration::from_millis(50),
+            None,
+            move |events: notify_debouncer_full::DebounceEventResult| {
+                let _ = tx.send(events);
+            },
+        )
+        .unwrap();
+        let _ = app.update(Message::NotifyWatcher(WatcherWrapper {
+            watcher_opt: Some(watcher),
+        }));
+
+        let task = app.update(Message::SearchInput("album".into()));
+        runtime.block_on(deliver_scan(&mut app, task));
+        runtime.block_on(search_results(&mut app));
+        let search = app.tab.location.clone();
+        assert_eq!(app.tab.items_opt().unwrap().len(), 2);
+        details_click(&mut app, "album-a");
+        assert_eq!(selected(&app), std::slice::from_ref(&a));
+        details_click(&mut app, &fl!("calculate"));
+        runtime.block_on(finish_details_count(&mut app));
+        let original = DirSize::Directory {
+            counted: DirProgress {
+                bytes: 1000,
+                files: 1,
+            },
+            partial: false,
+        };
+        details_render(
+            &app,
+            &original.label(),
+            &fl!("recalculate"),
+            &format!("repair1-{name}-counted"),
+        );
+
+        let external = a.join("external");
+        fs::write(&external, [0; 3000]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            let events: Vec<_> = events
+                .into_iter()
+                .filter(|event| !event.kind.is_access())
+                .collect();
+            let noticed = events.iter().any(|event| event.paths.contains(&external));
+            let task = app.update(Message::NotifyEvents(events));
+            // A rescan task would replace this completed search with an empty list.
+            assert!(cosmic::iced::runtime::task::into_stream(task).is_none());
+            if noticed {
+                break;
+            }
+        }
+        assert_eq!(app.tab.location, search);
+        assert_eq!(app.tab.items_opt().unwrap().len(), 2);
+        assert_eq!(selected(&app), std::slice::from_ref(&a));
+        let item = app
+            .tab
+            .items_opt()
+            .unwrap()
+            .iter()
+            .find(|item| item.path_opt() == Some(&a))
+            .unwrap();
+        assert_eq!(item.metadata.children_count(), Some(&2));
+        details_render(
+            &app,
+            &fl!("dir-size-not-calculated"),
+            &fl!("calculate"),
+            &format!("repair1-{name}-invalidated"),
+        );
+        details_click(&mut app, &fl!("calculate"));
+        runtime.block_on(finish_details_count(&mut app));
+        let recounted = DirSize::Directory {
+            counted: DirProgress {
+                bytes: 4000,
+                files: 2,
+            },
+            partial: false,
+        };
+        details_render(
+            &app,
+            &recounted.label(),
+            &fl!("recalculate"),
+            &format!("repair1-{name}-recounted"),
+        );
+        assert_eq!(selected(&app), [a]);
+    }
+}
+
+#[test]
+fn details_current_folder_count_survives_chooser_filters() {
+    use crate::item::{DirProgress, DirSize};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("photo.png"), [0; 1000]).unwrap();
+    fs::write(temp.path().join("notes.txt"), [0; 2000]).unwrap();
+    let mut app = chooser(temp.path(), DialogKind::OpenFile);
+    app.filters = vec![
+        DialogFilter {
+            label: "All files".into(),
+            patterns: vec![DialogFilterPattern::Glob("*".into())],
+        },
+        DialogFilter {
+            label: "Images".into(),
+            patterns: vec![DialogFilterPattern::Glob("*.png".into())],
+        },
+    ];
+    let task = app.update(Message::Filter(0));
+    runtime.block_on(deliver_scan(&mut app, task));
+    if !app.core.window.show_context {
+        let _ = app.update(Message::Key(
+            Modifiers::CTRL,
+            Key::Character(" ".into()),
+            Physical::Code(Code::Space),
+            None,
+        ));
+    }
+    assert!(selected(&app).is_empty());
+    details_click(&mut app, &fl!("calculate"));
+    runtime.block_on(finish_details_count(&mut app));
+    let original = DirSize::Directory {
+        counted: DirProgress {
+            bytes: 3000,
+            files: 2,
+        },
+        partial: false,
+    };
+    for (filter, rows, name) in [(0, 2, "all"), (1, 1, "images"), (0, 2, "all-again")] {
+        let task = app.update(Message::Filter(filter));
+        runtime.block_on(deliver_scan(&mut app, task));
+        assert_eq!(app.tab.items_opt().unwrap().len(), rows);
+        assert_eq!(
+            app.tab.dir_size(app.tab.parent_item_opt.as_ref().unwrap()),
+            Some(&original)
+        );
+        assert!(app.tab.dir_size_subscriptions().next().is_none());
+        details_render(
+            &app,
+            &original.label(),
+            &fl!("recalculate"),
+            &format!("chooser-filter-{name}"),
+        );
+    }
+    // A file hidden by Images is still in the raw scan when a metadata update arrives.
+    let task = app.update(Message::Filter(1));
+    runtime.block_on(deliver_scan(&mut app, task));
+    let notes = temp.path().join("notes.txt");
+    fs::write(&notes, [0; 4000]).unwrap();
+    let _ = app.update(Message::NotifyEvents(vec![
+        notify_debouncer_full::DebouncedEvent::new(
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )))
+            .add_path(notes),
+            Instant::now(),
+        ),
+    ]));
+    assert!(
+        app.tab
+            .dir_size(app.tab.parent_item_opt.as_ref().unwrap())
+            .is_none()
+    );
+    details_click(&mut app, &fl!("calculate"));
+    runtime.block_on(finish_details_count(&mut app));
+    let recounted = DirSize::Directory {
+        counted: DirProgress {
+            bytes: 5000,
+            files: 2,
+        },
+        partial: false,
+    };
+    let task = app.update(Message::Filter(0));
+    runtime.block_on(deliver_scan(&mut app, task));
+    assert_eq!(
+        app.tab.dir_size(app.tab.parent_item_opt.as_ref().unwrap()),
+        Some(&recounted)
+    );
+    assert!(app.tab.dir_size_subscriptions().next().is_none());
+    details_render(
+        &app,
+        &recounted.label(),
+        &fl!("recalculate"),
+        "chooser-filter-recounted",
+    );
+}

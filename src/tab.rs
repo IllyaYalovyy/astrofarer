@@ -701,7 +701,8 @@ pub struct Tab {
     /// Last answer about available space, with the folder it was asked for
     available_space: Option<(PathBuf, u64)>,
     /// Folders the user asked Details to count
-    dir_sizes: FxHashMap<PathBuf, DirSize>,
+    dir_sizes: FxHashMap<PathBuf, dir_sizes::DirCount>,
+    dir_size_listing: Option<Arc<dir_sizes::Listing>>,
     /// Git badges as last read for the folder, shared by the tabs read together
     git_badges: Arc<GitBadges>,
 }
@@ -800,6 +801,7 @@ impl Tab {
             user_names: FxHashMap::default(),
             available_space: None,
             dir_sizes: FxHashMap::default(),
+            dir_size_listing: None,
             git_badges: Arc::default(),
         }
     }
@@ -816,7 +818,13 @@ impl Tab {
         self.items_opt.as_mut()
     }
 
-    pub fn set_items(&mut self, mut items: Vec<Item>) {
+    pub fn set_items(&mut self, items: Vec<Item>) {
+        self.record_dir_size_scan(&items);
+        self.set_filtered_items(items);
+    }
+
+    /// Installs visible rows after the complete scan has been recorded.
+    pub(crate) fn set_filtered_items(&mut self, mut items: Vec<Item>) {
         let highlighted = self
             .items_opt
             .as_ref()
@@ -1456,12 +1464,22 @@ impl Tab {
         history_i_opt: Option<usize>,
         compact_history: bool,
     ) {
-        // Reloading a folder keeps its grouping and collapsed sections
-        if self.location != location.normalize() {
+        let normalized = location.normalize();
+        // Reloading a search creates a new scan identity even for the same query.
+        let same_search = matches!(
+            (&self.location, &normalized),
+            (Location::Search(old_root, old_term, ..), Location::Search(root, term, ..))
+                if old_root == root && old_term == term
+        );
+        if self.location != normalized {
+            if !same_search {
+                self.dir_sizes.clear();
+                self.dir_size_listing = None;
+            }
             self.group_by_opt = None;
             self.reset_groups();
         }
-        self.location = location.normalize();
+        self.location = normalized;
         self.location_ancestors = self.location.ancestors();
         self.location_title = self.location.title();
         self.edit_location = None;
@@ -1472,7 +1490,6 @@ impl Tab {
         self.search_outcome = SearchOutcome::default();
         self.search_stopped = false;
         self.folder_sizes.get_mut().stop();
-        self.dir_sizes.clear();
         if let Some(history_i) = history_i_opt {
             // Navigating in history
             self.history_i = history_i;
@@ -2416,6 +2433,7 @@ impl Tab {
                 }
             }
             Message::Reload => {
+                self.refresh_dir_sizes();
                 let selected_paths = self
                     .selected_locations()
                     .into_iter()

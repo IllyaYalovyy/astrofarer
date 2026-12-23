@@ -209,7 +209,7 @@ async fn copy_or_move(
             to.display()
         );
 
-        let context = Context::new(controller.clone()).with_verify(verify);
+        let mut context = Context::new(controller.clone()).with_verify(verify);
         let (context, from_to_pairs) = match method {
             Method::Move { cross_device_copy } => {
                 controller
@@ -238,8 +238,21 @@ async fn copy_or_move(
                 }
                 let mut destinations = MoveDestinations::default();
                 let pairs = destinations.plan(paths, &to, &controller).await?;
-                let (renamed, pending) =
-                    rename_move_items(pairs, &mut destinations, &controller, rename_item).await?;
+                let (renamed, pending) = match rename_move_items(
+                    pairs,
+                    &mut destinations,
+                    &mut context.op_sel.changed,
+                    &controller,
+                    rename_item,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(mut error) => {
+                        error.changed = context.op_sel.changed;
+                        return Err(error);
+                    }
+                };
                 (
                     context
                         .with_renamed(renamed)
@@ -252,11 +265,13 @@ async fn copy_or_move(
 
         let mut context = report_to(context, &controller, msg_tx);
 
-        context
-            .recursive_copy_or_move(from_to_pairs, method)
-            .await?;
-
-        Result::<OperationSelection, OperationError>::Ok(context.op_sel)
+        match context.recursive_copy_or_move(from_to_pairs, method).await {
+            Ok(_) => Ok(context.op_sel),
+            Err(mut error) => {
+                error.changed = context.op_sel.changed;
+                Err(error)
+            }
+        }
     })
     .await
     .map_err(wrap_compio_spawn_error)?
@@ -324,6 +339,7 @@ async fn rename_item(from: &Path, to: &Path) -> io::Result<()> {
 async fn rename_move_items(
     pairs: Vec<(PathBuf, PathBuf)>,
     destinations: &mut MoveDestinations,
+    changed: &mut Vec<PathBuf>,
     controller: &Controller,
     rename: impl AsyncFn(&Path, &Path) -> io::Result<()>,
 ) -> Result<(u64, Vec<(PathBuf, PathBuf)>), OperationError> {
@@ -358,6 +374,7 @@ async fn rename_move_items(
             Ok(()) => {
                 log::info!("renamed {} to {}", from.display(), to.display());
                 destinations.record_completed(&from, &to);
+                changed.extend([from.clone(), to.clone()]);
                 renamed += 1;
                 // A rename moves the whole item, without walking it to count bytes.
                 controller.set_files(renamed, total, Some(from));
@@ -371,6 +388,7 @@ async fn rename_move_items(
             }
             Err(err) if destination::unanswered(&err) => {
                 // This item may already be in place, and no other rename is in flight.
+                changed.extend([from.clone(), to.clone()]);
                 return Err(destination::unconfirmed(
                     &to,
                     &err.to_string(),
@@ -1148,6 +1166,8 @@ pub struct OperationSelection {
     pub selected: Vec<PathBuf>,
     /// Copied files that were read back with the same content as their source
     pub verified: u64,
+    /// Top-level source and destination paths actually changed by a copy or move.
+    pub changed: Vec<PathBuf>,
 }
 
 /// In-memory progress of an extraction batch waiting for a password.
@@ -1275,6 +1295,8 @@ pub enum OperationErrorType {
 #[derive(Clone, Debug)]
 pub struct OperationError {
     pub kind: OperationErrorType,
+    /// Paths changed before the operation stopped.
+    pub changed: Vec<PathBuf>,
 }
 
 impl OperationError {
@@ -1289,6 +1311,7 @@ impl OperationError {
 
         Self {
             kind: OperationErrorType::Generic(message),
+            changed: Vec::new(),
         }
     }
 
@@ -1297,17 +1320,22 @@ impl OperationError {
 
         Self {
             kind: OperationErrorType::Generic(err.to_string()),
+            changed: Vec::new(),
         }
     }
 
     pub fn from_kind(kind: OperationErrorType, controller: &Controller) -> Self {
         controller.set_state(ControllerState::Failed);
-        Self { kind }
+        Self {
+            kind,
+            changed: Vec::new(),
+        }
     }
 
     pub fn from_msg(m: impl Into<String>) -> Self {
         Self {
             kind: OperationErrorType::Generic(m.into()),
+            changed: Vec::new(),
         }
     }
 }
