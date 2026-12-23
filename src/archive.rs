@@ -503,7 +503,7 @@ pub fn verify(
         if damaged.get() {
             OperationError {
                 kind: OperationErrorType::Damaged(error.to_string()),
-                changed: error.changed,
+                selection: error.selection,
             }
         } else {
             error

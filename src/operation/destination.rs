@@ -156,12 +156,18 @@ impl Stage {
 }
 
 /// `error`, also telling that temporary data may remain at `path`.
-pub(crate) fn left_behind(error: OperationError, path: &Path) -> OperationError {
-    let note = fl!("temporary-left-behind", path = path.display().to_string());
-    OperationError {
-        kind: OperationErrorType::LeftBehind(format!("{error}\n{note}")),
-        changed: error.changed,
+pub(crate) fn left_behind(mut error: OperationError, path: &Path) -> OperationError {
+    let extra = fl!("temporary-left-behind", path = path.display().to_string());
+    if let OperationErrorType::LeftBehind { note, .. } = &mut error.kind {
+        note.push('\n');
+        note.push_str(&extra);
+    } else {
+        error.kind = OperationErrorType::LeftBehind {
+            cause: error.to_string(),
+            note: extra,
+        };
     }
+    error
 }
 
 /// `error` of an operation that then tried to remove its temporary data at `path`.

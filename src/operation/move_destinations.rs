@@ -384,11 +384,11 @@ mod tests {
         let controller = Controller::default();
         let pairs = vec![(a, batch.join("a")), (b, batch.join("b"))];
         let mut destinations = MoveDestinations::default();
-        let mut changed = Vec::new();
+        let mut selection = crate::operation::OperationSelection::default();
         let moves = rename_move_items(
             pairs,
             &mut destinations,
-            &mut changed,
+            &mut selection,
             &controller,
             async |from, to| compio::fs::rename(from, to).await,
         );
@@ -552,7 +552,7 @@ mod tests {
                 let result = rename_move_items(
                     vec![a.clone(), b.clone()],
                     &mut MoveDestinations::default(),
-                    &mut Vec::new(),
+                    &mut crate::operation::OperationSelection::default(),
                     &controller,
                     async |from, to| {
                         let result = compio::fs::rename(from, to).await;
@@ -778,7 +778,7 @@ mod tests {
             let (renamed, pending) = rename_move_items(
                 pairs,
                 &mut destinations,
-                &mut Vec::new(),
+                &mut crate::operation::OperationSelection::default(),
                 &controller,
                 async |from, to| {
                     if from == x {
@@ -847,7 +847,7 @@ mod tests {
         let (renamed, pending) = rename_move_items(
             pairs,
             &mut destinations,
-            &mut Vec::new(),
+            &mut crate::operation::OperationSelection::default(),
             &controller,
             async |from, to| compio::fs::rename(from, to).await,
         )

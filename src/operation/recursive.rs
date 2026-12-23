@@ -96,10 +96,15 @@ fn with_note(error: OperationError, note: Note) -> OperationError {
         (OperationErrorType::Unconfirmed(message), Note::LeftBehind(note) | Note::Advice(note)) => {
             OperationErrorType::Unconfirmed(format!("{message}\n{note}"))
         }
-        (
-            OperationErrorType::Generic(message) | OperationErrorType::LeftBehind(message),
-            Note::LeftBehind(note),
-        ) => OperationErrorType::LeftBehind(format!("{message}\n{note}")),
+        (OperationErrorType::Generic(cause), Note::LeftBehind(note)) => {
+            OperationErrorType::LeftBehind { cause, note }
+        }
+        (OperationErrorType::LeftBehind { cause, note }, Note::LeftBehind(extra)) => {
+            OperationErrorType::LeftBehind {
+                cause,
+                note: format!("{note}\n{extra}"),
+            }
+        }
         (OperationErrorType::Generic(message), Note::Advice(note)) => {
             OperationErrorType::Generic(format!("{message}\n{note}"))
         }
@@ -107,7 +112,7 @@ fn with_note(error: OperationError, note: Note) -> OperationError {
     };
     OperationError {
         kind,
-        changed: error.changed,
+        selection: error.selection,
     }
 }
 
@@ -1018,11 +1023,12 @@ impl<F> OnReplace for F where
 {
 }
 
-type ReplaceHandler = dyn for<'a> Fn(
-    &'a Op,
-    usize,
-    Option<fs::Metadata>,
-) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>>;
+type ReplaceHandler =
+    dyn for<'a> Fn(
+        &'a Op,
+        usize,
+        Option<fs::Metadata>,
+    ) -> Pin<Box<dyn Future<Output = Result<ReplaceResult, String>> + 'a>>;
 
 impl Context {
     pub fn new(controller: Controller) -> Self {
@@ -1032,7 +1038,7 @@ impl Context {
             controller,
             on_progress: Box::new(|_op, _progress| {}),
             on_replace: Box::new(|_op, _count, _metadata| {
-                Box::pin(async { ReplaceResult::Cancel })
+                Box::pin(async { Ok(ReplaceResult::Cancel) })
             }),
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
@@ -1352,6 +1358,19 @@ impl Context {
         let mut redirected = BTreeMap::new();
         let mut directory_cleanups = HashMap::new();
         let mut merged_dirs = HashMap::<usize, Vec<PathBuf>>::new();
+        // Dependencies can reorder the cleanup, so an item's last scheduled step
+        // need not remove its root. The root's flags still tell whether it was kept on purpose.
+        let mut move_items = Vec::new();
+        if self.moving {
+            move_items.resize(items.len(), (0, None));
+            for (index, (item, op)) in ops.iter().enumerate() {
+                let (last, root) = &mut move_items[*item];
+                *last = index;
+                if !op.is_cleanup && op.from == items[*item].0 {
+                    *root = Some(Rc::clone(&op.skipped));
+                }
+            }
+        }
         // A mkdir before a matching rmdir keeps that directory. Once the item's
         // destination is settled, even a sibling visited before the mkdir can rely on it.
         if self.moving {
@@ -1501,6 +1520,19 @@ impl Context {
                 }
             })?;
             let OpResult { flow, sync_file } = result;
+            if let Some((last, Some(root))) = move_items.get(item)
+                && current_ops == *last
+                && flow != OpFlow::Cancelled
+                && !root.normal.get()
+                && !root.keep_source.get()
+            {
+                let to = root
+                    .relocated_to
+                    .get()
+                    .or_else(|| redirected.get(&item))
+                    .unwrap_or(to_root);
+                self.op_sel.moved.push((from_root.clone(), to.clone()));
+            }
             if self.moving && (op.is_cleanup || flow == OpFlow::Skip) {
                 Arc::get_mut(&mut self.cleanup_entries)
                     .expect("the filesystem checks have completed")
@@ -1728,7 +1760,10 @@ impl Context {
     }
 
     pub fn on_replace(self, f: impl OnReplace + 'static) -> Self {
-        self.on_replace_with_metadata(move |op, count, _| f(op, count))
+        self.on_replace_with_metadata(move |op, count, _| {
+            let answer = f(op, count);
+            Box::pin(async move { Ok(answer.await) })
+        })
     }
 
     pub(super) fn on_replace_with_metadata(
@@ -1737,7 +1772,7 @@ impl Context {
             &'a Op,
             usize,
             Option<fs::Metadata>,
-        ) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>>
+        ) -> Pin<Box<dyn Future<Output = Result<ReplaceResult, String>> + 'a>>
         + 'static,
     ) -> Self {
         self.on_replace = Box::new(f);
@@ -1787,7 +1822,7 @@ impl Context {
                 let answer = (self.on_replace)(op, self.remaining_conflicts, metadata).await;
                 self.remaining_conflicts -= 1;
                 op.skipped.counted.set(false);
-                answer
+                answer?
             }
         };
         self.check_move().await?;
@@ -2898,11 +2933,10 @@ impl Op {
         let source = self.from.display().to_string();
         let kind = match result {
             Some(Err(err)) if err.matches(gio::IOErrorEnum::Cancelled) && !remote => {
-                OperationErrorType::LeftBehind(fl!(
-                    "gio-copy-cancelled",
-                    path = path,
-                    source = source
-                ))
+                OperationErrorType::LeftBehind {
+                    cause: String::new(),
+                    note: fl!("gio-copy-cancelled", path = path, source = source),
+                }
             }
             Some(Err(err)) if err.matches(gio::IOErrorEnum::Cancelled) => {
                 OperationErrorType::Unconfirmed(fl!(
@@ -2930,7 +2964,7 @@ impl Op {
         };
         GioCopyError::Controller(OperationError {
             kind,
-            changed: Vec::new(),
+            selection: None,
         })
     }
 

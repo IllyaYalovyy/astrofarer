@@ -52,7 +52,7 @@ mod progress_evidence;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-use self::recursive::{Context, Method, Op, Progress};
+use self::recursive::{Context, Method, Op, OpFlow, Progress};
 pub mod recursive;
 mod source_removal;
 pub(crate) mod verify;
@@ -65,7 +65,7 @@ async fn handle_replace(
     conflict_count: usize,
     move_conflict: Option<fs::Metadata>,
     controller: Controller,
-) -> ReplaceResult {
+) -> Result<ReplaceResult, String> {
     let items = if let Some(to_metadata) = move_conflict {
         let prepared = compio::runtime::spawn_blocking(move || {
             let sizes = IconSizes::default();
@@ -89,7 +89,7 @@ async fn handle_replace(
         })
         .await;
         if controller.check().await.is_err() {
-            return ReplaceResult::Cancel;
+            return Ok(ReplaceResult::Cancel);
         }
         match prepared {
             Ok(items) => items,
@@ -106,18 +106,7 @@ async fn handle_replace(
         };
         item(file_from).and_then(|from| item(file_to).map(|to| (from, to, None, None)))
     };
-    let (item_from, item_to, from_link_target, to_link_target) = match items {
-        Ok((from, to, from_link_target, to_link_target)) => (
-            Box::new(from),
-            Box::new(to),
-            from_link_target,
-            to_link_target,
-        ),
-        Err(err) => {
-            log::warn!("{err}");
-            return ReplaceResult::Cancel;
-        }
-    };
+    let (item_from, item_to, from_link_target, to_link_target) = items?;
 
     let (tx, mut rx) = mpsc::channel(1);
     let _ = msg_tx
@@ -125,8 +114,8 @@ async fn handle_replace(
         .await
         .send(Message::DialogPush(
             DialogPage::Replace {
-                from: item_from,
-                to: item_to,
+                from: Box::new(item_from),
+                to: Box::new(item_to),
                 from_link_target,
                 to_link_target,
                 multiple,
@@ -137,7 +126,7 @@ async fn handle_replace(
             Some(REPLACE_BUTTON_ID.clone()),
         ))
         .await;
-    rx.recv().await.unwrap_or(ReplaceResult::Cancel)
+    Ok(rx.recv().await.unwrap_or(ReplaceResult::Cancel))
 }
 
 /// One side of the Replace question. A name that is not valid Unicode is shown with replacement
@@ -241,7 +230,7 @@ async fn copy_or_move(
                 let (renamed, pending) = match rename_move_items(
                     pairs,
                     &mut destinations,
-                    &mut context.op_sel.changed,
+                    &mut context.op_sel,
                     &controller,
                     rename_item,
                 )
@@ -249,7 +238,7 @@ async fn copy_or_move(
                 {
                     Ok(result) => result,
                     Err(mut error) => {
-                        error.changed = context.op_sel.changed;
+                        error.selection = Some(Box::new(context.op_sel));
                         return Err(error);
                     }
                 };
@@ -266,9 +255,13 @@ async fn copy_or_move(
         let mut context = report_to(context, &controller, msg_tx);
 
         match context.recursive_copy_or_move(from_to_pairs, method).await {
+            Ok(OpFlow::Cancelled) => Err(OperationError {
+                selection: Some(Box::new(context.op_sel)),
+                ..OperationError::from_state(ControllerState::Cancelled, &controller)
+            }),
             Ok(_) => Ok(context.op_sel),
             Err(mut error) => {
-                error.changed = context.op_sel.changed;
+                error.selection = Some(Box::new(context.op_sel));
                 Err(error)
             }
         }
@@ -339,7 +332,7 @@ async fn rename_item(from: &Path, to: &Path) -> io::Result<()> {
 async fn rename_move_items(
     pairs: Vec<(PathBuf, PathBuf)>,
     destinations: &mut MoveDestinations,
-    changed: &mut Vec<PathBuf>,
+    selection: &mut OperationSelection,
     controller: &Controller,
     rename: impl AsyncFn(&Path, &Path) -> io::Result<()>,
 ) -> Result<(u64, Vec<(PathBuf, PathBuf)>), OperationError> {
@@ -374,7 +367,8 @@ async fn rename_move_items(
             Ok(()) => {
                 log::info!("renamed {} to {}", from.display(), to.display());
                 destinations.record_completed(&from, &to);
-                changed.extend([from.clone(), to.clone()]);
+                selection.changed.extend([from.clone(), to.clone()]);
+                selection.moved.push((from.clone(), to.clone()));
                 renamed += 1;
                 // A rename moves the whole item, without walking it to count bytes.
                 controller.set_files(renamed, total, Some(from));
@@ -388,7 +382,7 @@ async fn rename_move_items(
             }
             Err(err) if destination::unanswered(&err) => {
                 // This item may already be in place, and no other rename is in flight.
-                changed.extend([from.clone(), to.clone()]);
+                selection.changed.extend([from.clone(), to.clone()]);
                 return Err(destination::unconfirmed(
                     &to,
                     &err.to_string(),
@@ -1168,6 +1162,8 @@ pub struct OperationSelection {
     pub verified: u64,
     /// Top-level source and destination paths actually changed by a copy or move.
     pub changed: Vec<PathBuf>,
+    /// Confirmed moves of selected roots, including their actual destination names.
+    pub moved: Vec<(PathBuf, PathBuf)>,
 }
 
 /// In-memory progress of an extraction batch waiting for a password.
@@ -1284,7 +1280,10 @@ pub enum OperationErrorType {
     ExtractPasswordRequired(ExtractionProgress),
     /// A failure or cancellation that could not remove its temporary data. The message names
     /// what remains, so it is shown even after a cancellation.
-    LeftBehind(String),
+    LeftBehind {
+        cause: String,
+        note: String,
+    },
     /// An archive test read the archive and found it damaged. Any other error leaves the test
     /// incomplete.
     Damaged(String),
@@ -1295,8 +1294,8 @@ pub enum OperationErrorType {
 #[derive(Clone, Debug)]
 pub struct OperationError {
     pub kind: OperationErrorType,
-    /// Paths changed before the operation stopped.
-    pub changed: Vec<PathBuf>,
+    /// Results accumulated before the operation stopped.
+    pub selection: Option<Box<OperationSelection>>,
 }
 
 impl OperationError {
@@ -1311,7 +1310,7 @@ impl OperationError {
 
         Self {
             kind: OperationErrorType::Generic(message),
-            changed: Vec::new(),
+            selection: None,
         }
     }
 
@@ -1320,7 +1319,7 @@ impl OperationError {
 
         Self {
             kind: OperationErrorType::Generic(err.to_string()),
-            changed: Vec::new(),
+            selection: None,
         }
     }
 
@@ -1328,14 +1327,14 @@ impl OperationError {
         controller.set_state(ControllerState::Failed);
         Self {
             kind,
-            changed: Vec::new(),
+            selection: None,
         }
     }
 
     pub fn from_msg(m: impl Into<String>) -> Self {
         Self {
             kind: OperationErrorType::Generic(m.into()),
-            changed: Vec::new(),
+            selection: None,
         }
     }
 }
@@ -1346,9 +1345,15 @@ impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             OperationErrorType::Generic(s)
-            | OperationErrorType::LeftBehind(s)
             | OperationErrorType::Damaged(s)
             | OperationErrorType::Unconfirmed(s) => s.fmt(f),
+            OperationErrorType::LeftBehind { cause, note } => {
+                if cause.is_empty() {
+                    note.fmt(f)
+                } else {
+                    write!(f, "{cause}\n{note}")
+                }
+            }
             OperationErrorType::PasswordRequired
             | OperationErrorType::ExtractPasswordRequired(_) => f.write_str("Password required"),
         }
@@ -1367,7 +1372,7 @@ impl Operation {
             ControllerStatus::Cancelled => fl!("progress-cancelled", percent = percent),
             ControllerStatus::Failed => fl!("progress-failed", percent = percent),
         };
-        match self {
+        let text = match self {
             Self::Compress { paths, to, .. } => fl!(
                 "compressing",
                 items = paths.len(),
@@ -1441,6 +1446,24 @@ impl Operation {
             Self::Verify { path, .. } => {
                 fl!("verifying", name = file_name(path), progress = progress())
             }
+        };
+        // These descriptions do not carry a progress argument.
+        if status == ControllerStatus::Failed
+            && matches!(
+                self,
+                Self::NewFile { .. }
+                    | Self::NewFolder { .. }
+                    | Self::NewFromTemplate { .. }
+                    | Self::PermanentlyDelete { .. }
+                    | Self::Rename { .. }
+                    | Self::RemoveFromRecents { .. }
+                    | Self::SetExecutableAndLaunch { .. }
+                    | Self::SetPermissions { .. }
+            )
+        {
+            format!("{text} ({})", progress())
+        } else {
+            text
         }
     }
 
@@ -1482,10 +1505,9 @@ impl Operation {
         })
     }
 
-    /// Short, translated description of a failed operation: what was attempted
-    /// and on which item, without paths or option values.
-    pub fn failed_text(&self) -> String {
-        let name = match self {
+    /// The items involved in a job, without their parent paths.
+    fn attempted_item_label(&self) -> String {
+        match self {
             Self::Compress { paths, .. }
             | Self::Copy { paths, .. }
             | Self::Delete { paths }
@@ -1503,7 +1525,13 @@ impl Operation {
             | Self::Verify { path, .. } => label_with_others(&file_name(path), 1),
             Self::Rename { from, .. } => label_with_others(&file_name(from), 1),
             Self::NewFromTemplate { template, .. } => label_with_others(&file_name(template), 1),
-        };
+        }
+    }
+
+    /// Short, translated description of a failed operation: what was attempted
+    /// and on which item, without paths or option values.
+    pub fn failed_text(&self) -> String {
+        let name = self.attempted_item_label();
         match self {
             Self::Compress { .. } => fl!("failed-compress", name = name),
             Self::Copy { .. } => fl!("failed-copy", name = name),
@@ -1523,6 +1551,31 @@ impl Operation {
             Self::SetExecutableAndLaunch { .. } => fl!("failed-launch", name = name),
             Self::SetPermissions { .. } => fl!("failed-set-permissions", name = name),
             Self::Verify { .. } => fl!("failed-verify", name = name),
+        }
+    }
+
+    /// The attempted action and item for the Cancelled section.
+    pub fn cancelled_text(&self) -> String {
+        let name = self.attempted_item_label();
+        match self {
+            Self::Compress { .. } => fl!("cancelled-compress", name = name),
+            Self::Copy { .. } => fl!("cancelled-copy", name = name),
+            Self::Delete { .. } => fl!("cancelled-trash", name = name),
+            Self::DeleteTrash { .. } | Self::PermanentlyDelete { .. } => {
+                fl!("cancelled-delete", name = name)
+            }
+            Self::EmptyTrash => fl!("cancelled-empty-trash"),
+            Self::Extract { .. } => fl!("cancelled-extract", name = name),
+            Self::Move { .. } => fl!("cancelled-move", name = name),
+            Self::NewFile { .. } | Self::NewFolder { .. } | Self::NewFromTemplate { .. } => {
+                fl!("cancelled-create", name = name)
+            }
+            Self::RemoveFromRecents { .. } => fl!("cancelled-remove-from-recents", name = name),
+            Self::Rename { .. } => fl!("cancelled-rename", name = name),
+            Self::Restore { .. } => fl!("cancelled-restore", name = name),
+            Self::SetExecutableAndLaunch { .. } => fl!("cancelled-launch", name = name),
+            Self::SetPermissions { .. } => fl!("cancelled-set-permissions", name = name),
+            Self::Verify { .. } => fl!("cancelled-verify", name = name),
         }
     }
 
@@ -2174,8 +2227,8 @@ impl Operation {
             }
         };
 
-        controller_clone.set_progress(1.0);
         if paths.is_ok() {
+            controller_clone.set_progress(1.0);
             report_all_done(&controller_clone);
         }
 

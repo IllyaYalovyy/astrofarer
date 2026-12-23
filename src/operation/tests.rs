@@ -305,19 +305,23 @@ async fn copy_to_diff_dir_doesnt_dupe_files() -> io::Result<()> {
 
     fs::write(&first_file, "from the first folder")?;
     fs::write(second_dir.join(base_name), "already in the second folder")?;
+    let destination_entries = fs::read_dir(&second_dir)?.count();
 
     debug!(
         "Copying {} to {}",
         first_file.display(),
         second_dir.display()
     );
-    operation_copy(vec![first_file.clone()], second_dir.clone())
+    let error = operation_copy(vec![first_file.clone()], second_dir.clone())
         .await
-        .expect(concat!(
+        .expect_err(concat!(
             "Copy operation should have been cancelled ",
             "because we're copying to different directories ",
             "without replacement"
         ));
+    assert_eq!(error.to_string(), fl!("cancelled"));
+    assert!(error.selection.as_ref().unwrap().changed.is_empty());
+    assert_eq!(fs::read_dir(&second_dir)?.count(), destination_entries);
     assert_eq!(
         fs::read_to_string(&first_file)?,
         "from the first folder",

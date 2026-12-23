@@ -331,7 +331,7 @@ async fn with_late_arrival(
             let (renamed, pending) = crate::operation::rename_move_items(
                 pairs,
                 &mut MoveDestinations::default(),
-                &mut Vec::new(),
+                &mut OperationSelection::default(),
                 &Controller::default(),
                 async |from, to| {
                     late.take().unwrap()(to);
@@ -634,7 +634,7 @@ async fn a_failed_gio_copy_leaves_its_file_and_says_where_to_check() {
             .await;
 
         let error = result.err().expect("the copy must fail");
-        assert!(matches!(error.kind, OperationErrorType::LeftBehind(_)));
+        assert!(matches!(error.kind, OperationErrorType::LeftBehind { .. }));
         let message = error.to_string();
         let path = to.display().to_string();
         assert!(message.contains("injected failure"), "{message}");
@@ -798,7 +798,7 @@ async fn a_failed_staged_copy_names_partial_data_it_could_not_remove() {
 
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     let error = result.err().expect("the copy must fail");
-    assert!(matches!(error.kind, OperationErrorType::LeftBehind(_)));
+    assert!(matches!(error.kind, OperationErrorType::LeftBehind { .. }));
     let partial = names(&folder)
         .into_iter()
         .find(|name| name.ends_with(".part"))
@@ -1505,7 +1505,7 @@ async fn start_ancestor_merge(
     let (renamed, pending) = super::super::rename_move_items(
         pairs,
         &mut destinations,
-        &mut Vec::new(),
+        &mut OperationSelection::default(),
         &controller,
         async |from, to| compio::fs::rename(from, to).await,
     )
@@ -1759,6 +1759,7 @@ async fn cross_device_move_copies_and_keeps_source_tree() {
         fs::metadata(to.join("file.txt")).unwrap().ino()
     );
     assert_eq!(ctx.op_sel.selected, [to]);
+    assert!(ctx.op_sel.moved.is_empty());
 }
 
 type Seen = Rc<RefCell<Vec<(ProgressSnapshot, f32)>>>;
@@ -2177,6 +2178,7 @@ async fn move_retry_checks_whether_the_ancestor_merge_keeps_the_link_target_dire
             if keep_dir {
                 assert!(result.unwrap() == OpFlow::Continue);
                 assert!(names(&from).is_empty());
+                assert_eq!(retry.op_sel.moved, [(from.clone(), to.clone())]);
             } else {
                 assert!(
                     result
@@ -2187,6 +2189,7 @@ async fn move_retry_checks_whether_the_ancestor_merge_keeps_the_link_target_dire
                 );
                 assert_eq!(names(&from), ["link"]);
                 assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
+                assert!(retry.op_sel.moved.is_empty());
             }
             assert_eq!(names(&to), ["d", "link"]);
             assert_eq!(fs::read_link(to.join("link")).unwrap(), target);

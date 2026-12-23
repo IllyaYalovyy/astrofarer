@@ -932,6 +932,8 @@ pub struct App {
     progress_trackers: BTreeMap<u64, ProgressTracker>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, (f32, ControllerStatus), String)>,
+    /// Jobs suspended at a password prompt, with their progress at that point.
+    waiting_for_password: BTreeMap<u64, (Operation, f32)>,
     archive_tests: BTreeMap<u64, ArchiveTest>,
     /// Archive tests whose verdicts have not been put in a dialog yet
     unshown_tests: BTreeSet<u64>,
@@ -1968,9 +1970,9 @@ impl App {
     fn handle_completed_operations(
         &mut self,
         completed: Vec<(u64, OperationSelection)>,
+        op_sel: &mut OperationSelection,
     ) -> Task<Message> {
         let mut commands = Vec::with_capacity(4 * completed.len());
-        let mut op_sel = OperationSelection::default();
         for (id, op_sel_pending) in completed {
             op_sel.ignored.extend(op_sel_pending.ignored);
             if let Some((mut op, _)) = self.pending_operations.remove(&id) {
@@ -2009,17 +2011,8 @@ impl App {
                     if self.update_favorites([(from, to)].as_slice()) {
                         commands.push(self.update_config());
                     }
-                } else if let Operation::Move {
-                    ref paths, ref to, ..
-                } = op
-                {
-                    let path_changes: Box<[_]> = paths
-                        .iter()
-                        .filter_map(|from| from.file_name().map(|name| (from, to.join(name))))
-                        .collect();
-                    if self.update_favorites(&path_changes) {
-                        commands.push(self.update_config());
-                    }
+                } else if self.update_favorites(&op_sel_pending.moved) {
+                    commands.push(self.update_config());
                 }
 
                 if matches!(op, Operation::RemoveFromRecents { .. }) {
@@ -2030,38 +2023,41 @@ impl App {
                     self.finish_test(id, path, TestVerdict::Passed, None);
                 }
 
+                if matches!(op, Operation::NewFromTemplate { .. })
+                    && let Some(path) = op_sel_pending.selected.first()
+                {
+                    op = Operation::NewFile { path: path.clone() };
+                }
                 self.complete_operations.insert(id, op);
             } else {
                 self.invalidate_folder_sizes(&op_sel_pending.selected);
             }
             op_sel.selected.extend(op_sel_pending.selected);
         }
-        commands.push(self.show_test_results());
-        // Close progress notification if all relevant operations are finished
-        if !self
-            .pending_operations
-            .values()
-            .any(|(op, _)| op.show_progress_notification())
-        {
-            self.progress_operations.clear();
-        }
-        self.restart_folder_sizes();
-        commands.push(self.update_notification());
-        // Rescan and select based on operation
-        commands.push(self.rescan_operation_selection(op_sel));
-        commands.push(self.query_all_available_space());
-
         Task::batch(commands)
     }
 
-    fn handle_operation_errors(&mut self, errors: Vec<(u64, OperationError)>) -> Task<Message> {
+    fn handle_operation_errors(
+        &mut self,
+        errors: Vec<(u64, OperationError)>,
+        selection: &mut OperationSelection,
+    ) -> Task<Message> {
         let mut tasks = Vec::new();
         let mut failed = Vec::new();
-        for (id, err) in errors.into_iter() {
+        for (id, mut err) in errors.into_iter() {
             if let Some((mut op, controller)) = self.pending_operations.remove(&id) {
                 // A failed or cancelled operation may have done part of its work
                 if matches!(op, Operation::Copy { .. } | Operation::Move { .. }) {
-                    self.invalidate_folder_sizes(&err.changed);
+                    if let Some(partial) = err.selection.take() {
+                        self.invalidate_folder_sizes(&partial.changed);
+                        if self.update_favorites(&partial.moved) {
+                            tasks.push(self.update_config());
+                        }
+                        if controller.is_cancelled() {
+                            selection.ignored.extend(partial.ignored);
+                            selection.selected.extend(partial.selected);
+                        }
+                    }
                 } else {
                     self.invalidate_folder_sizes(&folder_size::changed_by(&op));
                 }
@@ -2069,21 +2065,35 @@ impl App {
                     Operation::Verify { path, .. } => Some(path),
                     _ => None,
                 };
-                let status = if matches!(err.kind, OperationErrorType::Unconfirmed(_)) {
-                    ControllerStatus::Failed
+                let status = if controller.is_cancelled()
+                    && !matches!(err.kind, OperationErrorType::Unconfirmed(_))
+                {
+                    ControllerStatus::Cancelled
                 } else {
-                    controller.status()
+                    ControllerStatus::Failed
                 };
                 let error_text = err.to_string();
+                let history_error = if status == ControllerStatus::Cancelled {
+                    match &err.kind {
+                        OperationErrorType::LeftBehind { note, .. } => note.clone(),
+                        _ => String::new(),
+                    }
+                } else {
+                    error_text.clone()
+                };
+                self.progress_operations.remove(&id);
                 match err.kind {
                     // A test has its verdict from cancelling, or is still waiting for one
                     OperationErrorType::PasswordRequired
                         if test.is_some() && !self.archive_tests.contains_key(&id) =>
                     {
+                        self.waiting_for_password
+                            .insert(id, (op, controller.progress()));
                         tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
                             password: Password::default(),
                         }));
+                        continue;
                     }
                     _ if let Some(path) = test => {
                         let verdict = match err.kind {
@@ -2098,7 +2108,7 @@ impl App {
                         self.finish_test(id, path, verdict, Some(reason));
                     }
                     // The user has to learn what stayed behind, even after cancelling
-                    OperationErrorType::LeftBehind(_) | OperationErrorType::Unconfirmed(_) => {
+                    OperationErrorType::LeftBehind { .. } | OperationErrorType::Unconfirmed(_) => {
                         failed.push(id);
                     }
                     // Only show dialog if not cancelled
@@ -2113,19 +2123,20 @@ impl App {
                             unreachable!();
                         };
                         *progress = resume;
+                        self.waiting_for_password
+                            .insert(id, (op, controller.progress()));
                         tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
                             password: Password::default(),
                         }));
+                        continue;
                     }
                 }
 
-                self.progress_operations.remove(&id);
                 self.failed_operations
-                    .insert(id, (op, (controller.progress(), status), error_text));
+                    .insert(id, (op, (controller.progress(), status), history_error));
             }
         }
-        self.restart_folder_sizes();
         if !failed.is_empty() {
             tasks.push(
                 self.dialog_pages
@@ -2134,7 +2145,22 @@ impl App {
             tasks.push(widget::text_input::focus(self.dialog_text_input.clone()));
         }
 
-        // Close progress notification if all relevant operations are finished
+        Task::batch(tasks)
+    }
+
+    /// Apply the reported outputs of a batch once, even when some jobs stopped early.
+    fn handle_operation_results(
+        &mut self,
+        completed: Vec<(u64, OperationSelection)>,
+        errors: Vec<(u64, OperationError)>,
+    ) -> Task<Message> {
+        let mut selection = OperationSelection::default();
+        let completed_any = !completed.is_empty();
+        let mut tasks = vec![
+            self.handle_completed_operations(completed, &mut selection),
+            self.handle_operation_errors(errors, &mut selection),
+            self.show_test_results(),
+        ];
         if !self
             .pending_operations
             .values()
@@ -2142,8 +2168,13 @@ impl App {
         {
             self.progress_operations.clear();
         }
-        tasks.push(self.show_test_results());
-        // A failed or cancelled operation may have written or removed something
+        self.restart_folder_sizes();
+        if completed_any {
+            tasks.push(self.update_notification());
+        }
+        if completed_any || !selection.selected.is_empty() {
+            tasks.push(self.rescan_operation_selection(selection));
+        }
         tasks.push(self.query_all_available_space());
         Task::batch(tasks)
     }
@@ -2180,10 +2211,10 @@ impl App {
     fn show_test_results(&mut self) -> Task<Message> {
         let testing = |operation: &Operation| matches!(operation, Operation::Verify { .. });
         let waiting = self.pending_operations.values().any(|(op, _)| testing(op))
-            || self.dialog_pages.pages.iter().any(|page| {
-                matches!(page, DialogPage::ExtractPassword { id, .. }
-                    if self.failed_operations.get(id).is_some_and(|(op, ..)| testing(op)))
-            });
+            || self
+                .waiting_for_password
+                .values()
+                .any(|(op, _)| testing(op));
         if waiting || self.unshown_tests.is_empty() {
             return Task::none();
         }
@@ -2198,12 +2229,21 @@ impl App {
             return self.stop_content_compare();
         }
         if let DialogPage::ExtractPassword { id, .. } = page
-            && let Some((Operation::Verify { path, .. }, ..)) = self.failed_operations.get(id)
+            && let Some((operation, progress)) = self.waiting_for_password.remove(id)
         {
-            let path = path.clone();
-            let reason = Some(fl!("test-no-password"));
-            self.finish_test(*id, &path, TestVerdict::Incomplete, reason);
-            return self.show_test_results();
+            if let Operation::Verify { path, .. } = operation {
+                let reason = Some(fl!("test-no-password"));
+                self.finish_test(*id, &path, TestVerdict::Incomplete, reason);
+                return self.show_test_results();
+            }
+            self.failed_operations.insert(
+                *id,
+                (
+                    operation,
+                    (progress, ControllerStatus::Cancelled),
+                    String::new(),
+                ),
+            );
         }
         Task::none()
     }
@@ -3000,7 +3040,12 @@ impl App {
             children.push(section.into());
         }
 
-        if !self.pending_operations.is_empty() {
+        if !self.pending_operations.is_empty()
+            || self
+                .waiting_for_password
+                .values()
+                .any(|(op, _)| matches!(op, Operation::Extract { .. }))
+        {
             let mut section = widget::settings::section().title(fl!("pending"));
             for (id, (op, controller)) in self.pending_operations.iter().rev() {
                 section = section.add(pending_row(
@@ -3011,6 +3056,15 @@ impl App {
                         .get(id)
                         .map_or(&Rates::default(), ProgressTracker::rates),
                 ));
+            }
+            for (op, progress) in self.waiting_for_password.values().rev() {
+                if matches!(op, Operation::Extract { .. }) {
+                    section = section.add(widget::column::with_children([
+                        widget::text::body(op.pending_text(*progress, ControllerStatus::Running))
+                            .into(),
+                        widget::text::body(fl!("extract-password-required")).into(),
+                    ]));
+                }
             }
             children.push(section.into());
         }
@@ -3026,16 +3080,36 @@ impl App {
             children.push(section.into());
         }
 
-        if self.failed_operations.values().any(|(op, ..)| !is_test(op)) {
-            let mut section = widget::settings::section().title(fl!("failed"));
-            for (op, (progress, status), error) in self.failed_operations.values().rev() {
-                if is_test(op) {
-                    continue;
+        for (status, title) in [
+            (ControllerStatus::Failed, fl!("failed")),
+            (ControllerStatus::Cancelled, fl!("cancelled")),
+        ] {
+            let mut rows = self
+                .failed_operations
+                .values()
+                .rev()
+                .filter(|(op, (_, outcome), _)| !is_test(op) && *outcome == status)
+                .peekable();
+            if rows.peek().is_none() {
+                continue;
+            }
+            let mut section = widget::settings::section().title(title);
+            for (op, (progress, _), error) in rows {
+                if status == ControllerStatus::Cancelled {
+                    let mut row =
+                        widget::column::with_children([
+                            widget::text::body(op.cancelled_text()).into()
+                        ]);
+                    if !error.is_empty() {
+                        row = row.push(widget::text::body(error));
+                    }
+                    section = section.add(row);
+                } else {
+                    section = section.add(widget::column::with_children([
+                        widget::text::body(op.pending_text(*progress, status)).into(),
+                        widget::text::body(error).into(),
+                    ]));
                 }
-                section = section.add(widget::column::with_children([
-                    widget::text::body(op.pending_text(*progress, *status)).into(),
-                    widget::text::body(error).into(),
-                ]));
             }
             children.push(section.into());
         }
@@ -3717,6 +3791,7 @@ impl Application for App {
             progress_trackers: BTreeMap::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            waiting_for_password: BTreeMap::new(),
             archive_tests: BTreeMap::new(),
             unshown_tests: BTreeSet::new(),
             scrollable_id: widget::Id::new("File Scrollable"),
@@ -4563,8 +4638,7 @@ impl Application for App {
                         }
                         DialogPage::TestResults(_ids) => {}
                         DialogPage::ExtractPassword { id, password } => {
-                            let (operation, _, _err) = self.failed_operations.get(&id).unwrap();
-                            let mut new_op = operation.clone();
+                            let (mut new_op, _) = self.waiting_for_password.remove(&id).unwrap();
                             match &mut new_op {
                                 Operation::Extract {
                                     password: saved, ..
@@ -5595,19 +5669,16 @@ impl Application for App {
                 }
             }
             Message::PendingComplete(id, op_sel) => {
-                return self.handle_completed_operations(vec![(id, op_sel)]);
+                return self.handle_operation_results(vec![(id, op_sel)], Vec::new());
             }
             Message::PendingDismiss => {
                 self.progress_operations.clear();
             }
             Message::PendingError(id, err) => {
-                return self.handle_operation_errors(vec![(id, err)]);
+                return self.handle_operation_results(Vec::new(), vec![(id, err)]);
             }
             Message::PendingResults(completed, errors) => {
-                return Task::batch(vec![
-                    self.handle_completed_operations(completed),
-                    self.handle_operation_errors(errors),
-                ]);
+                return self.handle_operation_results(completed, errors);
             }
             Message::PendingPause(id, pause) => {
                 if let Some((_, controller)) = self.pending_operations.get(&id) {
@@ -7333,7 +7404,7 @@ impl Application for App {
                     )
             }
             DialogPage::ExtractPassword { id, password } => {
-                let (operation, ..) = self.failed_operations.get(id)?;
+                let (operation, _) = self.waiting_for_password.get(id)?;
                 let path = match operation {
                     Operation::Extract {
                         paths, progress, ..
@@ -7361,8 +7432,8 @@ impl Application for App {
                             .id(self.dialog_text_input.clone()),
                     )
                     .primary_action(
-                        widget::button::suggested(match self.failed_operations.get(id) {
-                            Some((Operation::Verify { .. }, ..)) => fl!("verify-archive"),
+                        widget::button::suggested(match operation {
+                            Operation::Verify { .. } => fl!("verify-archive"),
                             _ => fl!("extract-here"),
                         })
                         .on_press(Message::DialogComplete),

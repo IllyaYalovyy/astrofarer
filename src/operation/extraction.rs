@@ -338,7 +338,7 @@ mod tests {
         }
 
         let error = result.unwrap_err();
-        assert!(matches!(error.kind, OperationErrorType::LeftBehind(_)));
+        assert!(matches!(error.kind, OperationErrorType::LeftBehind { .. }));
         let message = error.to_string();
         let publish = fl!(
             "destination-publish-failed",

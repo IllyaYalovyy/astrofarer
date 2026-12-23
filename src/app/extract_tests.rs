@@ -50,7 +50,130 @@ fn leftover_of_a_cancelled_operation_is_still_shown() {
         panic!("the leftover is not shown");
     };
     assert_eq!(ids, &[id]);
-    assert!(app.failed_operations[&id].2.contains(".left.part"));
+    let note = fl!(
+        "temporary-left-behind",
+        path = dir.join(".left.part").display().to_string()
+    );
+    assert_eq!(app.failed_operations[&id].2, note);
+    assert!(panel_shows(&app, &note));
+    assert!(panel_shows(&app, &fl!("cancelled")));
+    assert!(!panel_shows(&app, &fl!("failed")));
+    render_panel(&app, "history-cancelled-leftover.png");
+}
+
+/// History records the terminal outcome and the progress actually reached by the worker.
+#[test]
+fn history_reports_real_job_outcomes() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = dir.join("report.txt");
+    let target = dir.join("output");
+    fs::write(&source, b"report").unwrap();
+    fs::create_dir(&target).unwrap();
+    let mut app = app_in(dir);
+
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Copy,
+            paths: vec![source.clone()],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let cancelled = operation.cancelled_text();
+    let click = click_below_title(&app, id, 36.0, PANEL.height).unwrap();
+    assert!(matches!(click, Message::PendingCancel(sent) if sent == id));
+    let _ = app.update(click);
+    let _ = run_queued(&mut app, id);
+    assert!(controller.is_cancelled());
+    assert!(panel_shows(&app, &fl!("cancelled")));
+    assert!(panel_shows(&app, &cancelled));
+    assert!(!panel_shows(&app, &fl!("failed")));
+    assert!(!panel_shows(&app, &fl!("progress", percent = 0)));
+    assert!(app.failed_operations[&id].2.is_empty());
+    assert!(!target.join("report.txt").exists());
+    render_panel(&app, "history-cancelled.png");
+
+    // A name collision fails before reading input. A missing second source fails after
+    // the first input has been written, with half the two-entry job done.
+    let archive = target.join("report.zip");
+    fs::write(&archive, b"keep me").unwrap();
+    for (paths, output, expected) in [
+        (vec![source.clone()], archive.clone(), 0),
+        (
+            vec![source.clone(), dir.join("missing.txt")],
+            target.join("batch.zip"),
+            50,
+        ),
+    ] {
+        let id = app.pending_operation_id;
+        let _queued = app.operation(Operation::Compress {
+            paths,
+            to: output,
+            archive_type: ArchiveType::Zip,
+            level: CompressionLevel::default(),
+            threads: CompressionThreads::default(),
+            password: None,
+        });
+        let (_, controller) = app.pending_operations[&id].clone();
+        let _ = run_queued(&mut app, id);
+        let (operation, (progress, status), cause) = &app.failed_operations[&id];
+        assert_eq!(*status, ControllerStatus::Failed);
+        assert_eq!(*progress, expected as f32 / 100.0);
+        assert_eq!(controller.progress(), *progress);
+        assert!(panel_shows(&app, &fl!("failed")));
+        let text = operation.pending_text(*progress, *status);
+        assert!(text.contains(&fl!("progress-failed", percent = expected)));
+        assert!(panel_shows(&app, &text));
+        assert!(!cause.is_empty());
+        assert!(panel_shows(&app, cause));
+    }
+    assert_eq!(fs::read(&archive).unwrap(), b"keep me");
+    assert!(!target.join("batch.zip").exists());
+
+    let id = app.pending_operation_id;
+    let _queued = app.operation(copy_of(&source, &target));
+    let (_, controller) = app.pending_operations[&id].clone();
+    let _ = run_queued(&mut app, id);
+    assert_eq!(controller.progress(), 1.0);
+    assert_eq!(fs::read(target.join("report.txt")).unwrap(), b"report");
+    assert!(panel_shows(
+        &app,
+        &app.complete_operations[&id].completed_text()
+    ));
+    render_panel(&app, "history-failed-and-complete.png");
+
+    // An operation without a running percentage must also show its failure percentage.
+    let id = app.pending_operation_id;
+    let _queued = app.operation(Operation::NewFile {
+        path: source.clone(),
+    });
+    let _ = run_queued(&mut app, id);
+    let (operation, (progress, status), cause) = &app.failed_operations[&id];
+    assert_eq!(*progress, 0.0);
+    let text = operation.pending_text(*progress, *status);
+    assert!(text.contains(&fl!("progress-failed", percent = 0)));
+    assert!(panel_shows(&app, &text));
+    assert!(panel_shows(&app, cause));
+    assert_eq!(fs::read(&source).unwrap(), b"report");
+
+    // Archive test results have their own section, including a cancelled test.
+    let mut app = app_in(dir);
+    let id = app.pending_operation_id;
+    let _queued = app.operation(Operation::Verify {
+        path: archive,
+        password: None,
+    });
+    let _ = app.update(Message::PendingCancel(id));
+    let _ = run_queued(&mut app, id);
+    assert!(panel_shows(&app, &fl!("test-history")));
+    assert!(!panel_shows(&app, &fl!("cancelled")));
+    assert!(!panel_shows(&app, &fl!("failed")));
+    assert!(!panel_shows(&app, &fl!("complete")));
+    render_panel(&app, "history-archive-test.png");
 }
 
 /// Cancel the queued copy through its real panel button while the GIO worker has not sent
@@ -131,7 +254,7 @@ fn gio_copy_cancels_without_progress_and_reports_the_reply() {
         let error = result.recv_timeout(Duration::from_secs(12)).unwrap();
         if answer {
             assert!(
-                matches!(error.kind, OperationErrorType::LeftBehind(_)),
+                matches!(error.kind, OperationErrorType::LeftBehind { .. }),
                 "{error}"
             );
             assert!(error.to_string().contains("confirmed cancellation"));
@@ -217,7 +340,7 @@ fn gio_unsupported_copy_explains_refusal_and_safe_next_step() {
         .block_on(ctx.recursive_copy_or_move([(source.clone(), target.clone())], Method::Copy))
         .err()
         .expect("the file service refused the copy");
-    assert!(matches!(error.kind, OperationErrorType::LeftBehind(_)));
+    assert!(matches!(error.kind, OperationErrorType::LeftBehind { .. }));
     assert_eq!(fs::read(&source).unwrap(), b"original");
     assert_eq!(fs::read(&target).unwrap(), b"original");
 
@@ -1363,11 +1486,10 @@ fn verifying_an_encrypted_zip_asks_for_the_password_and_runs_again() {
         assert!(password.0.is_empty());
         assert_eq!(app.dialog_pages.pages.len(), 1);
         assert!(app.archive_tests.is_empty());
-        for (_, _, error) in app.failed_operations.values() {
-            assert_eq!(error, "Password required");
-        }
-        let failed = format!("{:?}", app.failed_operations);
-        assert!(!failed.contains(WRONG), "{failed}");
+        assert!(app.failed_operations.is_empty());
+        assert_eq!(app.waiting_for_password.len(), 1);
+        let waiting = format!("{:?}", app.waiting_for_password);
+        assert!(!waiting.contains(WRONG), "{waiting}");
     }
 
     let _ = answer_password(&mut app, RIGHT, None);
@@ -1440,6 +1562,10 @@ fn extraction_password_resumes_only_the_unfinished_archives() {
         let _ = run_queued(&mut app, first);
 
         check_password_prompt(&app, &dir.join("b.zip"));
+        assert!(app.failed_operations.is_empty());
+        assert!(panel_shows(&app, &fl!("pending")));
+        assert!(panel_shows(&app, &fl!("extract-password-required")));
+        assert!(!panel_shows(&app, &fl!("failed")));
         let before = fs::metadata(dir.join("a")).unwrap();
         let original = contents(&dir.join("a"));
         let initial_count = fs::read_dir(dir).unwrap().count();
@@ -1450,11 +1576,19 @@ fn extraction_password_resumes_only_the_unfinished_archives() {
             (third && !cancel).then_some("extract-password-retry.png"),
         );
         check_password_prompt(&app, &dir.join("b.zip"));
+        assert_eq!(app.waiting_for_password.len(), 1);
+        assert!(app.failed_operations.is_empty());
         assert_eq!(fs::read_dir(dir).unwrap().count(), initial_count);
 
         if cancel {
             let _ = app.update(Message::DialogCancel);
             assert_eq!(fs::read_dir(dir).unwrap().count(), initial_count);
+            assert_eq!(app.failed_operations.len(), 1);
+            assert!(panel_shows(&app, &fl!("cancelled")));
+            assert!(!panel_shows(&app, &fl!("failed")));
+            assert!(!panel_shows(&app, &fl!("pending")));
+            assert!(!panel_shows(&app, &fl!("extract-password-required")));
+            render_panel(&app, "history-extraction-password-cancelled.png");
         } else {
             let id = app.pending_operation_id;
             let completion = answer_password(&mut app, "secret-password", None);
@@ -1494,6 +1628,12 @@ fn extraction_password_resumes_only_the_unfinished_archives() {
             );
             assert_eq!(operation.toast().as_deref(), Some(text.as_str()));
             assert!(panel_shows(&app, &text), "{text}");
+            assert!(app.failed_operations.is_empty());
+            assert!(!panel_shows(&app, &fl!("failed")));
+            assert!(!panel_shows(&app, &fl!("pending")));
+            if third {
+                render_panel(&app, "history-extraction-password-complete.png");
+            }
             assert_eq!(fs::read(dir.join("b/secret")).unwrap(), b"secret");
             if third {
                 let expected: Vec<_> = original
@@ -1515,6 +1655,7 @@ fn extraction_password_resumes_only_the_unfinished_archives() {
         }
 
         assert!(app.dialog_pages.front().is_none());
+        assert!(app.waiting_for_password.is_empty());
         assert_eq!(contents(&dir.join("a")), original);
         let after = fs::metadata(dir.join("a")).unwrap();
         assert_eq!(
@@ -2087,7 +2228,14 @@ fn shift_drop_of_a_same_named_file_asks_to_replace() {
     };
     assert_eq!(to.path_opt(), Some(&dest.join("notes.txt")));
     tx.try_send(ReplaceResult::Cancel).unwrap();
-    let _ = performed.join().unwrap();
+    let error = performed
+        .join()
+        .unwrap()
+        .expect_err("the move was cancelled");
+    let _ = app.update(Message::PendingError(id, error));
+    assert!(panel_shows(&app, &fl!("cancelled")));
+    assert!(!panel_shows(&app, &fl!("complete")));
+    assert!(!panel_shows(&app, &fl!("failed")));
 
     let names: Vec<_> = fs::read_dir(&dest)
         .unwrap()
@@ -2099,6 +2247,242 @@ fn shift_drop_of_a_same_named_file_asks_to_replace() {
         fs::read_to_string(other.join("notes.txt")).unwrap(),
         "incoming"
     );
+}
+
+/// Cancel a later conflict after a same-drive folder move has already been delivered.
+#[test]
+fn history_cancelled_move_keeps_favorites_of_delivered_folders() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, target) = (tmp.path().join("source"), tmp.path().join("target"));
+    let (moved, stopped) = (source.join("a"), source.join("z"));
+    fs::create_dir_all(&moved).unwrap();
+    fs::create_dir_all(&stopped).unwrap();
+    fs::create_dir_all(target.join("z")).unwrap();
+    fs::write(moved.join("report"), "delivered").unwrap();
+    fs::write(stopped.join("report"), "incoming").unwrap();
+    fs::write(target.join("z/report"), "existing").unwrap();
+    let mut app = app_in(&target);
+    app.config.favorites = vec![
+        Favorite::Named {
+            path: moved.clone(),
+            name: "Pinned folder".into(),
+        },
+        Favorite::Path(stopped.clone()),
+    ];
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Cut { is_dnd: false },
+            paths: vec![moved.clone(), stopped.clone()],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (performed, mut asked) = start(operation, controller);
+    let Message::DialogPush(DialogPage::Replace { to, tx, .. }, _) = next_question(&mut asked)
+    else {
+        panic!("expected Replace question");
+    };
+    assert_eq!(to.path_opt(), Some(&target.join("z/report")));
+    assert!(!moved.exists());
+    tx.try_send(ReplaceResult::Cancel).unwrap();
+    let error = performed.join().unwrap().expect_err("cancelled move");
+    let _ = app.update(Message::PendingError(id, error));
+    assert_eq!(
+        app.config.favorites,
+        [
+            Favorite::Named {
+                path: target.join("a"),
+                name: "Pinned folder".into()
+            },
+            Favorite::Path(stopped.clone()),
+        ]
+    );
+    assert_eq!(fs::read(target.join("a/report")).unwrap(), b"delivered");
+    assert_eq!(fs::read(stopped.join("report")).unwrap(), b"incoming");
+    assert_eq!(fs::read(target.join("z/report")).unwrap(), b"existing");
+    assert!(panel_shows(&app, &fl!("cancelled")));
+    assert!(!panel_shows(&app, &fl!("failed")));
+    assert!(!panel_shows(&app, &fl!("complete")));
+    render_panel(&app, "history-cancelled-partial-move.png");
+}
+
+/// Completed selected roots relocate their favorites even when a merge retains the old path.
+#[test]
+fn history_completed_moves_keep_favorites_of_delivered_items() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    for (merge, ancestor) in [(false, false), (true, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("Pictures");
+        let destination = target.join("Albums");
+        let source = if ancestor {
+            destination.join("Albums")
+        } else {
+            tmp.path().join("source/Albums")
+        };
+        let trips = source.join("Trips");
+        fs::create_dir_all(&trips).unwrap();
+        fs::write(trips.join("photo.txt"), "photo").unwrap();
+        fs::create_dir_all(&target).unwrap();
+        if merge {
+            fs::create_dir_all(&destination).unwrap();
+            fs::write(destination.join("existing.txt"), "existing").unwrap();
+        }
+        let mut favorites = vec![Favorite::Path(source.clone()), Favorite::Path(trips)];
+        let mut expected = vec![
+            Favorite::Path(destination.clone()),
+            Favorite::Path(destination.join("Trips")),
+        ];
+        if ancestor {
+            fs::create_dir(source.join("Albums")).unwrap();
+            favorites.push(Favorite::Path(source.join("Albums")));
+            expected.push(Favorite::Path(destination.join("Albums")));
+        }
+        let mut app = app_in(&target);
+        app.config.favorites = favorites;
+        let id = app.pending_operation_id;
+        let _queued = app.update(Message::PasteContents(
+            target.clone(),
+            ClipboardPaste {
+                kind: ClipboardKind::Cut { is_dnd: false },
+                paths: vec![source.clone()],
+            },
+        ));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let (performed, asked) = start(operation, controller);
+        drop(asked);
+        let selection = performed.join().unwrap().expect("folder moved");
+        assert_eq!(selection.moved, [(source.clone(), destination.clone())]);
+        let _ = app.update(Message::PendingComplete(id, selection));
+        assert_eq!(
+            app.config.favorites, expected,
+            "merge={merge}, ancestor={ancestor}"
+        );
+        assert_eq!(
+            fs::read(destination.join("Trips/photo.txt")).unwrap(),
+            b"photo"
+        );
+        if merge {
+            assert_eq!(
+                fs::read(destination.join("existing.txt")).unwrap(),
+                b"existing"
+            );
+        }
+        if ancestor {
+            assert!(source.is_dir());
+            assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
+            render_panel(&app, "history-complete-ancestor-merge.png");
+        } else {
+            assert!(!source.exists());
+        }
+        assert!(panel_shows(&app, &fl!("complete")));
+        assert!(!panel_shows(&app, &fl!("failed")));
+        assert!(!panel_shows(&app, &fl!("cancelled")));
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, target) = (tmp.path().join("source"), tmp.path().join("target"));
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let file = source.join("report.txt");
+    let existing = target.join("report.txt");
+    fs::write(&file, "incoming").unwrap();
+    fs::write(&existing, "existing").unwrap();
+    let mut app = app_in(&target);
+    app.config.favorites = vec![Favorite::Path(file.clone())];
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target,
+        ClipboardPaste {
+            kind: ClipboardKind::Cut { is_dnd: false },
+            paths: vec![file.clone()],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (performed, mut asked) = start(operation, controller);
+    let Message::DialogPush(DialogPage::Replace { to, tx, .. }, _) = next_question(&mut asked)
+    else {
+        panic!("expected Replace question");
+    };
+    assert_eq!(to.path_opt(), Some(&existing));
+    tx.try_send(ReplaceResult::Skip(false)).unwrap();
+    let selection = performed.join().unwrap().expect("skipped move finished");
+    assert!(selection.moved.is_empty());
+    let _ = app.update(Message::PendingComplete(id, selection));
+    assert_eq!(app.config.favorites, [Favorite::Path(file.clone())]);
+    assert_eq!(fs::read(file).unwrap(), b"incoming");
+    assert_eq!(fs::read(existing).unwrap(), b"existing");
+    assert!(panel_shows(&app, &fl!("complete")));
+    assert!(!panel_shows(&app, &fl!("failed")));
+    assert!(!panel_shows(&app, &fl!("cancelled")));
+}
+
+/// A cancelled batch must still select the files that were copied before the question.
+#[test]
+fn history_cancelled_copy_selects_delivered_files() {
+    use cosmic::iced::futures::StreamExt;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, target) = (tmp.path().join("source"), tmp.path().join("target"));
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("a.txt"), "delivered").unwrap();
+    fs::write(source.join("z.txt"), "incoming").unwrap();
+    fs::write(target.join("z.txt"), "existing").unwrap();
+    let mut app = app_in(&target);
+    select(&mut app, &target, "");
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Copy,
+            paths: vec![source.join("a.txt"), source.join("z.txt")],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (performed, mut asked) = start(operation, controller);
+    let Message::DialogPush(DialogPage::Replace { to, tx, .. }, _) = next_question(&mut asked)
+    else {
+        panic!("expected Replace question");
+    };
+    assert_eq!(to.path_opt(), Some(&target.join("z.txt")));
+    assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"delivered");
+    tx.try_send(ReplaceResult::Cancel).unwrap();
+    let error = performed.join().unwrap().expect_err("cancelled copy");
+    let completion = app.update(Message::PendingResults(Vec::new(), vec![(id, error)]));
+    let mut actions = cosmic::iced::runtime::task::into_stream(completion).unwrap();
+    let scan = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(action) = actions.next().await {
+                if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::TabRescan(..),
+                )) = action
+                {
+                    return message;
+                }
+            }
+            panic!("cancelled copy did not rescan");
+        })
+        .await
+        .unwrap()
+    });
+    let _ = app.update(scan);
+    assert_eq!(
+        app.selected_paths(None).collect::<Vec<_>>(),
+        [target.join("a.txt")]
+    );
+    assert_eq!(fs::read(source.join("a.txt")).unwrap(), b"delivered");
+    assert_eq!(fs::read(source.join("z.txt")).unwrap(), b"incoming");
+    assert_eq!(fs::read(target.join("z.txt")).unwrap(), b"existing");
+    assert!(panel_shows(&app, &fl!("cancelled")));
+    assert!(!panel_shows(&app, &fl!("failed")));
+    assert!(!panel_shows(&app, &fl!("complete")));
+    render_panel(&app, "history-cancelled-partial-copy.png");
 }
 
 /// The setting is switched in Settings and reaches a pasted move, which then keeps its

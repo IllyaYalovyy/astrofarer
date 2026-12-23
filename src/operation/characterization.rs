@@ -492,13 +492,10 @@ async fn move_onto_existing_file_cancel_leaves_both_untouched() {
 
     let out = perform_with(move_op(&[&src.join("a.txt")], &dst), ReplaceResult::Cancel).await;
     assert_eq!(out.replace_requests, 1);
-    // Cancelling the replace dialog is reported as success with nothing selected.
-    let sel = out.ok();
+    assert_eq!(out.err(), fl!("cancelled"));
 
     assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "new");
     assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
-    assert_eq!(sel.ignored, vec![src.join("a.txt")]);
-    assert!(sel.selected.is_empty());
 }
 
 #[test(compio::test)]
@@ -639,7 +636,11 @@ async fn conflicts_between_names_that_are_not_utf8_are_asked_and_answered() {
 
             let out = perform_with(op(&[&src.join(name)], &dst), answer).await;
             assert_eq!(out.replace_requests, 1, "{answer:?}");
-            out.ok();
+            if answer == ReplaceResult::Cancel {
+                assert_eq!(out.err(), fl!("cancelled"));
+            } else {
+                out.ok();
+            }
 
             let replaced = answer == ReplaceResult::Replace(false);
             let kept_both = answer == ReplaceResult::KeepBoth(false);
@@ -1128,14 +1129,15 @@ async fn move_offers_replace_for_an_unrelated_dangling_destination() {
         let out = perform_with(move_op(&[&from], &dst), answer).await;
 
         assert_eq!(out.replace_requests, 1);
-        out.ok();
         if replaced {
+            out.ok();
             assert!(!from.exists());
             assert_eq!(
                 snapshot(&dst),
                 BTreeMap::from([(PathBuf::from("item"), file("original", 0o644))])
             );
         } else {
+            assert_eq!(out.err(), fl!("cancelled"));
             assert_eq!(fs::read_to_string(&from).unwrap(), "original");
             assert_eq!(fs::read_link(&to).unwrap(), Path::new("missing"));
         }
@@ -1152,7 +1154,7 @@ async fn copy_dangling_symlink_keeps_the_existing_destination() {
 
     let out = perform_with(copy_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
     assert_eq!(out.replace_requests, 0);
-    out.ok();
+    assert!(out.err().contains("failed to read metadata"));
     assert_eq!(fs::read_link(&from).unwrap(), Path::new("missing"));
     assert_eq!(
         snapshot(&dst),
@@ -1363,7 +1365,7 @@ async fn replace_all_moves_the_selected_merge_target_before_overwriting_its_old_
         if cancel_first {
             let out = perform_with(move_op(&selection, &dst), ReplaceResult::Cancel).await;
             assert_eq!(out.replace_requests, 1);
-            out.ok();
+            assert_eq!(out.err(), fl!("cancelled"));
             assert_eq!(fs::read(&pending).unwrap(), b"pending at merge target");
             assert_eq!(fs::read(folder.join("a")).unwrap(), b"incoming from folder");
             assert_eq!(fs::read(dst.join("a")).unwrap(), b"old at destination");
@@ -3508,12 +3510,12 @@ fn assert_names_stage(message: &str, stage: Stage, destination: &Path) {
 /// The message of `result`, which has to tell that exactly `left` remains.
 fn assert_reports_leftover(result: Selection, left: &Path) -> String {
     let error = result.expect_err("the operation must fail");
-    let OperationErrorType::LeftBehind(message) = error.kind else {
+    let OperationErrorType::LeftBehind { ref note, .. } = error.kind else {
         panic!("no leftover reported: {error}");
     };
-    let note = fl!("temporary-left-behind", path = left.display().to_string());
-    assert_eq!(message.lines().skip(1).collect::<Vec<_>>(), [note]);
-    message
+    let expected = fl!("temporary-left-behind", path = left.display().to_string());
+    assert_eq!(note, &expected);
+    error.to_string()
 }
 
 #[test(compio::test)]

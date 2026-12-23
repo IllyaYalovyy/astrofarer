@@ -36,3 +36,57 @@ fn choosing_a_template_creates_from_it_in_the_folder_shown() {
     let _ = app.update(chosen.message(None));
     assert_eq!(app.pending_operations.len(), 1);
 }
+
+#[test]
+fn history_names_the_document_actually_created_from_the_template() {
+    use cosmic::iced::futures::channel::mpsc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (templates, shown) = (tmp.path().join("Templates"), tmp.path().join("shown"));
+    fs::create_dir(&templates).unwrap();
+    fs::create_dir(&shown).unwrap();
+    let template = templates.join("Notes.txt");
+    fs::write(&template, "notes").unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let compio = compio::runtime::Runtime::new().unwrap();
+    let mut app = app_in(&shown);
+    app.templates = Templates::from_dir(&templates);
+    let chosen = app.templates.action_for(&template).unwrap();
+
+    for name in ["Notes.txt", "Notes (Copy 1).txt"] {
+        let id = app.pending_operation_id;
+        let _queued = app.update(chosen.message(None));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let (tx, _rx) = mpsc::channel(1);
+        let result = compio
+            .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller.clone()))
+            .unwrap();
+        let path = shown.join(name);
+        assert_eq!(result.selected, std::slice::from_ref(&path));
+        assert_eq!(controller.progress(), 1.0);
+        assert_eq!(fs::read(path).unwrap(), b"notes");
+        let _ = app.update(Message::PendingComplete(id, result));
+        let expected = fl!("created", name = name, parent = "shown");
+        assert_eq!(app.complete_operations[&id].completed_text(), expected);
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            cosmic::iced::Size::new(480.0, 640.0),
+            app.edit_history(),
+        )
+        .find(expected)
+        .expect("the actual created name is in history");
+    }
+    assert_eq!(fs::read(&template).unwrap(), b"notes");
+    if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            cosmic::iced::Size::new(480.0, 640.0),
+            app.edit_history(),
+        )
+        .snapshot(&cosmic::Theme::dark())
+        .expect("render history")
+        .matches_image(PathBuf::from(dir).join("history-template.png"))
+        .expect("write history render");
+    }
+}
