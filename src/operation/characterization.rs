@@ -460,9 +460,13 @@ async fn move_missing_source_fails_and_leaves_destination_alone() {
 
     let msg = perform(move_op(&[&src.join("missing")], &dst)).await.err();
 
-    // The rename fails, then the recursive fallback fails while walking the missing source.
-    assert!(msg.contains("failed to walk directory"), "{msg}");
-    assert!(msg.contains("No such file or directory"), "{msg}");
+    // The rename fails, then the recursive fallback fails while listing the missing source.
+    let expected = fl!(
+        "step-read",
+        name = "missing",
+        cause = "No such file or directory"
+    );
+    assert_eq!(msg, expected);
     assert_eq!(snapshot(&dst), before);
 }
 
@@ -1109,7 +1113,12 @@ async fn move_refuses_a_top_level_symlink_alias_to_a_dangling_source() {
     let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
 
     assert_eq!(out.replace_requests, 1);
-    assert!(out.err().contains("destination symlink depends on it"));
+    let expected = fl!(
+        "step-source-kept",
+        name = "item",
+        reason = fl!("source-kept-link-depends")
+    );
+    assert_eq!(out.err(), expected);
     assert_eq!(fs::read_link(&from).unwrap(), Path::new("missing"));
     assert_eq!(fs::read_link(&to).unwrap(), from);
 }
@@ -1180,8 +1189,12 @@ async fn move_directory_onto_existing_directory_skip_fails_at_source_cleanup() {
     // KNOWN DEFECT: skipping a conflicting file inside a moved directory leaves that file in
     // the source, so removing the source directory afterwards fails and the whole move is
     // reported as failed even though the rest of the directory was moved.
-    assert!(msg.contains("Rmdir"), "{msg}");
-    assert!(msg.contains("Directory not empty"), "{msg}");
+    let expected = fl!(
+        "step-remove-folder",
+        name = "d",
+        cause = "Directory not empty"
+    );
+    assert_eq!(msg, expected);
     assert_eq!(fs::read_to_string(from.join("clash.txt")).unwrap(), "from");
     assert!(!from.join("other.txt").exists());
     assert_eq!(fs::read_to_string(to.join("clash.txt")).unwrap(), "to");

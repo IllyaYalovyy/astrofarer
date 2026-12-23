@@ -8,10 +8,9 @@ use super::destination::{self, Stage};
 use super::move_destinations::{self, MoveDestinations};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::verify::{self, Interrupted};
-use super::{Controller, OperationSelection, ReplaceResult, unique_path};
+use super::{Controller, OperationSelection, ReplaceResult, file_name, unique_path};
 use crate::fl;
 use crate::operation::{OperationError, OperationErrorType, SYNC_BATCH, sync_to_disk};
-use anyhow::Context as AnyhowContext;
 use astrofarer_core::progress::ProgressSnapshot;
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
@@ -39,76 +38,166 @@ use walkdir::WalkDir;
 #[cfg(feature = "gvfs")]
 use gio::prelude::{CancellableExt, FileExt, FileExtManual};
 
-#[derive(thiserror::Error, Debug)]
-pub enum GioCopyError {
-    #[error("{0}")]
-    Controller(OperationError),
-    #[cfg(feature = "gvfs")]
-    #[error("gio copy failed: {0}")]
-    GLib(#[from] glib::Error),
-}
-
 fn is_gvfs_fuse_path(path: &std::path::Path) -> bool {
     dirs::runtime_dir().is_some_and(|dir| path.starts_with(dir.join("gvfs")))
 }
 
-/// A step of a move that gives the destination its content or name was not answered, so it may
-/// or may not have happened. Holds the cause.
-#[derive(thiserror::Error, Debug)]
-#[error("{0}")]
-struct Unconfirmed(String);
+/// The part of copying or moving one item that failed, for the words of the message and the
+/// log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Looking at, opening or reading the original
+    Read,
+    /// Giving the item its entry in the destination: a new file, folder or link, or the name a
+    /// move links the original to
+    Create,
+    /// Writing the copy
+    Write,
+    /// Saving the copy to storage
+    Save,
+    /// Comparing the copy with the original
+    Check,
+    /// Letting the copy take the place of an existing file
+    Replace,
+    /// Giving a staged item its final name
+    Name,
+    /// Renaming the original into the destination, which gives the item its entry there and
+    /// takes the original's in one call
+    Rename,
+    /// Removing the original after its move
+    RemoveOriginal,
+    /// Removing the original folder after its contents were moved
+    RemoveFolder,
+    /// A copy through the file service, which does not say which part failed
+    Service,
+}
 
-/// Something took the free name chosen for the destination after it was checked.
+impl Step {
+    /// What the log says was being done, in a fixed form.
+    fn log_text(self) -> &'static str {
+        match self {
+            Self::Read => "read the original",
+            Self::Create => "create the destination entry",
+            Self::Write => "write the copy",
+            Self::Save => "save the copy",
+            Self::Check => "check the copy",
+            Self::Replace => "replace the existing file",
+            Self::Name => "give the item its final name",
+            Self::Rename => "rename the original into the destination",
+            Self::RemoveOriginal => "remove the original",
+            Self::RemoveFolder => "remove the original folder",
+            Self::Service => "copy through the file service",
+        }
+    }
+}
+
+/// What a system or file service answered when a step failed.
 #[derive(Debug)]
-struct NameTaken(PathBuf);
-
-impl std::fmt::Display for NameTaken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let path = self.0.display().to_string();
-        f.write_str(&fl!("destination-name-taken", path = path))
-    }
-}
-
-impl Error for NameTaken {}
-
-/// Whether a file could not be created because something has its name.
-fn already_exists(error: &(dyn Error + 'static)) -> bool {
+enum Cause {
+    Io(io::Error),
     #[cfg(feature = "gvfs")]
-    if let Some(GioCopyError::GLib(cause)) = error.downcast_ref() {
-        return cause.matches(gio::IOErrorEnum::Exists);
-    }
-    error
-        .downcast_ref::<io::Error>()
-        .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists)
+    Gio(glib::Error),
 }
 
-/// What to add to the error of a step.
-enum Note {
-    /// Where something may be left, which is shown even after a cancellation
-    LeftBehind(String),
-    /// How to go on
-    Advice(String),
+impl std::fmt::Display for Cause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(f),
+            #[cfg(feature = "gvfs")]
+            Self::Gio(err) => err.fmt(f),
+        }
+    }
 }
+
+/// How a step of copying or moving one item failed. There is no conversion from a system error:
+/// whoever passes one on has to say in which step it happened.
+#[derive(Debug)]
+enum Failure {
+    /// The job was cancelled or failed
+    Stopped(OperationError),
+    /// The file service was stopped, which says what it left behind
+    ServiceStopped(OperationError),
+    /// Something took the free name chosen for the destination after it was checked
+    NameTaken(PathBuf),
+    /// A step of a move that gives the destination its content or name was not answered, so it
+    /// may or may not have happened. Holds the cause.
+    Unconfirmed(String),
+    /// The move kept the original
+    Kept(SourceKept),
+    /// The program's own complete message
+    Refused(String),
+    /// The system or file service refused a step
+    Failed { step: Step, cause: Cause },
+}
+
+impl From<OperationError> for Failure {
+    fn from(error: OperationError) -> Self {
+        Self::Stopped(error)
+    }
+}
+
+impl Failure {
+    fn at(step: Step, error: io::Error) -> Self {
+        Self::Failed {
+            step,
+            cause: Cause::Io(error),
+        }
+    }
+
+    #[cfg(feature = "gvfs")]
+    fn service(step: Step, error: glib::Error) -> Self {
+        Self::Failed {
+            step,
+            cause: Cause::Gio(error),
+        }
+    }
+
+    /// Whether the step failed because something has the name of the file it was to create.
+    fn name_exists(&self) -> bool {
+        match self {
+            Self::Failed {
+                cause: Cause::Io(err),
+                ..
+            } => err.kind() == io::ErrorKind::AlreadyExists,
+            #[cfg(feature = "gvfs")]
+            Self::Failed {
+                cause: Cause::Gio(err),
+                ..
+            } => err.matches(gio::IOErrorEnum::Exists),
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped(error) | Self::ServiceStopped(error) => error.fmt(f),
+            Self::NameTaken(path) => {
+                f.write_str(&fl!("destination-name-taken", name = file_name(path)))
+            }
+            Self::Unconfirmed(cause) | Self::Refused(cause) => f.write_str(cause),
+            Self::Kept(kept) => kept.fmt(f),
+            Self::Failed { cause, .. } => cause.fmt(f),
+        }
+    }
+}
+
+/// Where something may be left, which is shown even after a cancellation.
+struct Note(String);
 
 /// `error` with `note` added. The note does not hide that the outcome is uncertain.
-fn with_note(error: OperationError, note: Note) -> OperationError {
-    let kind = match (error.kind, note) {
-        (OperationErrorType::Unconfirmed(message), Note::LeftBehind(note) | Note::Advice(note)) => {
+fn with_note(error: OperationError, Note(note): Note) -> OperationError {
+    let kind = match error.kind {
+        OperationErrorType::Unconfirmed(message) => {
             OperationErrorType::Unconfirmed(format!("{message}\n{note}"))
         }
-        (OperationErrorType::Generic(cause), Note::LeftBehind(note)) => {
-            OperationErrorType::LeftBehind { cause, note }
-        }
-        (OperationErrorType::LeftBehind { cause, note }, Note::LeftBehind(extra)) => {
-            OperationErrorType::LeftBehind {
-                cause,
-                note: format!("{note}\n{extra}"),
-            }
-        }
-        (OperationErrorType::Generic(message), Note::Advice(note)) => {
-            OperationErrorType::Generic(format!("{message}\n{note}"))
-        }
-        (kind, _) => kind,
+        OperationErrorType::Generic(cause) => OperationErrorType::LeftBehind { cause, note },
+        OperationErrorType::LeftBehind { cause, note: first } => OperationErrorType::LeftBehind {
+            cause,
+            note: format!("{first}\n{note}"),
+        },
+        kind => kind,
     };
     OperationError {
         kind,
@@ -132,13 +221,17 @@ enum Written {
     Unknown,
 }
 
-/// The cause of a failed GIO copy, unless GIO says why it did not happen.
+/// A failed GIO copy as [`Failure::Unconfirmed`], unless GIO says why it did not happen.
 #[cfg(feature = "gvfs")]
-fn unanswered_gio<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a glib::Error> {
+fn unconfirmed_gio(failure: Failure) -> Failure {
     use gio::IOErrorEnum;
 
-    let Some(GioCopyError::GLib(cause)) = error.downcast_ref::<GioCopyError>() else {
-        return None;
+    let Failure::Failed {
+        cause: Cause::Gio(cause),
+        ..
+    } = &failure
+    else {
+        return failure;
     };
     // Errors of other domains come from reaching the GVFS daemon
     let unanswered = cause.kind::<IOErrorEnum>().is_none_or(|kind| {
@@ -153,15 +246,10 @@ fn unanswered_gio<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a glib::Erro
                 | IOErrorEnum::DbusError
         )
     });
-    unanswered.then_some(cause)
-}
-
-/// A failed GIO copy as [`Unconfirmed`], unless GIO says why it did not happen.
-#[cfg(feature = "gvfs")]
-fn unconfirmed_gio(error: Box<dyn Error>) -> Box<dyn Error> {
-    match unanswered_gio(error.as_ref()).map(ToString::to_string) {
-        Some(cause) => Box::new(Unconfirmed(cause)),
-        None => error,
+    if unanswered {
+        Failure::Unconfirmed(cause.to_string())
+    } else {
+        failure
     }
 }
 
@@ -345,10 +433,89 @@ async fn throttle_copy(count: u64) {
     }
 }
 
+/// Why a move kept the original instead of removing it.
+#[derive(Clone, Copy, Debug)]
+enum SourceKept {
+    /// Something else replaced the entry that was listed
+    EntryChanged,
+    /// What the move was to replace is not what it was planned against
+    DestinationChanged,
+    /// The original or its verified copy changed, or the move was stopped
+    CopyChanged,
+    /// A link at the destination leads through the original
+    LinkDepends,
+}
+
+impl std::fmt::Display for SourceKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&match self {
+            Self::EntryChanged => fl!("source-kept-entry-changed"),
+            Self::DestinationChanged => fl!("source-kept-destination-changed"),
+            Self::CopyChanged => fl!("source-kept-copy-changed"),
+            Self::LinkDepends => fl!("source-kept-link-depends"),
+        })
+    }
+}
+
+impl Error for SourceKept {}
+
+/// What checking a replacement during a move found.
+enum Planned {
+    /// The original is to be kept
+    Kept(SourceKept),
+    /// The system did not let it look
+    Io(io::Error),
+}
+
+impl From<io::Error> for Planned {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<Planned> for io::Error {
+    fn from(planned: Planned) -> Self {
+        match planned {
+            Planned::Kept(kept) => io::Error::other(kept),
+            Planned::Io(error) => error,
+        }
+    }
+}
+
+impl From<Planned> for Failure {
+    fn from(planned: Planned) -> Self {
+        match planned {
+            Planned::Kept(kept) => Self::Kept(kept),
+            Planned::Io(error) => Self::at(Step::Read, error),
+        }
+    }
+}
+
+/// What the system says about `error`, or what was said with it.
+fn io_text(error: &io::Error) -> String {
+    if let Some(own) = error.get_ref() {
+        return own.to_string();
+    }
+    let text = error.to_string();
+    // The number of the error says nothing to people
+    match text.rsplit_once(" (os error ") {
+        Some((text, _)) => text.to_owned(),
+        None => text,
+    }
+}
+
 /// What to tell about `path`, where a failed write may have left something.
 fn left_note(path: &Path) -> Note {
     let path = path.display().to_string();
-    Note::LeftBehind(fl!("partial-left-behind", path = path))
+    Note(fl!("partial-left-behind", path = path))
+}
+
+/// What to tell about the temporary `path`, which a failed replacement could not remove.
+fn temporary_note(path: &Path) -> Note {
+    Note(fl!(
+        "temporary-copy-left-behind",
+        path = path.display().to_string()
+    ))
 }
 
 /// The `file` just created at `path`, if it can be recognized there later.
@@ -481,7 +648,7 @@ fn existing_move_link(
     cleanup: &CleanupEntries,
     expected: Option<EntryId>,
     keep_source: bool,
-) -> io::Result<Option<SourceStamp>> {
+) -> Result<Option<SourceStamp>, Planned> {
     #[cfg(target_os = "linux")]
     {
         let (source, destination) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
@@ -489,9 +656,7 @@ fn existing_move_link(
             && destination.is_file()
             && entry_id(&source) == entry_id(&destination);
         if expected.is_some() && (!same_link || entry_id(&source) != expected) {
-            return Err(io::Error::other(
-                "kept the source: the hard-link pair changed before Replace",
-            ));
+            return Err(Planned::Kept(SourceKept::DestinationChanged));
         }
         if !same_link {
             return Ok(None);
@@ -565,7 +730,7 @@ fn move_symlink_replacement(
     same_file: bool,
     cleanup: &CleanupEntries,
     keep_source: bool,
-) -> io::Result<Replacement> {
+) -> Result<Replacement, Planned> {
     let ordinary = if same_file {
         Replacement::Refuse
     } else {
@@ -574,9 +739,7 @@ fn move_symlink_replacement(
     if !symlink_has_target(to, target) {
         if fs::symlink_metadata(to)?.is_symlink() && destination_depends_on_source(from, to, true)?
         {
-            return Err(io::Error::other(
-                "kept the source: the destination symlink depends on it",
-            ));
+            return Err(Planned::Kept(SourceKept::LinkDepends));
         }
         return Ok(ordinary);
     }
@@ -962,6 +1125,8 @@ pub struct Context {
     source_touched: bool,
     /// What to tell with the failure of the current step.
     note: Option<Note>,
+    /// The private name that the current file is written under before it gets its own.
+    working: Option<PathBuf>,
     /// Whether the name chosen for the current file was taken after it was checked.
     name_taken: bool,
     /// Whether the user chose to keep both for the current file, under whatever name is free.
@@ -974,6 +1139,9 @@ pub struct Context {
     /// Fail every save of the destination to storage.
     #[cfg(test)]
     fail_sync: bool,
+    /// The failures written to the log.
+    #[cfg(test)]
+    logged: std::cell::RefCell<Vec<String>>,
     /// Bypass hard links and make the first native write fall back to GIO.
     #[cfg(all(test, feature = "gvfs"))]
     pub(crate) force_gio_copy: bool,
@@ -1056,6 +1224,7 @@ impl Context {
             destination_touched: false,
             source_touched: false,
             note: None,
+            working: None,
             name_taken: false,
             keeping_both: false,
             #[cfg(test)]
@@ -1064,6 +1233,8 @@ impl Context {
             fail_copy_after: None,
             #[cfg(test)]
             fail_sync: false,
+            #[cfg(test)]
+            logged: Default::default(),
             #[cfg(all(test, feature = "gvfs"))]
             force_gio_copy: false,
             #[cfg(test)]
@@ -1154,14 +1325,11 @@ impl Context {
                     .map_err(|s| OperationError::from_state(s, &self.controller))?;
 
                 let entry = entry.map_err(|err| {
-                    OperationError::from_err(
-                        format!(
-                            "failed to walk directory {}: {}",
-                            from_parent.display(),
-                            err
-                        ),
-                        &self.controller,
-                    )
+                    let entry = err.path().unwrap_or(&from_parent).to_path_buf();
+                    let cause = err
+                        .into_io_error()
+                        .unwrap_or_else(|| io::ErrorKind::Other.into());
+                    self.reading_failed("list", &entry, &from_parent, &to_parent, cause)
                 })?;
                 let metadata = entry.metadata().ok();
                 let (from, file_type) = (entry.path(), entry.file_type());
@@ -1235,10 +1403,7 @@ impl Context {
                     }
                 } else if file_type.is_symlink() {
                     let target = fs::read_link(&from).map_err(|err| {
-                        OperationError::from_err(
-                            format!("failed to read link {}: {}", from_parent.display(), err),
-                            &self.controller,
-                        )
+                        self.reading_failed("read the link", &from, &from, &to, err)
                     })?;
                     OpKind::Symlink {
                         target,
@@ -1246,8 +1411,13 @@ impl Context {
                     }
                 } else {
                     //TODO: present dialog and allow continue
+                    self.log_failure(format_args!(
+                        "failed to copy or move {} to {}: not a file, folder or link",
+                        from.display(),
+                        to.display()
+                    ));
                     return Err(OperationError::from_err(
-                        format!("{} is not a known file type", from.display()),
+                        fl!("step-special", name = file_name(&from)),
                         &self.controller,
                     ));
                 };
@@ -1486,39 +1656,7 @@ impl Context {
                     self.op_sel.changed.push(destination.clone());
                 }
             }
-            let result = result.map_err(|err| {
-                let error = match err.downcast_ref::<GioCopyError>() {
-                    Some(GioCopyError::Controller(error)) => error.clone(),
-                    #[cfg(feature = "gvfs")]
-                    Some(GioCopyError::GLib(cause))
-                        if cause.matches(gio::IOErrorEnum::NotSupported) =>
-                    {
-                        let path = op.to.display().to_string();
-                        OperationError::from_err(
-                            fl!("gio-copy-unsupported", path = path),
-                            &self.controller,
-                        )
-                    }
-                    _ => {
-                        if let Some(Unconfirmed(cause)) = err.downcast_ref() {
-                            self.unconfirmed(&op.to, cause, Some(&op.from))
-                        } else {
-                            let message = format!(
-                                "failed to {:?} {} to {}: {}",
-                                op.kind,
-                                op.from.display(),
-                                op.to.display(),
-                                err
-                            );
-                            OperationError::from_err(message, &self.controller)
-                        }
-                    }
-                };
-                match self.note.take() {
-                    Some(note) => with_note(error, note),
-                    None => error,
-                }
-            })?;
+            let result = result.map_err(|failure| self.failed(&op, failure))?;
             let OpResult { flow, sync_file } = result;
             if let Some((last, Some(root))) = move_items.get(item)
                 && current_ops == *last
@@ -1628,6 +1766,103 @@ impl Context {
         Ok(OpFlow::Continue)
     }
 
+    /// The error that tells the user and the log how `op` failed.
+    fn failed(&mut self, op: &Op, failure: Failure) -> OperationError {
+        if !matches!(failure, Failure::Stopped(_) | Failure::ServiceStopped(_)) {
+            let (verb, step) = (
+                if self.moving { "moving" } else { "copying" },
+                match &failure {
+                    Failure::Failed { step, .. } => step.log_text(),
+                    Failure::Kept(_) => "keep the original",
+                    Failure::Unconfirmed(_) => "confirm the result",
+                    _ => "finish",
+                },
+            );
+            self.log_failure(format_args!(
+                "failed to {step} while {verb} {} to {}: {failure}",
+                op.from.display(),
+                op.to.display(),
+            ));
+        }
+        let error = match failure {
+            Failure::Stopped(error) | Failure::ServiceStopped(error) => error,
+            Failure::Unconfirmed(cause) => self.unconfirmed(&op.to, &cause, Some(&op.from)),
+            Failure::NameTaken(path) => OperationError::from_err(
+                fl!("destination-name-taken", name = file_name(&path)),
+                &self.controller,
+            ),
+            Failure::Refused(message) => OperationError::from_err(message, &self.controller),
+            Failure::Kept(kept) => OperationError::from_err(
+                fl!(
+                    "step-source-kept",
+                    name = file_name(&op.from),
+                    reason = kept.to_string()
+                ),
+                &self.controller,
+            ),
+            #[cfg(feature = "gvfs")]
+            Failure::Failed {
+                cause: Cause::Gio(cause),
+                ..
+            } if cause.matches(gio::IOErrorEnum::NotSupported) => OperationError::from_err(
+                fl!("gio-copy-unsupported", name = file_name(&op.from)),
+                &self.controller,
+            ),
+            Failure::Failed { step, cause } => {
+                OperationError::from_err(self.step_text(op, step, &cause), &self.controller)
+            }
+        };
+        match self.note.take() {
+            Some(note) => with_note(error, note),
+            None => error,
+        }
+    }
+
+    /// What the user is told when `step` of `op` was refused: the item, the step and the
+    /// system's own words for the cause.
+    fn step_text(&self, op: &Op, step: Step, cause: &Cause) -> String {
+        let cause = match cause {
+            Cause::Io(err) => io_text(err),
+            // The file service puts the paths of what failed ahead of its cause
+            #[cfg(feature = "gvfs")]
+            Cause::Gio(err) => [Some(&op.to), Some(&op.from), self.working.as_ref()]
+                .into_iter()
+                .flatten()
+                .fold(err.message().to_string(), |cause, path| {
+                    match cause.rsplit_once(&*path.to_string_lossy()) {
+                        Some((_, after)) => after
+                            .trim_start_matches(|c: char| !c.is_alphanumeric())
+                            .to_owned(),
+                        None => cause,
+                    }
+                }),
+        };
+        // A staged item is told by the name it is to get
+        let name = file_name(if step == Step::Name { &op.to } else { &op.from });
+        match step {
+            Step::Read => fl!("step-read", name = name, cause = cause),
+            Step::Create => {
+                let advice = fl!("copy-not-created", name = name.clone());
+                let text = match op.kind {
+                    OpKind::Mkdir => fl!("step-folder", name = name, cause = cause),
+                    OpKind::Symlink { .. } => fl!("step-link", name = name, cause = cause),
+                    OpKind::Copy => fl!("step-create", name = name, cause = cause),
+                    _ => fl!("step-place", name = name, cause = cause),
+                };
+                format!("{text}\n{advice}")
+            }
+            Step::Write => fl!("step-write", name = name, cause = cause),
+            Step::Save => fl!("step-save", name = name, cause = cause),
+            Step::Check => fl!("step-check", name = name, cause = cause),
+            Step::Replace => fl!("step-replace", name = name, cause = cause),
+            Step::Name => fl!("step-publish", name = name, cause = cause),
+            Step::Rename => fl!("step-rename", name = name, cause = cause),
+            Step::RemoveOriginal => fl!("step-remove", name = name, cause = cause),
+            Step::RemoveFolder => fl!("step-remove-folder", name = name, cause = cause),
+            Step::Service => fl!("step-service", name = name, cause = cause),
+        }
+    }
+
     fn unconfirmed(&self, to: &Path, cause: &str, from: Option<&Path>) -> OperationError {
         let last_completed = self
             .move_destinations
@@ -1651,17 +1886,14 @@ impl Context {
                     .open(path)
                     .await
                     .map_err(|err| {
+                        self.log_failure(format_args!(
+                            "failed to open {} to save it to storage: {err}",
+                            path.display()
+                        ));
                         if self.moving && destination::unanswered(&err) {
                             return self.unconfirmed(path, &err.to_string(), None);
                         }
-                        OperationError::from_err(
-                            format!(
-                                "failed to open parent directory to sync {}: {}",
-                                path.display(),
-                                err
-                            ),
-                            &self.controller,
-                        )
+                        self.saving_failed(&[(err, path.clone())])
                     })?;
                 fds.push((dir, path.clone()));
             }
@@ -1685,28 +1917,75 @@ impl Context {
             }
         }
         sync_to_disk(fds).await.map_err(|e| {
+            for (err, path) in &e.0 {
+                self.log_failure(format_args!(
+                    "failed to save {} to storage: {err}",
+                    path.display()
+                ));
+            }
             let unanswered = e.0.iter().find(|(err, _)| destination::unanswered(err));
             match unanswered {
                 Some((err, path)) if self.moving => self.unconfirmed(path, &err.to_string(), None),
-                _ => OperationError::from_err(e, &self.controller),
+                _ => self.saving_failed(&e.0),
             }
         })
     }
 
-    /// The error of a step that gives the destination its content or name.
-    fn commit_error(&self, err: io::Error) -> Box<dyn Error> {
+    /// Writes a failure of the transfer to the log, with the step and the full paths.
+    fn log_failure(&self, line: std::fmt::Arguments) {
+        log::error!("{line}");
+        #[cfg(test)]
+        self.logged.borrow_mut().push(line.to_string());
+    }
+
+    /// The failure of saving each of `failed` to storage, which names every one of them.
+    fn saving_failed(&self, failed: &[(io::Error, PathBuf)]) -> OperationError {
+        // They finish in no particular order
+        let mut failed: Vec<_> = failed.iter().collect();
+        failed.sort_by(|(_, first), (_, second)| first.cmp(second));
+        let lines: Vec<_> = failed
+            .into_iter()
+            .map(|(err, path)| fl!("step-save", name = file_name(path), cause = io_text(err)))
+            .collect();
+        OperationError::from_err(lines.join("\n"), &self.controller)
+    }
+
+    /// The failure of reading `entry` to `step` it for copying or moving `from` to `to`.
+    fn reading_failed(
+        &self,
+        step: &str,
+        entry: &Path,
+        from: &Path,
+        to: &Path,
+        err: io::Error,
+    ) -> OperationError {
+        self.log_failure(format_args!(
+            "failed to {step} {} to copy or move {} to {}: {err}",
+            entry.display(),
+            from.display(),
+            to.display()
+        ));
+        let message = fl!("step-read", name = file_name(entry), cause = io_text(&err));
+        OperationError::from_err(message, &self.controller)
+    }
+
+    /// The failure of `step`, which gives the destination its content or name.
+    fn commit_error(&self, step: Step, err: io::Error) -> Failure {
         if self.moving && destination::unanswered(&err) {
-            Box::new(Unconfirmed(err.to_string()))
+            Failure::Unconfirmed(err.to_string())
         } else {
-            err.into()
+            Failure::at(step, err)
         }
     }
 
-    fn save_error(&self, path: &Path, err: io::Error) -> Box<dyn Error> {
-        if self.moving && !destination::unanswered(&err) {
-            Stage::Save.error(path, &err, &self.controller).into()
-        } else {
-            self.commit_error(err)
+    /// Remove the temporary `path` made for a replacement, or tell where it remains.
+    async fn discard_temporary(&mut self, path: &Path) {
+        match compio::fs::remove_file(path).await {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                log::warn!("failed to remove {}: {err}", path.display());
+                self.note = Some(temporary_note(path));
+            }
+            _ => {}
         }
     }
 
@@ -1810,7 +2089,7 @@ impl Context {
         &mut self,
         op: &Op,
         metadata: Option<fs::Metadata>,
-    ) -> Result<ControlFlow<OpResult, (PathBuf, bool)>, Box<dyn Error>> {
+    ) -> Result<ControlFlow<OpResult, (PathBuf, bool)>, Failure> {
         let replace_result = match self.replace_result_opt {
             Some(result) => result,
             None if self.keeping_both => ReplaceResult::KeepBoth(false),
@@ -1822,7 +2101,7 @@ impl Context {
                 let answer = (self.on_replace)(op, self.remaining_conflicts, metadata).await;
                 self.remaining_conflicts -= 1;
                 op.skipped.counted.set(false);
-                answer?
+                answer.map_err(Failure::Refused)?
             }
         };
         self.check_move().await?;
@@ -1877,10 +2156,11 @@ impl Context {
                         } else {
                             Replacement::Publish
                         };
-                        Ok::<_, io::Error>((replacement, preserve_source))
+                        Ok::<_, Planned>((replacement, preserve_source))
                     })
                     .await
-                    .map_err(super::wrap_compio_spawn_error)??
+                    .map_err(super::wrap_compio_spawn_error)?
+                    .map_err(Failure::from)?
                 } else if is_same_file(&op.from, &op.to).unwrap_or(false) {
                     (Replacement::Refuse, false)
                 } else {
@@ -1888,12 +2168,10 @@ impl Context {
                 };
                 self.check_move().await?;
                 if matches!(replacement, Replacement::Refuse) {
-                    return Err(format!(
-                        "{} and {} are the same file",
-                        op.from.display(),
-                        op.to.display()
-                    )
-                    .into());
+                    return Err(Failure::Refused(fl!(
+                        "step-same-file",
+                        name = file_name(&op.from)
+                    )));
                 }
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
@@ -1933,7 +2211,10 @@ impl Context {
                         false,
                     )))
                 }
-                None => Err(format!("failed to get parent of {}", op.to.display()).into()),
+                None => Err(Failure::Refused(fl!(
+                    "step-no-parent",
+                    name = file_name(&op.from)
+                ))),
             },
             ReplaceResult::Skip(apply_to_all) => {
                 if apply_to_all {
@@ -2085,7 +2366,7 @@ impl Op {
         ctx: &mut Context,
         progress: Progress,
         protected: Option<&Path>,
-    ) -> Result<OpResult, Box<dyn Error>> {
+    ) -> Result<OpResult, Failure> {
         if self.skipped.normal.get()
             || (self.is_cleanup && (self.skipped.cleanup.get() || self.skipped.keep_source.get()))
         {
@@ -2096,14 +2377,18 @@ impl Op {
         }
         if self.is_cleanup
             && ctx.has_reused_destination
-            && !ctx.cleanup_entries.entry_matches(&self.from)?
+            && !ctx
+                .cleanup_entries
+                .entry_matches(&self.from)
+                .map_err(|err| Failure::at(Step::RemoveOriginal, err))?
         {
-            return Err("kept the source: its directory entry changed during the move".into());
+            return Err(Failure::Kept(SourceKept::EntryChanged));
         }
 
         ctx.name_taken = false;
         ctx.keeping_both = false;
         ctx.note = None;
+        ctx.working = None;
         let first_to = self.to.clone();
         if let Some(protected) = protected {
             // Let Skip or Cancel resolve the conflict, and let Keep Both choose a free path.
@@ -2114,17 +2399,16 @@ impl Op {
                 return Ok(result);
             }
             if self.to.starts_with(protected) {
-                return Err(format!(
-                    "{} is still needed as a source for this move",
-                    self.to.display()
-                )
-                .into());
+                return Err(Failure::Refused(fl!(
+                    "step-source-needed",
+                    name = file_name(&self.from)
+                )));
             }
         }
 
         let mut result = self.run_inner(ctx, progress.clone()).await;
         // Ask about what took the name since as if it had been there before
-        while matches!(&result, Err(err) if err.is::<NameTaken>()) {
+        while matches!(&result, Err(Failure::NameTaken(_))) {
             ctx.name_taken = true;
             result = self.run_inner(ctx, progress.clone()).await;
         }
@@ -2141,7 +2425,7 @@ impl Op {
         &mut self,
         ctx: &mut Context,
         progress: Progress,
-    ) -> Result<OpResult, Box<dyn Error>> {
+    ) -> Result<OpResult, Failure> {
         match self.kind {
             OpKind::Copy => {
                 return self.run_inner_copy(ctx, progress, None).await;
@@ -2165,7 +2449,8 @@ impl Op {
                 } else {
                     self.to.clone()
                 };
-                let source = SourceStamp::of(&self.from)?;
+                let source =
+                    SourceStamp::of(&self.from).map_err(|err| Failure::at(Step::Read, err))?;
                 #[cfg(test)]
                 if let Some(hook) = ctx.between_source_stamp_and_link.take() {
                     hook();
@@ -2222,12 +2507,9 @@ impl Op {
                         }
                         if overwrite && destination::unanswered(&err) {
                             // We cannot tell whether we created the staging name.
-                            return Err(Box::new(Unconfirmed(format!(
-                                "{}: {err}",
-                                link.display()
-                            ))));
+                            return Err(Failure::Unconfirmed(format!("{}: {err}", link.display())));
                         }
-                        return Err(self.create_error(ctx, err, overwrite));
+                        return Err(self.create_error(ctx, Step::Create, err, overwrite));
                     }
                 }
             }
@@ -2241,6 +2523,7 @@ impl Op {
                     .clone();
                 let to = self.to.clone();
                 let controller = ctx.controller.clone();
+                let staged = from.clone();
                 let renamed = compio::runtime::spawn_blocking(move || {
                     if controller.is_cancelled() || controller.is_failed() {
                         return Err(io::Error::new(io::ErrorKind::Interrupted, "move stopped"));
@@ -2252,7 +2535,15 @@ impl Op {
                 let renamed = destination::acknowledge(Stage::Publish, &self.to, renamed);
                 ctx.destination_touched |=
                     renamed.is_ok() || renamed.as_ref().is_err_and(destination::unanswered);
-                renamed.map_err(|err| ctx.commit_error(err))?;
+                renamed.map_err(|err| {
+                    if fs::symlink_metadata(&staged).is_ok() {
+                        ctx.note = Some(Note(fl!(
+                            "staged-left-behind",
+                            path = staged.display().to_string()
+                        )));
+                    }
+                    ctx.commit_error(Step::Name, err)
+                })?;
             }
             OpKind::Mkdir => {
                 ctx.check_move().await?;
@@ -2263,7 +2554,7 @@ impl Op {
                 let created = compio::fs::create_dir_all(&self.to).await;
                 ctx.destination_touched |= !existed
                     && (created.is_ok() || created.as_ref().is_err_and(destination::unanswered));
-                created.map_err(|err| ctx.commit_error(err))?;
+                created.map_err(|err| ctx.commit_error(Step::Create, err))?;
                 if existed {
                     return Ok(OpResult::unchanged());
                 }
@@ -2272,18 +2563,19 @@ impl Op {
                 if let Some(reused) = self.skipped.reused.get()
                     && ((ctx.copy_across_mounts
                         && same_mount(&self.from, write_directory(&self.to, false)) != Some(true))
-                        || !reused.still_valid(
-                            &self.from,
-                            &self.to,
-                            &ctx.cleanup_entries,
-                            self.skipped.commit.get(),
-                        )?)
+                        || !reused
+                            .still_valid(
+                                &self.from,
+                                &self.to,
+                                &ctx.cleanup_entries,
+                                self.skipped.commit.get(),
+                            )
+                            .map_err(|err| Failure::at(Step::RemoveOriginal, err))?)
                 {
-                    return Err(
-                        "kept the source: the reused destination no longer matches the move".into(),
-                    );
+                    return Err(Failure::Kept(SourceKept::DestinationChanged));
                 }
-                let source = SourceStamp::of(&self.from)?;
+                let source = SourceStamp::of(&self.from)
+                    .map_err(|err| Failure::at(Step::RemoveOriginal, err))?;
                 let stopped = ctx.controller.is_cancelled() || ctx.controller.is_failed();
                 let copy = self
                     .skipped
@@ -2291,20 +2583,18 @@ impl Op {
                     .get()
                     .and_then(|path| SourceStamp::of(path).ok());
                 if !may_remove_source(stopped, self.skipped.commit.get(), source, copy) {
-                    return Err("kept the source: it or its verified copy changed during \
-                                the move, or the move was stopped"
-                        .into());
+                    return Err(Failure::Kept(SourceKept::CopyChanged));
                 }
                 let removed = compio::fs::remove_file(&self.from).await;
                 ctx.source_touched |=
                     removed.is_ok() || removed.as_ref().is_err_and(destination::unanswered);
-                removed?;
+                removed.map_err(|err| Failure::at(Step::RemoveOriginal, err))?;
             }
             OpKind::Rmdir => {
                 let removed = compio::fs::remove_dir(&self.from).await;
                 ctx.source_touched |=
                     removed.is_ok() || removed.as_ref().is_err_and(destination::unanswered);
-                removed?;
+                removed.map_err(|err| Failure::at(Step::RemoveFolder, err))?;
             }
             OpKind::Symlink { ref target, .. } => {
                 let target = target.clone();
@@ -2317,19 +2607,22 @@ impl Op {
                 } else {
                     self.to.clone()
                 };
-                let source = SourceStamp::of(&self.from)?;
+                let source =
+                    SourceStamp::of(&self.from).map_err(|err| Failure::at(Step::Read, err))?;
                 #[cfg(test)]
                 if let Some(hook) = ctx.between_source_stamp_and_link.take() {
                     hook();
                 }
                 // `target` was read when the source was listed
-                let listed = fs::read_link(&self.from)? == target;
+                let listed = fs::read_link(&self.from)
+                    .map_err(|err| Failure::at(Step::Read, err))?
+                    == target;
                 ctx.check_move().await?;
                 let linked = std::os::unix::fs::symlink(&target, &link);
                 let linked = destination::acknowledge(Stage::Publish, &link, linked);
                 ctx.destination_touched |=
                     linked.is_ok() || linked.as_ref().is_err_and(destination::unanswered);
-                linked.map_err(|err| self.create_error(ctx, err, overwrite))?;
+                linked.map_err(|err| self.create_error(ctx, Step::Create, err, overwrite))?;
                 if overwrite {
                     self.rename_into_place(ctx, &link).await?;
                 }
@@ -2350,18 +2643,18 @@ impl Op {
     async fn resolve_conflict(
         &mut self,
         ctx: &mut Context,
-    ) -> Result<ControlFlow<OpResult, bool>, Box<dyn Error>> {
+    ) -> Result<ControlFlow<OpResult, bool>, Failure> {
         let entry = self.conflict().await?;
         ctx.check_move().await?;
         let Some(entry) = entry else {
             // A folder, or something that is gone again
             if ctx.name_taken {
-                return Err(NameTaken(self.to.clone()).to_string().into());
+                return Err(Failure::Refused(
+                    Failure::NameTaken(self.to.clone()).to_string(),
+                ));
             }
             if self.planned_link().is_some() {
-                return Err(
-                    "kept the source: the hard-link destination changed before Replace".into(),
-                );
+                return Err(Failure::Kept(SourceKept::DestinationChanged));
             }
             return Ok(ControlFlow::Continue(false));
         };
@@ -2389,12 +2682,13 @@ impl Op {
         .map_err(super::wrap_compio_spawn_error)
     }
 
-    /// The error of creating the destination, which tells if something has taken its name.
-    fn create_error(&self, ctx: &Context, err: io::Error, overwrite: bool) -> Box<dyn Error> {
+    /// The failure of `step`, which creates the destination, or that something has taken its
+    /// name.
+    fn create_error(&self, ctx: &Context, step: Step, err: io::Error, overwrite: bool) -> Failure {
         if !overwrite && err.kind() == io::ErrorKind::AlreadyExists {
-            Box::new(NameTaken(self.to.clone()))
+            Failure::NameTaken(self.to.clone())
         } else {
-            ctx.commit_error(err)
+            ctx.commit_error(step, err)
         }
     }
 
@@ -2404,7 +2698,7 @@ impl Op {
         ctx: &mut Context,
         progress: Progress,
         overwrite: bool,
-    ) -> Result<OpResult, Box<dyn Error>> {
+    ) -> Result<OpResult, Failure> {
         ctx.check_move().await?;
         let (from, to) = (self.from.clone(), self.to.clone());
         let renamed = compio::runtime::spawn_blocking(move || {
@@ -2435,36 +2729,32 @@ impl Op {
                 }
                 .await;
                 destination::acknowledge(Stage::Save, folder, saved)
-                    .map_err(|err| Unconfirmed(format!("{}: {err}", folder.display())))?;
+                    .map_err(|err| Failure::Unconfirmed(format!("{}: {err}", folder.display())))?;
                 Ok(OpResult::continue_with(None))
             }
             // Only creating a new file is left to not replace anything
             Err(err) if !overwrite && err.kind() == io::ErrorKind::Unsupported => {
                 self.run_inner_copy(ctx, progress, Some(overwrite)).await
             }
-            Err(err) => Err(self.create_error(ctx, err, overwrite)),
+            Err(err) => Err(self.create_error(ctx, Step::Rename, err, overwrite)),
         }
     }
 
     /// Atomically move the completed `temp` file over `self.to`. A failure removes `temp`, unless
     /// the outcome is unconfirmed: then it stays and the error names it.
-    async fn rename_into_place(
-        &self,
-        ctx: &mut Context,
-        temp: &Path,
-    ) -> Result<(), Box<dyn Error>> {
+    async fn rename_into_place(&self, ctx: &mut Context, temp: &Path) -> Result<(), Failure> {
         if let Err(stopped) = ctx.check_move().await {
-            _ = compio::fs::remove_file(temp).await;
+            ctx.discard_temporary(temp).await;
             return Err(stopped.into());
         }
         let renamed = compio::fs::rename(temp, &self.to).await;
         if let Err(err) = destination::acknowledge(Stage::Publish, &self.to, renamed) {
-            let err = ctx.commit_error(err);
-            if err.is::<Unconfirmed>() {
+            let err = ctx.commit_error(Step::Replace, err);
+            if matches!(err, Failure::Unconfirmed(_)) {
                 // It may be in place or not, and if not, it is all there is of the new file
                 ctx.note = Some(left_note(temp));
             } else {
-                _ = compio::fs::remove_file(temp).await;
+                ctx.discard_temporary(temp).await;
             }
             return Err(err);
         }
@@ -2479,7 +2769,7 @@ impl Op {
         ctx: &mut Context,
         progress: Progress,
         overwrite: Option<bool>,
-    ) -> Result<OpResult, Box<dyn Error>> {
+    ) -> Result<OpResult, Failure> {
         let overwrite = match overwrite {
             Some(overwrite) => overwrite,
             None => match self.resolve_conflict(ctx).await? {
@@ -2490,7 +2780,7 @@ impl Op {
 
         ctx.check_move().await?;
         // Taken before reading, so that any change made while copying shows
-        let source = SourceStamp::of(&self.from)?;
+        let source = SourceStamp::of(&self.from).map_err(|err| Failure::at(Step::Read, err))?;
 
         let final_to = self.to.clone();
         // Replacements already use a private file, and moves have their own commit path.
@@ -2505,6 +2795,7 @@ impl Op {
             self.to = temp_path_beside(&final_to);
         }
 
+        ctx.working = (self.to != final_to).then(|| self.to.clone());
         crate::operation::actively_writing_add(self.to.clone());
         if saved.is_some() {
             // The empty file holding the name, which gets its content only at the end
@@ -2533,10 +2824,9 @@ impl Op {
             {
                 result = Err(if err.kind() == io::ErrorKind::AlreadyExists {
                     // The name was held, so what has it now is another's, and stays so
-                    let path = final_to.display().to_string();
-                    fl!("copy-name-lost", path = path).into()
+                    Failure::Refused(fl!("copy-name-lost", name = file_name(&final_to)))
                 } else {
-                    ctx.commit_error(err)
+                    ctx.commit_error(Step::Name, err)
                 });
             }
             if result.is_err()
@@ -2549,10 +2839,10 @@ impl Op {
             self.to = final_to.clone();
         } else {
             // What may be a complete file stays for the user to check
-            let uncertain = matches!(&result, Err(err) if err.is::<Unconfirmed>());
+            let uncertain = matches!(&result, Err(Failure::Unconfirmed(_)));
             #[cfg(test)]
             let uncertain = uncertain || destination::connected(&self.to).is_err();
-            let stopped_gio = matches!(&result, Err(err) if matches!(err.downcast_ref(), Some(GioCopyError::Controller(_))));
+            let stopped_gio = matches!(&result, Err(Failure::ServiceStopped(_)));
             if result.is_err() && !stopped_gio {
                 let left = if uncertain {
                     // The final name is in the message already
@@ -2565,7 +2855,11 @@ impl Op {
                     self.remove_written(ctx).await
                 };
                 if let Err(left) = left {
-                    ctx.note = Some(left_note(&left));
+                    ctx.note = Some(if overwrite && !uncertain {
+                        temporary_note(&left)
+                    } else {
+                        left_note(&left)
+                    });
                 }
             }
             crate::operation::actively_writing_remove(&self.to);
@@ -2579,8 +2873,8 @@ impl Op {
                 result = Err(err);
             }
         }
-        if !overwrite && matches!(&result, Err(err) if already_exists(err.as_ref())) {
-            return Err(Box::new(NameTaken(self.to.clone())));
+        if !overwrite && matches!(&result, Err(failure) if failure.name_exists()) {
+            return Err(Failure::NameTaken(self.to.clone()));
         }
         if result.is_ok() {
             let commit = match verified {
@@ -2588,8 +2882,8 @@ impl Op {
                     // The rename into place may have given the copy a new identity
                     if overwrite {
                         ctx.check_move().await?;
-                        destination =
-                            SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(err))?;
+                        destination = SourceStamp::of(&self.to)
+                            .map_err(|err| ctx.commit_error(Step::Check, err))?;
                     }
                     _ = self.skipped.verified_at.set(self.to.clone());
                     ctx.op_sel.verified += 1;
@@ -2614,7 +2908,11 @@ impl Op {
             // Only this job uses that name, so there is no other file to tell it from
             Written::Temporary(id) => match fs::symlink_metadata(&path) {
                 Ok(there) if id.is_some_and(|id| entry_id(&there) != Some(id)) => Err(path),
-                Ok(_) => fs::remove_file(&path).map_err(|_| path),
+                Ok(_) => match fs::remove_file(&path) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => Err(path),
+                    _ => Ok(()),
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(_) => Err(path),
             },
             Written::Created(id) => {
@@ -2636,7 +2934,7 @@ impl Op {
         ctx: &Context,
         written: Option<compio::fs::File>,
         final_to: &Path,
-    ) -> Result<SourceStamp, Box<dyn Error>> {
+    ) -> Result<SourceStamp, Failure> {
         if let Some(file) = written {
             let synced = file.sync_all().await;
             #[cfg(test)]
@@ -2646,26 +2944,28 @@ impl Op {
                 synced
             };
             destination::acknowledge(Stage::Save, &self.to, synced)
-                .map_err(|err| ctx.save_error(final_to, err))?;
+                .map_err(|err| ctx.commit_error(Step::Save, err))?;
             file.close()
                 .await
-                .map_err(|err| ctx.save_error(final_to, err))?;
+                .map_err(|err| ctx.commit_error(Step::Save, err))?;
         }
 
-        let stamp = SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(err))?;
+        let stamp = SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(Step::Check, err))?;
         let same = verify::same_content(&self.from, &self.to, &ctx.controller)
             .await
             .map_err(|interrupted| match interrupted {
-                Interrupted::Source(err) => err.into(),
-                Interrupted::Copy(err) => ctx.commit_error(err),
+                Interrupted::Source(err) => Failure::at(Step::Read, err),
+                Interrupted::Copy(err) => ctx.commit_error(Step::Check, err),
                 Interrupted::Stopped(state) => {
                     OperationError::from_state(state, &ctx.controller).into()
                 }
             })?;
         // A copy written to while it was read was not compared as it is now
         if !same || SourceStamp::of(&self.to).ok() != Some(stamp) {
-            let path = final_to.display().to_string();
-            return Err(fl!("verification-failed", path = path).into());
+            return Err(Failure::Refused(fl!(
+                "verification-failed",
+                name = file_name(final_to)
+            )));
         }
         Ok(stamp)
     }
@@ -2678,7 +2978,7 @@ impl Op {
         mut progress: Progress,
         saved: &mut Option<ActiveCopy>,
         temporary: bool,
-    ) -> Result<OpResult, Box<dyn Error>> {
+    ) -> Result<OpResult, Failure> {
         #[cfg(test)]
         if let Some(before_open) = ctx.before_copy_open.take() {
             before_open(&self.to);
@@ -2689,7 +2989,6 @@ impl Op {
                     .read(true)
                     .open(&self.from)
                     .await
-                    .with_context(|| format!("failed to open {} for reading", self.from.display(),))
             },
             async { compio::fs::metadata(&self.from).await.ok() },
             async {
@@ -2735,7 +3034,7 @@ impl Op {
                 if let Ok(file) = to_file_open_result {
                     _ = file.close().await;
                 }
-                return Err(err.into());
+                return Err(Failure::at(Step::Read, err));
             }
         };
 
@@ -2744,23 +3043,17 @@ impl Op {
             // There is something under the name, which is for the user to decide about
             Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {
                 _ = from_file.close().await;
-                return Err(why.into());
+                return Err(Failure::at(Step::Create, why));
             }
             // There is nothing to fall back on for a partial file that was just created
             Err(why) if saved.is_some() => {
                 _ = from_file.close().await;
-                return Err(why)
-                    .with_context(|| format!("failed to open {} for writing", self.to.display()))
-                    .map_err(Into::into);
+                return Err(Failure::at(Step::Create, why));
             }
             #[cfg(not(feature = "gvfs"))]
             Err(why) => {
                 _ = from_file.close().await;
-                let path = self.to.display().to_string();
-                ctx.note = Some(Note::Advice(fl!("copy-not-created", path = path)));
-                return Err(why)
-                    .with_context(|| format!("failed to open {} for writing", self.to.display()))
-                    .map_err(Into::into);
+                return Err(Failure::at(Step::Create, why));
             }
             #[cfg(feature = "gvfs")]
             Err(why) => {
@@ -2812,7 +3105,7 @@ impl Op {
                     }
 
                     tracing::error!("failed to read: {:?}", why);
-                    return Err(why).context("failed to read")?;
+                    return Err(Failure::at(Step::Read, why));
                 }
             };
 
@@ -2850,13 +3143,13 @@ impl Op {
                             ctx.note = Some(left_note(&left));
                         }
                     }
-                    return Err(why).context("failed to write")?;
+                    return Err(Failure::at(Step::Write, why));
                 }
 
                 tracing::error!("failed to write: {:?}", why);
                 ctx.buf = buf_out;
                 _ = futures::future::join(from_file.close(), to_file.close()).await;
-                return Err(why).context("failed to write")?;
+                return Err(Failure::at(Step::Write, why));
             }
 
             progress.current_bytes += count as u64;
@@ -2873,8 +3166,10 @@ impl Op {
             if ctx.fail_copy_after.is_some_and(|limit| pos >= limit) {
                 ctx.buf = buf_out;
                 _ = futures::future::join(from_file.close(), to_file.close()).await;
-                return Err(std::io::Error::other("injected failure"))
-                    .context("failed to write")?;
+                return Err(Failure::at(
+                    Step::Write,
+                    std::io::Error::other("injected failure"),
+                ));
             }
 
             let current = Instant::now();
@@ -2928,7 +3223,7 @@ impl Op {
 
     /// Report what GIO answered without treating an outstanding remote write as stopped.
     #[cfg(feature = "gvfs")]
-    fn gio_stopped(&self, result: Option<Result<(), glib::Error>>, remote: bool) -> GioCopyError {
+    fn gio_stopped(&self, result: Option<Result<(), glib::Error>>, remote: bool) -> OperationError {
         let path = self.to.display().to_string();
         let source = self.from.display().to_string();
         let kind = match result {
@@ -2962,10 +3257,10 @@ impl Op {
                 source = source
             )),
         };
-        GioCopyError::Controller(OperationError {
+        OperationError {
             kind,
             selection: None,
-        })
+        }
     }
 
     /// Fallback mechanism in the event that unsupported I/O error errors occur.
@@ -2979,7 +3274,7 @@ impl Op {
         ctx: &mut Context,
         mut progress: Progress,
         temporary: bool,
-    ) -> Result<OpResult, Box<dyn Error>> {
+    ) -> Result<OpResult, Failure> {
         let flags = gio::FileCopyFlags::ALL_METADATA;
         ctx.written = if temporary {
             Written::Temporary(None)
@@ -3085,31 +3380,26 @@ impl Op {
                 !matches!(&result, Some(Err(err)) if err.matches(gio::IOErrorEnum::Exists));
             let error = self.gio_stopped(result, remote);
             ctx.controller.cancel();
-            return Err(error.into());
+            return Err(Failure::ServiceStopped(error));
         }
 
-        let result = result.ok_or_else(|| {
-            GioCopyError::GLib(glib::Error::new(
+        let result = result.unwrap_or_else(|| {
+            Err(glib::Error::new(
                 gio::IOErrorEnum::Failed,
                 "GIO copy ended without a response",
             ))
         });
-        if let Err(err) = result.and_then(|result| result.map_err(GioCopyError::GLib)) {
+        if let Err(err) = result {
             let nothing = matches!(fs::symlink_metadata(&self.to), Err(err)
                 if err.kind() == io::ErrorKind::NotFound);
-            if already_exists(&err) {
+            let exists = err.matches(gio::IOErrorEnum::Exists);
+            if exists || nothing {
                 ctx.written = Written::Nothing;
-            } else if nothing {
-                ctx.written = Written::Nothing;
-                if !matches!(&err, GioCopyError::GLib(cause) if cause.matches(gio::IOErrorEnum::NotSupported))
-                {
-                    let path = self.to.display().to_string();
-                    ctx.note = Some(Note::Advice(fl!("copy-not-created", path = path)));
-                }
             }
-            ctx.destination_touched |=
-                !already_exists(&err) && (!nothing || progress.current_bytes > 0);
-            return Err(err.into());
+            ctx.destination_touched |= !exists && (!nothing || progress.current_bytes > 0);
+            // Where nothing was written, the item could not even get its entry
+            let step = if nothing { Step::Create } else { Step::Service };
+            return Err(Failure::service(step, err));
         }
 
         ctx.destination_touched = true;
@@ -3119,7 +3409,7 @@ impl Op {
         // Reopen the completed copy so the move saves its data before removal.
         let file = compio::fs::File::open(&self.to)
             .await
-            .map_err(|err| ctx.save_error(&self.to, err))?;
+            .map_err(|err| ctx.commit_error(Step::Save, err))?;
         Ok(OpResult::continue_with(Some(file)))
     }
 }

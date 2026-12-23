@@ -350,8 +350,9 @@ fn gio_unsupported_copy_explains_refusal_and_safe_next_step() {
     );
     let cause = &app.failed_operations[&id].2;
     let path = target.display().to_string();
+    let name = source.file_name().unwrap().to_string_lossy();
     assert!(
-        cause.contains(&fl!("gio-copy-unsupported", path = path.clone())),
+        cause.contains(&fl!("gio-copy-unsupported", name = name)),
         "{cause}"
     );
     assert!(
@@ -494,10 +495,9 @@ fn a_second_copy_to_a_name_being_copied_asks_before_copying() {
         let first_result = first_copy.join().unwrap();
         if answer == ReplaceResult::Replace(false) {
             // The first copy lost the name it held, and says so instead of claiming it
-            let path = target.join("name.bin").display().to_string();
             let error = first_result.expect_err("the name was taken").to_string();
             assert!(
-                error.contains(&fl!("copy-name-lost", path = path)),
+                error.contains(&fl!("copy-name-lost", name = "name.bin")),
                 "{error}"
             );
         } else {
@@ -2702,5 +2702,165 @@ fn invalid_input_gets_a_readable_error() {
             .matches_image(PathBuf::from(artifacts).join(format!("extract-error-{name}.png")))
             .expect("write the dialog render");
         }
+    }
+}
+
+/// A copy or move into a folder that does not allow it ends in a dialog that names the item,
+/// the step and the system's cause, without the paths. Saved to `KTASK_ARTIFACT_DIR` as
+/// `failed-copy.png` and `failed-move.png` when set.
+#[test]
+fn a_copy_or_move_into_a_read_only_folder_is_explained_in_plain_words() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let denied = "Permission denied";
+    let advice = fl!("copy-not-created", name = "holiday photo.jpg");
+    for (kind, action, step, picture) in [
+        (
+            ClipboardKind::Copy,
+            "copy",
+            fl!("step-create", name = "holiday photo.jpg", cause = denied),
+            "failed-copy.png",
+        ),
+        (
+            ClipboardKind::Cut { is_dnd: false },
+            "move",
+            fl!("step-place", name = "holiday photo.jpg", cause = denied),
+            "failed-move.png",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("holiday photo.jpg");
+        let destination = tmp.path().join("locked");
+        fs::create_dir(&destination).unwrap();
+        fs::write(&source, b"original").unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create(destination.join("probe")).is_ok() {
+            eprintln!("skipped: read-only directories are writable for this user");
+            return;
+        }
+
+        let mut app = app_in(tmp.path());
+        let id = app.pending_operation_id;
+        let _queued = app.update(Message::PasteContents(
+            destination.clone(),
+            ClipboardPaste {
+                kind,
+                paths: vec![source.clone()],
+            },
+        ));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let (tx, _rx) = mpsc::channel(1);
+        let error = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+            .expect_err("the folder does not allow new files");
+        let _ = app.update(Message::PendingError(id, error));
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+            panic!("no failure dialog");
+        };
+        let (operation, _, cause) = &app.failed_operations[ids.first().unwrap()];
+        let text = operation
+            .failed_message(cause)
+            .replace(['\u{2068}', '\u{2069}'], "");
+        let heading = fl!("failed-copy", name = "\"holiday photo.jpg\"");
+        let heading = if action == "copy" {
+            heading
+        } else {
+            fl!("failed-move", name = "\"holiday photo.jpg\"")
+        };
+        assert_eq!(
+            text,
+            format!("{heading}\n{step}\n{advice}").replace(['\u{2068}', '\u{2069}'], "")
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                Size::new(700.0, 360.0),
+                Application::dialog(&app).expect("the failure is shown"),
+            )
+            .snapshot(&cosmic::Theme::dark())
+            .expect("render the dialog")
+            .matches_image(PathBuf::from(artifacts).join(picture))
+            .expect("write the dialog render");
+        }
+    }
+}
+
+/// Choosing Replace in a folder that allows no new files is explained with the user's own item,
+/// not the working file of the replacement. Saved as `failed-replace.png` when
+/// `KTASK_ARTIFACT_DIR` is set.
+#[test]
+fn a_refused_replacement_is_explained_with_the_users_item() {
+    use crate::operation::recursive::{Context, Method};
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("holiday photo.jpg");
+    let destination = tmp.path().join("locked");
+    fs::create_dir(&destination).unwrap();
+    fs::write(&source, b"new").unwrap();
+    let target = destination.join("holiday photo.jpg");
+    fs::write(&target, b"old").unwrap();
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::File::create(destination.join("probe")).is_ok() {
+        eprintln!("skipped: read-only directories are writable for this user");
+        return;
+    }
+
+    let mut app = app_in(tmp.path());
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        destination.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Copy,
+            paths: vec![source.clone()],
+        },
+    ));
+    let (_, controller) = app.pending_operations[&id].clone();
+    let mut ctx = Context::new(controller)
+        .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(false) }));
+    let error = compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(ctx.recursive_copy_or_move([(source.clone(), target.clone())], Method::Copy))
+        .err()
+        .expect("the folder does not allow new files");
+    let _ = app.update(Message::PendingError(id, error));
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let text = app.failed_operations[&id]
+        .2
+        .replace(['\u{2068}', '\u{2069}'], "");
+    let expected = format!(
+        "{}\n{}",
+        fl!(
+            "step-create",
+            name = "holiday photo.jpg",
+            cause = "Permission denied"
+        ),
+        fl!("copy-not-created", name = "holiday photo.jpg")
+    );
+    let expected = expected.replace(['\u{2068}', '\u{2069}'], "");
+    assert_eq!(text, expected);
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+    assert_eq!(fs::read(&source).unwrap(), b"new");
+
+    if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(700.0, 360.0),
+            Application::dialog(&app).expect("the failure is shown"),
+        )
+        .snapshot(&cosmic::Theme::dark())
+        .expect("render the dialog")
+        .matches_image(PathBuf::from(artifacts).join("failed-replace.png"))
+        .expect("write the dialog render");
     }
 }

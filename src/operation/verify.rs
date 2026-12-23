@@ -2,6 +2,7 @@
 
 //! Reading a copy back against its source.
 
+use crate::fl;
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::fs::{File, OpenOptions};
@@ -27,7 +28,7 @@ pub(super) enum Interrupted {
 /// Open a regular file. A link or pipe found in its place is refused: a link could lead the
 /// copy back to the source.
 async fn open(path: &Path) -> io::Result<File> {
-    let not_a_file = || io::Error::other(format!("{} is not a regular file", path.display()));
+    let not_a_file = || io::Error::other(fl!("not-a-regular-file"));
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(not_a_file());
     }

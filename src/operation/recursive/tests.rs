@@ -120,11 +120,8 @@ async fn staged_batch_delivers_every_file_before_reporting_folder_save_failure()
 
     if cannot_read {
         let error = result.err().expect("folder saving should fail").to_string();
-        assert!(
-            error.contains("failed to open parent directory to sync"),
-            "{error}"
-        );
-        assert!(error.contains(&to.display().to_string()), "{error}");
+        let expected = fl!("step-save", name = "drop", cause = "Permission denied");
+        assert_eq!(error, expected);
     } else {
         assert!(result.is_ok());
     }
@@ -249,8 +246,15 @@ async fn failed_source_open_only_removes_staging_acquired_by_the_move() {
         let (mut op, progress) = lone_move(&from, &to);
         // Enter the native copy fallback used for cross-device replacement.
         let result = op.run_inner_copy(&mut ctx, progress, Some(true)).await;
-        let error = result.err().expect("the source open must fail").to_string();
-        assert!(error.contains("for reading"), "{error}");
+        let error = result.err().expect("the source open must fail");
+        let Failure::Failed {
+            step: Step::Read,
+            cause: Cause::Io(cause),
+        } = error
+        else {
+            panic!("{error}");
+        };
+        assert_eq!(cause.kind(), io::ErrorKind::NotFound);
         let staging = staged.get().unwrap();
         if occupied {
             assert_eq!(fs::read(staging).unwrap(), b"earlier output");
@@ -479,11 +483,11 @@ async fn a_folder_that_takes_the_name_late_stops_with_an_explanation() {
             .unwrap_or_else(|| panic!("{route:?}: nothing to replace"))
             .to_string();
         if route != Route::QuickMove {
-            let path = to.display().to_string();
+            let name = to.file_name().unwrap().to_string_lossy();
             let expected = if route == Route::StagedCopy {
-                fl!("copy-name-lost", path = path)
+                fl!("copy-name-lost", name = name)
             } else {
-                fl!("destination-name-taken", path = path)
+                fl!("destination-name-taken", name = name)
             };
             assert!(message.contains(&expected), "{route:?}: {message}");
         }
@@ -565,9 +569,9 @@ async fn a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file()
                 .unwrap_or_else(|| panic!("{what}: reported as copied"))
                 .to_string();
 
-            let path = copy.display().to_string();
+            let name = copy.file_name().unwrap().to_string_lossy();
             assert!(
-                error.contains(&fl!("copy-name-lost", path = path)),
+                error.contains(&fl!("copy-name-lost", name = name)),
                 "{what}: {error}"
             );
             let left = left.take().expect("the name was taken");
@@ -653,9 +657,7 @@ fn gio_cancellation_reply_describes_the_remote_uncertainty() {
     let (_tmp, from, to) = fixture();
     let (op, _) = lone_move(&from, &to);
     let reply = glib::Error::new(gio::IOErrorEnum::Cancelled, "cancelled");
-    let GioCopyError::Controller(error) = op.gio_stopped(Some(Err(reply)), true) else {
-        panic!("missing cancellation outcome");
-    };
+    let error = op.gio_stopped(Some(Err(reply)), true);
     let OperationErrorType::Unconfirmed(message) = error.kind else {
         panic!("{error}");
     };
@@ -766,9 +768,9 @@ async fn a_destination_that_refuses_new_files_says_how_to_go_on() {
 
         fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
         let message = result.err().expect("nothing can be created").to_string();
-        let path = to.display().to_string();
+        let name = to.file_name().unwrap().to_string_lossy();
         assert!(
-            message.contains(&fl!("copy-not-created", path = path)),
+            message.contains(&fl!("copy-not-created", name = name)),
             "{message}"
         );
         assert!(!to.exists());
@@ -836,6 +838,11 @@ async fn a_renamed_file_that_is_not_saved_is_reported_as_moved() {
     assert!(message.contains(&partial), "{message}");
     assert!(!from.exists());
     assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
+    // An uncertain result is logged like any other failure
+    let logged = ctx.logged.borrow().join("\n");
+    for expected in [&from.display().to_string(), &to.display().to_string()] {
+        assert!(logged.contains(expected), "{expected:?} not in {logged}");
+    }
 }
 
 #[cfg(feature = "gvfs")]
@@ -855,11 +862,11 @@ async fn a_failed_gio_replacement_keeps_the_old_file_and_leaves_nothing() {
                 .expect("the file service refused the replacement");
 
             if refusal == gio::IOErrorEnum::NotSupported {
-                let path = to.display().to_string();
+                let name = from.file_name().unwrap().to_string_lossy();
                 assert!(
                     error
                         .to_string()
-                        .contains(&fl!("gio-copy-unsupported", path = path)),
+                        .contains(&fl!("gio-copy-unsupported", name = name)),
                     "{error}"
                 );
             }
@@ -1050,7 +1057,10 @@ fn a_gio_copy_is_unconfirmed_unless_gio_says_why_it_did_not_happen() {
 
     let after = |kind| {
         let error = glib::Error::new(kind, "cause");
-        unconfirmed_gio(Box::new(GioCopyError::GLib(error))).is::<Unconfirmed>()
+        matches!(
+            unconfirmed_gio(Failure::service(Step::Service, error)),
+            Failure::Unconfirmed(_)
+        )
     };
     for lost in [
         IOErrorEnum::TimedOut,
@@ -1159,12 +1169,9 @@ async fn replace_move_with_symlink_to_source_is_refused() {
 
     let result = move_interrupted(&from, &to, Controller::default(), || {}).await;
 
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("are the same file")
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        fl!("step-same-file", name = "source")
     );
     assert_eq!(fs::read_to_string(&from).unwrap(), "precious");
     assert_eq!(fs::read_link(&to).unwrap(), from);
@@ -1189,7 +1196,7 @@ async fn move_refuses_matching_symlinks_when_destination_points_through_source()
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("are the same file")
+                .contains("the destination is the same file")
         );
         assert_eq!(fs::read_to_string(to).unwrap(), "original");
         assert_eq!(fs::read_link(&from).unwrap(), Path::new("../report"));
@@ -1237,7 +1244,7 @@ async fn move_retry_refuses_a_symlink_alias_with_an_unavailable_referent() {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("are the same file")
+                .contains("the destination is the same file")
         );
         assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
         assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
@@ -1272,7 +1279,7 @@ async fn move_refuses_matching_symlinks_when_parent_component_uses_source() {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("are the same file")
+                .contains("the destination is the same file")
         );
         assert_eq!(fs::read_link(&from).unwrap(), target);
         assert_eq!(fs::read_link(&to).unwrap(), target);
@@ -1295,7 +1302,7 @@ async fn replace_with_same_inode_under_another_name_only_completes_a_move() {
         copy.err()
             .unwrap()
             .to_string()
-            .contains("are the same file")
+            .contains("the destination is the same file")
     );
     assert_eq!(fs::read_to_string(&from).unwrap(), "contents");
 
@@ -1368,7 +1375,7 @@ async fn replace_move_refuses_case_alias() {
             .err()
             .unwrap()
             .to_string()
-            .contains("are the same file")
+            .contains("the destination is the same file")
     );
     assert_eq!(fs::read_to_string(&from).unwrap(), "precious");
     assert_eq!(names(tmp.path()), ["File", "other"]);
@@ -1400,7 +1407,7 @@ async fn replace_move_refuses_file_bind_mount() {
             .err()
             .unwrap()
             .to_string()
-            .contains("are the same file")
+            .contains("the destination is the same file")
     );
     assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
     assert_untouched(&to);
@@ -1434,7 +1441,7 @@ async fn replace_same_target_symlink_is_refused_when_move_is_planned_as_copy() {
             .err()
             .unwrap()
             .to_string()
-            .contains("are the same file")
+            .contains("the destination is the same file")
     );
     assert_eq!(fs::symlink_metadata(&dest_link).unwrap().ino(), inode);
     assert_eq!(fs::read_link(&dest_link).unwrap(), target);
@@ -1584,13 +1591,13 @@ async fn child_moved_to_its_parent_name_survives_the_folder_merge() {
                 assert_eq!(fs::read(&staged).unwrap(), b"child");
             }
             OccupyTarget => {
-                assert!(
-                    result
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains(&staged.display().to_string())
+                let error = result.err().unwrap().to_string();
+                let expected = format!(
+                    "{}\n{}",
+                    fl!("step-publish", name = "d", cause = "File exists"),
+                    fl!("staged-left-behind", path = staged.display().to_string())
                 );
+                assert_eq!(error, expected);
                 assert_eq!(fs::read(&first).unwrap(), b"other file");
                 assert_eq!(fs::read(&staged).unwrap(), b"child");
             }
@@ -2185,7 +2192,7 @@ async fn move_retry_checks_whether_the_ancestor_merge_keeps_the_link_target_dire
                         .err()
                         .unwrap()
                         .to_string()
-                        .contains("are the same file")
+                        .contains("the destination is the same file")
                 );
                 assert_eq!(names(&from), ["link"]);
                 assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
@@ -2282,7 +2289,7 @@ async fn move_retry_keeps_a_file_that_replaced_the_source() {
     })
     .await;
 
-    assert!(retry.err().unwrap().to_string().contains("kept the source"));
+    assert!(retry.err().unwrap().to_string().contains("was kept"));
     assert_eq!(fs::read_to_string(&from).unwrap(), "newer");
     assert_eq!(fs::read(&to).unwrap(), vec![b'n'; BIG]);
 }
@@ -2314,13 +2321,12 @@ async fn move_retry_keeps_source_and_destination_after_a_swap_during_replace() {
 
         let retry = ctx.recursive_copy_or_move(pairs, MOVE).await;
 
-        assert!(
-            retry
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("hard-link pair changed")
+        let expected = fl!(
+            "step-source-kept",
+            name = from.file_name().unwrap().to_string_lossy(),
+            reason = fl!("source-kept-destination-changed")
         );
+        assert_eq!(retry.err().unwrap().to_string(), expected);
         assert_eq!(fs::read_to_string(&from).unwrap(), "new source");
         assert_eq!(fs::read_to_string(&to).unwrap(), "original");
     }
@@ -2644,10 +2650,12 @@ async fn verified_gio_move_reports_a_destination_save_failure() {
         .err()
         .expect("saving the copy should fail")
         .to_string();
-    let path = to.display().to_string();
-    let error = io::Error::from_raw_os_error(libc::ENOSPC).to_string();
-    let expected = fl!("destination-save-failed", path = path, error = error);
-    assert!(message.contains(&expected), "{message}");
+    let expected = fl!(
+        "step-save",
+        name = "from",
+        cause = "No space left on device"
+    );
+    assert_eq!(message, expected);
     assert_eq!(fs::read(&from).unwrap(), bytes);
     assert_eq!(fs::read(&to).unwrap(), b"old");
 
@@ -2687,7 +2695,7 @@ async fn move_keeps_a_source_replaced_between_stamp_and_link() {
             .err()
             .unwrap_or_else(|| panic!("{kind} move succeeded after the source was replaced"));
         assert!(
-            error.to_string().contains("kept the source"),
+            error.to_string().contains("was kept"),
             "{kind} move failed unexpectedly: {error}"
         );
         assert_eq!(SourceStamp::of(&from).unwrap(), replacement_stamp);
@@ -2795,7 +2803,8 @@ async fn a_changed_destination_fails_verification_and_keeps_the_move_source() {
 
         let message = result.map(|_| ()).unwrap_err().to_string();
         assert!(message.contains("Verification failed"), "{message}");
-        assert!(message.contains(&to.display().to_string()), "{message}");
+        assert!(message.contains("a.txt"), "{message}");
+        assert!(!message.contains(&to.display().to_string()), "{message}");
         assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
         assert_eq!(ctx.op_sel.verified, 0);
         // The bad copy is gone, and what was there before stays
@@ -3028,4 +3037,367 @@ async fn the_question_counts_a_file_whose_name_an_earlier_keep_both_took() {
         *asked.borrow(),
         [(to.join("photo"), 1), (to.join(&numbered), 1)]
     );
+}
+
+/// Runs the transfer of `from` to `to` and gives the message of its failure and the lines it
+/// logged.
+async fn failure_of(
+    mut ctx: Context,
+    from: &Path,
+    to: &Path,
+    method: Method,
+) -> (String, Vec<String>) {
+    let result = ctx
+        .recursive_copy_or_move([(from.to_path_buf(), to.to_path_buf())], method)
+        .await;
+    let message = result.err().expect("the transfer must fail").to_string();
+    (message, ctx.logged.take())
+}
+
+/// The log has exactly one line for the failure of `step`, with both full paths.
+fn assert_logged(lines: &[String], step: &str, verb: &str, from: &Path, to: &Path) {
+    let prefix = format!(
+        "failed to {step} while {verb} {} to {}: ",
+        from.display(),
+        to.display()
+    );
+    let found = lines
+        .iter()
+        .filter(|line| line.starts_with(&prefix))
+        .count();
+    assert_eq!(found, 1, "{prefix:?} not once in {lines:?}");
+}
+
+/// What a refused creation of the item says: the step, the cause and the advice.
+fn refused_creation(step: String) -> String {
+    format!("{step}\n{}", fl!("copy-not-created", name = "a.txt"))
+}
+
+/// Every part of copying or moving that the program knows says in the dialog which one failed,
+/// with the cause and without paths, and says the same in the log with both full paths. The
+/// source and an existing destination are kept. Local folders, so the same rule holds with and
+/// without the file service.
+#[test(compio::test)]
+async fn each_failed_step_is_told_in_the_dialog_and_the_log() {
+    let denied = "Permission denied";
+    let locked = |dir: &Path| fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let unlocked =
+        |dir: &Path| fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A folder that allows no new entries: creating the item, as a copy and as a move, as a
+    // new name and in place of an existing file
+    for (method, verb, replace, text) in [
+        (
+            Method::Copy,
+            "copying",
+            false,
+            refused_creation(fl!("step-create", name = "a.txt", cause = denied)),
+        ),
+        (
+            Method::Copy,
+            "copying",
+            true,
+            refused_creation(fl!("step-create", name = "a.txt", cause = denied)),
+        ),
+        (
+            MOVE,
+            "moving",
+            false,
+            refused_creation(fl!("step-place", name = "a.txt", cause = denied)),
+        ),
+        (
+            MOVE,
+            "moving",
+            true,
+            refused_creation(fl!("step-place", name = "a.txt", cause = denied)),
+        ),
+    ] {
+        let (_tmp, from, to) = fixture();
+        let folder = to.parent().unwrap().to_path_buf();
+        if !replace {
+            fs::remove_file(&to).unwrap();
+        }
+        locked(&folder);
+        let (message, logged) =
+            failure_of(replacing_context(Controller::default()), &from, &to, method).await;
+        unlocked(&folder);
+        assert_eq!(message, text, "{verb} {replace}");
+        assert_logged(&logged, "create the destination entry", verb, &from, &to);
+        assert_eq!(fs::read(&from).unwrap().len(), BIG);
+        assert_eq!(names(&folder), if replace { vec!["a.txt"] } else { vec![] });
+    }
+
+    // A link and a folder
+    for (kind, text) in [
+        ("link", fl!("step-link", name = "a.txt", cause = denied)),
+        ("folder", fl!("step-folder", name = "a.txt", cause = denied)),
+    ] {
+        let (_tmp, from, to) = fixture();
+        let (from, to) = (from.with_file_name("item"), to.with_file_name("item"));
+        let folder = to.parent().unwrap().to_path_buf();
+        fs::remove_file(folder.join("a.txt")).unwrap();
+        if kind == "link" {
+            symlink("a.txt", &from).unwrap();
+        } else {
+            fs::create_dir(&from).unwrap();
+        }
+        locked(&folder);
+        let (message, logged) = failure_of(
+            Context::new(Controller::default()),
+            &from,
+            &to,
+            Method::Copy,
+        )
+        .await;
+        unlocked(&folder);
+        let expected = refused_creation(text).replace("a.txt", "item");
+        assert_eq!(message, expected, "{kind}");
+        assert_logged(
+            &logged,
+            "create the destination entry",
+            "copying",
+            &from,
+            &to,
+        );
+        assert!(fs::symlink_metadata(&from).is_ok());
+        assert!(names(&folder).is_empty());
+    }
+
+    // Where the drive has no hard links, a move renames the original into the folder
+    {
+        let (_tmp, from, to) = fixture();
+        let folder = to.parent().unwrap().to_path_buf();
+        fs::remove_file(&to).unwrap();
+        let mut ctx = Context::new(Controller::default());
+        ctx.before_hard_link = Some(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EPERM))));
+        locked(&folder);
+        let (message, logged) = failure_of(ctx, &from, &to, MOVE).await;
+        unlocked(&folder);
+        assert_eq!(message, fl!("step-rename", name = "a.txt", cause = denied));
+        assert_logged(
+            &logged,
+            "rename the original into the destination",
+            "moving",
+            &from,
+            &to,
+        );
+        assert!(from.exists());
+    }
+
+    // The copy of a move is in place, and its original cannot be removed
+    {
+        let (_tmp, from, to) = fixture();
+        fs::remove_file(&to).unwrap();
+        let source_folder = from.parent().unwrap().to_path_buf();
+        locked(&source_folder);
+        let (message, logged) =
+            failure_of(Context::new(Controller::default()), &from, &to, MOVE).await;
+        unlocked(&source_folder);
+        assert_eq!(message, fl!("step-remove", name = "a.txt", cause = denied));
+        assert_logged(&logged, "remove the original", "moving", &from, &to);
+        assert!(from.exists());
+        assert_eq!(fs::read(&to).unwrap().len(), BIG);
+    }
+
+    // Saving and checking the copy of a verified move across drives
+    {
+        let (_tmp, _dst, from, to) = across_devices();
+        let mut ctx = replacing_context(Controller::default()).with_verify(true);
+        ctx.fail_sync = true;
+        let (message, logged) = failure_of(ctx, &from, &to, MOVE).await;
+        let cause = io::Error::from_raw_os_error(libc::ENOSPC).to_string();
+        let cause = cause.split(" (os error").next().unwrap();
+        assert_eq!(message, fl!("step-save", name = "a.txt", cause = cause));
+        assert_logged(&logged, "save the copy", "moving", &from, &to);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+
+        let (_tmp, dst, from, to) = across_devices();
+        let _tamper = Tamper::in_dir(dst.path(), |copy| {
+            fs::set_permissions(copy, fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let ctx = replacing_context(Controller::default()).with_verify(true);
+        let (message, logged) = failure_of(ctx, &from, &to, MOVE).await;
+        assert_eq!(message, fl!("step-check", name = "a.txt", cause = denied));
+        assert_logged(&logged, "check the copy", "moving", &from, &to);
+        assert!(from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+    }
+}
+
+/// A replacement that fails keeps the destination and the source of a move, and removes its
+/// temporary file, so the message tells nothing about leftovers.
+#[test(compio::test)]
+async fn a_failed_replacement_keeps_both_files_and_reports_no_leftover() {
+    for method in [Method::Copy, MOVE] {
+        let (_tmp, dst, from, to) = across_devices();
+        let mut ctx = replacing_context(Controller::default());
+        ctx.fail_copy_after = Some(256 * 1024);
+
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], method)
+            .await;
+
+        let error = result.err().expect("the copy must fail");
+        assert!(
+            matches!(error.kind, OperationErrorType::Generic(_)),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+        assert_eq!(names(dst.path()), ["a.txt"]);
+        assert_eq!(fs::read(&from).unwrap().len(), BIG);
+    }
+}
+
+/// A failed replacement that cannot remove its temporary file says where it is, and what to do
+/// about it, whether writing it or giving it the name failed.
+#[test(compio::test)]
+async fn a_failed_replacement_names_the_temporary_file_it_could_not_remove() {
+    for (moving, during_write) in [(false, false), (true, false), (false, true), (true, true)] {
+        let method = if moving { MOVE } else { Method::Copy };
+        let (_tmp, dst, from, to) = across_devices();
+        let folder = dst.path().to_path_buf();
+        let locked = folder.clone();
+        // The folder becomes read-only while the file is written, so that giving the copy its
+        // name fails, and so does removing it
+        let mut ctx = replacing_context(Controller::default()).on_progress(move |_, progress| {
+            if progress.current_bytes > 0 {
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        });
+        if during_write {
+            ctx.fail_copy_after = Some(256 * 1024);
+        }
+
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], method)
+            .await;
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = result.err().expect("the replacement must fail");
+        let OperationErrorType::LeftBehind { cause, note } = &error.kind else {
+            panic!("no leftover reported: {error}");
+        };
+        let temporary = names(&folder)
+            .into_iter()
+            .find(|name| name != "a.txt")
+            .expect("the temporary file stays");
+        let path = folder.join(temporary).display().to_string();
+        assert_eq!(note, &fl!("temporary-copy-left-behind", path = path));
+        assert!(note.contains("before trying again"), "{note}");
+        let expected = if during_write {
+            fl!("step-write", name = "a.txt", cause = "injected failure")
+        } else {
+            fl!("step-replace", name = "a.txt", cause = "Permission denied")
+        };
+        assert_eq!(cause, &expected);
+        let verb = if moving { "moving" } else { "copying" };
+        let step = if during_write {
+            "write the copy"
+        } else {
+            "replace the existing file"
+        };
+        assert_logged(&ctx.logged.borrow(), step, verb, &from, &to);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+        assert_eq!(fs::read(&from).unwrap().len(), BIG);
+    }
+}
+
+/// The dialog tells whether the original could not be read or the copy could not be written.
+#[test(compio::test)]
+async fn a_failed_copy_tells_whether_reading_or_writing_failed() {
+    for moving in [false, true] {
+        let method = || if moving { MOVE } else { Method::Copy };
+        let (_tmp, dst, from, to) = across_devices();
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut ctx = replacing_context(Controller::default());
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], method())
+            .await;
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o644)).unwrap();
+        let message = result
+            .err()
+            .expect("the original is unreadable")
+            .to_string();
+        let expected = fl!("step-read", name = "a.txt", cause = "Permission denied");
+        assert_eq!(message, expected);
+
+        let mut ctx = replacing_context(Controller::default());
+        ctx.fail_copy_after = Some(256 * 1024);
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], method())
+            .await;
+        let message = result.err().expect("the write is refused").to_string();
+        let expected = fl!("step-write", name = "a.txt", cause = "injected failure");
+        assert_eq!(message, expected);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+        assert_eq!(names(dst.path()), ["a.txt"]);
+    }
+}
+
+/// A folder that cannot be listed, and a file that cannot be copied at all, are told by their
+/// names before anything is changed; the log says which folder was being copied where.
+#[test(compio::test)]
+async fn a_failed_listing_names_the_item_and_is_logged() {
+    let tmp = tempdir().unwrap();
+    let (folder, to) = (tmp.path().join("album"), tmp.path().join("dst"));
+    fs::create_dir_all(folder.join("locked")).unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let mut ctx = Context::new(Controller::default());
+
+    let result = ctx
+        .recursive_copy_or_move([(folder.clone(), to.join("album"))], Method::Copy)
+        .await;
+
+    fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    let message = result.err().expect("the folder is unreadable").to_string();
+    let expected = fl!("step-read", name = "locked", cause = "Permission denied");
+    assert_eq!(message, expected);
+    let logged = ctx.logged.borrow().join("\n");
+    for expected in [
+        "list",
+        &folder.join("locked").display().to_string(),
+        &folder.display().to_string(),
+        &to.join("album").display().to_string(),
+    ] {
+        assert!(logged.contains(expected), "{expected:?} not in {logged}");
+    }
+    assert!(!to.join("album").exists());
+
+    fs::remove_dir(folder.join("locked")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(folder.join("socket")).unwrap();
+    let mut ctx = Context::new(Controller::default());
+    let result = ctx
+        .recursive_copy_or_move([(folder.clone(), to.join("album"))], Method::Copy)
+        .await;
+    let message = result.err().expect("a socket cannot be copied").to_string();
+    assert_eq!(message, fl!("step-special", name = "socket"));
+    assert!(!to.join("album").exists());
+}
+
+/// When the drive reports the failed saving of several files, the dialog names each of them, and
+/// the log has a line for each.
+#[test(compio::test)]
+async fn a_batch_save_failure_names_every_file_that_was_not_saved() {
+    let ctx = Context::new(Controller::default());
+    // A device cannot be synced, whatever the path is said to be
+    let mut files = Vec::new();
+    for (device, name) in [("/dev/null", "second"), ("/dev/zero", "first")] {
+        let file = compio::fs::File::open(device).await.unwrap();
+        files.push((file, PathBuf::from("/destination").join(name)));
+    }
+
+    let error = ctx.flush(files).await.expect_err("nothing can be saved");
+
+    let cause = io::Error::from_raw_os_error(libc::EINVAL).to_string();
+    let cause = cause.split(" (os error").next().unwrap();
+    let expected = [
+        fl!("step-save", name = "first", cause = cause),
+        fl!("step-save", name = "second", cause = cause),
+    ];
+    assert_eq!(error.to_string(), expected.join("\n"));
+    let logged = ctx.logged.borrow().join("\n");
+    for path in ["/destination/first", "/destination/second"] {
+        assert!(logged.contains(path), "{path} not in {logged}");
+    }
 }

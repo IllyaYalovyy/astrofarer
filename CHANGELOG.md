@@ -150,6 +150,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- When a copy or move fails, the dialog names the item that failed, says in plain
+  words which step failed (reading the original, creating, placing, renaming,
+  writing, saving or checking the copy, replacing a file, removing the original,
+  or listing and saving) and gives the system's cause, such as "Permission
+  denied" or "Directory not empty", instead of the program's internal terms and
+  both full paths. The log still records
+  the step and the full paths of every failure. A failed replacement or move
+  that leaves a temporary file or a staged item behind gives its full path and
+  what to do about it; when nothing remains, it says nothing about leftovers.
 - Details no longer counts folders on its own. **Calculate** counts a folder's
   files and their total size, **Recalculate** counts them again, and a result
   that could not include everything is marked **Partial**.
