@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -175,9 +175,19 @@ struct ContentReader<'a> {
     /// Set once a PDF was skipped because no extractor is installed.
     pdf_skipped: AtomicBool,
     /// LocalSearch's matches, taken instead of reading those files.
-    indexed: IndexedContent,
+    indexed: OnceLock<IndexedContent>,
+    /// Files read before the index answered that may still match its text.
+    pending: Mutex<Vec<PendingContent>>,
     /// Number of files matched from `indexed`.
     indexed_answers: std::sync::atomic::AtomicUsize,
+}
+
+/// A file whose direct read missed while the index was still working.
+struct PendingContent {
+    path: PathBuf,
+    name: String,
+    metadata: fs::Metadata,
+    pdf_skipped: bool,
 }
 
 impl<'a> ContentReader<'a> {
@@ -186,40 +196,84 @@ impl<'a> ContentReader<'a> {
             cancelled,
             pdf_extractor,
             pdf_skipped: AtomicBool::new(false),
-            indexed: IndexedContent::default(),
+            indexed: OnceLock::new(),
+            pending: Mutex::new(Vec::new()),
             indexed_answers: Default::default(),
         }
     }
 
-    /// Takes the matches of `indexed` instead of reading those files.
-    fn with_index(mut self, indexed: IndexedContent) -> Self {
-        self.indexed = indexed;
-        self
-    }
-
-    /// Whether the regular file at `path` contains every phrase: yes if the
-    /// index matched the file as it is now, or else as reading it finds.
+    /// Whether the regular file at `path` matches the index or its own text.
     fn entry_contains(
         &self,
         path: &Path,
+        name: &str,
         metadata: &fs::Metadata,
         phrases: &[ContentPhrase],
-    ) -> io::Result<bool> {
+    ) -> bool {
         #[cfg(test)]
         throttle::wait(path, self.cancelled);
-        // Only a match is taken from the index: its text may lack what the
-        // file holds, such as markup.
-        if self.indexed.contains(path, metadata) {
+        // The index cannot rule a file out: its extracted text may omit markup.
+        if self
+            .indexed
+            .get()
+            .is_some_and(|index| index.contains(path, metadata))
+        {
             self.indexed_answers.fetch_add(1, Ordering::Relaxed);
-            return Ok(true);
+            return true;
         }
-        self.file_contains(path, phrases)
+        let pdf_skipped = match self.file_contains(path, phrases) {
+            Ok(Some(true)) => return true,
+            Ok(Some(false)) => false,
+            Ok(None) => true,
+            Err(err) => {
+                log::debug!("failed to search contents of {}: {}", path.display(), err);
+                false
+            }
+        };
+        // Synchronize with the index publishing its answer and draining misses.
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(index) = self.indexed.get() {
+            if index.contains(path, metadata) {
+                return true;
+            }
+            if pdf_skipped {
+                self.pdf_skipped.store(true, Ordering::Relaxed);
+            }
+        } else {
+            pending.push(PendingContent {
+                path: path.to_path_buf(),
+                name: name.to_owned(),
+                metadata: metadata.clone(),
+                pdf_skipped,
+            });
+        }
+        false
+    }
+
+    /// Publishes the index for future reads and revisits earlier misses.
+    fn apply_index(&self, indexed: IndexedContent, callback: &impl Fn(SearchItem) -> bool) {
+        self.indexed.set(indexed).unwrap();
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let indexed = self.indexed.get().unwrap();
+        for entry in pending {
+            if self.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            if indexed.contains(&entry.path, &entry.metadata) {
+                if !callback(SearchItem::Path(entry.path, entry.name, entry.metadata)) {
+                    break;
+                }
+            } else if entry.pdf_skipped {
+                self.pdf_skipped.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Whether the regular file at `path` contains every phrase. A PDF is
     /// searched in the text its extractor prints; any other file only if it is
-    /// plain text. Returns `Ok(false)` once the search is cancelled.
-    fn file_contains(&self, path: &Path, phrases: &[ContentPhrase]) -> io::Result<bool> {
+    /// plain text. Returns `Ok(None)` if a PDF needs a missing extractor, or
+    /// `Ok(Some(false))` once the search is cancelled.
+    fn file_contains(&self, path: &Path, phrases: &[ContentPhrase]) -> io::Result<Option<bool>> {
         let mut file = fs::File::open(path)?;
         let mut head = Vec::with_capacity(PDF_MAGIC.len());
         file.by_ref()
@@ -227,7 +281,10 @@ impl<'a> ContentReader<'a> {
             .read_to_end(&mut head)?;
         if head == PDF_MAGIC {
             drop(file);
-            return self.pdf_contains(path, phrases);
+            return match &self.pdf_extractor {
+                Some(extractor) => self.pdf_contains(path, phrases, extractor).map(Some),
+                None => Ok(None),
+            };
         }
         contains_phrases(
             io::Cursor::new(head).chain(file),
@@ -235,16 +292,17 @@ impl<'a> ContentReader<'a> {
             self.cancelled,
             true,
         )
+        .map(Some)
     }
 
-    /// Whether the text of the PDF at `path` contains every phrase. Without an
-    /// extractor the file is skipped and that is recorded. The extractor is
+    /// Whether the text of the PDF at `path` contains every phrase. The extractor is
     /// stopped as soon as the answer is known or the search is cancelled.
-    fn pdf_contains(&self, path: &Path, phrases: &[ContentPhrase]) -> io::Result<bool> {
-        let Some(extractor) = &self.pdf_extractor else {
-            self.pdf_skipped.store(true, Ordering::Relaxed);
-            return Ok(false);
-        };
+    fn pdf_contains(
+        &self,
+        path: &Path,
+        phrases: &[ContentPhrase],
+        extractor: &Path,
+    ) -> io::Result<bool> {
         // A relative path starting with `-` would be read as an option.
         let path = if path.is_absolute() {
             path.to_path_buf()
@@ -535,13 +593,7 @@ impl SearchQuery {
             return false;
         }
         progress.read.fetch_add(1, Ordering::Relaxed);
-        match reader.entry_contains(path, metadata, &self.contents) {
-            Ok(found) => found,
-            Err(err) => {
-                log::debug!("failed to search contents of {}: {}", path.display(), err);
-                false
-            }
-        }
+        reader.entry_contains(path, name, metadata, &self.contents)
     }
 }
 
@@ -684,13 +736,13 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     cancelled: &AtomicBool,
     progress: &SearchProgress,
     pdf_extractor: impl FnOnce() -> Option<PathBuf>,
-    index: impl FnOnce(&Path, &[&str]) -> IndexedContent,
+    index: impl FnOnce(&Path, &[&str]) -> IndexedContent + Send,
     callback: F,
 ) -> SearchOutcome {
     let Some(query) = SearchQuery::parse(term) else {
         return SearchOutcome::default();
     };
-    let mut reader = ContentReader::new(
+    let reader = ContentReader::new(
         cancelled,
         if query.searches_contents() {
             pdf_extractor()
@@ -698,15 +750,23 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             None
         },
     );
-    if query.searches_contents()
-        && let SearchLocation::Path(root) = search_location
-    {
-        let phrases: Vec<&str> = query.contents.iter().map(|p| p.text.as_str()).collect();
-        reader = reader.with_index(index(root, &phrases));
-    }
-
+    let callback = |item| {
+        if !callback(item) {
+            cancelled.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    };
     match search_location {
-        SearchLocation::Path(tab_path) => {
+        SearchLocation::Path(tab_path) => thread::scope(|scope| {
+            if query.searches_contents() {
+                let phrases: Vec<&str> = query.contents.iter().map(|p| p.text.as_str()).collect();
+                let reader = &reader;
+                let callback = &callback;
+                scope.spawn(move || reader.apply_index(index(tab_path, &phrases), callback));
+            } else {
+                reader.indexed.set(IndexedContent::default()).unwrap();
+            }
             ignore::WalkBuilder::new(tab_path)
                 .standard_filters(false)
                 .hidden(!show_hidden)
@@ -757,8 +817,9 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                         ignore::WalkState::Continue
                     })
                 });
-        }
+        }),
         SearchLocation::Recents => {
+            reader.indexed.set(IndexedContent::default()).unwrap();
             let recent_files = match recently_used_xbel::parse_file() {
                 Ok(recent_files) => recent_files,
                 Err(err) => {
@@ -814,7 +875,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             }
         }
     }
-    if !reader.indexed.is_empty() {
+    if reader.indexed.get().is_some_and(|index| !index.is_empty()) {
         log::info!(
             "LocalSearch matched {} files, which were not read",
             reader.indexed_answers.load(Ordering::Relaxed)
@@ -1219,7 +1280,7 @@ mod tests {
                 reader.file_contains(&pdf, &phrases)
             });
             if started.exists() {
-                assert!(!found.unwrap());
+                assert_eq!(found.unwrap(), Some(false));
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
                     "extraction stopped after {:?}",
@@ -1334,12 +1395,16 @@ mod tests {
             search_indexed(&root, "rep content:budget type:odt", &bus.address).0,
             ["report.odt"]
         );
+        assert_eq!(
+            search_indexed(&root, "rep content:budget type:odt size<=1", &bus.address).0,
+            Vec::<String>::new()
+        );
         // A search without `content:` does not ask the index.
         assert_eq!(
             search_indexed(&root, "report", &bus.address).0,
             ["report.odt"]
         );
-        assert_eq!(roots.lock().unwrap().len(), 2);
+        assert_eq!(roots.lock().unwrap().len(), 3);
 
         // Without LocalSearch, or with one that fails, the same search reads
         // the files itself.
@@ -1368,6 +1433,153 @@ mod tests {
             );
             assert_eq!(search_indexed(&root, term, &bus.address), direct);
         }
+    }
+
+    #[test]
+    fn direct_matches_arrive_before_index_and_are_merged_once() {
+        let (_dir, root, mut files) = indexed_tree();
+        files.push(StubFile::current(
+            &root.join("unindexed.txt"),
+            "quarterly budget",
+        ));
+        let bus = TestBus::start();
+        let _service = local_search::tests::serve(
+            &bus,
+            StubIndex {
+                files,
+                behavior: Behavior::Scoped,
+                roots: Default::default(),
+            },
+        );
+        let cancelled = &AtomicBool::new(false);
+        let address = bus.address.as_str();
+        let (release, wait) = mpsc::channel();
+        let found = Mutex::new(Vec::new());
+        let outcome = scan_search_with(
+            &SearchLocation::Path(root.clone()),
+            "content:budget size>=1",
+            false,
+            cancelled,
+            &SearchProgress::default(),
+            || None,
+            move |root, phrases| {
+                // Do not publish an answer until all direct matches have arrived.
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("waiting for direct matches");
+                local_search::query(Some(address), root, phrases, cancelled)
+            },
+            |item| {
+                let SearchItem::Path(path, ..) = item else {
+                    unreachable!()
+                };
+                let mut found = found.lock().unwrap();
+                found.push(path.strip_prefix(&root).unwrap().to_path_buf());
+                if found.len() == 3 {
+                    found.sort();
+                    assert_eq!(
+                        *found,
+                        ["page.html", "stale.txt", "unindexed.txt"].map(PathBuf::from)
+                    );
+                    release.send(()).unwrap();
+                }
+                true
+            },
+        );
+        let mut found = found.into_inner().unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "deep/scan.pdf",
+                "page.html",
+                "report.odt",
+                "stale.txt",
+                "unindexed.txt"
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(outcome, SearchOutcome::default());
+    }
+
+    #[test]
+    fn index_recovers_earlier_misses_and_avoids_later_reads() {
+        let (_dir, root, files) = indexed_tree();
+        let bus = TestBus::start();
+        let _service = local_search::tests::serve(
+            &bus,
+            StubIndex {
+                files,
+                behavior: Behavior::Scoped,
+                roots: Default::default(),
+            },
+        );
+        let cancelled = AtomicBool::new(false);
+        let reader = ContentReader::new(&cancelled, None);
+        let phrases = [ContentPhrase::new("budget").unwrap()];
+        let scan = root.join("deep/scan.pdf");
+        let metadata = fs::metadata(&scan).unwrap();
+        assert!(!reader.entry_contains(&scan, "scan.pdf", &metadata, &phrases));
+
+        let indexed = local_search::query(Some(&bus.address), &root, &["budget"], &cancelled);
+        let recovered = Mutex::new(Vec::new());
+        reader.apply_index(indexed, &|item| {
+            let SearchItem::Path(path, ..) = item else {
+                unreachable!()
+            };
+            recovered.lock().unwrap().push(path);
+            true
+        });
+        assert_eq!(recovered.into_inner().unwrap(), [scan]);
+        assert!(!reader.pdf_skipped.load(Ordering::Relaxed));
+
+        let report = root.join("report.odt");
+        assert!(reader.entry_contains(
+            &report,
+            "report.odt",
+            &fs::metadata(&report).unwrap(),
+            &phrases
+        ));
+        assert_eq!(reader.indexed_answers.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stopping_after_a_direct_match_cancels_the_waiting_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("match.txt"), "budget").unwrap();
+        let bus = TestBus::start();
+        let roots = Arc::new(Mutex::new(Vec::new()));
+        let _service = local_search::tests::serve(
+            &bus,
+            StubIndex {
+                files: Vec::new(),
+                behavior: Behavior::Hangs,
+                roots: roots.clone(),
+            },
+        );
+        let cancelled = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let found = AtomicU64::new(0);
+        scan_search_with(
+            &SearchLocation::Path(root.to_path_buf()),
+            "content:budget",
+            false,
+            &cancelled,
+            &SearchProgress::default(),
+            || None,
+            |root, phrases| local_search::query(Some(&bus.address), root, phrases, &cancelled),
+            |_| {
+                // The direct read can complete even before the query reaches the service.
+                while roots.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!roots.lock().unwrap().is_empty());
+                found.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+        );
+        assert_eq!(found.load(Ordering::Relaxed), 1);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     /// The app searches in a blocking task of its Tokio runtime.
@@ -1460,9 +1672,9 @@ mod tests {
         let path = root.join("0.txt");
         let not_cancelled = AtomicBool::new(false);
         let reader = ContentReader::new(&not_cancelled, None);
-        assert!(reader.file_contains(&path, &phrases).unwrap());
+        assert_eq!(reader.file_contains(&path, &phrases).unwrap(), Some(true));
         let reader = ContentReader::new(&cancelled, None);
-        assert!(!reader.file_contains(&path, &phrases).unwrap());
+        assert_eq!(reader.file_contains(&path, &phrases).unwrap(), Some(false));
     }
 
     #[test]

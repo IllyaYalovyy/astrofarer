@@ -177,6 +177,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Content searches show direct file matches while LocalSearch is still answering,
+  then include its indexed matches without duplicates.
+
 - In Open and Save dialogs, **Open item location** (Ctrl+Alt+O) opens the
   first selected search result or recent file’s folder and selects the chosen
   items in that folder. Back returns to the results.

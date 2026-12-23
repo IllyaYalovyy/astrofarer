@@ -3165,6 +3165,63 @@ async fn a_content_search_tab_finds_text_inside_a_pdf() -> io::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn search_displays_the_rest_of_a_batch_before_it_finishes() -> io::Result<()> {
+    const MATCHES: usize = 180;
+    let dir = TempDir::new()?;
+    let mut tab = content_search_tab(dir.path(), "content:budget");
+    tab.begin_search_for_test();
+    let (sender, receiver) = tokio::sync::mpsc::channel(MATCHES);
+    let context = tab.search_context.as_mut().unwrap();
+    context.results_rx = receiver;
+    let ready = context.ready.clone();
+
+    // A single notification for all matches, with the producer still alive
+    // as it would be while waiting for the index.
+    let mut expected = Vec::new();
+    for i in 0..MATCHES {
+        let name = format!("note-{i:03}.txt");
+        let path = dir.path().join(&name);
+        fs::write(&path, "quarterly budget")?;
+        let metadata = fs::metadata(&path)?;
+        sender
+            .try_send(super::SearchItem::Path(path, name.clone(), metadata))
+            .unwrap();
+        expected.push(name);
+    }
+    ready.signal();
+    ready.notify.notified().await;
+
+    // Force the first update to exhaust its time budget, independent of the
+    // machine's speed. No additional results or completion signal will arrive.
+    tab.take_search_results(false, Duration::ZERO);
+    assert_eq!(tab.search_activity().unwrap().found, 1);
+    assert_status_bar(&tab, None, "search-batch-first-update");
+
+    while tab.search_activity().unwrap().found < MATCHES {
+        tokio::time::timeout(Duration::from_secs(2), ready.notify.notified())
+            .await
+            .expect("remaining results must wake the display");
+        tab.update(Message::SearchReady(false), Modifiers::empty());
+    }
+    let mut found: Vec<_> = tab
+        .items_opt()
+        .unwrap()
+        .iter()
+        .map(|item| item.name.clone())
+        .collect();
+    found.sort();
+    assert_eq!(found, expected);
+    assert_eq!(tab.search_activity().unwrap().found, MATCHES);
+    assert_status_bar(&tab, None, "search-batch-all-matches");
+
+    tab.update(Message::SearchStop, Modifiers::empty());
+    assert!(tab.search_stopped());
+    assert_eq!(tab.items_opt().unwrap().len(), MATCHES);
+    drop(sender);
+    Ok(())
+}
+
 /// Delivers the messages of a search tab until `until` holds after one,
 /// and returns whether the search finished on the way.
 async fn pump_search(

@@ -28,7 +28,7 @@ pub const SERVICE: &str = "org.freedesktop.LocalSearch3";
 const OBJECT_PATH: &str = "/org/freedesktop/Tracker3/Endpoint";
 const INTERFACE: &str = "org.freedesktop.Tracker3.Endpoint";
 
-/// How long the index may take to answer before the search reads files itself.
+/// How long the search waits for indexed matches while reading files itself.
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// How often waiting for the answers checks whether the search was cancelled.
 const POLL: Duration = Duration::from_millis(50);
@@ -150,10 +150,23 @@ fn ask(
     let (pipe_reader, pipe_writer) = io::pipe()?;
     // Set when the call ends without an answer, so reading stops.
     let failed = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let (asked, data) = thread::scope(|scope| {
         // The service writes the answers to the pipe while the call runs.
-        let reading = scope.spawn(|| read_answers(pipe_reader, cancelled, &failed, cancel_tx));
+        let reading = scope.spawn(|| {
+            let data = read_answers(pipe_reader, cancelled, &failed);
+            // The service can close its pipe before replying to the method call.
+            // Keep watching cancellation until the call itself has finished.
+            while !finished.load(Ordering::Relaxed) {
+                if cancelled.load(Ordering::Relaxed) {
+                    let _ = cancel_tx.send(());
+                    break;
+                }
+                thread::sleep(POLL);
+            }
+            data
+        });
         let asked = zbus::block_on(call(
             bus,
             OwnedFd::from(pipe_writer),
@@ -164,6 +177,7 @@ fn ask(
         if !matches!(asked, Ok(true)) {
             failed.store(true, Ordering::Relaxed);
         }
+        finished.store(true, Ordering::Relaxed);
         let data = reading
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("reading the answers panicked")));
@@ -178,6 +192,9 @@ fn ask(
     let rows = parse_rows(&data).ok_or("malformed answer")?;
     let mut matches = HashMap::new();
     for row in rows {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let [url, modified] = row[..] else {
             return Err(format!("{} columns in an answer instead of 2", row.len()).into());
         };
@@ -270,20 +287,18 @@ async fn call(
 }
 
 /// Reads the answers until the service closes the pipe. `Ok(None)` once the
-/// search is cancelled (then `cancel` fires), the call `failed`, the time is
+/// search is cancelled, the call `failed`, the time is
 /// up or the answer is too large.
 fn read_answers(
     mut pipe: io::PipeReader,
     cancelled: &AtomicBool,
     failed: &AtomicBool,
-    cancel: tokio::sync::oneshot::Sender<()>,
 ) -> io::Result<Option<Vec<u8>>> {
     let deadline = Instant::now() + TIMEOUT;
     let mut data = Vec::new();
     let mut buf = vec![0; 64 * 1024];
     loop {
         if cancelled.load(Ordering::Relaxed) {
-            let _ = cancel.send(());
             return Ok(None);
         }
         if failed.load(Ordering::Relaxed) || Instant::now() >= deadline {
@@ -452,6 +467,8 @@ pub(crate) mod tests {
         Garbage,
         /// No answer for a minute.
         Hangs,
+        /// Closes its output before stalling the reply.
+        ClosesThenHangs,
     }
 
     /// A stand-in for LocalSearch's endpoint that evaluates the query's
@@ -494,7 +511,10 @@ pub(crate) mod tests {
                     let _ = out.write_all(&[7, 0, 0, 0, 1, 2]);
                     return Ok(Vec::new());
                 }
-                Behavior::Hangs => {
+                Behavior::Hangs | Behavior::ClosesThenHangs => {
+                    if self.behavior == Behavior::ClosesThenHangs {
+                        drop(out);
+                    }
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     return Ok(Vec::new());
                 }
@@ -804,28 +824,36 @@ pub(crate) mod tests {
     fn cancelling_stops_waiting_for_the_index() {
         let dir = tempfile::tempdir().unwrap();
         let bus = TestBus::start();
-        let _service = serve(
-            &bus,
-            StubIndex {
-                files: Vec::new(),
-                behavior: Behavior::Hangs,
-                roots: Default::default(),
-            },
-        );
-        let cancelled = AtomicBool::new(false);
-        let start = Instant::now();
-        let indexed = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(300));
-                cancelled.store(true, Ordering::Relaxed);
+        for behavior in [Behavior::Hangs, Behavior::ClosesThenHangs] {
+            let roots = Arc::new(Mutex::new(Vec::new()));
+            let _service = serve(
+                &bus,
+                StubIndex {
+                    files: Vec::new(),
+                    behavior,
+                    roots: roots.clone(),
+                },
+            );
+            let cancelled = AtomicBool::new(false);
+            let start = Instant::now();
+            let indexed = thread::scope(|scope| {
+                scope.spawn(|| {
+                    while roots.lock().unwrap().is_empty()
+                        && start.elapsed() < Duration::from_secs(5)
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    cancelled.store(true, Ordering::Relaxed);
+                });
+                query(Some(&bus.address), dir.path(), &["x"], &cancelled)
             });
-            query(Some(&bus.address), dir.path(), &["x"], &cancelled)
-        });
-        assert!(indexed.is_empty());
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "stopped after {:?}",
-            start.elapsed()
-        );
+            assert!(!roots.lock().unwrap().is_empty());
+            assert!(indexed.is_empty());
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "stopped after {:?}",
+                start.elapsed()
+            );
+        }
     }
 }

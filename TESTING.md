@@ -139,7 +139,10 @@ take a screenshot or recording of the panel and the footer for each case.
       not searched.
 - [ ] With LocalSearch running and indexing a disposable folder (outside hidden folders), add a `.odt` containing
       "quarterly budget": `content:"quarterly budget"` in that folder finds it and the text files; the log says
-      `LocalSearch answered`. Edit a text file to add the phrase and search at once: it is found. Stop it with
+      `LocalSearch matched N files under <folder> in <duration>` (match the folder path after `under`).
+      While the index is slow, matching text files appear before that message. Repeat with 180 matching short
+      text files: the count reaches 180 while the index is still answering, then includes the indexed ODT.
+      Edit a text file to add the phrase and search at once: it is found. Stop it with
       `systemctl --user stop localsearch-3`: the same search still finds the text files and does not start LocalSearch.
 - [ ] In two tabs, start `content:"quarterly budget"` searches of two large disposable folders while a copy runs,
       and open Edit -> History: **Searches** lists both with folder, text and rising counts. Stop one: disk reading for

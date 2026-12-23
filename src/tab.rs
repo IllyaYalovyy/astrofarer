@@ -39,7 +39,7 @@ use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, RwLock, atomic};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::app::{Action, PreviewItem, PreviewKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
@@ -583,9 +583,31 @@ impl Mode {
     }
 }
 
+/// Coalesces result notifications until the tab processes the next batch.
+#[derive(Default)]
+struct SearchWake {
+    pending: atomic::AtomicBool,
+    notify: Notify,
+}
+
+impl SearchWake {
+    /// Requests an update, unless one is already outstanding.
+    fn signal(&self) {
+        if !self.pending.swap(true, atomic::Ordering::SeqCst) {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Acknowledges the outstanding update before draining results.
+    fn take(&self) -> bool {
+        self.pending.swap(false, atomic::Ordering::SeqCst)
+    }
+}
+
 struct SearchContext {
     results_rx: mpsc::Receiver<SearchItem>,
-    ready: Arc<atomic::AtomicBool>,
+    /// Wakes the search subscription when results are available to display.
+    ready: Arc<SearchWake>,
     last_modified_opt: Arc<RwLock<Option<SystemTime>>>,
     progress: Arc<SearchProgress>,
     /// The search reads file contents.
@@ -1321,11 +1343,11 @@ impl Tab {
 
     /// Adds the results the search sent to the items; once `finished`, all
     /// of them, and the search is no longer running.
-    fn take_search_results(&mut self, finished: bool) {
+    fn take_search_results(&mut self, finished: bool, latency: Duration) {
         if let Some(context) = &mut self.search_context {
             if let Some(items) = &mut self.items_opt {
-                if finished || context.ready.swap(false, atomic::Ordering::SeqCst) {
-                    let duration = Instant::now();
+                if finished || context.ready.take() {
+                    let start = Instant::now();
                     while let Ok(search_item) = context.results_rx.try_recv() {
                         //TODO: combine this with column_sort logic, they must match!
                         let index = if let SearchItem::Path(_, _, ref metadata) = search_item {
@@ -1346,7 +1368,7 @@ impl Tab {
                             items.insert(index, item);
                         }
                         // Ensure that updates make it to the GUI in a timely manner
-                        if !finished && duration.elapsed() >= MAX_SEARCH_LATENCY {
+                        if !finished && start.elapsed() >= latency {
                             break;
                         }
                     }
@@ -1358,6 +1380,12 @@ impl Tab {
                     {
                         *context.last_modified_opt.write().unwrap() = Some(last_modified);
                     }
+                }
+                // A producer may have finished sending its batch while the
+                // search itself is still running. The remaining rows need
+                // their own wakeup, even if nothing else is sent.
+                if !finished && !context.results_rx.is_empty() {
+                    context.ready.signal();
                 }
             } else {
                 log::warn!("search ready but items array is empty");
@@ -2520,12 +2548,14 @@ impl Tab {
                     self.search_outcome = outcome;
                 }
             }
-            Message::SearchReady(finished) => self.take_search_results(finished),
+            Message::SearchReady(finished) => {
+                self.take_search_results(finished, MAX_SEARCH_LATENCY)
+            }
             Message::SearchStop => {
                 if self.search_context.is_some() {
                     // Results already sent are shown; dropping the search's
                     // subscription stops its reading.
-                    self.take_search_results(true);
+                    self.take_search_results(true, MAX_SEARCH_LATENCY);
                     self.search_stopped = true;
                 }
             }
@@ -5749,7 +5779,7 @@ impl Tab {
                             let _cancel_on_drop = CancelOnDrop(cancelled.clone());
                             let (results_tx, results_rx) = mpsc::channel(65536);
 
-                            let ready = Arc::new(atomic::AtomicBool::new(false));
+                            let ready = Arc::new(SearchWake::default());
                             let last_modified_opt = Arc::new(RwLock::new(None));
                             let progress = Arc::new(SearchProgress::default());
                             output
@@ -5767,9 +5797,9 @@ impl Tab {
                                 .await
                                 .unwrap();
 
-                            let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(true);
-                            let scan = {
+                            let mut scan = {
                                 let search_location = search_location.clone();
+                                let ready = ready.clone();
                                 tokio::task::spawn_blocking(move || {
                                     let outcome = scan_search(
                                         &search_location,
@@ -5795,12 +5825,8 @@ impl Tab {
 
                                             match results_tx.blocking_send(search_item) {
                                                 Ok(()) => {
-                                                    if ready.swap(true, atomic::Ordering::SeqCst) {
-                                                        true
-                                                    } else {
-                                                        // Wake up update method
-                                                        watch_tx.send(false).is_ok()
-                                                    }
+                                                    ready.signal();
+                                                    true
                                                 }
                                                 Err(_) => false,
                                             }
@@ -5821,12 +5847,23 @@ impl Tab {
                                 })
                             };
 
-                            while watch_rx.changed().await.is_ok() {
-                                let is_ready = *watch_rx.borrow_and_update();
-                                let _ = output.send(Message::SearchReady(is_ready)).await;
-                            }
+                            let outcome = loop {
+                                match futures::future::select(
+                                    &mut scan,
+                                    std::pin::pin!(ready.notify.notified()),
+                                )
+                                .await
+                                {
+                                    futures::future::Either::Left((outcome, _)) => break outcome,
+                                    futures::future::Either::Right(((), _)) => {
+                                        if output.send(Message::SearchReady(false)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            };
 
-                            match scan.await {
+                            match outcome {
                                 Ok(outcome) if outcome != SearchOutcome::default() => {
                                     let _ = output
                                         .send(Message::SearchOutcome(location, outcome))
