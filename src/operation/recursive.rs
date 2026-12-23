@@ -20,6 +20,7 @@ use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 #[cfg(feature = "gvfs")]
 use futures::FutureExt;
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
@@ -315,6 +316,7 @@ async fn stage_ancestor_moves(
         let publish = (
             *item,
             Op {
+                selected: op.selected.clone(),
                 kind: OpKind::PublishStaged,
                 from: sibling,
                 to: target,
@@ -1123,6 +1125,8 @@ pub struct Context {
     /// Which sides of the current step may have been changed.
     destination_touched: bool,
     source_touched: bool,
+    /// The places the selected items go to, which tell where a saved file lies.
+    destinations: Vec<PathBuf>,
     /// What to tell with the failure of the current step.
     note: Option<Note>,
     /// The private name that the current file is written under before it gets its own.
@@ -1223,6 +1227,7 @@ impl Context {
             written: Written::Nothing,
             destination_touched: false,
             source_touched: false,
+            destinations: Vec::new(),
             note: None,
             working: None,
             name_taken: false,
@@ -1265,6 +1270,7 @@ impl Context {
             .into_iter()
             .filter(|(from, to)| from != to)
             .collect();
+        self.destinations = items.iter().map(|(_, to)| to.clone()).collect();
         self.moving = matches!(method, Method::Move { .. });
         self.copy_across_mounts = matches!(
             method,
@@ -1329,7 +1335,14 @@ impl Context {
                     let cause = err
                         .into_io_error()
                         .unwrap_or_else(|| io::ErrorKind::Other.into());
-                    self.reading_failed("list", &entry, &from_parent, &to_parent, cause)
+                    self.reading_failed(
+                        "list",
+                        &from_parent,
+                        &entry,
+                        &from_parent,
+                        &to_parent,
+                        cause,
+                    )
                 })?;
                 let metadata = entry.metadata().ok();
                 let (from, file_type) = (entry.path(), entry.file_type());
@@ -1391,6 +1404,10 @@ impl Context {
 
             // Shared by the item's operations: its source tree must be left untouched.
             let keep_source = Rc::new(Cell::new(spans_devices || spans_mounts));
+            let selected = Rc::new(Selected {
+                from: from_parent.clone(),
+                to: to_parent.clone(),
+            });
             let move_conflicts = self.moving && !spans_devices;
             for (file_type, from, to, bytes, inode) in entries {
                 let kind = if file_type.is_dir() {
@@ -1403,7 +1420,7 @@ impl Context {
                     }
                 } else if file_type.is_symlink() {
                     let target = fs::read_link(&from).map_err(|err| {
-                        self.reading_failed("read the link", &from, &from, &to, err)
+                        self.reading_failed("read the link", &from_parent, &from, &from, &to, err)
                     })?;
                     OpKind::Symlink {
                         target,
@@ -1417,11 +1434,12 @@ impl Context {
                         to.display()
                     ));
                     return Err(OperationError::from_err(
-                        fl!("step-special", name = file_name(&from)),
+                        fl!("step-special", name = place(&from_parent, &from)),
                         &self.controller,
                     ));
                 };
                 let op = Op {
+                    selected: selected.clone(),
                     kind,
                     from,
                     to,
@@ -1788,14 +1806,14 @@ impl Context {
             Failure::Stopped(error) | Failure::ServiceStopped(error) => error,
             Failure::Unconfirmed(cause) => self.unconfirmed(&op.to, &cause, Some(&op.from)),
             Failure::NameTaken(path) => OperationError::from_err(
-                fl!("destination-name-taken", name = file_name(&path)),
+                fl!("destination-name-taken", name = op.destination_place(&path)),
                 &self.controller,
             ),
             Failure::Refused(message) => OperationError::from_err(message, &self.controller),
             Failure::Kept(kept) => OperationError::from_err(
                 fl!(
                     "step-source-kept",
-                    name = file_name(&op.from),
+                    name = op.source_place(&op.from),
                     reason = kept.to_string()
                 ),
                 &self.controller,
@@ -1805,7 +1823,7 @@ impl Context {
                 cause: Cause::Gio(cause),
                 ..
             } if cause.matches(gio::IOErrorEnum::NotSupported) => OperationError::from_err(
-                fl!("gio-copy-unsupported", name = file_name(&op.from)),
+                fl!("gio-copy-unsupported", name = op.source_place(&op.from)),
                 &self.controller,
             ),
             Failure::Failed { step, cause } => {
@@ -1838,7 +1856,11 @@ impl Context {
                 }),
         };
         // A staged item is told by the name it is to get
-        let name = file_name(if step == Step::Name { &op.to } else { &op.from });
+        let name = if step == Step::Name {
+            op.destination_place(&op.to)
+        } else {
+            op.source_place(&op.from)
+        };
         match step {
             Step::Read => fl!("step-read", name = name, cause = cause),
             Step::Create => {
@@ -1938,6 +1960,14 @@ impl Context {
         self.logged.borrow_mut().push(line.to_string());
     }
 
+    /// Where the saved `path` lies in the place of the selected item that holds it.
+    fn saved_place<'a>(&self, path: &'a Path) -> Cow<'a, str> {
+        self.destinations
+            .iter()
+            .find(|to| path.starts_with(to))
+            .map_or_else(|| file_name(path), |to| place(to, path))
+    }
+
     /// The failure of saving each of `failed` to storage, which names every one of them.
     fn saving_failed(&self, failed: &[(io::Error, PathBuf)]) -> OperationError {
         // They finish in no particular order
@@ -1945,15 +1975,23 @@ impl Context {
         failed.sort_by(|(_, first), (_, second)| first.cmp(second));
         let lines: Vec<_> = failed
             .into_iter()
-            .map(|(err, path)| fl!("step-save", name = file_name(path), cause = io_text(err)))
+            .map(|(err, path)| {
+                fl!(
+                    "step-save",
+                    name = self.saved_place(path),
+                    cause = io_text(err)
+                )
+            })
             .collect();
         OperationError::from_err(lines.join("\n"), &self.controller)
     }
 
-    /// The failure of reading `entry` to `step` it for copying or moving `from` to `to`.
+    /// The failure of reading `entry` of the selected item `root` to `step` it for copying or
+    /// moving `from` to `to`.
     fn reading_failed(
         &self,
         step: &str,
+        root: &Path,
         entry: &Path,
         from: &Path,
         to: &Path,
@@ -1965,7 +2003,11 @@ impl Context {
             from.display(),
             to.display()
         ));
-        let message = fl!("step-read", name = file_name(entry), cause = io_text(&err));
+        let message = fl!(
+            "step-read",
+            name = place(root, entry),
+            cause = io_text(&err)
+        );
         OperationError::from_err(message, &self.controller)
     }
 
@@ -2170,7 +2212,7 @@ impl Context {
                 if matches!(replacement, Replacement::Refuse) {
                     return Err(Failure::Refused(fl!(
                         "step-same-file",
-                        name = file_name(&op.from)
+                        name = op.source_place(&op.from)
                     )));
                 }
                 if apply_to_all {
@@ -2213,7 +2255,7 @@ impl Context {
                 }
                 None => Err(Failure::Refused(fl!(
                     "step-no-parent",
-                    name = file_name(&op.from)
+                    name = op.source_place(&op.from)
                 ))),
             },
             ReplaceResult::Skip(apply_to_all) => {
@@ -2313,8 +2355,26 @@ pub struct Skip {
     counted: Cell<bool>,
 }
 
+/// A selected item and the place it goes to, which the operations walked from it belong to.
+#[derive(Debug)]
+struct Selected {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+/// Where `path` lies in the selected item at `root`, such as `2023/May/report.pdf`, so that
+/// files of one name in different subfolders can be told apart. The item itself is told by its
+/// name, as is a path outside it.
+fn place<'a>(root: &Path, path: &'a Path) -> Cow<'a, str> {
+    root.parent()
+        .and_then(|parent| path.strip_prefix(parent).ok())
+        .map_or_else(|| file_name(path), |place| place.to_string_lossy())
+}
+
 #[derive(Debug)]
 pub struct Op {
+    /// The selected item this operation was walked from.
+    selected: Rc<Selected>,
     pub kind: OpKind,
     pub from: PathBuf,
     pub to: PathBuf,
@@ -2327,6 +2387,16 @@ pub struct Op {
 }
 
 impl Op {
+    /// Where `path`, in the source, lies in the selected item.
+    fn source_place<'a>(&self, path: &'a Path) -> Cow<'a, str> {
+        place(&self.selected.from, path)
+    }
+
+    /// Where `path`, in the destination, lies in the place the selected item goes to.
+    fn destination_place<'a>(&self, path: &'a Path) -> Cow<'a, str> {
+        place(&self.selected.to, path)
+    }
+
     fn planned_link(&self) -> Option<EntryId> {
         self.planned_link
             .as_ref()
@@ -2350,6 +2420,7 @@ impl Op {
             OpKind::PublishStaged | OpKind::Remove | OpKind::Rmdir => return None,
         };
         Some(Self {
+            selected: self.selected.clone(),
             kind,
             from: self.from.clone(),
             //TODO: it is strange to have `to` here
@@ -2401,7 +2472,7 @@ impl Op {
             if self.to.starts_with(protected) {
                 return Err(Failure::Refused(fl!(
                     "step-source-needed",
-                    name = file_name(&self.from)
+                    name = self.source_place(&self.from)
                 )));
             }
         }
@@ -2649,9 +2720,10 @@ impl Op {
         let Some(entry) = entry else {
             // A folder, or something that is gone again
             if ctx.name_taken {
-                return Err(Failure::Refused(
-                    Failure::NameTaken(self.to.clone()).to_string(),
-                ));
+                return Err(Failure::Refused(fl!(
+                    "destination-name-taken",
+                    name = self.destination_place(&self.to)
+                )));
             }
             if self.planned_link().is_some() {
                 return Err(Failure::Kept(SourceKept::DestinationChanged));
@@ -2824,7 +2896,10 @@ impl Op {
             {
                 result = Err(if err.kind() == io::ErrorKind::AlreadyExists {
                     // The name was held, so what has it now is another's, and stays so
-                    Failure::Refused(fl!("copy-name-lost", name = file_name(&final_to)))
+                    Failure::Refused(fl!(
+                        "copy-name-lost",
+                        name = self.destination_place(&final_to)
+                    ))
                 } else {
                     ctx.commit_error(Step::Name, err)
                 });
@@ -2964,7 +3039,7 @@ impl Op {
         if !same || SourceStamp::of(&self.to).ok() != Some(stamp) {
             return Err(Failure::Refused(fl!(
                 "verification-failed",
-                name = file_name(final_to)
+                name = self.destination_place(final_to)
             )));
         }
         Ok(stamp)

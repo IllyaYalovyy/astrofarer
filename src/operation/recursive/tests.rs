@@ -184,6 +184,10 @@ fn assert_untouched(dst: &Path) {
 /// The op moving the `BIG` bytes of `from` to `to`, to run a step of it directly.
 fn lone_move(from: &Path, to: &Path) -> (Op, Progress) {
     let op = Op {
+        selected: Rc::new(Selected {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        }),
         kind: OpKind::Move {
             cross_device_copy: true,
         },
@@ -569,9 +573,8 @@ async fn a_large_copy_that_loses_its_held_name_fails_and_leaves_the_other_file()
                 .unwrap_or_else(|| panic!("{what}: reported as copied"))
                 .to_string();
 
-            let name = copy.file_name().unwrap().to_string_lossy();
             assert!(
-                error.contains(&fl!("copy-name-lost", name = name)),
+                error.contains(&fl!("copy-name-lost", name = "to/big")),
                 "{what}: {error}"
             );
             let left = left.take().expect("the name was taken");
@@ -1594,7 +1597,7 @@ async fn child_moved_to_its_parent_name_survives_the_folder_merge() {
                 let error = result.err().unwrap().to_string();
                 let expected = format!(
                     "{}\n{}",
-                    fl!("step-publish", name = "d", cause = "File exists"),
+                    fl!("step-publish", name = "d/d", cause = "File exists"),
                     fl!("staged-left-behind", path = staged.display().to_string())
                 );
                 assert_eq!(error, expected);
@@ -3069,6 +3072,12 @@ fn assert_logged(lines: &[String], step: &str, verb: &str, from: &Path, to: &Pat
 }
 
 /// What a refused creation of the item says: the step, the cause and the advice.
+fn refused_creation_of(name: &str) -> String {
+    let step = fl!("step-create", name = name, cause = "Permission denied");
+    format!("{step}\n{}", fl!("copy-not-created", name = name))
+}
+
+/// What a refused creation of the item says: the step, the cause and the advice.
 fn refused_creation(step: String) -> String {
     format!("{step}\n{}", fl!("copy-not-created", name = "a.txt"))
 }
@@ -3351,7 +3360,11 @@ async fn a_failed_listing_names_the_item_and_is_logged() {
 
     fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
     let message = result.err().expect("the folder is unreadable").to_string();
-    let expected = fl!("step-read", name = "locked", cause = "Permission denied");
+    let expected = fl!(
+        "step-read",
+        name = "album/locked",
+        cause = "Permission denied"
+    );
     assert_eq!(message, expected);
     let logged = ctx.logged.borrow().join("\n");
     for expected in [
@@ -3371,7 +3384,7 @@ async fn a_failed_listing_names_the_item_and_is_logged() {
         .recursive_copy_or_move([(folder.clone(), to.join("album"))], Method::Copy)
         .await;
     let message = result.err().expect("a socket cannot be copied").to_string();
-    assert_eq!(message, fl!("step-special", name = "socket"));
+    assert_eq!(message, fl!("step-special", name = "album/socket"));
     assert!(!to.join("album").exists());
 }
 
@@ -3400,4 +3413,176 @@ async fn a_batch_save_failure_names_every_file_that_was_not_saved() {
     for path in ["/destination/first", "/destination/second"] {
         assert!(logged.contains(path), "{path} not in {logged}");
     }
+}
+
+/// Of two files of one name in different subfolders, the dialog tells which failed by its place
+/// in the copied folder, and the folder itself by its own name.
+#[test(compio::test)]
+async fn a_failed_file_is_told_by_its_place_in_the_copied_folder() {
+    let tmp = tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    for folder in ["a", "b"] {
+        fs::create_dir_all(src.join("album").join(folder)).unwrap();
+        fs::write(src.join("album").join(folder).join("report.pdf"), "x").unwrap();
+    }
+    let locked = dst.join("album/b");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let (message, logged) = failure_of(
+        Context::new(Controller::default()),
+        &src.join("album"),
+        &dst.join("album"),
+        Method::Copy,
+    )
+    .await;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let name = "album/b/report.pdf";
+    let step = fl!("step-create", name = name, cause = "Permission denied");
+    let advice = fl!("copy-not-created", name = name);
+    assert_eq!(message, format!("{step}\n{advice}"));
+    assert!(
+        logged
+            .iter()
+            .any(|line| line.contains("album/b/report.pdf"))
+    );
+    assert!(src.join("album/b/report.pdf").exists());
+}
+
+/// Saving two files of one name in different subfolders to storage fails for each, and the
+/// dialog tells them apart by their place in the copied folder.
+#[test(compio::test)]
+async fn a_batch_save_failure_tells_same_named_files_by_their_place() {
+    let mut ctx = Context::new(Controller::default());
+    ctx.destinations = vec![PathBuf::from("/destination/photos")];
+    let mut files = Vec::new();
+    for (device, folder) in [("/dev/zero", "2024/May"), ("/dev/null", "2023/May")] {
+        let file = compio::fs::File::open(device).await.unwrap();
+        let path = PathBuf::from("/destination/photos")
+            .join(folder)
+            .join("report.pdf");
+        files.push((file, path));
+    }
+
+    let error = ctx.flush(files).await.expect_err("nothing can be saved");
+
+    let cause = io::Error::from_raw_os_error(libc::EINVAL).to_string();
+    let cause = cause.split(" (os error").next().unwrap();
+    let expected = [
+        fl!(
+            "step-save",
+            name = "photos/2023/May/report.pdf",
+            cause = cause
+        ),
+        fl!(
+            "step-save",
+            name = "photos/2024/May/report.pdf",
+            cause = cause
+        ),
+    ];
+    assert_eq!(error.to_string(), expected.join("\n"));
+}
+
+/// A copy merging a folder into the folder that holds the outer folder of the same name tells the
+/// destination files apart by their place from the destination, not from the source.
+#[test(compio::test)]
+async fn a_save_failure_in_a_merge_of_nested_same_named_folders_keeps_every_folder() {
+    let mut ctx = Context::new(Controller::default());
+    ctx.destinations = vec![PathBuf::from("/work/album")];
+    let mut files = Vec::new();
+    for (device, folder) in [("/dev/zero", "album"), ("/dev/null", "")] {
+        let file = compio::fs::File::open(device).await.unwrap();
+        files.push((
+            file,
+            PathBuf::from("/work/album").join(folder).join("report.pdf"),
+        ));
+    }
+
+    let error = ctx.flush(files).await.expect_err("nothing can be saved");
+
+    let cause = io::Error::from_raw_os_error(libc::EINVAL).to_string();
+    let cause = cause.split(" (os error").next().unwrap();
+    let expected = [
+        fl!("step-save", name = "album/album/report.pdf", cause = cause),
+        fl!("step-save", name = "album/report.pdf", cause = cause),
+    ];
+    assert_eq!(error.to_string(), expected.join("\n"));
+}
+
+/// A folder and a file inside it can be selected together. Each failure is told by the place in
+/// the selected item that was walked: the folder's file by its subfolder, the file alone by its
+/// name. Either order of the drive's listing gives the same text.
+#[test(compio::test)]
+async fn a_failed_file_is_told_by_the_item_it_was_copied_with() {
+    for reverse in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        for folder in ["a", "b"] {
+            fs::create_dir_all(src.join("reports").join(folder)).unwrap();
+            fs::write(src.join("reports").join(folder).join("report.pdf"), "x").unwrap();
+        }
+        let locked = dst.join("reports/b");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let items = [
+            (src.join("reports"), dst.join("reports")),
+            (src.join("reports/b/report.pdf"), dst.join("report.pdf")),
+        ];
+
+        let mut ctx = Context::new(Controller::default());
+        ctx.reverse_walk = Some(reverse);
+        let folder_failure = ctx
+            .recursive_copy_or_move(items.clone(), Method::Copy)
+            .await
+            .err()
+            .expect("the subfolder allows no new files");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut ctx = Context::new(Controller::default());
+        let file_failure = ctx
+            .recursive_copy_or_move(items[1..].to_vec(), Method::Copy)
+            .await
+            .err()
+            .expect("the folder allows no new files");
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            folder_failure.to_string(),
+            refused_creation_of("reports/b/report.pdf"),
+            "{reverse}"
+        );
+        assert_eq!(
+            file_failure.to_string(),
+            refused_creation_of("report.pdf"),
+            "{reverse}"
+        );
+    }
+}
+
+/// A folder of the destination that holds the name of a file being copied is told by its place
+/// in the copied folder.
+#[test(compio::test)]
+async fn a_folder_in_the_name_of_a_copied_file_is_told_by_its_place() {
+    let tmp = tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    for folder in ["a", "b"] {
+        fs::create_dir_all(src.join("album").join(folder)).unwrap();
+        fs::write(src.join("album").join(folder).join("report.pdf"), "x").unwrap();
+    }
+    fs::create_dir_all(dst.join("album/b/report.pdf")).unwrap();
+
+    let (message, _) = failure_of(
+        Context::new(Controller::default()),
+        &src.join("album"),
+        &dst.join("album"),
+        Method::Copy,
+    )
+    .await;
+
+    assert_eq!(
+        message,
+        fl!("destination-name-taken", name = "album/b/report.pdf")
+    );
 }

@@ -2792,6 +2792,77 @@ fn a_copy_or_move_into_a_read_only_folder_is_explained_in_plain_words() {
     }
 }
 
+/// A copy of a folder fails in one of two subfolders that hold a file of the same name, and the
+/// dialog names the file by its place in the folder. Saved to `KTASK_ARTIFACT_DIR` as
+/// `failed-nested-copy.png` when set.
+#[test]
+fn a_failed_copy_of_a_folder_names_the_subfolder_of_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, destination) = (tmp.path().join("album"), tmp.path().join("backup"));
+    for folder in ["2023", "2024"] {
+        fs::create_dir_all(source.join(folder)).unwrap();
+        fs::write(source.join(folder).join("report.pdf"), b"original").unwrap();
+    }
+    let locked = destination.join("album/2024");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::File::create(locked.join("probe")).is_ok() {
+        eprintln!("skipped: read-only directories are writable for this user");
+        return;
+    }
+
+    let mut app = app_in(tmp.path());
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        destination.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Copy,
+            paths: vec![source.clone()],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (tx, _rx) = mpsc::channel(1);
+    let error = compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+        .expect_err("the subfolder does not allow new files");
+    let _ = app.update(Message::PendingError(id, error));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(700.0, 360.0),
+            Application::dialog(&app).expect("the failure is shown"),
+        )
+        .snapshot(&cosmic::Theme::dark())
+        .expect("render the dialog")
+        .matches_image(PathBuf::from(artifacts).join("failed-nested-copy.png"))
+        .expect("write the dialog render");
+    }
+
+    let Some(DialogPage::FailedOperations(ids)) = app.dialog_pages.front() else {
+        panic!("no failure dialog");
+    };
+    let (operation, _, cause) = &app.failed_operations[ids.first().unwrap()];
+    let text = operation
+        .failed_message(cause)
+        .replace(['\u{2068}', '\u{2069}'], "");
+    let name = "album/2024/report.pdf";
+    let expected = format!(
+        "{}\n{}\n{}",
+        fl!("failed-copy", name = "\"album\""),
+        fl!("step-create", name = name, cause = "Permission denied"),
+        fl!("copy-not-created", name = name),
+    )
+    .replace(['\u{2068}', '\u{2069}'], "");
+    assert_eq!(text, expected);
+}
+
 /// Choosing Replace in a folder that allows no new files is explained with the user's own item,
 /// not the working file of the replacement. Saved as `failed-replace.png` when
 /// `KTASK_ARTIFACT_DIR` is set.

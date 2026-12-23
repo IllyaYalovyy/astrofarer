@@ -186,6 +186,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- When a copy or move of a folder fails, the message names the failed file by its
+  place in that folder (for example `2023/May/report.pdf`), so files of one name
+  in different subfolders can be told apart.
 - History lists cancelled jobs separately (including cancelling a Replace
   question), reports failed jobs at their actual progress, and names documents
   created from templates by their final name.
