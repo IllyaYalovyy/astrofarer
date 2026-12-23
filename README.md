@@ -12,6 +12,8 @@ earlier drop-in release.
 
 ## Screenshots
 
+![Split-pane file lists with tabs, date grouping and active copy progress](docs/screenshots/split-view.png)
+
 ![File list grouped by modification date](docs/screenshots/file-list.png)
 
 ![File copy progress at the bottom of the window](docs/screenshots/copy-progress.png)
