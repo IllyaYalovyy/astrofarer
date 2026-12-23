@@ -55,3 +55,52 @@ fn dialog_sidebar_follows_the_saved_order_of_favorites() {
     assert_ne!(app.nav_model.active(), selected);
     assert_eq!(app.tab.location, Location::Path(dir.path().join("alpha")));
 }
+
+#[test]
+fn clicking_a_linked_favorite_keeps_that_row_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let link = dir.path().join("linked");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    for kind in [
+        DialogKind::OpenFile,
+        DialogKind::SaveFile {
+            filename: "new.txt".into(),
+        },
+    ] {
+        for target_pinned in [false, true] {
+            let mut favorites = vec![Favorite::Path(link.clone())];
+            if target_pinned {
+                favorites.push(Favorite::Path(target.clone()));
+            }
+            let config = Config {
+                favorites,
+                ..Config::default()
+            };
+            let (mut app, _) = App::init(
+                Core::default(),
+                Flags {
+                    kind: kind.clone(),
+                    path_opt: Some(dir.path().to_path_buf()),
+                    window_id: window::Id::unique(),
+                    config_handler: None,
+                    config,
+                    state_handler: None,
+                    state: State::default(),
+                },
+            );
+            let linked = app
+                .nav_model
+                .iter()
+                .find(|&entity| {
+                    app.nav_model.data::<Location>(entity) == Some(&Location::Path(link.clone()))
+                })
+                .unwrap();
+            let _ = app.on_nav_select(linked);
+            assert_eq!(app.tab.location, Location::Path(target.clone()).normalize());
+            assert_eq!(app.nav_model.active(), linked);
+        }
+    }
+}

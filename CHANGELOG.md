@@ -177,6 +177,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- In Open and Save dialogs, **Open item location** (Ctrl+Alt+O) opens the
+  first selected search result or recent file’s folder and selects the chosen
+  items in that folder. Back returns to the results.
+
 - A RAR archive made with the "encrypt file names" option is no longer called
   damaged when extracted: it says that encrypted RAR archives cannot be read,
   asks for no password and leaves no folder, and Test archive still reports it

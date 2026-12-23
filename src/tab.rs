@@ -1418,6 +1418,16 @@ impl Tab {
     }
 
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
+        self.change_location_with_history(location, history_i_opt, true);
+    }
+
+    /// Changes location, optionally keeping consecutive entries for the same folder.
+    pub(crate) fn change_location_with_history(
+        &mut self,
+        location: &Location,
+        history_i_opt: Option<usize>,
+        compact_history: bool,
+    ) {
         // Reloading a folder keeps its grouping and collapsed sections
         if self.location != location.normalize() {
             self.group_by_opt = None;
@@ -1442,7 +1452,7 @@ impl Tab {
             self.history.truncate(self.history_i + 1);
 
             // Compact consecutive matching paths
-            {
+            if compact_history {
                 let mut remove = false;
                 if let Some(last_location) = self.history.last() {
                     if let Location::Network(last_uri, ..) = last_location
@@ -3250,7 +3260,7 @@ impl Tab {
     }
 
     /// Items in the order they are listed: by section when grouping, then by the sort column.
-    fn column_sort(&self) -> Option<Vec<(usize, &Item)>> {
+    pub(crate) fn column_sort(&self) -> Option<Vec<(usize, &Item)>> {
         if self.group_by() == GroupBy::None {
             return self.sorted_by_column();
         }

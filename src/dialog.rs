@@ -475,6 +475,7 @@ enum Message {
     NotifyEvents(Vec<DebouncedEvent>),
     NotifyWatcher(WatcherWrapper),
     Open,
+    OpenItemLocation,
     Preview,
     Save(bool),
     ScrollTab(i16),
@@ -498,6 +499,7 @@ impl From<AppMessage> for Message {
     fn from(app_message: AppMessage) -> Self {
         match app_message {
             AppMessage::None => Self::None,
+            AppMessage::OpenItemLocation(_) => Self::OpenItemLocation,
             AppMessage::Preview(_entity_opt) => Self::Preview,
             AppMessage::SearchActivate => Self::SearchActivate,
             AppMessage::ScrollTab(_entity, scroll_speed) => Self::ScrollTab(scroll_speed),
@@ -1679,6 +1681,44 @@ impl Application for App {
                     return window::close(self.flags.window_id);
                 }
             }
+            Message::OpenItemLocation => {
+                if !self.tab.offers_item_location() {
+                    return Task::none();
+                }
+                let paths: Vec<_> = self
+                    .tab
+                    .column_sort()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, item)| item.state.selected)
+                    .filter_map(|(_, item)| item.path_opt().cloned())
+                    .collect();
+                let Some(parent) = paths.first().and_then(|path| path.parent()) else {
+                    return Task::none();
+                };
+                if !parent.is_dir() {
+                    return Task::none();
+                }
+                let location = Location::Path(parent.to_path_buf()).normalize();
+                let folder = location.path_opt().unwrap();
+                let selection_paths = paths
+                    .iter()
+                    .filter(|path| path.parent() == Some(parent))
+                    .filter_map(|path| path.file_name().map(|name| folder.join(name)))
+                    .collect();
+                if let DialogKind::SaveFile { filename } = &mut self.flags.kind
+                    && !paths[0].is_dir()
+                    && let Some(name) = paths[0].file_name()
+                {
+                    *filename = name.to_string_lossy().into_owned();
+                }
+                self.tab
+                    .change_location_with_history(&location, None, false);
+                return Task::batch([
+                    self.update_watcher(),
+                    self.rescan_tab(Some(selection_paths)),
+                ]);
+            }
             Message::Preview => {
                 self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
                 return self.with_dialog_config(|config| {
@@ -1752,7 +1792,7 @@ impl Application for App {
                         tab::Command::Action(action) => {
                             commands.push(self.update(Message::from(action.message())));
                         }
-                        tab::Command::ChangeLocation(_tab_title, _tab_path, selection_paths) => {
+                        tab::Command::ChangeLocation(_tab_title, _location, selection_paths) => {
                             commands.push(Task::batch([
                                 self.update_watcher(),
                                 self.rescan_tab(selection_paths),
@@ -1867,28 +1907,34 @@ impl Application for App {
                     self.tab.parent_item_opt = parent_item_opt;
                     self.tab.set_items(items);
 
+                    let mut tasks = Vec::with_capacity(3);
                     if let Some(mut selection_paths) = selection_paths {
                         if !self.flags.kind.multiple() {
                             selection_paths.truncate(1);
                         }
                         self.tab.select_paths(selection_paths);
+                        // The selected item has its position only after the folder is drawn.
+                        tasks.push(Task::done(cosmic::action::app(Message::TabMessage(
+                            tab::Message::ScrollToFocused,
+                        ))));
                     }
 
                     // Reset focus on location change
                     if self.search_get().is_some() {
-                        return widget::text_input::focus(self.search_id.clone());
-                    }
-                    if let DialogKind::SaveFile { filename } = &self.flags.kind {
-                        return Task::batch([
+                        tasks.push(widget::text_input::focus(self.search_id.clone()));
+                    } else if let DialogKind::SaveFile { filename } = &self.flags.kind {
+                        tasks.push(Task::batch([
                             widget::text_input::focus(self.filename_id.clone()),
                             widget::text_input::select_until_last(
                                 self.filename_id.clone(),
                                 filename,
                                 '.',
                             ),
-                        ]);
+                        ]));
+                    } else {
+                        tasks.push(widget::text_input::focus(self.filename_id.clone()));
                     }
-                    return widget::text_input::focus(self.filename_id.clone());
+                    return Task::batch(tasks);
                 }
             }
             Message::TabView(view) => {
@@ -2134,3 +2180,6 @@ mod sidebar_tests;
 
 #[cfg(test)]
 mod new_folder_tests;
+
+#[cfg(test)]
+mod item_location_tests;
