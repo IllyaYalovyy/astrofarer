@@ -28,6 +28,7 @@ use rustix::fs::Access;
 use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
 
@@ -43,6 +44,7 @@ use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
 use crate::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
 use crate::name_check::NameCheck;
+use crate::path_bar::Places;
 use crate::tab::{self, HeadingOptions, Tab};
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
 use crate::{fl, home_dir, menu, mime_icon};
@@ -968,6 +970,10 @@ impl App {
         }
 
         self.nav_model = nav_model.build();
+        self.tab.set_places(&Arc::new(Places::new(
+            &self.flags.config.favorites,
+            self.mounter_items.values().flatten(),
+        )));
 
         self.activate_nav_model_location(&self.tab.location.clone());
     }

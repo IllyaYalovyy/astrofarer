@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{self, PathBuf};
 use std::time::Instant;
 use std::{fmt, fs};
@@ -159,18 +161,36 @@ impl Location {
         matches!((self, other), (Self::Search(a, ..), Self::Search(b, ..)) if a == b)
     }
 
-    pub fn ancestors(&self) -> Vec<(Self, String)> {
-        self.path_opt().map_or_else(Default::default, |path| {
-            path.ancestors()
-                .scan(false, |found_home, ancestor| {
-                    (!*found_home).then(|| {
-                        let (name, is_home) = folder_name(ancestor);
-                        *found_home = is_home;
-                        (self.with_path(ancestor.to_path_buf()), name)
-                    })
-                })
-                .collect()
-        })
+    /// The folder that holds this one, or the same search in it. Asks nothing from the disk.
+    pub(crate) fn enclosing(&self) -> Option<Self> {
+        let Self::Network(uri, _, path_opt) = self else {
+            return Some(self.with_path(self.path_opt()?.parent()?.to_path_buf()));
+        };
+        let uri_opt = split_uri(uri);
+        let Some(path) = path_opt else {
+            let (parent, _) = uri_opt?;
+            let name = uri_name(&parent);
+            return Some(Self::Network(parent, name, None));
+        };
+        let parent = path.parent()?.to_path_buf();
+        // The path of a mount has no counterpart in its URI, so above it they part
+        match uri_opt {
+            Some((uri, name)) if path.file_name() == Some(name.as_os_str()) => {
+                let name = uri_name(&uri);
+                Some(Self::Network(uri, name, Some(parent)))
+            }
+            _ => Some(Self::Path(parent)),
+        }
+    }
+
+    /// The path of the folder as text, or its URI if it has no path.
+    pub(crate) fn path_text(&self) -> Option<String> {
+        match (self, self.path_opt()) {
+            // Collecting the components drops the trailing slash of a normalized folder
+            (_, Some(path)) => Some(path.components().collect::<PathBuf>().display().to_string()),
+            (Self::Network(uri, ..), None) => Some(uri.clone()),
+            _ => None,
+        }
     }
 
     pub const fn path_opt(&self) -> Option<&PathBuf> {
@@ -323,6 +343,26 @@ impl Location {
     }
 }
 
+/// The URI of the enclosing folder and the decoded name of the last one, if `uri` is not a root.
+fn split_uri(uri: &str) -> Option<(String, OsString)> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let (parent, name) = rest.trim_end_matches('/').rsplit_once('/')?;
+    let name = percent_encoding::percent_decode_str(name).collect();
+    Some((format!("{scheme}://{parent}/"), OsString::from_vec(name)))
+}
+
+/// The name of the last folder of `uri`, or of its host.
+fn uri_name(uri: &str) -> String {
+    if let Some((_, name)) = split_uri(uri) {
+        return name.to_string_lossy().into_owned();
+    }
+    let host = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+    match host.trim_end_matches('/') {
+        "" => fl!("networks"),
+        host => host.to_owned(),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum SearchLocation {
     Path(PathBuf),
@@ -337,5 +377,59 @@ impl std::fmt::Display for SearchLocation {
             Self::Recents => write!(f, "recents"),
             Self::Trash => write!(f, "trash"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(uri: &str, name: &str, path: Option<&str>) -> Location {
+        Location::Network(uri.into(), name.into(), path.map(PathBuf::from))
+    }
+
+    #[test]
+    fn a_network_folder_is_enclosed_by_its_uri_up_to_the_mount() {
+        let share = "/run/user/1000/gvfs/smb-share:server=nas,share=media";
+        let books = network(
+            "smb://nas/media/My%20Books/",
+            "My Books",
+            Some(&format!("{share}/My Books")),
+        );
+        let root = network("smb://nas/media/", "media", Some(share));
+        assert_eq!(books.enclosing(), Some(root.clone()));
+        assert_eq!(
+            root.enclosing(),
+            Some(Location::Path("/run/user/1000/gvfs".into()))
+        );
+
+        let server = network("smb://nas/", "nas", None);
+        assert_eq!(
+            network("smb://nas/media/", "media", None).enclosing(),
+            Some(server.clone())
+        );
+        assert_eq!(server.enclosing(), None);
+        assert_eq!(network("network:///", "Networks", None).enclosing(), None);
+        assert_eq!(Location::Path("/".into()).enclosing(), None);
+        assert_eq!(Location::Trash.enclosing(), None);
+    }
+
+    #[test]
+    fn the_text_of_a_folder_is_its_path_or_else_its_uri() {
+        let text = |location: Location| location.path_text();
+        assert_eq!(
+            text(Location::Path("/tmp/a b/".into())).as_deref(),
+            Some("/tmp/a b")
+        );
+        assert_eq!(text(Location::Path("/".into())).as_deref(), Some("/"));
+        assert_eq!(
+            text(network("sftp://nas/a/", "a", Some("/gvfs/nas/a"))).as_deref(),
+            Some("/gvfs/nas/a")
+        );
+        assert_eq!(
+            text(network("smb://nas/", "nas", None)).as_deref(),
+            Some("smb://nas/")
+        );
+        assert_eq!(text(Location::Recents), None);
     }
 }

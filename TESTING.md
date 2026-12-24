@@ -8,6 +8,9 @@ This document provides a regression testing checklist for Astrofarer.
 
 - [ ] Middle-click opens directory in a new tab (not focused).
 - [ ] Open two scrollable tabs. Scroll one tab, then switch to the other tab; it should not have scrolled.
+- [ ] Path bar: in Home, on a USB drive, and in an SFTP and an SMB folder it starts with Home or the drive or share,
+      then lists each folder below. Bookmark a share and rename the bookmark: the bar takes the new name at once.
+      The up button goes to the parent and is disabled at `/`; the copy button puts the path on the clipboard.
 - [ ] Header buttons: grid, list and split are highlighted while in effect, and their tooltips name the shortcuts.
       In split view they show and change the focused pane. The sort button opens a menu; choosing the current column
       again reverses it. With its menu open, click the other pane showing Trash or an SFTP folder: nothing crashes.

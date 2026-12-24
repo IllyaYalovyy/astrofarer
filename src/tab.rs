@@ -59,13 +59,14 @@ use crate::grouping::{GroupBy, GroupKey};
 use crate::icon_badge::with_badges;
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, Owner,
-    folder_name, item_from_path, permissions_label,
+    item_from_path, permissions_label,
 };
 use crate::large_image::{
     LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
+use crate::path_bar::Places;
 use crate::scan::SearchOutcome;
 use crate::templates::Templates;
 use crate::trash::TrashItemSize;
@@ -434,6 +435,8 @@ pub enum Message {
     ItemUp,
     Location(Location),
     LocationUp,
+    /// Copies the path of the current folder
+    CopyLocation,
     Open(Option<PathBuf>),
     Reload,
     RightClick(Option<Point>, Option<usize>),
@@ -586,7 +589,9 @@ impl Mode {
 
 pub struct Tab {
     pub location: Location,
+    /// The folders in the path bar with their names, innermost first
     pub location_ancestors: Vec<(Location, String)>,
+    places: Arc<Places>,
     pub location_title: String,
     /// Breadcrumb whose context menu is open, drawn as active while it shows
     pub location_context_menu_index: Option<usize>,
@@ -673,6 +678,14 @@ async fn calculate_checksums(path: &Path) -> Result<FileChecksums, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// The title of a tab at `location`, whose path bar shows `crumbs`.
+fn title_among(location: &Location, crumbs: &[(Location, String)]) -> String {
+    match crumbs.first() {
+        Some((_, folder)) => location.title_in(folder),
+        None => location.title(),
+    }
+}
+
 impl Tab {
     pub fn new(
         location: Location,
@@ -689,12 +702,14 @@ impl Tab {
             .copied()
             .unwrap_or((HeadingOptions::Name, true));
         let location = location.normalize();
-        let location_ancestors = location.ancestors();
-        let location_title = location.title();
+        let places = Arc::<Places>::default();
+        let location_ancestors = places.crumbs(&location);
+        let location_title = title_among(&location, &location_ancestors);
         let history = vec![location.clone()];
         let mut tab = Self {
             location,
             location_ancestors,
+            places,
             location_title,
             location_context_menu_index: None,
             mode: Mode::App,
@@ -744,6 +759,25 @@ impl Tab {
 
     pub fn title(&self) -> String {
         self.location_title.clone()
+    }
+
+    /// Names the path bar and the title after `places`. Returns whether they are new.
+    pub(crate) fn set_places(&mut self, places: &Arc<Places>) -> bool {
+        if self.places == *places {
+            return false;
+        }
+        self.places = Arc::clone(places);
+        self.location_ancestors = self.places.crumbs(&self.location);
+        self.location_title = title_among(&self.location, &self.location_ancestors);
+        true
+    }
+
+    /// The folder that "Up" opens. Search results have none.
+    fn location_up(&self) -> Option<Location> {
+        match self.location {
+            Location::Path(_) | Location::Network(..) => self.location.enclosing(),
+            _ => None,
+        }
     }
 
     pub const fn items_opt(&self) -> Option<&Vec<Item>> {
@@ -1325,12 +1359,9 @@ impl Tab {
                 })
                 .collect()
         } else {
-            self.location.ancestors()
+            self.places.crumbs(&self.location)
         };
-        self.location_title = match self.location_ancestors.first() {
-            Some((_, folder)) => self.location.title_in(folder),
-            None => self.location.title(),
-        };
+        self.location_title = title_among(&self.location, &self.location_ancestors);
         self.edit_location = None;
         let earlier = self.items_opt.take();
         self.scroll_opt = None;
@@ -2182,13 +2213,7 @@ impl Tab {
                 }
             }
             Message::LocationUp => {
-                // Sets location to the path's parent
-                // Does nothing if path is root or location is Trash
-                if let Location::Path(ref path) = self.location
-                    && let Some(parent) = path.parent()
-                {
-                    cd = Some(Location::Path(parent.to_owned()));
-                }
+                cd = self.location_up();
             }
             // Enter on a section header
             Message::Open(None) if self.focused_group.is_some() => {
@@ -2775,6 +2800,11 @@ impl Tab {
                     })
                     .into(),
                 ));
+            }
+            Message::CopyLocation => {
+                if let Some(text) = self.location.path_text() {
+                    commands.push(Command::Iced(cosmic::iced::clipboard::write(text).into()));
+                }
             }
             Message::CopyChecksum(value) => {
                 commands.push(Command::Iced(cosmic::iced::clipboard::write(value).into()));
@@ -3563,7 +3593,7 @@ impl Tab {
 
         let size = self.size_opt.get().unwrap_or(Size::new(0.0, 0.0));
 
-        let mut row = widget::row::with_capacity(5)
+        let mut row = widget::row::with_capacity(8)
             .align_y(Alignment::Center)
             .padding([space_xxxs, 0]);
         let mut w = 0.0;
@@ -3586,6 +3616,17 @@ impl Tab {
             next_button = next_button.on_press(Message::GoNext);
         }
         row = row.push(next_button);
+        w += f32::from(space_xxs).mul_add(2.0, 16.0);
+
+        let up_button = widget::button::custom(widget::icon::from_name("go-up-symbolic").size(16))
+            .padding(space_xxs)
+            .class(theme::Button::Icon)
+            .on_press_maybe(self.location_up().map(|_| Message::LocationUp));
+        row = row.push(widget::tooltip(
+            up_button,
+            widget::text::body(fl!("parent-folder")),
+            widget::tooltip::Position::Bottom,
+        ));
         w += f32::from(space_xxs).mul_add(2.0, 16.0);
 
         row = row.push(widget::space::horizontal().width(Length::Fixed(space_s.into())));
@@ -3741,31 +3782,45 @@ impl Tab {
                 }
                 return column.into();
             }
-        } else if let Some(path) = self.location.path_opt() {
-            row = row.push(
-                crate::mouse_area::MouseArea::new(
-                    widget::button::custom(widget::icon::from_name("edit-symbolic").size(16))
-                        .padding(space_xxs)
-                        .class(theme::Button::Icon)
-                        .on_press(Message::EditLocation(Some(self.location.clone().into()))),
-                )
-                .on_middle_press(move |_| Message::OpenInNewTab(path.clone())),
+        } else if !self.location_ancestors.is_empty() {
+            let mut edit_button = crate::mouse_area::MouseArea::new(
+                widget::button::custom(widget::icon::from_name("edit-symbolic").size(16))
+                    .padding(space_xxs)
+                    .class(theme::Button::Icon)
+                    .on_press(Message::EditLocation(Some(self.location.clone().into()))),
             );
+            if let Some(path) = self.location.path_opt() {
+                edit_button =
+                    edit_button.on_middle_press(move |_| Message::OpenInNewTab(path.clone()));
+            }
+            row = row.push(edit_button);
+            w += f32::from(space_xxs).mul_add(2.0, 16.0);
+
+            let copy_button =
+                widget::button::custom(widget::icon::from_name("edit-copy-symbolic").size(16))
+                    .padding(space_xxs)
+                    .class(theme::Button::Icon)
+                    .on_press(Message::CopyLocation);
+            row = row.push(widget::tooltip(
+                copy_button,
+                widget::text::body(fl!("copy-path")),
+                widget::tooltip::Position::Bottom,
+            ));
             w += f32::from(space_xxs).mul_add(2.0, 16.0);
         }
 
         let mut children: Vec<Element<_>> = Vec::new();
         match &self.location {
-            Location::Desktop(path, ..)
-            | Location::Path(path)
-            | Location::Search(SearchLocation::Path(path), ..) => {
+            Location::Desktop(..)
+            | Location::Path(_)
+            | Location::Network(..)
+            | Location::Search(SearchLocation::Path(_), ..) => {
                 let excess_str = "...";
                 let excess_width = text_width_body(excess_str);
-                for (index, ancestor) in path.ancestors().enumerate() {
-                    let (name, found_home) = folder_name(ancestor);
+                for (index, (location, name)) in self.location_ancestors.iter().enumerate() {
                     let (name_width, name_text) = if children.is_empty() {
                         (
-                            text_width_heading(&name),
+                            text_width_heading(name),
                             widget::text::heading(name)
                                 .wrapping(text::Wrapping::None)
                                 .ellipsize(text::Ellipsize::End(
@@ -3781,7 +3836,7 @@ impl Tab {
                         );
                         w += 16.0;
                         (
-                            text_width_body(&name),
+                            text_width_body(name),
                             widget::text::body(name).wrapping(text::Wrapping::None),
                         )
                     };
@@ -3803,7 +3858,6 @@ impl Tab {
                         w += name_width;
                     }
 
-                    let location = self.location.with_path(ancestor.to_path_buf());
                     let mouse_area = crate::mouse_area::MouseArea::new(
                         widget::button::custom(row)
                             .padding(space_xxxs)
@@ -3812,32 +3866,37 @@ impl Tab {
                             } else {
                                 theme::Button::Link
                             })
-                            .on_press(if ancestor == path {
+                            .on_press(if index == 0 {
                                 Message::EditLocation(Some(self.location.clone().into()))
                             } else {
                                 Message::Location(location.clone())
                             }),
                     );
 
-                    let mouse_area = if let Location::Path(_) = &self.location {
-                        mouse_area
-                            .on_middle_press(move |_| Message::OpenInNewTab(ancestor.to_path_buf()))
+                    let element: Element<_> = if let Some(path) = location.path_opt() {
+                        let mouse_area = if matches!(self.location, Location::Search(..)) {
+                            mouse_area
+                        } else {
+                            mouse_area.on_middle_press(move |_| Message::OpenInNewTab(path.clone()))
+                        };
+                        // Each breadcrumb carries the menu for its own ancestor index
+                        let mut context_menu = widget::context_menu(
+                            mouse_area,
+                            Some(menu::location_context_menu(index)),
+                        )
+                        .on_open(Message::LocationContextMenuIndex(Some(index)))
+                        .on_close(Message::LocationContextMenuIndex(None))
+                        .on_surface_action(Message::Surface);
+                        if let Some(window_id) = self.window_id {
+                            context_menu = context_menu.window_id(window_id);
+                        }
+                        self.dnd_dest(location, context_menu, modifiers)
                     } else {
-                        mouse_area
+                        mouse_area.into()
                     };
+                    children.push(element);
 
-                    // Each breadcrumb carries the menu for its own ancestor index
-                    let mut context_menu =
-                        widget::context_menu(mouse_area, Some(menu::location_context_menu(index)))
-                            .on_open(Message::LocationContextMenuIndex(Some(index)))
-                            .on_close(Message::LocationContextMenuIndex(None))
-                            .on_surface_action(Message::Surface);
-                    if let Some(window_id) = self.window_id {
-                        context_menu = context_menu.window_id(window_id);
-                    }
-                    children.push(self.dnd_dest(&location, context_menu, modifiers));
-
-                    if found_home || overflow {
+                    if overflow {
                         break;
                     }
                 }
@@ -3857,19 +3916,6 @@ impl Tab {
                     widget::button::custom(widget::text::heading(fl!("recents")))
                         .padding(space_xxxs)
                         .on_press(Message::Location(Location::Recents))
-                        .class(theme::Button::Text)
-                        .into(),
-                );
-            }
-            Location::Network(uri, display_name, path) => {
-                children.push(
-                    widget::button::custom(widget::text::heading(display_name))
-                        .padding(space_xxxs)
-                        .on_press(Message::Location(Location::Network(
-                            uri.clone(),
-                            display_name.clone(),
-                            path.clone(),
-                        )))
                         .class(theme::Button::Text)
                         .into(),
                 );

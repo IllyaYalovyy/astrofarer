@@ -88,6 +88,7 @@ use crate::operation::{
     Controller, ControllerStatus, Operation, OperationError, OperationErrorType,
     OperationSelection, Password, ReplaceResult, copy_unique_path, overlapping_move,
 };
+use crate::path_bar::Places;
 use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
 use crate::split::{PaneFocus, Split};
@@ -924,6 +925,7 @@ pub struct App {
     mime_app_cache: MimeAppCache,
     modifiers: Modifiers,
     mounter_items: FxHashMap<MounterKey, MounterItems>,
+    places: Arc<Places>,
     must_save_sort_names: bool,
     network_drive_connecting: Option<(MounterKey, String)>,
     network_drive_input: String,
@@ -1436,6 +1438,8 @@ impl App {
                 tab::Mode::Desktop
             }
         };
+
+        tab.set_places(&self.places);
 
         let entity = self.tab_model.insert(tab.title(), tab);
 
@@ -2716,6 +2720,24 @@ impl App {
         }
     }
 
+    /// Names the path bars and tabs after the current mounts and bookmarks.
+    fn update_places(&mut self) {
+        self.places = Arc::new(Places::new(
+            &self.config.favorites,
+            self.mounter_items.values().flatten(),
+        ));
+        let entities: Box<[_]> = self.tab_model.iter().collect();
+        for entity in entities {
+            let title_opt = self
+                .tab_model
+                .data_mut::<Tab>(entity)
+                .and_then(|tab| tab.set_places(&self.places).then(|| tab.title()));
+            if let Some(title) = title_opt {
+                self.tab_model.text_set(entity, title);
+            }
+        }
+    }
+
     fn update_nav_model(&mut self) {
         let mut nav_model = segmented_button::ModelBuilder::default();
 
@@ -2819,6 +2841,7 @@ impl App {
         }
 
         self.nav_model = nav_model.build();
+        self.update_places();
 
         let tab_entity = self.tab_model.active();
         if let Some(tab) = self.tab_model.data::<Tab>(tab_entity) {
@@ -3801,6 +3824,7 @@ impl Application for App {
             mime_app_cache: MimeAppCache::new(),
             modifiers: Modifiers::empty(),
             mounter_items: FxHashMap::default(),
+            places: Arc::default(),
             must_save_sort_names: false,
             network_drive_connecting: None,
             network_drive_input: String::new(),

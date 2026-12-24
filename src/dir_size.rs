@@ -65,6 +65,51 @@ pub(crate) fn mount_kind(fs_type: &str) -> MountKind {
     }
 }
 
+/// Mount points with their filesystem types, in mount order.
+///
+/// Linux mountinfo escapes four path bytes but otherwise preserves the
+/// original filename bytes, including paths that are not UTF-8.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn mount_points(bytes: &[u8]) -> io::Result<Vec<(PathBuf, String)>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid mountinfo");
+    let mut mounts = Vec::new();
+    for line in bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let mut fields = line.split(|&byte| byte == b' ');
+        let point = fields.nth(4).ok_or_else(invalid)?;
+        fields.find(|&field| field == b"-").ok_or_else(invalid)?;
+        let fs_type = fields.next().ok_or_else(invalid)?;
+
+        let mut path = Vec::with_capacity(point.len());
+        let mut remaining = point;
+        while let Some((&byte, rest)) = remaining.split_first() {
+            if byte == b'\\' {
+                let decoded = match rest.get(..3) {
+                    Some(b"040") => b' ',
+                    Some(b"011") => b'\t',
+                    Some(b"012") => b'\n',
+                    Some(b"134") => b'\\',
+                    _ => return Err(invalid()),
+                };
+                path.push(decoded);
+                remaining = &rest[3..];
+            } else {
+                path.push(byte);
+                remaining = rest;
+            }
+        }
+        mounts.push((
+            PathBuf::from(std::ffi::OsString::from_vec(path)),
+            String::from_utf8_lossy(fs_type).into_owned(),
+        ));
+    }
+    Ok(mounts)
+}
+
 /// Mount points in mount order.
 #[derive(Debug, Default)]
 pub(crate) struct MountTable(pub(crate) Vec<(PathBuf, MountKind)>);
@@ -82,47 +127,15 @@ impl MountTable {
         }
     }
 
-    /// Linux mountinfo escapes four path bytes but otherwise preserves the
-    /// original filename bytes, including paths that are not UTF-8.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn from_mountinfo(bytes: &[u8]) -> io::Result<Self> {
-        use std::os::unix::ffi::OsStringExt;
-
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid mountinfo");
-        let mut mounts = Vec::new();
-        for line in bytes
-            .split(|&byte| byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            let mut fields = line.split(|&byte| byte == b' ');
-            let point = fields.nth(4).ok_or_else(invalid)?;
-            fields.find(|&field| field == b"-").ok_or_else(invalid)?;
-            let fs_type = fields.next().ok_or_else(invalid)?;
-
-            let mut path = Vec::with_capacity(point.len());
-            let mut remaining = point;
-            while let Some((&byte, rest)) = remaining.split_first() {
-                if byte == b'\\' {
-                    let decoded = match rest.get(..3) {
-                        Some(b"040") => b' ',
-                        Some(b"011") => b'\t',
-                        Some(b"012") => b'\n',
-                        Some(b"134") => b'\\',
-                        _ => return Err(invalid()),
-                    };
-                    path.push(decoded);
-                    remaining = &rest[3..];
-                } else {
-                    path.push(byte);
-                    remaining = rest;
-                }
-            }
-            mounts.push((
-                PathBuf::from(std::ffi::OsString::from_vec(path)),
-                mount_kind(&String::from_utf8_lossy(fs_type)),
-            ));
-        }
-        Ok(Self(mounts))
+        let mounts = mount_points(bytes)?;
+        Ok(Self(
+            mounts
+                .into_iter()
+                .map(|(path, fs_type)| (path, mount_kind(&fs_type)))
+                .collect(),
+        ))
     }
 
     #[cfg(not(target_os = "linux"))]

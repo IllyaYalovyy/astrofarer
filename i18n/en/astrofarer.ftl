@@ -597,6 +597,7 @@ edit = Edit
 cut = Cut
 copy = Copy
 copy-path = Copy path
+parent-folder = Parent folder
 paste = Paste
 select-all = Select all
 

@@ -33,6 +33,7 @@ use crate::git_status::GitBadge;
 use crate::scan::scan_path;
 use crate::templates::Templates;
 
+mod path_bar;
 mod search;
 
 // Boilerplate for tab tests. Checks if simulated clicks selected items.

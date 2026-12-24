@@ -391,7 +391,7 @@ checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
 name = "astrofarer"
-version = "1.14.46"
+version = "1.15.0"
 dependencies = [
  "anyhow",
  "astrofarer-core",

@@ -7,6 +7,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The path bar has a button that opens the parent folder (Alt+Up) and one that
+  copies the path of the current folder.
 - The header has buttons for grid view, list view, sorting and split view, which
   act on the focused pane and show what is in effect. The sort button lists each
   column once; choosing the one in effect reverses it. Its menu also has Group by
@@ -159,6 +161,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The path bar looks the same on every filesystem: it starts with the home folder
+  or the mount that holds the current folder, under the name of its bookmark if
+  there is one. Network folders show each folder below their mount, and Alt+Up
+  works in them.
 - The searches of a window together use at most 64 MB of memory to remember the names
   in searched folders. **Settings -> Memory for searching** changes this or turns it off;
   folders that do not fit are still searched, but read again for each search. The
