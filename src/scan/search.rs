@@ -1147,6 +1147,21 @@ mod tests {
         assert!(search(root, "report type:").is_empty());
     }
 
+    /// Selecting all results to delete them must not take the searched folder with them.
+    #[test]
+    fn the_searched_folder_is_not_among_the_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("reports");
+        write(&root, "report.txt", 1);
+        write(&root, "deep/reports/notes.txt", 1);
+
+        let expected = ["deep/reports", "report.txt"];
+        assert_eq!(search(&root, "report"), expected);
+        // Nor when an earlier search of the folder is known
+        assert_eq!(search(&root, "report"), expected);
+        assert_eq!(search(&root, "type:folder"), ["deep", "deep/reports"]);
+    }
+
     /// A disposable tree where the searched phrase is only in some contents.
     fn content_tree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -1220,13 +1235,13 @@ mod tests {
             (progress.checked(), progress.read())
         };
 
-        // The folder itself and nine visible entries; the six regular files
-        // are read, not the folders or the FIFO.
-        assert_eq!(count("content:budget"), (10, 6));
+        // Nine visible entries; the six regular files are read, not the
+        // folders or the FIFO.
+        assert_eq!(count("content:budget"), (9, 6));
         // Only files with a matching name are read.
-        assert_eq!(count("notes content:budget"), (10, 1));
+        assert_eq!(count("notes content:budget"), (9, 1));
         // A name search reads nothing.
-        assert_eq!(count("budget"), (10, 0));
+        assert_eq!(count("budget"), (9, 0));
     }
 
     /// A disposable tree of PDFs and text files, some containing the phrase.

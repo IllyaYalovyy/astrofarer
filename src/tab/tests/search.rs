@@ -61,10 +61,8 @@ async fn results_wait_for_no_folder_scan() -> io::Result<()> {
 #[tokio::test]
 async fn another_term_shows_matching_results_at_once_and_drops_the_rest() -> io::Result<()> {
     let dir = TempDir::new()?;
-    // The searched folder is found too if its name matches, as a random one may
-    let root = dir.path().join("box");
-    put(&root, &["report.txt", "deep/repair.md", "notes.txt"]);
-    let mut tab = content_search_tab(&root, "rep");
+    put(dir.path(), &["report.txt", "deep/repair.md", "notes.txt"]);
+    let mut tab = content_search_tab(dir.path(), "rep");
     finish(&mut tab).await;
     assert_eq!(names(&tab), ["repair.md", "report.txt"]);
 

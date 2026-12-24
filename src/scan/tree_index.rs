@@ -178,7 +178,7 @@ impl Walk {
                 device: metadata.dev(),
             },
         };
-        self.add_root();
+        lock(&self.state).queue.push_back(self.root.clone());
         thread::scope(|scope| {
             for _ in 1..WALKERS {
                 scope.spawn(|| self.list_folders(source));
@@ -198,21 +198,6 @@ impl Walk {
                 ""
             }
         );
-    }
-
-    /// The searched folder is an entry too, and the first to be listed.
-    fn add_root(&self) {
-        let mut state = lock(&self.state);
-        if let (Some(parent), Some(name)) = (
-            self.root.parent(),
-            self.root.file_name().and_then(|name| name.to_str()),
-        ) {
-            let mut folder = IndexedFolder::new(parent.to_path_buf());
-            folder.push(name);
-            state.names += 1;
-            state.folders.push(Arc::new(folder));
-        }
-        state.queue.push_back(self.root.clone());
     }
 
     /// Lists queued folders until none is left.
@@ -363,8 +348,8 @@ pub struct TreeIndex {
 }
 
 impl TreeIndex {
-    /// Starts listing `root` and everything below it in the background, without following
-    /// links or entering other filesystems.
+    /// Starts listing everything below `root` in the background, without following links or
+    /// entering other filesystems.
     pub fn open(root: &Path, show_hidden: bool) -> Self {
         let walk = Arc::new(Walk {
             root: root.to_path_buf(),
@@ -527,7 +512,7 @@ mod tests {
             &["a.txt", "deep/er/b.txt", ".hidden/c.txt", "deep/.d"],
         );
         symlink(root, root.join("deep/loop")).unwrap();
-        let visible = ["", "a.txt", "deep", "deep/er", "deep/er/b.txt", "deep/loop"];
+        let visible = ["a.txt", "deep", "deep/er", "deep/er/b.txt", "deep/loop"];
         assert_eq!(listed(&TreeIndex::open(root, false), root), visible);
 
         let mut all = visible.map(String::from).to_vec();

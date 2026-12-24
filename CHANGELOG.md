@@ -150,6 +150,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Search results no longer include the searched folder itself when its name
+  matches, so selecting all of them to move or delete does not take that folder.
 - Searching lists the names in a folder once and answers each further letter from
   memory. Results that match the longer word stay in place while the rest are
   looked for, an unfinished search says "Searching..." instead of "No results
