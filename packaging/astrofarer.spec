@@ -1,5 +1,11 @@
+# scripts/package-srpm.sh puts the real values of these above this line.
+%{!?astrofarer_version:%global astrofarer_version 0}
+%{!?astrofarer_release:%global astrofarer_release 0}
+%{!?astrofarer_build_id:%global astrofarer_build_id astrofarer}
+
 %global debug_package %{nil}
-%global _build_id_links none
+# Fedora's flags add full debug information, which would only be stripped again.
+%undefine _auto_set_build_flags
 
 Name:           astrofarer
 Version:        %{astrofarer_version}
@@ -7,7 +13,21 @@ Release:        %{astrofarer_release}%{?dist}
 Summary:        File manager for the COSMIC desktop
 License:        GPL-3.0-only
 URL:            https://github.com/IllyaYalovyy/astrofarer
-Vendor:         Astrofarer
+Source0:        astrofarer-%{version}.tar.gz
+# The crates in Cargo.lock, as package builders have no network
+Source1:        astrofarer-%{version}-vendor.tar.zst
+
+BuildRequires:  cargo >= 1.95
+BuildRequires:  rust >= 1.95
+BuildRequires:  clang-devel
+BuildRequires:  desktop-file-utils
+BuildRequires:  gcc
+BuildRequires:  gcc-c++
+BuildRequires:  just
+BuildRequires:  zstd
+BuildRequires:  pkgconfig(glib-2.0)
+BuildRequires:  pkgconfig(xkbcommon)
+
 Requires:       cosmic-icon-theme >= 1.11.0
 Requires:       gvfs
 Requires:       gvfs-fuse
@@ -21,13 +41,23 @@ Recommends:     poppler-utils
 Independent file manager for the COSMIC desktop. Includes the Astrofarer
 application and thumbnailer.
 
+%prep
+%autosetup -a 1
+
+%build
+export ASTROFARER_BUILD_ID="%{astrofarer_build_id}"
+just build-release --frozen
+
 %install
-mkdir -p "%{buildroot}"
-cp -a "%{payload}/." "%{buildroot}/"
+just rootdir="%{buildroot}" install
+
+%check
+desktop-file-validate "%{buildroot}%{_datadir}/applications/io.github.IllyaYalovyy.Astrofarer.desktop"
+"%{buildroot}%{_bindir}/astrofarer" --version | grep -F "%{version}"
 
 %files
-%license %{_licensedir}/astrofarer/LICENSE
-%doc %{_docdir}/astrofarer/README.md
+%license LICENSE
+%doc README.md
 %{_bindir}/astrofarer
 %{_bindir}/astrofarer-thumbnailer
 %{_datadir}/applications/io.github.IllyaYalovyy.Astrofarer.desktop

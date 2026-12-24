@@ -158,8 +158,46 @@ task-specific; see CONTRIBUTING.md and TESTING.md.
 `main`, with one job per stage of `scripts/check.sh` plus version and coverage
 checks.
 The GitHub ruleset for `main` restricts branch updates to `@IllyaYalovyy`, who
-pushes directly. Check Quality, Core safety, and the package builds on the
-release revision before publishing.
+pushes directly.
+
+## Releases
+
+`packages.yml` builds the RPM and the DEB for every push to `main`. The RPM is rebuilt
+from a source RPM that contains all crates, the same way COPR builds it.
+
+To publish a release:
+
+1. `python3 scripts/release.py prepare 1.15.0` sets the version and dates the changelog.
+2. Review and commit that, push `main` and wait for its checks.
+3. `git tag v1.15.0 && git push origin v1.15.0`
+
+`release.yml` then checks that the tag matches the version, is on `main` and has a
+changelog section, and repeats Quality, Core safety and Packages. Only if all pass does it
+publish the RPM, the DEB, the sources and `SHA256SUMS` on GitHub, with the changelog
+section as notes. After that it builds the source RPM in COPR. If only COPR fails, rerun
+the failed job; the GitHub release stays.
+
+### COPR setup
+
+Once, with a [Fedora account](https://accounts.fedoraproject.org/):
+
+1. Copy the token from <https://copr.fedorainfracloud.org/api/> to `~/.config/copr`.
+2. Create the project:
+
+   ```sh
+   copr-cli create astrofarer --chroot fedora-44-x86_64 --chroot fedora-45-x86_64 \
+     --description "File manager for the COSMIC desktop"
+   ```
+
+3. Give the workflow the token and the project name:
+
+   ```sh
+   gh api -X PUT repos/IllyaYalovyy/astrofarer/environments/copr
+   gh secret set COPR_CONFIG --env copr < ~/.config/copr
+   gh variable set COPR_PROJECT --body <fedora-user>/astrofarer
+   ```
+
+The token expires after 180 days. Renew it on the same page and set the secret again.
 
 ## ktask
 

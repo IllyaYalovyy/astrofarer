@@ -1,0 +1,99 @@
+name: Release
+
+# Pushing a tag such as v1.15.0 runs all checks, publishes the packages on GitHub and then
+# builds the source RPM in COPR. See "Releases" in DEVELOPMENT.md.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  notes:
+    name: Tag and changelog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/release.py notes "$GITHUB_REF_NAME" > notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: notes.md
+
+  quality:
+    needs: notes
+    uses: ./.github/workflows/quality.yml
+
+  core-safety:
+    needs: notes
+    uses: ./.github/workflows/core-safety.yml
+
+  packages:
+    needs: notes
+    uses: ./.github/workflows/packages.yml
+
+  github:
+    name: GitHub release
+    needs: [quality, core-safety, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: astrofarer-*
+          path: assets
+          merge-multiple: true
+      - name: Publish
+        run: |
+          cd assets
+          # Fails if a kind of package is missing
+          ls ./*.x86_64.rpm ./*.src.rpm ./*_amd64.deb ./*.tar.gz
+          sha256sum -- * > SHA256SUMS
+          # A draft first, so that nobody sees a release without its packages. A rerun
+          # finds the draft or release and replaces its files.
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "Astrofarer ${GITHUB_REF_NAME#v}" --notes-file ../notes.md
+          gh release upload "$GITHUB_REF_NAME" --clobber -- *
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+
+  copr:
+    name: COPR
+    needs: github
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 300
+    environment: copr
+    steps:
+      - run: dnf install -y copr-cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: astrofarer-source
+      - name: Build in COPR and wait for the result
+        shell: bash
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+          COPR_PROJECT: ${{ vars.COPR_PROJECT }}
+        run: |
+          if [[ -z "$COPR_CONFIG" || -z "$COPR_PROJECT" ]]; then
+            echo '::error::Set COPR_CONFIG and COPR_PROJECT; see "Releases" in DEVELOPMENT.md.'
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$COPR_CONFIG" > "$RUNNER_TEMP/copr"
+          copr-cli --config "$RUNNER_TEMP/copr" build "$COPR_PROJECT" ./*.src.rpm

@@ -5,6 +5,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -16,21 +17,24 @@ jobs:
     container: registry.fedoraproject.org/fedora:45
     timeout-minutes: 50
     steps:
-      - run: >
-          dnf install -y gcc gcc-c++ git clang-devel glib2-devel
-          libxkbcommon-devel jq just pkgconf-pkg-config rpm-build redhat-rpm-config
+      - run: dnf install -y cargo dnf5-plugins git jq rpm-build zstd
       - uses: actions/checkout@v4
-      - run: curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
-        shell: bash
+      - run: dnf builddep -y packaging/astrofarer.spec
       - run: |
-          source "$HOME/.cargo/env"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           ./scripts/package-rpm.sh
           rpm -K --nosignature target/rpm/RPMS/x86_64/*.rpm
           rpm -qp --qf '%{NAME}\n' target/rpm/RPMS/x86_64/*.rpm | grep -Fx astrofarer
           dnf install -y cosmic-files ./target/rpm/RPMS/x86_64/*.rpm
           astrofarer --version
+          mkdir source
+          cp target/rpm/SRPMS/*.src.rpm target/rpm/SOURCES/*.tar.gz source/
         shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astrofarer-source
+          path: source/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: astrofarer-fedora45-x86_64

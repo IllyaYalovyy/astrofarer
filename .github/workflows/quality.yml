@@ -8,6 +8,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -18,7 +19,8 @@ env:
 jobs:
   version:
     name: Version
-    if: github.event_name != 'workflow_dispatch'
+    # A tag has no range of new commits; its commit was checked when it reached main
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

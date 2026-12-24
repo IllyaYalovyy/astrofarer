@@ -31,10 +31,18 @@ Create the file with a list containing this entry if needed.
 
 ## Build the RPM
 
-On Fedora install `rpm-build`, `just`, `jq`, and the development packages in the
-[README](../README.md). Run `./scripts/package-rpm.sh` from a clean checkout.
-The RPM is written to `target/rpm/RPMS/`. Its release includes the UTC build
-time and the source commit.
+On Fedora install the tools and build dependencies, then run the script from a clean
+checkout.
+
+```sh
+sudo dnf install cargo dnf5-plugins git jq rpm-build zstd
+sudo dnf builddep packaging/astrofarer.spec
+./scripts/package-rpm.sh
+```
+
+The RPM is written to `target/rpm/RPMS/` and the source RPM, which builds without
+network access, to `target/rpm/SRPMS/`. Unless the commit has its release tag, the RPM's
+release includes the time of the commit and its hash.
 
 ## Build the DEB
 
