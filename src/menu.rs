@@ -323,7 +323,7 @@ pub fn context_menu(
                     children.push(menu_item(fl!("open-in-new-tab"), Action::OpenInNewTab));
                     if selected_dir == 1 {
                         children.push(menu_item(
-                            fl!("open-in-other-pane"),
+                            fl!("open-in-split-view"),
                             Action::SplitOpenOpposite,
                         ));
                     }
@@ -785,7 +785,7 @@ fn view_menu_items(
             Action::SplitSyncPreview,
             split_view,
         ),
-        menu::Item::Button(fl!("open-in-other-pane"), None, Action::SplitOpenOpposite),
+        menu::Item::Button(fl!("open-in-split-view"), None, Action::SplitOpenOpposite),
         menu::Item::Divider,
         menu_button_optional(
             fl!("gallery-preview"),

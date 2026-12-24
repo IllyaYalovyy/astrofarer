@@ -721,6 +721,36 @@ fn context_menu_offers_moves_which_are_disabled_at_the_ends() {
     );
 }
 
+#[test]
+fn a_favorite_opens_in_the_pane_beside_the_focused_one() {
+    let fixture = Fixture::new();
+    let mut app = fixture.start("alpha");
+    let _runtime = fixture.runtime.enter();
+    let left = app.tab_model.active();
+    let folder =
+        |app: &App, pane: Entity| app.tab_model.data::<Tab>(pane).unwrap().location.clone();
+    let choose = |app: &mut App, row: &str| {
+        let action = NavMenuAction::OpenInSplitView(entity(app, row));
+        let entries = menu_entries(app, row);
+        assert!(
+            entries.iter().any(|&(_, a)| a == action),
+            "{row}: {entries:?}"
+        );
+        let _ = app.update(Message::NavMenuAction(action));
+    };
+
+    choose(&mut app, "bravo");
+    let right = app.split_panes().expect("the window is split").other();
+    assert_eq!(folder(&app, right), Location::Path(fixture.path("bravo")));
+    assert!(app.tab_model.is_active(left), "the focus stays");
+
+    // Already split, the other pane goes there
+    choose(&mut app, &fl!("trash"));
+    assert_eq!(app.split_panes().unwrap().panes, [left, right]);
+    assert_eq!(folder(&app, right), Location::Trash);
+    assert_eq!(folder(&app, left), Location::Path(fixture.path("alpha")));
+}
+
 /// Renders the sidebar before, during and after a move, and the context menus. Saved to
 /// `KTASK_ARTIFACT_DIR` when it is set; use `ICED_TEST_BACKEND=tiny-skia`.
 #[test]

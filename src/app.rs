@@ -376,6 +376,7 @@ pub enum NavMenuAction {
     OpenWith(segmented_button::Entity),
     OpenInNewTab(segmented_button::Entity),
     OpenInNewWindow(segmented_button::Entity),
+    OpenInSplitView(segmented_button::Entity),
     MoveUp(segmented_button::Entity),
     MoveDown(segmented_button::Entity),
     Preview(segmented_button::Entity),
@@ -1832,6 +1833,15 @@ impl App {
             .selected_paths(Some(source))
             .find(|path| path.is_dir())
             .map_or_else(|| tab.location.clone(), Location::Path);
+        self.split_open_beside(source, location)
+    }
+
+    /// Shows `location` in the pane beside that of `source`, opening that pane when the
+    /// window is not split. The focus stays where it is.
+    fn split_open_beside(&mut self, source: Entity, location: Location) -> Task<Message> {
+        if !matches!(self.mode, Mode::App) {
+            return Task::none();
+        }
         let Some(split) = self.split_panes() else {
             if !self.tab_model.is_active(source) {
                 return Task::none();
@@ -3344,6 +3354,14 @@ impl App {
         .into()
     }
 
+    /// What a sidebar entry shows in a tab; a drive that is not mounted has nothing to show.
+    fn nav_location(&self, entity: Entity) -> Option<Location> {
+        if let Some(search) = self.nav_saved_search(entity) {
+            return Some(search.location(self.config.tab.show_hidden));
+        }
+        self.nav_model.data::<Location>(entity).cloned()
+    }
+
     /// The saved search shown by the sidebar row `entity`.
     fn nav_saved_search(&self, entity: Entity) -> Option<SavedSearch> {
         let SavedSearchIndex(i) = self.nav_model.data::<SavedSearchIndex>(entity)?;
@@ -4004,6 +4022,11 @@ impl Application for App {
                         None,
                         NavMenuAction::OpenInNewTab(entity),
                     ),
+                    cosmic::widget::menu::Item::Button(
+                        fl!("open-in-split-view"),
+                        None,
+                        NavMenuAction::OpenInSplitView(entity),
+                    ),
                     cosmic::widget::menu::Item::Divider,
                     cosmic::widget::menu::Item::Button(
                         fl!("change-sidebar-label"),
@@ -4039,6 +4062,13 @@ impl Application for App {
                     None,
                     NavMenuAction::OpenInNewTab(entity),
                 ));
+                if location_opt.is_some() {
+                    items.push(cosmic::widget::menu::Item::Button(
+                        fl!("open-in-split-view"),
+                        None,
+                        NavMenuAction::OpenInSplitView(entity),
+                    ));
+                }
                 items.push(cosmic::widget::menu::Item::Button(
                     fl!("open-in-new-window"),
                     None,
@@ -6793,25 +6823,14 @@ impl Application for App {
                     }
                 }
                 NavMenuAction::OpenInNewTab(entity) => {
-                    if let Some(search) = self.nav_saved_search(entity) {
-                        let location = search.location(self.config.tab.show_hidden);
+                    if let Some(location) = self.nav_location(entity) {
                         return self.open_tab(location, false, None);
                     }
-                    let open_task = match self.nav_model.data::<Location>(entity) {
-                        Some(Location::Network(uri, display_name, path)) => self.open_tab(
-                            Location::Network(uri.clone(), display_name.clone(), path.clone()),
-                            false,
-                            None,
-                        ),
-                        Some(Location::Path(path)) => {
-                            self.open_tab(Location::Path(path.clone()), false, None)
-                        }
-                        Some(Location::Recents) => self.open_tab(Location::Recents, false, None),
-                        Some(Location::Trash) => self.open_tab(Location::Trash, false, None),
-                        _ => Task::none(),
-                    };
-
-                    return open_task;
+                }
+                NavMenuAction::OpenInSplitView(entity) => {
+                    if let Some(location) = self.nav_location(entity) {
+                        return self.split_open_beside(self.tab_model.active(), location);
+                    }
                 }
 
                 NavMenuAction::OpenInNewWindow(entity) => 'open_in_new_window: {

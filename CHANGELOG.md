@@ -19,8 +19,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - In split view the focused pane has a thicker accent outline, and selections
   in the other pane are drawn muted. **F6** (View -> Switch pane) moves the
   focus to the other pane, **Ctrl+U** (View -> Swap panes) swaps the sides and
-  **Ctrl+Shift+Enter** (Open in other pane) shows the selected folder, or the
+  **Ctrl+Shift+Enter** (Open in split view) shows the selected folder, or the
   current one, in the other pane, splitting the window first if needed. The
+  context menus of folders and of sidebar entries offer it as well. The
   focus stays where it was, so shortcuts keep acting on the outlined pane.
 - In split view, **View -> Compare folders** (Shift+F2) marks how the two
   folders differ, matching entries by name (in search results, by their path
