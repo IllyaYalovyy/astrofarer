@@ -7,6 +7,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Searches can be narrowed down further, and all filters can be combined:
+  - `modified<6h` finds what changed in the last 6 hours and `modified>30d` what did
+    not change for 30 days (`m`, `h`, `d`, `w`, `y`). `created` works the same.
+  - `modified:today`, `modified:2026-12` or `modified>=2026-12-01` compare dates.
+  - `audio:`, `video:`, `image:`, `document:`, `archive:` and `code:` find a kind of
+    file, as in `audio: beethoven`.
+  - `-draft`, `-type:pdf` or `-in:backup` leave out a word, a type or a folder with all
+    below it. `in:reports` finds only what is below a folder of that name.
 - The path bar has a button that opens the parent folder (Alt+Up) and one that
   copies the path of the current folder.
 - The header has buttons for grid view, list view, sorting and split view, which
@@ -161,6 +169,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The words of a search are found in any order: `annual report` also finds
+  "Report annual.txt". Put them in quotes, `"annual report"`, to find them exactly so.
+  This also applies to saved searches.
 - The path bar looks the same on every filesystem: it starts with the home folder
   or the mount that holds the current folder, under the name of its bookmark if
   there is one. Network folders show each folder below their mount, and Alt+Up

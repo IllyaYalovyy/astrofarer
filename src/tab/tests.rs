@@ -3323,6 +3323,7 @@ fn a_search_without_a_pdf_extractor_says_so_until_it_is_left() -> io::Result<()>
     );
     let missing = crate::scan::SearchOutcome {
         pdf_extractor_missing: true,
+        ..Default::default()
     };
     let shown = |tab: &Tab, render: Option<&str>| {
         let key_binds = HashMap::new();

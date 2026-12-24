@@ -6,6 +6,7 @@ empty-folder-hidden = Empty folder (has hidden items)
 no-results = No results found
 searching = Searching...
 search-pdf-extractor-missing = PDF files were not searched: install {$program} (poppler-utils) to search their text.
+search-creation-time-missing = Files whose creation time is not known on this drive were left out.
 search-stopped-partial = The search was stopped. These results are partial.
 filesystem = Filesystem
 home = Home

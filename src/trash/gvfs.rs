@@ -11,7 +11,7 @@ use crate::err_str;
 use crate::item::{Item, ItemMetadata, ItemState, ItemThumbnail, SearchItem, folder_icon};
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
-use crate::scan::SearchQuery;
+use crate::scan::{EntryFacts, SearchQuery};
 use crate::trash::{Trash, TrashExt, TrashItemSize, trash_files_dir};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -351,8 +351,17 @@ impl TrashExt for Trash {
                 TrashItemSize::Bytes(bytes) => (false, bytes),
                 TrashItemSize::Entries(_) => (true, 0),
             };
+            let original_folder = entry.original_path.parent().unwrap_or(Path::new("/"));
+            let facts = EntryFacts {
+                name: &name,
+                is_dir,
+                size: bytes,
+                modified: None,
+                created: None,
+            };
             if query.matches_name(&name)
-                && query.matches_filters(&name, is_dir, bytes)
+                && query.matches_folder(Path::new("/"), original_folder)
+                && query.matches_filters(&facts)
                 && !callback(SearchItem::Trash(entry, size))
             {
                 break;

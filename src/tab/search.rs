@@ -15,8 +15,8 @@ use crate::config::IconSizes;
 use crate::item::Item;
 use crate::location::{Location, SearchLocation};
 use crate::scan::{
-    MAX_SEARCH_RESULTS, SearchFeed, SearchOutcome, SearchProgress, SearchQuery, TreeIndex,
-    scan_search,
+    EntryFacts, MAX_SEARCH_RESULTS, SearchFeed, SearchOutcome, SearchProgress, SearchQuery,
+    TreeIndex, scan_search,
 };
 
 /// How long a term must stand before names are searched, so that a word typed at once is
@@ -225,13 +225,19 @@ impl Tab {
         }
 
         let mut items = earlier.unwrap_or_default();
-        // A name tells nothing about the contents.
+        // Items do not tell enough about the other filters.
         items.retain(|item| {
             query.as_ref().is_some_and(|query| {
                 let size = item.metadata.file_size().unwrap_or_default();
-                !query.searches_contents()
+                query.needs_only_basic_facts()
                     && query.matches_name(&item.name)
-                    && query.matches_filters(&item.name, item.metadata.is_dir(), size)
+                    && query.matches_filters(&EntryFacts {
+                        name: &item.name,
+                        is_dir: item.metadata.is_dir(),
+                        size,
+                        modified: None,
+                        created: None,
+                    })
             })
         });
         for item in &mut items {
@@ -395,5 +401,10 @@ impl Tab {
     /// Whether the finished search left out PDFs for want of a program to read them.
     pub(super) fn search_missed_pdfs(&self) -> bool {
         matches!(self.location, Location::Search(..)) && self.search.outcome.pdf_extractor_missing
+    }
+
+    /// Whether the finished search left out files whose creation time is not known.
+    pub(super) fn search_missed_creation_times(&self) -> bool {
+        matches!(self.location, Location::Search(..)) && self.search.outcome.creation_time_missing
     }
 }

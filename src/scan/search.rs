@@ -1,3 +1,4 @@
+use jiff::Zoned;
 use regex::Regex;
 use rustc_hash::FxHashMap;
 use rustix::process::{Pid, Signal, kill_process};
@@ -9,10 +10,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::item::SearchItem;
 use crate::location::SearchLocation;
+use crate::scan::filter::{TimeRange, kind_extensions, split_words, unquote};
 use crate::scan::local_search::{self, IndexedContent};
 use crate::scan::search_feed::MAX_SEARCH_RESULTS;
 use crate::scan::tree_index::{IndexedFolder, POLL, TreeIndex};
@@ -36,6 +38,8 @@ enum TypeFilter {
     File,
     /// A MIME top-level type, such as `image`.
     Category(String),
+    /// Any of the extensions of a kind of files, such as `document`.
+    Kind(&'static [&'static str]),
     /// A full MIME type, such as `image/png`.
     Mime(String),
     /// A file name extension without the leading dot, such as `pdf` or `tar.gz`.
@@ -49,6 +53,7 @@ impl TypeFilter {
             "" => return None,
             "folder" | "folders" | "dir" | "directory" => Self::Folder,
             "file" | "files" => Self::File,
+            kind if let Some(extensions) = kind_extensions(kind) => Self::Kind(extensions),
             category if MIME_CATEGORIES.contains(&category) => Self::Category(value),
             mime => match mime.split_once('/') {
                 Some((category, "*")) if !category.is_empty() => {
@@ -74,14 +79,52 @@ impl TypeFilter {
             Self::Mime(essence) => mime_guess::from_path(name)
                 .iter()
                 .any(|mime| mime.essence_str().eq_ignore_ascii_case(essence)),
-            Self::Extension(extension) => {
-                let name = name.to_ascii_lowercase();
-                name.len() > extension.len() + 1
-                    && name.ends_with(extension.as_str())
-                    && name[..name.len() - extension.len()].ends_with('.')
-            }
+            Self::Extension(extension) => has_extension(name, extension),
+            Self::Kind(extensions) => extensions
+                .iter()
+                .any(|extension| has_extension(name, extension)),
         }
     }
+}
+
+/// Whether `name` ends with a dot and the lowercase `extension`, and is more than that.
+fn has_extension(name: &str, extension: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(extension)
+        .and_then(|stem| stem.strip_suffix('.'))
+        .is_some_and(|stem| !stem.is_empty())
+}
+
+/// Parses `type:pdf,image` or a kind such as `audio:`, which may be followed by a name.
+fn parse_types(word: &str) -> Option<(Vec<TypeFilter>, &str)> {
+    let (filter, value) = word.split_once(':')?;
+    let filter = filter.to_ascii_lowercase();
+    if filter == "type" {
+        let types = value
+            .split(',')
+            .map(TypeFilter::parse)
+            .collect::<Option<_>>()?;
+        return Some((types, ""));
+    }
+    let is_kind = matches!(filter.as_str(), "audio" | "video" | "image")
+        || kind_extensions(&filter).is_some();
+    is_kind.then(|| (TypeFilter::parse(&filter).into_iter().collect(), value))
+}
+
+/// Parses `in:FOLDER` into the lowercase name of the folder.
+fn parse_folder(word: &str) -> Option<String> {
+    let (filter, folder) = word.split_once(':')?;
+    let folder = unquote(folder).trim_end_matches('/');
+    (filter.eq_ignore_ascii_case("in") && !folder.is_empty()).then(|| folder.to_lowercase())
+}
+
+/// Finds `text` in a name, ignoring case.
+fn name_regex(text: &str) -> Option<Regex> {
+    regex::RegexBuilder::new(&regex::escape(text))
+        .case_insensitive(true)
+        .build()
+        .inspect_err(|err| log::warn!("failed to search for {text:?}: {err}"))
+        .ok()
 }
 
 /// Parses a size such as `512`, `10MB`, `1.5GB` or `4KiB` into bytes. Units
@@ -428,49 +471,68 @@ fn contains_phrases(
     }
 }
 
-/// Splits a search term into words at whitespace. `content:"…"` is one word up
-/// to the closing quote, or to the end of the term without one.
-fn split_words(term: &str) -> Vec<&str> {
-    const CONTENT_QUOTE: &str = "content:\"";
-    let mut words = Vec::new();
-    let mut rest = term.trim_start();
-    while !rest.is_empty() {
-        let end = if rest
-            .get(..CONTENT_QUOTE.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(CONTENT_QUOTE))
-        {
-            rest[CONTENT_QUOTE.len()..]
-                .find('"')
-                .map_or(rest.len(), |quote| CONTENT_QUOTE.len() + quote + 1)
-        } else {
-            rest.find(char::is_whitespace).unwrap_or(rest.len())
-        };
-        words.push(&rest[..end]);
-        rest = rest[end..].trim_start();
+/// What the filters of a search judge an entry by.
+#[derive(Clone, Copy, Debug)]
+pub struct EntryFacts<'a> {
+    pub name: &'a str,
+    pub is_dir: bool,
+    /// In bytes; ignored for folders.
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+}
+
+impl<'a> EntryFacts<'a> {
+    fn new(name: &'a str, metadata: &fs::Metadata) -> Self {
+        Self {
+            name,
+            is_dir: metadata.is_dir(),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+        }
     }
-    words
 }
 
 /// A filename search with optional filters, parsed from the search term.
 ///
-/// Words of the form `type:VALUE[,VALUE…]` keep results of any listed type: a
-/// file name extension (`pdf`, `.tar.gz`), a MIME type (`image/png`), a MIME
-/// category (`image`, `audio`, `video`, `text`, …), `file` or `folder`.
-/// Words of the form `size>=N`, `size<=N`, `size>N` or `size<N` keep files
-/// within that size and drop folders. `content:WORD` or `content:"a phrase"`
-/// keeps plain text files and PDFs containing it, ignoring case; only these
-/// words read files, and PDFs only with [`PDF_EXTRACTOR`] installed. All
-/// filters must match. The remaining
-/// words are matched as one case-insensitive part of the name; without them,
-/// every name matches. Words that are not valid filters are part of the name.
-#[derive(Clone, Debug)]
+/// Plain words must all be part of the name, in any order and ignoring case;
+/// `"two words"` in quotes are one. The other words are filters, which must
+/// all match:
+///
+/// - `type:VALUE[,VALUE…]` keeps results of any listed type: a file name
+///   extension (`pdf`, `.tar.gz`), a MIME type (`image/png`), a MIME category
+///   (`image`, `audio`, `video`, `text`, …), `document`, `archive`, `code`,
+///   `file` or `folder`. `audio:`, `video:`, `image:`, `document:`, `archive:`
+///   and `code:` are short for these, and may be followed by a name.
+/// - `size>=N`, `size<=N`, `size>N` or `size<N` keep files within that size
+///   and drop folders.
+/// - `modified` and `created` are followed by a [`TimeRange`].
+/// - `in:FOLDER` keeps what is anywhere below a folder of that name.
+/// - `content:WORD` or `content:"a phrase"` keeps plain text files and PDFs
+///   containing it, ignoring case; only these words read files, and PDFs only
+///   with [`PDF_EXTRACTOR`] installed.
+///
+/// `-` before a plain word, `type:`, a kind or `in:` drops what matches it.
+/// Words that are not valid filters are part of the name.
+#[derive(Clone, Debug, Default)]
 pub struct SearchQuery {
-    name: Regex,
+    /// Texts the name must all contain.
+    names: Vec<Regex>,
+    /// Texts the name must not contain.
+    excluded_names: Vec<Regex>,
     types: Vec<TypeFilter>,
+    excluded_types: Vec<TypeFilter>,
     /// Smallest size kept, in bytes.
     min_size: Option<u64>,
     /// Size from which files are dropped, in bytes.
     max_size_exclusive: Option<u64>,
+    modified: Option<TimeRange>,
+    created: Option<TimeRange>,
+    /// Lowercase names of folders that results must be below.
+    folders: Vec<String>,
+    /// Lowercase names of folders left out with all below them.
+    excluded_folders: Vec<String>,
     /// Phrases that file contents must all contain.
     contents: Vec<ContentPhrase>,
 }
@@ -478,89 +540,107 @@ pub struct SearchQuery {
 impl SearchQuery {
     /// Parses `term`, or returns `None` if it searches for nothing.
     pub fn parse(term: &str) -> Option<Self> {
-        let mut types = Vec::new();
-        let mut min_size: Option<u64> = None;
-        let mut max_size_exclusive: Option<u64> = None;
-        let mut contents = Vec::new();
-        let mut name_words = Vec::new();
-        let mut has_filter = false;
+        Self::parse_at(term, &Zoned::now())
+    }
 
-        for word in split_words(term) {
-            let lower = word.to_ascii_lowercase();
-            if lower.starts_with("content:") {
-                let value = &word["content:".len()..];
-                let phrase = match value.strip_prefix('"') {
-                    Some(quoted) => quoted.strip_suffix('"').unwrap_or(quoted),
-                    None => value,
-                };
-                if !phrase.is_empty() {
-                    contents.push(ContentPhrase::new(phrase)?);
-                    has_filter = true;
-                    continue;
-                }
-            } else if let Some(values) = lower.strip_prefix("type:") {
-                let parsed: Option<Vec<_>> = values.split(',').map(TypeFilter::parse).collect();
-                if let Some(parsed) = parsed {
-                    types.extend(parsed);
-                    has_filter = true;
-                    continue;
-                }
-            } else if let Some(rest) = lower.strip_prefix("size") {
-                let bound = if let Some(value) = rest.strip_prefix(">=") {
-                    parse_size(value).map(|size| (Some(size), None))
-                } else if let Some(value) = rest.strip_prefix("<=") {
-                    parse_size(value).map(|size| (None, Some(size.saturating_add(1))))
-                } else if let Some(value) = rest.strip_prefix('>') {
-                    parse_size(value).map(|size| (Some(size.saturating_add(1)), None))
-                } else if let Some(value) = rest.strip_prefix('<') {
-                    parse_size(value).map(|size| (None, Some(size)))
-                } else {
-                    None
-                };
-                if let Some((min, max)) = bound {
-                    if let Some(min) = min {
-                        min_size = Some(min_size.map_or(min, |old| old.max(min)));
-                    }
-                    if let Some(max) = max {
-                        max_size_exclusive =
-                            Some(max_size_exclusive.map_or(max, |old| old.min(max)));
-                    }
-                    has_filter = true;
-                    continue;
-                }
-            }
-            name_words.push(word);
-        }
-
-        // Without filters the whole term is the name, exactly as typed.
-        let name = if has_filter {
-            name_words.join(" ")
-        } else {
-            term.to_string()
-        };
-        if name.is_empty() && !has_filter {
+    /// [`Self::parse`] with ages counted back from `now`.
+    fn parse_at(term: &str, now: &Zoned) -> Option<Self> {
+        let words = split_words(term);
+        if words.is_empty() {
             return None;
         }
-
-        let pattern = regex::escape(&name);
-        let name = match regex::RegexBuilder::new(&pattern)
-            .case_insensitive(true)
-            .build()
-        {
-            Ok(ok) => ok,
-            Err(err) => {
-                log::warn!("failed to parse regex {pattern:?}: {err}");
+        let mut query = Self::default();
+        for word in words {
+            let excluded = word.strip_prefix('-').filter(|word| !word.is_empty());
+            let parsed = match excluded {
+                Some(word) => query.exclude(word),
+                None => query.add_filter(word, now) || query.add_name(word),
+            };
+            if !parsed {
                 return None;
             }
-        };
+        }
+        Some(query)
+    }
 
-        Some(Self {
-            name,
-            types,
-            min_size,
-            max_size_exclusive,
-            contents,
-        })
+    /// Adds the filter `word`. Returns `false` if it is none.
+    fn add_filter(&mut self, word: &str, now: &Zoned) -> bool {
+        let lower = word.to_ascii_lowercase();
+        if let Some((types, name)) = parse_types(word) {
+            self.types.extend(types);
+            return name.is_empty() || self.add_name(name);
+        }
+        if lower.starts_with("content:") {
+            let phrase = unquote(&word["content:".len()..]);
+            let phrase = Some(phrase).filter(|phrase| !phrase.is_empty());
+            let Some(phrase) = phrase.and_then(ContentPhrase::new) else {
+                return false;
+            };
+            self.contents.push(phrase);
+            return true;
+        }
+        if let Some(folder) = parse_folder(word) {
+            self.folders.push(folder);
+            return true;
+        }
+        for (filter, range) in [
+            ("modified", &mut self.modified),
+            ("created", &mut self.created),
+        ] {
+            if let Some(bound) = lower.strip_prefix(filter)
+                && let Some(bound) = TimeRange::parse(bound, now)
+            {
+                *range = Some(range.map_or(bound, |range| range.and(bound)));
+                return true;
+            }
+        }
+        lower
+            .strip_prefix("size")
+            .is_some_and(|bound| self.add_size(bound))
+    }
+
+    fn add_size(&mut self, bound: &str) -> bool {
+        let (min, max) = if let Some(value) = bound.strip_prefix(">=") {
+            (parse_size(value), None)
+        } else if let Some(value) = bound.strip_prefix("<=") {
+            (None, parse_size(value).map(|size| size.saturating_add(1)))
+        } else if let Some(value) = bound.strip_prefix('>') {
+            (parse_size(value).map(|size| size.saturating_add(1)), None)
+        } else if let Some(value) = bound.strip_prefix('<') {
+            (None, parse_size(value))
+        } else {
+            (None, None)
+        };
+        self.min_size = self.min_size.max(min);
+        if let Some(max) = max {
+            self.max_size_exclusive = Some(self.max_size_exclusive.map_or(max, |old| old.min(max)));
+        }
+        min.is_some() || max.is_some()
+    }
+
+    fn add_name(&mut self, word: &str) -> bool {
+        let name = name_regex(unquote(word));
+        self.names.extend(name.clone());
+        name.is_some()
+    }
+
+    /// Drops what `word` matches.
+    fn exclude(&mut self, word: &str) -> bool {
+        if let Some((types, "")) = parse_types(word) {
+            self.excluded_types.extend(types);
+        } else if let Some(folder) = parse_folder(word) {
+            self.excluded_folders.push(folder);
+        } else {
+            let name = unquote(word);
+            // An empty text, as in a quote just opened, is part of every name
+            if !name.is_empty() {
+                let Some(name) = name_regex(name) else {
+                    return false;
+                };
+                self.excluded_names.push(name);
+            }
+        }
+        true
     }
 
     /// Whether the search reads file contents.
@@ -568,15 +648,78 @@ impl SearchQuery {
         !self.contents.is_empty()
     }
 
-    /// Whether the name part of the search matches `name`.
-    pub fn matches_name(&self, name: &str) -> bool {
-        self.name.is_match(name)
+    /// Whether the name, type and size of an entry tell if it is a result.
+    pub fn needs_only_basic_facts(&self) -> bool {
+        self.contents.is_empty()
+            && self.modified.is_none()
+            && self.created.is_none()
+            && self.folders.is_empty()
+            && self.excluded_folders.is_empty()
     }
 
-    /// Whether an entry with a matching name passes the type and size filters.
-    /// `size` is in bytes and ignored for folders.
-    pub fn matches_filters(&self, name: &str, is_dir: bool, size: u64) -> bool {
-        if !self.types.is_empty() && !self.types.iter().any(|ty| ty.matches(name, is_dir)) {
+    /// Whether the name part of the search matches `name`.
+    pub fn matches_name(&self, name: &str) -> bool {
+        self.names.iter().all(|regex| regex.is_match(name))
+            && !self.excluded_names.iter().any(|regex| regex.is_match(name))
+    }
+
+    /// Whether the entries of `folder` can be results of a search in `root`.
+    pub fn matches_folder(&self, root: &Path, folder: &Path) -> bool {
+        self.folders.is_empty() && self.excluded_folders.is_empty() || {
+            let above: Vec<_> = folder
+                .strip_prefix(root)
+                .unwrap_or(folder)
+                .iter()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .collect();
+            self.folders.iter().all(|folder| above.contains(folder))
+                && !self
+                    .excluded_folders
+                    .iter()
+                    .any(|folder| above.contains(folder))
+        }
+    }
+
+    /// Whether `folder` or one above it, up to `root`, is excluded.
+    fn excludes_folder(&self, root: &Path, folder: &Path) -> bool {
+        !self.excluded_folders.is_empty()
+            && folder
+                .strip_prefix(root)
+                .unwrap_or(folder)
+                .iter()
+                .any(|name| {
+                    let name = name.to_string_lossy().to_lowercase();
+                    self.excluded_folders.contains(&name)
+                })
+    }
+
+    /// Whether an entry with a matching name in a matching folder passes the
+    /// other filters, except for contents.
+    pub fn matches_filters(&self, entry: &EntryFacts<'_>) -> bool {
+        self.matches_all_but_creation(entry)
+            && self
+                .created
+                .is_none_or(|created| entry.created.is_some_and(|time| created.contains(time)))
+    }
+
+    /// Whether only the missing creation time keeps an entry from passing.
+    fn lacks_creation_time(&self, entry: &EntryFacts<'_>) -> bool {
+        self.created.is_some() && entry.created.is_none() && self.matches_all_but_creation(entry)
+    }
+
+    fn matches_all_but_creation(&self, entry: &EntryFacts<'_>) -> bool {
+        let &EntryFacts {
+            name,
+            is_dir,
+            size,
+            modified,
+            ..
+        } = entry;
+        let is_type = |filter: &TypeFilter| filter.matches(name, is_dir);
+        if !self.types.is_empty() && !self.types.iter().any(is_type)
+            || self.excluded_types.iter().any(is_type)
+            || is_dir && self.excluded_folders.contains(&name.to_lowercase())
+        {
             return false;
         }
         if self.min_size.is_some() || self.max_size_exclusive.is_some() {
@@ -589,7 +732,19 @@ impl SearchQuery {
                 return false;
             }
         }
-        true
+        self.modified
+            .is_none_or(|range| modified.is_some_and(|time| range.contains(time)))
+    }
+
+    /// [`Self::matches_filters`], noting in `progress` if a creation time was needed but is
+    /// not known.
+    fn passes(&self, entry: &EntryFacts<'_>, progress: &SearchProgress) -> bool {
+        if self.lacks_creation_time(entry) {
+            progress
+                .creation_time_missing
+                .store(true, Ordering::Relaxed);
+        }
+        self.matches_filters(entry)
     }
 
     /// Whether an entry with a matching name passes all filters, reading the
@@ -602,7 +757,7 @@ impl SearchQuery {
         reader: &ContentReader<'_>,
         progress: &SearchProgress,
     ) -> bool {
-        if !self.matches_filters(name, metadata.is_dir(), metadata.len()) {
+        if !self.passes(&EntryFacts::new(name, metadata), progress) {
             return false;
         }
         if self.contents.is_empty() {
@@ -686,6 +841,8 @@ pub struct SearchOutcome {
     /// PDFs were left out of a content search because [`PDF_EXTRACTOR`] is
     /// not installed.
     pub pdf_extractor_missing: bool,
+    /// Entries were left out as the drive does not tell when they were created.
+    pub creation_time_missing: bool,
 }
 
 /// How far a running search got, counted while it runs and read by the
@@ -696,6 +853,8 @@ pub struct SearchProgress {
     checked: AtomicU64,
     /// Files whose contents were checked, read or answered by the index.
     read: AtomicU64,
+    /// An entry was left out as its creation time is not known.
+    creation_time_missing: AtomicBool,
 }
 
 impl SearchProgress {
@@ -737,6 +896,7 @@ struct KnownEntry {
 
 /// One search of a [`TreeIndex`], shared by its threads.
 struct TreeSearch<'a, F> {
+    root: &'a Path,
     tree: &'a TreeIndex,
     query: &'a SearchQuery,
     reader: &'a ContentReader<'a>,
@@ -805,6 +965,9 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
         self.progress
             .checked
             .fetch_add(folder.len() as u64, Ordering::Relaxed);
+        if !self.query.matches_folder(self.root, folder.path()) {
+            return true;
+        }
         for (position, name) in folder.names() {
             if self.cancelled.load(Ordering::Relaxed) {
                 return false;
@@ -834,6 +997,9 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
         }
         while let Some(path) = self.next_unkept() {
             let _listed = Listed(self);
+            if self.query.excludes_folder(self.root, &path) {
+                continue;
+            }
             self.tree
                 .list(&path, self.cancelled, &mut |part, subfolders| {
                     if !subfolders.is_empty() {
@@ -877,10 +1043,14 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
         let item = match item {
             #[cfg(feature = "gvfs")]
             SearchItem::Gvfs(path, info) => {
-                if !self
-                    .query
-                    .matches_filters(&info.name, info.is_dir, info.size())
-                {
+                let facts = EntryFacts {
+                    name: &info.name,
+                    is_dir: info.is_dir,
+                    size: info.size(),
+                    modified: info.modified(),
+                    created: info.created(),
+                };
+                if !self.query.passes(&facts, self.progress) {
                     return;
                 }
                 if !self.query.searches_contents() {
@@ -992,6 +1162,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             };
             let known = tree
                 .earlier_entries(|name| query.matches_name(name))
+                .filter(|(folder, _)| query.matches_folder(tab_path, folder.path()))
                 .take(MAX_LOOKED_UP)
                 .map(|(folder, position)| {
                     let entry = KnownEntry {
@@ -1003,6 +1174,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                 })
                 .collect();
             TreeSearch {
+                root: tab_path,
                 tree,
                 query: &query,
                 reader: &reader,
@@ -1038,7 +1210,10 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                     let file_name = path.file_name();
                     if let Some(file_name) = file_name {
                         let file_name = file_name.to_string_lossy();
-                        if query.matches_name(&file_name) {
+                        let folder = path.parent().unwrap_or(&path);
+                        if query.matches_name(&file_name)
+                            && query.matches_folder(Path::new("/"), folder)
+                        {
                             match path.metadata() {
                                 Ok(metadata) => {
                                     if query.matches_entry(
@@ -1081,6 +1256,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     }
     SearchOutcome {
         pdf_extractor_missing: reader.pdf_skipped.load(Ordering::Relaxed),
+        creation_time_missing: progress.creation_time_missing.load(Ordering::Relaxed),
     }
 }
 
@@ -1285,6 +1461,94 @@ mod tests {
         }
     }
 
+    #[test]
+    fn words_match_in_any_order_and_can_be_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in [
+            "annual report.txt",
+            "Report annual.txt",
+            "annual draft report.txt",
+            "-x.txt",
+        ] {
+            write(root, name, 1);
+        }
+        assert_eq!(
+            search(root, "annual report"),
+            [
+                "Report annual.txt",
+                "annual draft report.txt",
+                "annual report.txt"
+            ]
+        );
+        assert_eq!(search(root, "\"annual report\""), ["annual report.txt"]);
+        assert_eq!(
+            search(root, "report -draft"),
+            ["Report annual.txt", "annual report.txt"]
+        );
+        assert_eq!(
+            search(root, "annual -\"annual report\" -draft"),
+            ["Report annual.txt"]
+        );
+        assert_eq!(search(root, "\"-x\""), ["-x.txt"]);
+        assert_eq!(search(root, "txt -\"").len(), 4, "a quote just opened");
+        assert!(search(root, "  ").is_empty());
+    }
+
+    #[test]
+    fn folders_can_be_chosen_and_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        // The searched folder has the name too, which must not matter
+        let root = dir.path().join("skip");
+        for name in [
+            "a.txt",
+            "Skip/a.txt",
+            "deep/skip/more/a.txt",
+            "deep/a.txt",
+            "my dir/a.txt",
+        ] {
+            write(&root, name, 1);
+        }
+        let expected = ["a.txt", "deep/a.txt", "my dir/a.txt"];
+        assert_eq!(search(&root, "a.txt -in:skip"), expected);
+        assert_eq!(search(&root, "type:folder -in:SKIP"), ["deep", "my dir"]);
+        assert_eq!(
+            search(&root, "a.txt in:deep"),
+            ["deep/a.txt", "deep/skip/more/a.txt"]
+        );
+        assert_eq!(search(&root, "in:\"my dir\""), ["my dir/a.txt"]);
+        // The same where the index has no memory
+        let memory: &'static IndexMemory = Box::leak(Box::new(IndexMemory::new(0)));
+        let tree = TreeIndex::open_in(memory, &root, false);
+        let progress = SearchProgress::default();
+        assert_eq!(
+            search_tree(&root, "a.txt -in:skip", &tree, &progress),
+            expected
+        );
+    }
+
+    #[test]
+    fn files_are_found_by_their_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "new.txt", 1);
+        write(root, "old.txt", 1);
+        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(root.join("old.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(search(root, "modified<6h"), ["new.txt"]);
+        assert_eq!(search(root, "modified>1d txt"), ["old.txt"]);
+        assert_eq!(search(root, "modified>1d modified<3d"), ["old.txt"]);
+        assert!(search(root, "modified>3d").is_empty());
+        if fs::metadata(root).unwrap().created().is_ok() {
+            assert_eq!(search(root, "created<1h"), ["new.txt", "old.txt"]);
+        }
+    }
+
     /// Selecting all results to delete them must not take the searched folder with them.
     #[test]
     fn the_searched_folder_is_not_among_the_results() {
@@ -1473,6 +1737,7 @@ mod tests {
         let root = dir.path();
         let missing = SearchOutcome {
             pdf_extractor_missing: true,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -1676,6 +1941,7 @@ mod tests {
             ],
             SearchOutcome {
                 pdf_extractor_missing: true,
+                ..Default::default()
             },
         );
         assert_eq!(search_indexed(&root, term, &bus.address), direct);
@@ -1956,30 +2222,73 @@ mod tests {
         assert_eq!(parse_size("99999999999TB"), None);
     }
 
+    fn facts(name: &str, is_dir: bool, size: u64) -> EntryFacts<'_> {
+        EntryFacts {
+            name,
+            is_dir,
+            size,
+            modified: None,
+            created: None,
+        }
+    }
+
+    #[test]
+    fn kinds_can_be_chosen_and_excluded() {
+        let keeps = |term: &str, name: &str| {
+            let query = SearchQuery::parse(term).unwrap();
+            query.matches_name(name) && query.matches_filters(&facts(name, false, 0))
+        };
+        assert!(keeps("audio:", "a.mp3") && !keeps("audio:", "a.mp4"));
+        assert!(keeps("audio: beethoven", "Beethoven 5.flac"));
+        assert!(keeps("audio:beethoven", "Beethoven 5.flac"));
+        assert!(!keeps("audio:beethoven", "Bach.flac"));
+        assert!(keeps("document:", "a.EPUB") && !keeps("document:", "a.png"));
+        assert!(keeps("archive: code:", "a.rs") && keeps("archive: code:", "a.tar.gz"));
+        assert!(!keeps("-image:", "a.png") && keeps("-image:", "a.txt"));
+        assert!(!keeps("document: -type:pdf", "a.pdf") && keeps("document: -type:pdf", "a.odt"));
+        assert!(!keeps("code:", ".rs") && !keeps("type:code", "rs"));
+    }
+
+    #[test]
+    fn a_creation_time_that_is_not_known_is_noted() {
+        let query = SearchQuery::parse("created<1d type:txt").unwrap();
+        let progress = SearchProgress::default();
+        let noted = || progress.creation_time_missing.load(Ordering::Relaxed);
+        assert!(!query.passes(&facts("a.pdf", false, 0), &progress));
+        assert!(!noted(), "left out for its type");
+        let known = EntryFacts {
+            created: Some(SystemTime::now()),
+            ..facts("a.txt", false, 0)
+        };
+        assert!(query.passes(&known, &progress) && !noted());
+        assert!(!query.passes(&facts("a.txt", false, 0), &progress));
+        assert!(noted());
+    }
+
     #[test]
     fn matches_types_and_size_bounds() {
         let query = SearchQuery::parse("type:tar.gz,text/plain,video/*").unwrap();
         assert!(query.matches_name("anything"));
-        assert!(query.matches_filters("backup.TAR.GZ", false, 0));
-        assert!(!query.matches_filters("backup.gz", false, 0));
-        assert!(!query.matches_filters("tar.gz", false, 0));
-        assert!(query.matches_filters("notes.txt", false, 0));
-        assert!(query.matches_filters("clip.mp4", false, 0));
-        assert!(!query.matches_filters("photo.png", false, 0));
-        assert!(!query.matches_filters("notes.txt", true, 0));
+        assert!(query.matches_filters(&facts("backup.TAR.GZ", false, 0)));
+        assert!(!query.matches_filters(&facts("backup.gz", false, 0)));
+        assert!(!query.matches_filters(&facts("tar.gz", false, 0)));
+        assert!(query.matches_filters(&facts("notes.txt", false, 0)));
+        assert!(query.matches_filters(&facts("clip.mp4", false, 0)));
+        assert!(!query.matches_filters(&facts("photo.png", false, 0)));
+        assert!(!query.matches_filters(&facts("notes.txt", true, 0)));
 
         let query = SearchQuery::parse("size>10 size>=5 size<100 size<=200").unwrap();
-        assert!(!query.matches_filters("a", false, 10));
-        assert!(query.matches_filters("a", false, 11));
-        assert!(query.matches_filters("a", false, 99));
-        assert!(!query.matches_filters("a", false, 100));
-        assert!(!query.matches_filters("a", true, 50));
+        assert!(!query.matches_filters(&facts("a", false, 10)));
+        assert!(query.matches_filters(&facts("a", false, 11)));
+        assert!(query.matches_filters(&facts("a", false, 99)));
+        assert!(!query.matches_filters(&facts("a", false, 100)));
+        assert!(!query.matches_filters(&facts("a", true, 50)));
 
         let query = SearchQuery::parse("size<0").unwrap();
-        assert!(!query.matches_filters("empty", false, 0));
+        assert!(!query.matches_filters(&facts("empty", false, 0)));
 
         let query = SearchQuery::parse("type:file").unwrap();
-        assert!(query.matches_filters("a", false, 0));
-        assert!(!query.matches_filters("a", true, 0));
+        assert!(query.matches_filters(&facts("a", false, 0)));
+        assert!(!query.matches_filters(&facts("a", true, 0)));
     }
 }

@@ -286,6 +286,10 @@ impl GvfsInfo {
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(self.mtime))
     }
 
+    pub fn created(&self) -> Option<SystemTime> {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(self.crtime_opt?))
+    }
+
     /// Bytes allocated for its texts.
     pub(crate) fn text_bytes(&self) -> usize {
         self.name.capacity()

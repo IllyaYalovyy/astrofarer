@@ -68,6 +68,10 @@ impl IndexedFolder {
         }
     }
 
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn push(&mut self, name: &str) {
         self.names.push_str(name);
         self.ends.push(self.names.len() as u32);

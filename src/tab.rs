@@ -5013,6 +5013,9 @@ impl Tab {
                 program = crate::scan::PDF_EXTRACTOR
             ));
         }
+        if self.search_missed_creation_times() {
+            search_notes.push(fl!("search-creation-time-missing"));
+        }
         for note in search_notes {
             tab_column = tab_column.push(
                 widget::layer_container(

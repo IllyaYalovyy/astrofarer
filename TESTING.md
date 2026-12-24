@@ -146,6 +146,8 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Settings -> Type to Search affects behavior as designed.
 - [ ] In a disposable folder, search `report type:pdf size>=1KB size<=10KB`: only PDFs named report of 1 to 10 KB
       appear, including those in subfolders. Without filters, the same name search finds them all again.
+- [ ] In a disposable folder with old and new files, `modified<1h`, `document: -draft` and `-in:backup` find only
+      what they say. On a drive that keeps no creation times (FAT over a network), `created<1d` says files were left out.
 - [ ] On a connected network drive with a few hundred files in subfolders, type a search word letter by letter:
       the window keeps responding (scroll, open a menu) throughout, "Searching..." shows until something is found,
       results appear while the search goes on, and those matching the longer word stay in place. Disconnect the
