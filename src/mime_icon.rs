@@ -15,10 +15,14 @@ struct MimeIconKey {
     size: u16,
 }
 
+/// The system's MIME types. Kept apart from the icons, whose lock would otherwise be held
+/// while a file is read to guess its type, and with it any window that draws an icon.
+pub static SHARED_MIME_INFO: LazyLock<xdg_mime::SharedMimeInfo> =
+    LazyLock::new(xdg_mime::SharedMimeInfo::new);
+
 #[derive(Default)]
-pub struct MimeIconCache {
+struct MimeIconCache {
     cache: FxHashMap<MimeIconKey, Option<icon::Handle>>,
-    pub shared_mime_info: xdg_mime::SharedMimeInfo,
 }
 
 impl MimeIconCache {
@@ -26,7 +30,7 @@ impl MimeIconCache {
         self.cache
             .entry(key)
             .or_insert_with_key(|key| {
-                let mut icon_names = self.shared_mime_info.lookup_icon_names(&key.mime);
+                let mut icon_names = SHARED_MIME_INFO.lookup_icon_names(&key.mime);
                 if icon_names.is_empty() {
                     return None;
                 }
@@ -47,7 +51,7 @@ impl MimeIconCache {
     }
 }
 
-pub static MIME_ICON_CACHE: LazyLock<Mutex<MimeIconCache>> =
+static MIME_ICON_CACHE: LazyLock<Mutex<MimeIconCache>> =
     LazyLock::new(|| Mutex::new(MimeIconCache::default()));
 
 pub fn mime_for_path(
@@ -60,8 +64,7 @@ pub fn mime_for_path(
         return "inode/symlink".parse().unwrap();
     }
     let path = path.as_ref();
-    let mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
-    let mut gb = mime_icon_cache.shared_mime_info.guess_mime_type();
+    let mut gb = SHARED_MIME_INFO.guess_mime_type();
     gb.zero_size(false);
     if remote {
         if let Some(file_name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
@@ -104,14 +107,9 @@ pub fn mime_icon(mime: Mime, size: u16) -> icon::Handle {
 }
 
 pub fn parent_mime_types(mime: &Mime) -> Option<Vec<Mime>> {
-    let mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
-    mime_icon_cache.shared_mime_info.get_parents_aliased(mime)
+    SHARED_MIME_INFO.get_parents_aliased(mime)
 }
 
 pub fn is_mime_subclass_of(mime_type: &Mime, base: &Mime) -> bool {
-    let mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
-
-    mime_icon_cache
-        .shared_mime_info
-        .mime_type_subclass(mime_type, base)
+    SHARED_MIME_INFO.mime_type_subclass(mime_type, base)
 }

@@ -2793,7 +2793,7 @@ fn details_search_results_keep_the_selection_after_a_counted_folder_changes() {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let message = messages.next().await.unwrap();
-                let finished = matches!(message, tab::Message::SearchReady(true));
+                let finished = matches!(message, tab::Message::SearchFinished(..));
                 let _ = app.update(Message::TabMessage(Some(entity), message));
                 if finished {
                     break;

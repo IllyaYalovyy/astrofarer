@@ -4,6 +4,7 @@ keywords = Folder;Manager;
 empty-folder = Empty folder
 empty-folder-hidden = Empty folder (has hidden items)
 no-results = No results found
+searching = Searching...
 search-pdf-extractor-missing = PDF files were not searched: install {$program} (poppler-utils) to search their text.
 search-stopped-partial = The search was stopped. These results are partial.
 filesystem = Filesystem

@@ -1222,6 +1222,7 @@ fn run_shown_search(app: &App) -> Vec<String> {
         scope,
         term,
         *show_hidden,
+        None,
         &std::sync::atomic::AtomicBool::new(false),
         &crate::scan::SearchProgress::default(),
         |item| {

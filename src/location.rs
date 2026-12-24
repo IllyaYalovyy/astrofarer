@@ -126,6 +126,39 @@ impl Location {
         }
     }
 
+    /// The folder that is listed or searched.
+    fn folder(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Path(path) | Self::Search(SearchLocation::Path(path), ..) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Whether both list or search the same folder.
+    pub(crate) fn is_same_folder(&self, other: &Self) -> bool {
+        self.folder().is_some() && self.folder() == other.folder()
+    }
+
+    /// Like [`Self::normalize`], but without asking the disk about the folder that the
+    /// normalized location `known` is at already.
+    pub(crate) fn normalize_beside(&self, known: &Self) -> Self {
+        match known.folder() {
+            Some(folder) if self.is_same_folder(known) => self.with_path(folder.clone()),
+            _ => self.normalize(),
+        }
+    }
+
+    /// Whether `other` searches the same place for another term.
+    pub(crate) fn is_refined_by(&self, other: &Self) -> bool {
+        self.is_same_search_scope(other)
+            && matches!((self, other), (Self::Search(_, a, ..), Self::Search(_, b, ..)) if a != b)
+    }
+
+    /// Whether both are searches in the same place, whatever their terms.
+    pub(crate) fn is_same_search_scope(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Search(a, ..), Self::Search(b, ..)) if a == b)
+    }
+
     pub fn ancestors(&self) -> Vec<(Self, String)> {
         self.path_opt().map_or_else(Default::default, |path| {
             path.ancestors()
@@ -214,18 +247,22 @@ impl Location {
     }
 
     pub fn title(&self) -> String {
+        let folder = match self {
+            Self::Desktop(path, ..)
+            | Self::Path(path)
+            | Self::Search(SearchLocation::Path(path), ..) => folder_name(path).0,
+            _ => String::new(),
+        };
+        self.title_in(&folder)
+    }
+
+    /// The title, where `folder` is the name of the folder shown or searched.
+    pub(crate) fn title_in(&self, folder: &str) -> String {
         match self {
-            Self::Desktop(path, _, _) => {
-                let (name, _) = folder_name(path);
-                name
-            }
-            Self::Path(path) => {
-                let (name, _) = folder_name(path);
-                name
-            }
+            Self::Desktop(..) | Self::Path(_) => folder.to_owned(),
             Self::Search(location, term, ..) => {
                 let name = match location {
-                    SearchLocation::Path(path) => folder_name(path).0,
+                    SearchLocation::Path(_) => folder.to_owned(),
                     SearchLocation::Trash => fl!("trash"),
                     SearchLocation::Recents => fl!("recents"),
                 };

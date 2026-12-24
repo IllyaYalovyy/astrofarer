@@ -4,6 +4,8 @@ mod network;
 mod path;
 mod recents;
 mod search;
+mod search_feed;
+mod tree_index;
 
 pub use self::desktop::scan_desktop;
 pub use self::network::scan_network;
@@ -13,3 +15,5 @@ pub(crate) use self::search::find_program;
 pub use self::search::{PDF_EXTRACTOR, SearchOutcome, SearchProgress, SearchQuery, scan_search};
 #[cfg(test)]
 pub(crate) use self::search::{text_pdf, throttle::SearchHold};
+pub(crate) use self::search_feed::{MAX_SEARCH_RESULTS, SearchFeed};
+pub use self::tree_index::TreeIndex;

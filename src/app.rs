@@ -2533,6 +2533,7 @@ impl App {
         selection_paths: Option<Vec<PathBuf>>,
     ) -> Task<Message> {
         let mut title_location_opt = None;
+        let mut refined = false;
         if let Some(tab) = self.tab_model.data_mut::<Tab>(tab) {
             let location_opt = match term_opt {
                 Some(term) => {
@@ -2568,12 +2569,20 @@ impl App {
                 },
             };
             if let Some((location, focus_search)) = location_opt {
+                refined = tab.location.is_refined_by(&location);
                 tab.change_location(&location, None);
                 title_location_opt = Some((tab.title(), tab.location.clone(), focus_search));
             }
         }
         if let Some((title, location, focus_search)) = title_location_opt {
             self.tab_model.text_set(tab, title);
+            if refined {
+                // The folder is known since the search was opened
+                return Task::batch([
+                    self.update_title(),
+                    widget::text_input::focus(self.search_id.clone()),
+                ]);
+            }
             return Task::batch([
                 self.update_title(),
                 self.update_watcher(),
@@ -6335,15 +6344,21 @@ impl Application for App {
                 return self.open_tab(location, true, None);
             }
             Message::TabRescan(entity, mut location, parent_item_opt, items, selection_paths) => {
-                location = location.normalize();
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
-                    tab.location = tab.location.normalize();
-                    if location == tab.location {
+                    let searches = location.is_same_search_scope(&tab.location);
+                    if !searches && location != tab.location {
+                        location = location.normalize();
+                        tab.location = tab.location.normalize();
+                    }
+                    if searches || location == tab.location {
                         tab.parent_item_opt = parent_item_opt;
                         let location_str = location.to_string();
                         // Before the items, which are checked against the grouping
                         tab.set_group_by_choice(self.state.group_by.get(&location_str).copied());
-                        tab.set_items(items);
+                        // A search lists its results itself, and may have begun to
+                        if !searches {
+                            tab.set_items(items);
+                        }
                         let sort = self
                             .state
                             .sort_names

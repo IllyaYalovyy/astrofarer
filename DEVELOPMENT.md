@@ -65,6 +65,29 @@ cargo test --package astrofarer --lib dir_size::tests::bench -- --ignored --noca
 temporary directory). Measured on the development machine: legacy median
 404 ms, new median 65 ms.
 
+## Search
+
+A search never touches the disk or a server on the GUI thread. `scan::TreeIndex`
+lists the names below the folder in the background, once for all terms typed there;
+`scan::scan_search` looks at them as they arrive; `scan::SearchFeed` turns the newest
+hits into list items and hands them to the tab in batches. A finished index answers
+further terms for a minute, and the latest ones (250,000 names in all) are kept in
+memory as a first guess for the next search. On gvfs mounts folders are listed through
+GIO, which describes all entries in one answer.
+
+`app::search_activity_tests::probe_typing_a_search` types a word into the application
+in a folder of your choice and prints how long the GUI thread was busy, without drawing:
+
+```
+SEARCH_PROBE_DIR=<folder> SEARCH_PROBE_WORD=report cargo test --package astrofarer --lib probe_typing_a_search -- --ignored --nocapture
+```
+
+Measured on the development machine with 630 entries on a WebDAV drive answering
+each request after 30 ms: the longest stall fell from 53.9 s to 1.2 ms, the time from
+the last letter to all results from 54.9 s to 0.5 s, and the requests from 877 to 43.
+In a local folder of 141,506 entries the GUI thread was busy for 11 ms instead of 2.3 s.
+The earlier figures come from the same steps applied to the tab alone.
+
 ## Coverage
 
 `scripts/coverage.sh` measures line coverage of the whole workspace (all

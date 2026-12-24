@@ -150,6 +150,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Searching lists the names in a folder once and answers each further letter from
+  memory. Results that match the longer word stay in place while the rest are
+  looked for, an unfinished search says "Searching..." instead of "No results
+  found", and repeating a recent search shows what it finds again at once while
+  the folder is listed anew. Network drives connected in Astrofarer are asked once
+  per folder instead of several times per result.
 - When a copy or move fails, the dialog names the item that failed, says in plain
   words which step failed (reading the original, creating, placing, renaming,
   writing, saving or checking the copy, replacing a file, removing the original,
@@ -186,6 +192,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Searching no longer freezes the window, for minutes on network drives and in
+  short stalls on local disks. Files, folders and servers are asked about results
+  and typed letters in the background only.
+- Results of a search on a slow drive appear as they are found, not all at its end.
+- In file dialogs, a change in the searched folder no longer clears the results.
+- Network drives mounted while Astrofarer runs are recognized as such, so their
+  files are not read to find out their type.
 - Clicking the other split pane while the View or Sort menu is open no longer
   crashes Astrofarer. Options the focused pane does not offer are shown disabled.
 - Opening the File menu after adding the first template to the Templates folder,

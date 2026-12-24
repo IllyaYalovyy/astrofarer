@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.14.37"
+version = "1.14.38"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -24,7 +24,6 @@ glib = { version = "0.22", optional = true }
 # configures can run. Without default features it has no network or TLS parts.
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 glob = "0.3"
-ignore = "0.4"
 image.workspace = true
 libc = "0.2"
 log.workspace = true

@@ -1,0 +1,399 @@
+//! The search a tab shows: running it in the background and listing its results.
+
+use cosmic::iced::futures::{self, SinkExt};
+use cosmic::iced::{Subscription, stream};
+use rustc_hash::FxHashSet;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::{Message, Tab};
+use crate::config::IconSizes;
+use crate::item::Item;
+use crate::location::{Location, SearchLocation};
+use crate::scan::{
+    MAX_SEARCH_RESULTS, SearchFeed, SearchOutcome, SearchProgress, SearchQuery, TreeIndex,
+    scan_search,
+};
+
+/// How long a term must stand before names are searched, so that a word typed at once is
+/// one search.
+const NAME_DELAY: Duration = Duration::from_millis(50);
+/// The same before files are read, which costs far more.
+const CONTENT_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Running,
+    Finished,
+    /// Ended by the user, with partial results.
+    Stopped,
+}
+
+/// The state of the search a tab shows.
+#[derive(Default)]
+pub(super) struct TabSearch {
+    phase: Phase,
+    /// The names to search, kept while only the term changes.
+    tree: Option<Arc<TreeIndex>>,
+    /// The running search, once it began.
+    context: Option<SearchContext>,
+    /// What the finished search could not do.
+    outcome: SearchOutcome,
+    /// Results of the previous term which this one has not found yet. They match it too,
+    /// so they are shown meanwhile.
+    unconfirmed: FxHashSet<PathBuf>,
+}
+
+/// What a running search tells while it runs.
+#[derive(Clone, Debug)]
+pub struct SearchContext {
+    progress: Arc<SearchProgress>,
+    /// The search reads file contents.
+    reads_contents: bool,
+}
+
+/// A running search that reads file contents, as the operations panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchActivity {
+    /// Where it searches.
+    pub scope: SearchLocation,
+    /// The search text as typed.
+    pub term: String,
+    /// Files and folders looked at.
+    pub checked: u64,
+    /// Files whose contents were checked.
+    pub read: u64,
+    /// Results found so far.
+    pub found: usize,
+}
+
+/// A search to run, identified by its location, which tells when it was started.
+#[derive(Clone)]
+struct SearchRun {
+    location: Location,
+    tree: Option<Arc<TreeIndex>>,
+    sizes: IconSizes,
+}
+
+impl Hash for SearchRun {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.location.hash(state);
+    }
+}
+
+impl SearchRun {
+    /// Searches after a short delay, passing the results to `feed`.
+    fn scan(
+        &self,
+        cancelled: &AtomicBool,
+        progress: &SearchProgress,
+        feed: &SearchFeed,
+    ) -> SearchOutcome {
+        /// Ends the delivery of results even if the search panicked.
+        struct Finish<'a>(&'a SearchFeed);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        let _finish = Finish(feed);
+
+        let Location::Search(scope, term, show_hidden, start) = &self.location else {
+            return SearchOutcome::default();
+        };
+        let delay = match SearchQuery::parse(term) {
+            Some(query) if query.searches_contents() => CONTENT_DELAY,
+            Some(_) => NAME_DELAY,
+            None => return SearchOutcome::default(),
+        };
+        while start.elapsed() < delay {
+            if cancelled.load(Ordering::Relaxed) {
+                return SearchOutcome::default();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let begun = Instant::now();
+        let outcome = scan_search(
+            scope,
+            term,
+            *show_hidden,
+            self.tree.as_deref(),
+            cancelled,
+            progress,
+            |item| {
+                feed.push(item);
+                true
+            },
+        );
+        log::info!(
+            "searched for {term:?} in {scope} in {:?}{}",
+            begun.elapsed(),
+            if cancelled.load(Ordering::Relaxed) {
+                " (cancelled)"
+            } else {
+                ""
+            },
+        );
+        outcome
+    }
+
+    async fn run(self, mut output: futures::channel::mpsc::Sender<Message>) {
+        /// Dropping the subscription (another term, a cleared search, a closed tab) stops
+        /// the scan, even between results.
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let Location::Search(_, term, ..) = &self.location else {
+            return;
+        };
+        let location = self.location.clone();
+        let progress = Arc::new(SearchProgress::default());
+        let context = SearchContext {
+            progress: progress.clone(),
+            reads_contents: SearchQuery::parse(term).is_some_and(|query| query.searches_contents()),
+        };
+        if output
+            .send(Message::SearchContext(location.clone(), context))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+        let feed = Arc::new(SearchFeed::default());
+        // Only one batch waits for the GUI; further results join the next one.
+        let (sender, mut batches) = tokio::sync::mpsc::channel(1);
+        let sizes = self.sizes;
+        let delivered = feed.clone();
+        tokio::task::spawn_blocking(move || {
+            delivered.deliver(sizes, |batch| sender.blocking_send(batch).is_ok());
+        });
+        let scan = tokio::task::spawn_blocking(move || self.scan(&cancelled, &progress, &feed));
+        while let Some(batch) = batches.recv().await {
+            if output
+                .send(Message::SearchResults(location.clone(), batch))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let outcome = scan.await.unwrap_or_else(|err| {
+            log::warn!("search failed: {err}");
+            SearchOutcome::default()
+        });
+        let _ = output
+            .send(Message::SearchFinished(location, outcome))
+            .await;
+    }
+}
+
+impl Tab {
+    /// Prepares the search of the current location, or forgets the one shown before.
+    /// `earlier` are the results shown until now if only the term changed.
+    pub(super) fn begin_search(&mut self, earlier: Option<Vec<Item>>) {
+        let old_tree = self.search.tree.take();
+        self.search = TabSearch::default();
+        let Location::Search(scope, term, show_hidden, _) = &self.location else {
+            return;
+        };
+        let query = SearchQuery::parse(term);
+        if query.is_none() {
+            self.search.phase = Phase::Finished;
+        }
+        if let SearchLocation::Path(root) = scope {
+            self.search.tree = match old_tree {
+                Some(tree) if earlier.is_some() && tree.serves(root, *show_hidden) => Some(tree),
+                old if query.is_some() => {
+                    if let Some(old) = old {
+                        old.retire();
+                    }
+                    Some(Arc::new(TreeIndex::open(root, *show_hidden)))
+                }
+                _ => None,
+            };
+        }
+
+        let mut items = earlier.unwrap_or_default();
+        // A name tells nothing about the contents.
+        items.retain(|item| {
+            query.as_ref().is_some_and(|query| {
+                let size = item.metadata.file_size().unwrap_or_default();
+                !query.searches_contents()
+                    && query.matches_name(&item.name)
+                    && query.matches_filters(&item.name, item.metadata.is_dir(), size)
+            })
+        });
+        for item in &mut items {
+            item.state.selected = false;
+            item.state.highlighted = false;
+        }
+        self.search.unconfirmed = items
+            .iter()
+            .filter_map(|item| item.path_opt().cloned())
+            .collect();
+        self.items_opt = Some(items);
+    }
+
+    /// The search of this tab for the runtime to run, until it is stopped.
+    pub(super) fn search_subscription(&self) -> Option<Subscription<Message>> {
+        if !matches!(self.location, Location::Search(..)) || self.search.phase == Phase::Stopped {
+            return None;
+        }
+        let run = SearchRun {
+            location: self.location.clone(),
+            tree: self.search.tree.clone(),
+            sizes: self.config.icon_sizes,
+        };
+        Some(Subscription::run_with(run, |run| {
+            let run = run.clone();
+            stream::channel(2, move |output| async move {
+                run.run(output).await;
+                std::future::pending().await
+            })
+        }))
+    }
+
+    pub(super) fn search_began(&mut self, location: &Location, context: SearchContext) {
+        if *location == self.location && self.search.phase == Phase::Running {
+            self.search.context = Some(context);
+        }
+    }
+
+    /// Lists `results` of the running search among those shown, the last changed first.
+    pub(super) fn add_search_results(&mut self, location: &Location, results: Vec<Item>) {
+        if *location != self.location || self.search.phase != Phase::Running {
+            return;
+        }
+        self.change_search_items(|items, unconfirmed| {
+            for mut item in results {
+                if let Some(path) = item.path_opt()
+                    && unconfirmed.remove(path)
+                    && let Some(shown) = items.iter().position(|old| old.path_opt() == Some(path))
+                {
+                    let old = items.remove(shown);
+                    if item.metadata.modified() == old.metadata.modified() {
+                        item.thumbnail_opt = item.thumbnail_opt.or(old.thumbnail_opt);
+                    }
+                    item.state = old.state;
+                }
+                let modified = item.metadata.modified();
+                let index = items.partition_point(|other| other.metadata.modified() >= modified);
+                items.insert(index, item);
+            }
+            items.truncate(MAX_SEARCH_RESULTS);
+        });
+    }
+
+    pub(super) fn search_finished(&mut self, location: &Location, outcome: SearchOutcome) {
+        if *location != self.location || self.search.phase != Phase::Running {
+            return;
+        }
+        self.change_search_items(|items, unconfirmed| {
+            items.retain(|item| {
+                item.path_opt()
+                    .is_none_or(|path| !unconfirmed.contains(path))
+            });
+            unconfirmed.clear();
+        });
+        self.search.outcome = outcome;
+        self.search.context = None;
+        self.search.phase = Phase::Finished;
+    }
+
+    /// Stops the running search and keeps its results so far. The subscription ends with it.
+    pub(super) fn stop_search(&mut self) {
+        if self.search.context.take().is_some() {
+            self.search.phase = Phase::Stopped;
+            self.search.tree = None;
+        }
+    }
+
+    /// Changes the listed results, keeping the focus and a begun click on their items.
+    fn change_search_items(
+        &mut self,
+        change: impl FnOnce(&mut Vec<Item>, &mut FxHashSet<PathBuf>),
+    ) {
+        let items = self.items_opt.get_or_insert_default();
+        let path_at = |index: usize| items.get(index)?.path_opt().cloned();
+        let focus = self.select_focus.and_then(path_at);
+        let clicked = self.clicked.and_then(path_at);
+        let range = self
+            .select_range
+            .and_then(|(start, end)| path_at(start).zip(path_at(end)));
+        change(items, &mut self.search.unconfirmed);
+        let index_of = |path: PathBuf| items.iter().position(|item| item.path_opt() == Some(&path));
+        if focus.is_some() {
+            self.select_focus = focus.and_then(index_of);
+        }
+        if clicked.is_some() {
+            self.clicked = clicked.and_then(index_of);
+        }
+        if range.is_some() {
+            self.select_range = range.and_then(|(start, end)| index_of(start).zip(index_of(end)));
+        }
+    }
+
+    /// Whether the search shown may still find more.
+    pub(super) fn is_searching(&self) -> bool {
+        matches!(self.location, Location::Search(..)) && self.search.phase == Phase::Running
+    }
+
+    /// The running search of this tab, if it reads file contents.
+    pub fn search_activity(&self) -> Option<SearchActivity> {
+        let context = self.search.context.as_ref().filter(|c| c.reads_contents)?;
+        let Location::Search(scope, term, ..) = &self.location else {
+            return None;
+        };
+        Some(SearchActivity {
+            scope: scope.clone(),
+            term: term.clone(),
+            checked: context.progress.checked(),
+            read: context.progress.read(),
+            found: self.items_opt.as_ref().map_or(0, Vec::len),
+        })
+    }
+
+    /// Marks the search of this tab as running without starting it, and
+    /// returns its progress to count with.
+    #[cfg(test)]
+    pub(crate) fn begin_search_for_test(&mut self) -> Arc<SearchProgress> {
+        let progress = Arc::new(SearchProgress::default());
+        self.search.context = Some(SearchContext {
+            progress: progress.clone(),
+            reads_contents: SearchQuery::parse(match &self.location {
+                Location::Search(_, term, ..) => term,
+                _ => "",
+            })
+            .is_some_and(|query| query.searches_contents()),
+        });
+        progress
+    }
+
+    /// The counts of the running search.
+    #[cfg(test)]
+    pub(super) fn search_progress_for_test(&self) -> Arc<SearchProgress> {
+        let context = self.search.context.as_ref();
+        context.expect("a running search").progress.clone()
+    }
+
+    /// Whether this tab shows the partial results of a stopped search.
+    pub fn search_stopped(&self) -> bool {
+        self.search.phase == Phase::Stopped && matches!(self.location, Location::Search(..))
+    }
+
+    /// Whether the finished search left out PDFs for want of a program to read them.
+    pub(super) fn search_missed_pdfs(&self) -> bool {
+        matches!(self.location, Location::Search(..)) && self.search.outcome.pdf_extractor_missing
+    }
+}

@@ -38,7 +38,7 @@ async fn search_results(app: &mut App) {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let message = messages.next().await.expect("search message");
-            let finished = matches!(message, tab::Message::SearchReady(true));
+            let finished = matches!(message, tab::Message::SearchFinished(..));
             let _ = app.update(Message::TabMessage(message));
             if finished {
                 break;

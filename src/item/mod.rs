@@ -9,6 +9,9 @@ use std::borrow::Cow;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, RwLock};
+#[cfg(feature = "gvfs")]
+use std::time::Duration;
+use std::time::SystemTime;
 
 use crate::config::IconSizes;
 use crate::format_time::{date_time_formatter, format_time, time_formatter};
@@ -260,17 +263,71 @@ pub(crate) fn gvfs_mode(info: &gio::FileInfo) -> Option<u32> {
         .then(|| info.attribute_uint32(gio::FILE_ATTRIBUTE_UNIX_MODE))
 }
 
+/// What GIO tells about an entry when its folder is listed.
 #[cfg(feature = "gvfs")]
-pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconSizes) -> Item {
-    let file_name = file_info
-        .attribute_as_string(gio::FILE_ATTRIBUTE_STANDARD_NAME)
-        .unwrap_or_default();
-    let mtime = file_info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED);
+#[derive(Clone, Debug)]
+pub struct GvfsInfo {
+    pub name: String,
+    pub display_name: String,
+    /// The entry, or what it links to, is a folder.
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    /// Modification time in seconds.
+    mtime: u64,
+    crtime_opt: Option<u64>,
+    size_opt: Option<u64>,
+    owner_opt: Option<String>,
+    mode_opt: Option<u32>,
+}
+
+#[cfg(feature = "gvfs")]
+impl GvfsInfo {
+    pub fn modified(&self) -> Option<SystemTime> {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(self.mtime))
+    }
+
+    /// Size in bytes, 0 for a folder.
+    pub fn size(&self) -> u64 {
+        self.size_opt.unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "gvfs")]
+impl From<gio::FileInfo> for GvfsInfo {
+    fn from(info: gio::FileInfo) -> Self {
+        let is_dir = matches!(info.file_type(), gio::FileType::Directory);
+        Self {
+            name: info
+                .attribute_as_string(gio::FILE_ATTRIBUTE_STANDARD_NAME)
+                .unwrap_or_default()
+                .into(),
+            display_name: info.display_name().into(),
+            is_dir,
+            is_symlink: info.boolean(gio::FILE_ATTRIBUTE_STANDARD_IS_SYMLINK),
+            mtime: info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED),
+            crtime_opt: gvfs_created(&info),
+            size_opt: (!is_dir).then_some(info.size() as u64),
+            owner_opt: gvfs_owner(&info),
+            mode_opt: gvfs_mode(&info),
+        }
+    }
+}
+
+#[cfg(feature = "gvfs")]
+pub fn item_from_gvfs_info(path: PathBuf, info: GvfsInfo, sizes: IconSizes) -> Item {
+    let GvfsInfo {
+        name,
+        display_name,
+        is_dir,
+        is_symlink,
+        mtime,
+        crtime_opt,
+        size_opt,
+        owner_opt,
+        mode_opt,
+    } = info;
     let mut is_desktop = false;
     let remote = path.parent().is_none_or(gvfs_dir_is_remote);
-    let is_dir = matches!(file_info.file_type(), gio::FileType::Directory);
-
-    let size_opt = (!is_dir).then_some(file_info.size() as u64);
 
     let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = if is_dir {
         (
@@ -321,22 +378,22 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
         }
     }
 
-    let display_name = display_name_for_file(&path, &file_info.display_name(), false, is_desktop);
-    let hidden = file_name.starts_with('.');
+    let display_name = display_name_for_file(&path, &display_name, false, is_desktop);
+    let hidden = name.starts_with('.');
 
     Item {
-        name: file_name.into(),
+        name,
         display_name,
         is_mount_point: false,
-        is_symlink: file_info.boolean(gio::FILE_ATTRIBUTE_STANDARD_IS_SYMLINK),
+        is_symlink,
         metadata: ItemMetadata::GvfsPath {
             mtime,
-            crtime_opt: gvfs_created(&file_info),
+            crtime_opt,
             size_opt,
             children_opt,
             is_dir,
-            owner_opt: gvfs_owner(&file_info),
-            mode_opt: gvfs_mode(&file_info),
+            owner_opt,
+            mode_opt,
         },
         hidden,
         image_dimensions: (!remote && mime.type_() == mime::IMAGE)
@@ -360,6 +417,8 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
 pub fn item_from_search_item(search_item: SearchItem, sizes: IconSizes) -> Item {
     match search_item {
         SearchItem::Path(path, name, metadata) => item_from_entry(path, name, metadata, sizes),
+        #[cfg(feature = "gvfs")]
+        SearchItem::Gvfs(path, info) => item_from_gvfs_info(path, info, sizes),
         SearchItem::Trash(entry, size) => item_from_trash_entry(entry, size, sizes),
     }
 }
@@ -1007,5 +1066,30 @@ impl Item {
 #[derive(Clone, Debug)]
 pub enum SearchItem {
     Path(PathBuf, String, fs::Metadata),
+    /// An entry of a gvfs mount, as its server described it.
+    #[cfg(feature = "gvfs")]
+    Gvfs(PathBuf, GvfsInfo),
     Trash(TrashItem, TrashItemSize),
+}
+
+impl SearchItem {
+    /// Where it is, unless it is in the trash.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(path, ..) => Some(path),
+            #[cfg(feature = "gvfs")]
+            Self::Gvfs(path, _) => Some(path),
+            Self::Trash(..) => None,
+        }
+    }
+
+    /// When it was last changed, by which the results to show are chosen.
+    pub fn modified(&self) -> Option<SystemTime> {
+        match self {
+            Self::Path(_, _, metadata) => metadata.modified().ok(),
+            #[cfg(feature = "gvfs")]
+            Self::Gvfs(_, info) => info.modified(),
+            Self::Trash(..) => None,
+        }
+    }
 }

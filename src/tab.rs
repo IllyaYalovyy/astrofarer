@@ -37,9 +37,8 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, RwLock, atomic};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::{Notify, mpsc};
 
 use crate::app::{Action, PreviewItem, PreviewKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
@@ -60,30 +59,30 @@ use crate::grouping::{GroupBy, GroupKey};
 use crate::icon_badge::with_badges;
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, Owner,
-    SearchItem, folder_name, item_from_path, item_from_search_item, permissions_label,
+    folder_name, item_from_path, permissions_label,
 };
 use crate::large_image::{
     LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::scan::{SearchOutcome, SearchProgress, SearchQuery, scan_search};
+use crate::scan::SearchOutcome;
 use crate::templates::Templates;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
 
 mod dir_sizes;
 mod list_groups;
+mod search;
 mod status_bar;
 
+pub use self::search::{SearchActivity, SearchContext};
 pub(crate) use self::status_bar::available_space;
 use list_groups::{GROUP_HEADER_HEIGHT, ListEntry, ListMetrics, Motion};
 
 pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(500);
 pub const HOVER_DURATION: Duration = Duration::from_millis(1600);
 pub const TYPE_SELECT_TIMEOUT: Duration = Duration::from_millis(1000);
-const MAX_SEARCH_LATENCY: Duration = Duration::from_millis(20);
-const MAX_SEARCH_RESULTS: usize = 200;
 pub const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32);
 
 /// Limits how many thumbnails are made at once.
@@ -443,9 +442,11 @@ pub enum Message {
     Scroll(Viewport),
     ScrollTab(f32),
     ScrollToFocused,
-    SearchContext(Location, SearchContextWrapper),
-    SearchReady(bool),
-    SearchOutcome(Location, SearchOutcome),
+    /// The search of the location began.
+    SearchContext(Location, SearchContext),
+    /// Further results of the search of the location.
+    SearchResults(Location, Vec<Item>),
+    SearchFinished(Location, SearchOutcome),
     /// Stops the running search and keeps what it found.
     SearchStop,
     SelectAll,
@@ -583,66 +584,6 @@ impl Mode {
     }
 }
 
-/// Coalesces result notifications until the tab processes the next batch.
-#[derive(Default)]
-struct SearchWake {
-    pending: atomic::AtomicBool,
-    notify: Notify,
-}
-
-impl SearchWake {
-    /// Requests an update, unless one is already outstanding.
-    fn signal(&self) {
-        if !self.pending.swap(true, atomic::Ordering::SeqCst) {
-            self.notify.notify_one();
-        }
-    }
-
-    /// Acknowledges the outstanding update before draining results.
-    fn take(&self) -> bool {
-        self.pending.swap(false, atomic::Ordering::SeqCst)
-    }
-}
-
-struct SearchContext {
-    results_rx: mpsc::Receiver<SearchItem>,
-    /// Wakes the search subscription when results are available to display.
-    ready: Arc<SearchWake>,
-    last_modified_opt: Arc<RwLock<Option<SystemTime>>>,
-    progress: Arc<SearchProgress>,
-    /// The search reads file contents.
-    reads_contents: bool,
-}
-
-/// A running search that reads file contents, as the operations panel shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchActivity {
-    /// Where it searches.
-    pub scope: SearchLocation,
-    /// The search text as typed.
-    pub term: String,
-    /// Files and folders looked at.
-    pub checked: u64,
-    /// Files whose contents were checked.
-    pub read: u64,
-    /// Results found so far.
-    pub found: usize,
-}
-
-pub struct SearchContextWrapper(Option<SearchContext>);
-
-impl Clone for SearchContextWrapper {
-    fn clone(&self) -> Self {
-        Self(None)
-    }
-}
-
-impl fmt::Debug for SearchContextWrapper {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SearchContextWrapper").finish()
-    }
-}
-
 pub struct Tab {
     pub location: Location,
     pub location_ancestors: Vec<(Location, String)>,
@@ -683,12 +624,7 @@ pub struct Tab {
     clicked: Option<usize>,
     selected_clicked: bool,
     last_right_click: Option<usize>,
-    search_context: Option<SearchContext>,
-    /// What the finished search of this location could not do.
-    search_outcome: SearchOutcome,
-    /// The search of this location was stopped before it finished, so its
-    /// results are partial.
-    search_stopped: bool,
+    search: search::TabSearch,
     date_time_formatter: DateTimeFormatter<fieldsets::YMDT>,
     time_formatter: DateTimeFormatter<fieldsets::T>,
     window_id: Option<window::Id>,
@@ -756,7 +692,7 @@ impl Tab {
         let location_ancestors = location.ancestors();
         let location_title = location.title();
         let history = vec![location.clone()];
-        Self {
+        let mut tab = Self {
             location,
             location_ancestors,
             location_title,
@@ -790,9 +726,7 @@ impl Tab {
             dnd_hovered: None,
             selected_clicked: false,
             last_right_click: None,
-            search_context: None,
-            search_outcome: SearchOutcome::default(),
-            search_stopped: false,
+            search: search::TabSearch::default(),
             date_time_formatter: date_time_formatter(config.military_time),
             time_formatter: time_formatter(config.military_time),
             window_id,
@@ -803,7 +737,9 @@ impl Tab {
             dir_sizes: FxHashMap::default(),
             dir_size_listing: None,
             git_badges: Arc::default(),
-        }
+        };
+        tab.begin_search(None);
+        tab
     }
 
     pub fn title(&self) -> String {
@@ -1349,108 +1285,10 @@ impl Tab {
         }
     }
 
-    /// Adds the results the search sent to the items; once `finished`, all
-    /// of them, and the search is no longer running.
-    fn take_search_results(&mut self, finished: bool, latency: Duration) {
-        if let Some(context) = &mut self.search_context {
-            if let Some(items) = &mut self.items_opt {
-                if finished || context.ready.take() {
-                    let start = Instant::now();
-                    while let Ok(search_item) = context.results_rx.try_recv() {
-                        //TODO: combine this with column_sort logic, they must match!
-                        let index = if let SearchItem::Path(_, _, ref metadata) = search_item {
-                            let item_modified = metadata.modified().ok();
-                            match items.binary_search_by(|other| {
-                                item_modified.cmp(&other.metadata.modified())
-                            }) {
-                                Ok(index) => index,
-                                Err(index) => index,
-                            }
-                        } else {
-                            items.len()
-                        };
-
-                        if index < MAX_SEARCH_RESULTS {
-                            //TODO: use correct IconSizes
-                            let item = item_from_search_item(search_item, IconSizes::default());
-                            items.insert(index, item);
-                        }
-                        // Ensure that updates make it to the GUI in a timely manner
-                        if !finished && start.elapsed() >= latency {
-                            break;
-                        }
-                    }
-                }
-                if items.len() >= MAX_SEARCH_RESULTS {
-                    items.truncate(MAX_SEARCH_RESULTS);
-                    if let Some(last_modified) =
-                        items.last().and_then(|item| item.metadata.modified())
-                    {
-                        *context.last_modified_opt.write().unwrap() = Some(last_modified);
-                    }
-                }
-                // A producer may have finished sending its batch while the
-                // search itself is still running. The remaining rows need
-                // their own wakeup, even if nothing else is sent.
-                if !finished && !context.results_rx.is_empty() {
-                    context.ready.signal();
-                }
-            } else {
-                log::warn!("search ready but items array is empty");
-            }
-        }
-        if finished {
-            self.search_context = None;
-        }
-    }
-
-    /// The running search of this tab, if it reads file contents.
-    pub fn search_activity(&self) -> Option<SearchActivity> {
-        let context = self.search_context.as_ref().filter(|c| c.reads_contents)?;
-        let Location::Search(scope, term, ..) = &self.location else {
-            return None;
-        };
-        Some(SearchActivity {
-            scope: scope.clone(),
-            term: term.clone(),
-            checked: context.progress.checked(),
-            read: context.progress.read(),
-            found: self.items_opt.as_ref().map_or(0, Vec::len),
-        })
-    }
-
-    /// Marks the search of this tab as running without starting it, and
-    /// returns its progress to count with.
-    #[cfg(test)]
-    pub(crate) fn begin_search_for_test(&mut self) -> Arc<SearchProgress> {
-        let (_, results_rx) = mpsc::channel(1);
-        let progress = Arc::new(SearchProgress::default());
-        if self.items_opt.is_none() {
-            self.items_opt = Some(Vec::new());
-        }
-        self.search_context = Some(SearchContext {
-            results_rx,
-            ready: Arc::default(),
-            last_modified_opt: Arc::default(),
-            progress: progress.clone(),
-            reads_contents: SearchQuery::parse(match &self.location {
-                Location::Search(_, term, ..) => term,
-                _ => "",
-            })
-            .is_some_and(|query| query.searches_contents()),
-        });
-        progress
-    }
-
     /// Whether this tab shows a search that can be kept in the sidebar.
     pub fn can_save_search(&self) -> bool {
         matches!(self.mode, Mode::App)
             && matches!(&self.location, Location::Search(_, term, ..) if !term.trim().is_empty())
-    }
-
-    /// Whether this tab shows the partial results of a stopped search.
-    pub fn search_stopped(&self) -> bool {
-        self.search_stopped && matches!(self.location, Location::Search(..))
     }
 
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
@@ -1464,13 +1302,11 @@ impl Tab {
         history_i_opt: Option<usize>,
         compact_history: bool,
     ) {
-        let normalized = location.normalize();
+        let normalized = location.normalize_beside(&self.location);
+        let same_folder = self.location.is_same_folder(&normalized);
+        let refined = self.location.is_refined_by(&normalized);
         // Reloading a search creates a new scan identity even for the same query.
-        let same_search = matches!(
-            (&self.location, &normalized),
-            (Location::Search(old_root, old_term, ..), Location::Search(root, term, ..))
-                if old_root == root && old_term == term
-        );
+        let same_search = !refined && self.location.is_same_search_scope(&normalized);
         if self.location != normalized {
             if !same_search {
                 self.dir_sizes.clear();
@@ -1480,15 +1316,26 @@ impl Tab {
             self.reset_groups();
         }
         self.location = normalized;
-        self.location_ancestors = self.location.ancestors();
-        self.location_title = self.location.title();
+        // Their names are asked from the disk, so not again for each letter of a search.
+        self.location_ancestors = if same_folder {
+            std::mem::take(&mut self.location_ancestors)
+                .into_iter()
+                .filter_map(|(old, name)| {
+                    Some((self.location.with_path(old.into_path_opt()?), name))
+                })
+                .collect()
+        } else {
+            self.location.ancestors()
+        };
+        self.location_title = match self.location_ancestors.first() {
+            Some((_, folder)) => self.location.title_in(folder),
+            None => self.location.title(),
+        };
         self.edit_location = None;
-        self.items_opt = None;
+        let earlier = self.items_opt.take();
         self.scroll_opt = None;
         self.select_focus = None;
-        self.search_context = None;
-        self.search_outcome = SearchOutcome::default();
-        self.search_stopped = false;
+        self.begin_search(earlier.filter(|_| refined));
         self.folder_sizes.get_mut().stop();
         if let Some(history_i) = history_i_opt {
             // Navigating in history
@@ -2550,33 +2397,12 @@ impl Tab {
                     ));
                 }
             }
-            Message::SearchContext(location, context) => {
-                if location == self.location {
-                    self.search_context = context.0;
-                } else {
-                    log::warn!(
-                        "search context provided for {:?} instead of {:?}",
-                        location,
-                        self.location
-                    );
-                }
+            Message::SearchContext(location, context) => self.search_began(&location, context),
+            Message::SearchResults(location, results) => {
+                self.add_search_results(&location, results);
             }
-            Message::SearchOutcome(location, outcome) => {
-                if location == self.location {
-                    self.search_outcome = outcome;
-                }
-            }
-            Message::SearchReady(finished) => {
-                self.take_search_results(finished, MAX_SEARCH_LATENCY)
-            }
-            Message::SearchStop => {
-                if self.search_context.is_some() {
-                    // Results already sent are shown; dropping the search's
-                    // subscription stops its reading.
-                    self.take_search_results(true, MAX_SEARCH_LATENCY);
-                    self.search_stopped = true;
-                }
-            }
+            Message::SearchFinished(location, outcome) => self.search_finished(&location, outcome),
+            Message::SearchStop => self.stop_search(),
             Message::SelectAll => {
                 self.select_all();
                 if self.select_focus.take().is_some() {
@@ -4075,6 +3901,8 @@ impl Tab {
                         .into(),
                     widget::text::body(if has_hidden {
                         fl!("empty-folder-hidden")
+                    } else if self.is_searching() {
+                        fl!("searching")
                     } else if matches!(self.location, Location::Search(..)) {
                         fl!("no-results")
                     } else {
@@ -5133,9 +4961,7 @@ impl Tab {
         if self.search_stopped() {
             search_notes.push(fl!("search-stopped-partial"));
         }
-        if matches!(self.location, Location::Search(..))
-            && self.search_outcome.pdf_extractor_missing
-        {
+        if self.search_missed_pdfs() {
             search_notes.push(fl!(
                 "search-pdf-extractor-missing",
                 program = crate::scan::PDF_EXTRACTOR
@@ -5747,159 +5573,7 @@ impl Tab {
             }
         }
 
-        // Load search items incrementally, until the search is stopped
-        if let Location::Search(search_location, term, show_hidden, start) = &self.location
-            && !self.search_stopped
-        {
-            let location = self.location.clone();
-            let search_location = search_location.clone();
-            let term = term.clone();
-            let show_hidden = *show_hidden;
-            let start = *start;
-            #[derive(Debug, Hash, Clone)]
-            struct Wrapper {
-                location: Location,
-                search_location: SearchLocation,
-                term: String,
-                show_hidden: bool,
-                start: Instant,
-            }
-
-            subscriptions.push(Subscription::run_with(
-                Wrapper {
-                    location: location.clone(),
-                    search_location: search_location.clone(),
-                    term: term.clone(),
-                    show_hidden,
-                    start,
-                },
-                |wrapper| {
-                    let wrapper = wrapper.clone();
-                    stream::channel(
-                        2,
-                        move |mut output: futures::channel::mpsc::Sender<Message>| async move {
-                            let Wrapper {
-                                location,
-                                search_location,
-                                term,
-                                show_hidden,
-                                start,
-                            } = wrapper;
-                            // Dropping this stream (another term, a cleared search,
-                            // a closed tab) stops the scan, even between results.
-                            struct CancelOnDrop(Arc<atomic::AtomicBool>);
-                            impl Drop for CancelOnDrop {
-                                fn drop(&mut self) {
-                                    self.0.store(true, atomic::Ordering::Relaxed);
-                                }
-                            }
-                            let cancelled = Arc::new(atomic::AtomicBool::new(false));
-                            let _cancel_on_drop = CancelOnDrop(cancelled.clone());
-                            let (results_tx, results_rx) = mpsc::channel(65536);
-
-                            let ready = Arc::new(SearchWake::default());
-                            let last_modified_opt = Arc::new(RwLock::new(None));
-                            let progress = Arc::new(SearchProgress::default());
-                            output
-                                .send(Message::SearchContext(
-                                    location.clone(),
-                                    SearchContextWrapper(Some(SearchContext {
-                                        results_rx,
-                                        ready: ready.clone(),
-                                        last_modified_opt: last_modified_opt.clone(),
-                                        progress: progress.clone(),
-                                        reads_contents: SearchQuery::parse(&term)
-                                            .is_some_and(|query| query.searches_contents()),
-                                    })),
-                                ))
-                                .await
-                                .unwrap();
-
-                            let mut scan = {
-                                let search_location = search_location.clone();
-                                let ready = ready.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    let outcome = scan_search(
-                                        &search_location,
-                                        &term,
-                                        show_hidden,
-                                        &cancelled,
-                                        &progress,
-                                        move |search_item| -> bool {
-                                            // Don't send if the result is too old
-                                            if let Some(last_modified) =
-                                                *last_modified_opt.read().unwrap()
-                                                && let SearchItem::Path(_, _, ref metadata) =
-                                                    search_item
-                                            {
-                                                if let Ok(modified) = metadata.modified() {
-                                                    if modified < last_modified {
-                                                        return true;
-                                                    }
-                                                } else {
-                                                    return true;
-                                                }
-                                            }
-
-                                            match results_tx.blocking_send(search_item) {
-                                                Ok(()) => {
-                                                    ready.signal();
-                                                    true
-                                                }
-                                                Err(_) => false,
-                                            }
-                                        },
-                                    );
-                                    log::info!(
-                                        "searched for {:?} in {} in {:?}{}",
-                                        term,
-                                        search_location,
-                                        start.elapsed(),
-                                        if cancelled.load(atomic::Ordering::Relaxed) {
-                                            " (cancelled)"
-                                        } else {
-                                            ""
-                                        },
-                                    );
-                                    outcome
-                                })
-                            };
-
-                            let outcome = loop {
-                                match futures::future::select(
-                                    &mut scan,
-                                    std::pin::pin!(ready.notify.notified()),
-                                )
-                                .await
-                                {
-                                    futures::future::Either::Left((outcome, _)) => break outcome,
-                                    futures::future::Either::Right(((), _)) => {
-                                        if output.send(Message::SearchReady(false)).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                            };
-
-                            match outcome {
-                                Ok(outcome) if outcome != SearchOutcome::default() => {
-                                    let _ = output
-                                        .send(Message::SearchOutcome(location, outcome))
-                                        .await;
-                                }
-                                Ok(_) => {}
-                                Err(err) => log::warn!("search of {search_location} failed: {err}"),
-                            }
-
-                            // Send final ready
-                            let _ = output.send(Message::SearchReady(true)).await;
-
-                            std::future::pending().await
-                        },
-                    )
-                },
-            ));
-        }
+        subscriptions.extend(self.search_subscription());
 
         if let Some(path) = self
             .edit_location
@@ -6129,4 +5803,4 @@ pub fn text_editor_class(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

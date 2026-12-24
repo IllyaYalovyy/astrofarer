@@ -1,0 +1,206 @@
+//! Hands the results of a running search to its tab as list items. Making an item can
+//! read the file and ask its server, so the GUI thread must not do it.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::config::IconSizes;
+use crate::item::{Item, SearchItem, item_from_search_item};
+
+/// Results shown for a search: those changed last.
+pub(crate) const MAX_SEARCH_RESULTS: usize = 200;
+/// The shortest time between two batches, as each one lays out the list again.
+const BATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct FeedState {
+    waiting: Vec<SearchItem>,
+    /// Modification times of the newest items handed out.
+    newest: BinaryHeap<Reverse<Option<SystemTime>>>,
+    finished: bool,
+}
+
+impl FeedState {
+    /// Whether an item changed at `modified` is among those shown.
+    fn wants(&self, modified: Option<SystemTime>) -> bool {
+        self.newest.len() < MAX_SEARCH_RESULTS
+            || self
+                .newest
+                .peek()
+                .is_none_or(|Reverse(oldest)| modified > *oldest)
+    }
+
+    /// Forgets the waiting results that cannot be shown.
+    fn prune(&mut self) {
+        self.waiting
+            .sort_by_cached_key(|item| Reverse(item.modified()));
+        self.waiting.truncate(MAX_SEARCH_RESULTS);
+    }
+}
+
+/// Collects the results of one search from its threads.
+#[derive(Default)]
+pub(crate) struct SearchFeed {
+    state: Mutex<FeedState>,
+    changed: Condvar,
+}
+
+impl SearchFeed {
+    fn lock(&self) -> MutexGuard<'_, FeedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn push(&self, item: SearchItem) {
+        let mut state = self.lock();
+        if !state.wants(item.modified()) {
+            return;
+        }
+        state.waiting.push(item);
+        if state.waiting.len() >= 2 * MAX_SEARCH_RESULTS {
+            state.prune();
+        }
+        self.changed.notify_all();
+    }
+
+    /// Says that no more results come.
+    pub(crate) fn finish(&self) {
+        self.lock().finished = true;
+        self.changed.notify_all();
+    }
+
+    /// Passes the results to `send` in batches, the newest of each first, until the search
+    /// finished or `send` returns `false`.
+    pub(crate) fn deliver(&self, sizes: IconSizes, send: impl Fn(Vec<Item>) -> bool) {
+        loop {
+            let begun = Instant::now();
+            let mut waiting = {
+                let mut state = self.lock();
+                while state.waiting.is_empty() {
+                    if state.finished {
+                        return;
+                    }
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                state.prune();
+                std::mem::take(&mut state.waiting).into_iter()
+            };
+            let mut batch = Vec::new();
+            for item in waiting.by_ref() {
+                {
+                    let mut state = self.lock();
+                    let modified = item.modified();
+                    if !state.wants(modified) {
+                        continue;
+                    }
+                    state.newest.push(Reverse(modified));
+                    if state.newest.len() > MAX_SEARCH_RESULTS {
+                        state.newest.pop();
+                    }
+                }
+                batch.push(item_from_search_item(item, sizes));
+                if begun.elapsed() >= BATCH_INTERVAL {
+                    break;
+                }
+            }
+            if !batch.is_empty() && !send(batch) {
+                return;
+            }
+            let mut state = self.lock();
+            state.waiting.extend(waiting);
+            // Let more results gather, unless these were the last.
+            while !state.finished
+                && let Some(left) = BATCH_INTERVAL.checked_sub(begun.elapsed())
+            {
+                state = self
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::path::Path;
+    use std::thread;
+
+    /// A result for the file `name`, changed `age` seconds after a fixed time.
+    fn hit(dir: &Path, name: &str, age: u64) -> SearchItem {
+        let path = dir.join(name);
+        fs::write(&path, "text").unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + age);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        SearchItem::Path(path, name.to_string(), metadata)
+    }
+
+    #[test]
+    fn results_are_delivered_while_the_search_goes_on() {
+        const HITS: u64 = 180;
+        let dir = tempfile::tempdir().unwrap();
+        let feed = SearchFeed::default();
+        for age in 0..HITS {
+            feed.push(hit(dir.path(), &format!("note-{age}.txt"), age));
+        }
+        let (sender, batches) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| feed.deliver(IconSizes::default(), |batch| sender.send(batch).is_ok()));
+            let mut names = Vec::new();
+            while names.len() < HITS as usize {
+                let batch = batches
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("results must not wait for the search to finish");
+                names.extend(batch.into_iter().map(|item| item.name));
+            }
+            assert_eq!(names[0], "note-179.txt", "the newest come first");
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), HITS as usize);
+            feed.finish();
+        });
+        assert!(batches.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_results_that_can_be_shown_become_items() {
+        const HITS: u64 = 1_000;
+        let dir = tempfile::tempdir().unwrap();
+        let feed = SearchFeed::default();
+        for age in 0..HITS {
+            feed.push(hit(dir.path(), &format!("{age}"), age));
+        }
+        assert!(feed.lock().waiting.len() < 2 * MAX_SEARCH_RESULTS);
+        // Too old to be shown beside the ones above
+        feed.finish();
+        let shown = Mutex::new(Vec::new());
+        feed.deliver(IconSizes::default(), |batch| {
+            shown.lock().unwrap().extend(batch);
+            true
+        });
+        feed.push(hit(dir.path(), "old", 5));
+        assert!(feed.lock().waiting.is_empty());
+
+        let mut shown: Vec<u64> = shown
+            .into_inner()
+            .unwrap()
+            .iter()
+            .map(|item| item.name.parse().unwrap())
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(shown, Vec::from_iter(800..HITS));
+    }
+}

@@ -133,6 +133,10 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Settings -> Type to Search affects behavior as designed.
 - [ ] In a disposable folder, search `report type:pdf size>=1KB size<=10KB`: only PDFs named report of 1 to 10 KB
       appear, including those in subfolders. Without filters, the same name search finds them all again.
+- [ ] On a connected network drive with a few hundred files in subfolders, type a search word letter by letter:
+      the window keeps responding (scroll, open a menu) throughout, "Searching..." shows until something is found,
+      results appear while the search goes on, and those matching the longer word stay in place. Disconnect the
+      network during a search: the window still responds and clearing the search works.
 - [ ] In a disposable folder, search `content:"quarterly budget"`: text files (also in subfolders) containing it in
       any case appear, whatever their names; binary files, folders and Trash do not. Search a large folder for a
       missing phrase and clear the search: disk reading stops at once.

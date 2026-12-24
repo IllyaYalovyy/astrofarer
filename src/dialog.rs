@@ -839,7 +839,15 @@ impl App {
             },
         };
         if let Some((location, focus_search)) = location_opt {
+            let refined = self.tab.location.is_refined_by(&location);
             self.tab.change_location(&location, None);
+            if refined {
+                // The folder is known since the search was opened
+                return Task::batch([
+                    self.update_title(),
+                    widget::text_input::focus(self.search_id.clone()),
+                ]);
+            }
             return Task::batch([
                 self.update_title(),
                 self.update_watcher(),
@@ -1844,7 +1852,8 @@ impl Application for App {
                 return Task::batch(commands);
             }
             Message::TabRescan(location, parent_item_opt, mut items, selection_paths) => {
-                if location == self.tab.location {
+                let searches = location.is_same_search_scope(&self.tab.location);
+                if searches || location == self.tab.location {
                     self.tab.record_dir_size_scan(&items);
                     // Filter
                     if let Some(filter_i) = self.filter_selected
@@ -1896,7 +1905,10 @@ impl Application for App {
                     }
 
                     self.tab.parent_item_opt = parent_item_opt;
-                    self.tab.set_filtered_items(items);
+                    // A search lists its results itself, and may have begun to
+                    if !searches {
+                        self.tab.set_filtered_items(items);
+                    }
 
                     let mut tasks = vec![self.update_watcher()];
                     if let Some(mut selection_paths) = selection_paths {

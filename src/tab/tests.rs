@@ -33,6 +33,8 @@ use crate::git_status::GitBadge;
 use crate::scan::scan_path;
 use crate::templates::Templates;
 
+mod search;
+
 // Boilerplate for tab tests. Checks if simulated clicks selected items.
 fn tab_selects_item(
     clicks: &[usize],
@@ -1072,7 +1074,7 @@ fn gvfs_items_show_and_sort_by_the_reported_creation_time() -> io::Result<()> {
         if let Some(secs) = created {
             info.set_attribute_uint64(gio::FILE_ATTRIBUTE_TIME_CREATED, secs);
         }
-        let item = crate::item::item_from_gvfs_info(path, info, IconSizes::default());
+        let item = crate::item::item_from_gvfs_info(path, info.into(), IconSizes::default());
         assert!(matches!(item.metadata, ItemMetadata::GvfsPath { .. }));
         assert_eq!(
             item.metadata.created(),
@@ -1300,7 +1302,7 @@ fn gvfs_owner_and_permissions_are_those_the_location_reports() {
         info.set_file_type(gio::FileType::Regular);
         info.set_size(1);
         fill(&info);
-        crate::item::item_from_gvfs_info("/x/file.txt".into(), info, IconSizes::default())
+        crate::item::item_from_gvfs_info("/x/file.txt".into(), info.into(), IconSizes::default())
     };
     let named = item(&|info| {
         info.set_attribute_string(gio::FILE_ATTRIBUTE_OWNER_USER, "remote-user");
@@ -2240,15 +2242,15 @@ fn directory_size_progress_updates_only_unfinished_folders() -> io::Result<()> {
 
 /// Runs the subscriptions of a tab the way the application runtime does: new
 /// recipes are spawned and the ones no longer returned are cancelled.
-struct Subscriptions {
+pub(crate) struct Subscriptions {
     running: HashMap<u64, (oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
     cancelled: Vec<tokio::task::JoinHandle<()>>,
     sender: tokio::sync::mpsc::UnboundedSender<Message>,
-    messages: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    pub(crate) messages: tokio::sync::mpsc::UnboundedReceiver<Message>,
 }
 
 impl Subscriptions {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (sender, messages) = tokio::sync::mpsc::unbounded_channel();
         Self {
             running: HashMap::new(),
@@ -2258,7 +2260,7 @@ impl Subscriptions {
         }
     }
 
-    fn track(&mut self, subscription: cosmic::iced::Subscription<Message>) {
+    pub(crate) fn track(&mut self, subscription: cosmic::iced::Subscription<Message>) {
         let mut alive = Vec::new();
         for recipe in into_recipes(subscription) {
             let mut hasher = SubscriptionHasher::default();
@@ -3137,10 +3139,10 @@ async fn a_content_search_tab_finds_text_inside_a_pdf() -> io::Result<()> {
     let mut outcomes = Vec::new();
     loop {
         let message = subscriptions.next().await;
-        if let Message::SearchOutcome(_, outcome) = &message {
+        if let Message::SearchFinished(_, outcome) = &message {
             outcomes.push(*outcome);
         }
-        let finished = matches!(message, Message::SearchReady(true));
+        let finished = matches!(message, Message::SearchFinished(..));
         tab.update(message, Modifiers::empty());
         if finished {
             break;
@@ -3156,69 +3158,13 @@ async fn a_content_search_tab_finds_text_inside_a_pdf() -> io::Result<()> {
         .collect();
     found.sort();
     assert_eq!(found, ["minutes.pdf", "notes.txt"]);
-    assert!(
-        outcomes.is_empty(),
-        "{} should be installed: {outcomes:?}",
+    assert_eq!(
+        outcomes,
+        [crate::scan::SearchOutcome::default()],
+        "{} should be installed",
         crate::scan::PDF_EXTRACTOR
     );
-    assert!(!tab.search_outcome.pdf_extractor_missing);
-    Ok(())
-}
-
-#[tokio::test]
-async fn search_displays_the_rest_of_a_batch_before_it_finishes() -> io::Result<()> {
-    const MATCHES: usize = 180;
-    let dir = TempDir::new()?;
-    let mut tab = content_search_tab(dir.path(), "content:budget");
-    tab.begin_search_for_test();
-    let (sender, receiver) = tokio::sync::mpsc::channel(MATCHES);
-    let context = tab.search_context.as_mut().unwrap();
-    context.results_rx = receiver;
-    let ready = context.ready.clone();
-
-    // A single notification for all matches, with the producer still alive
-    // as it would be while waiting for the index.
-    let mut expected = Vec::new();
-    for i in 0..MATCHES {
-        let name = format!("note-{i:03}.txt");
-        let path = dir.path().join(&name);
-        fs::write(&path, "quarterly budget")?;
-        let metadata = fs::metadata(&path)?;
-        sender
-            .try_send(super::SearchItem::Path(path, name.clone(), metadata))
-            .unwrap();
-        expected.push(name);
-    }
-    ready.signal();
-    ready.notify.notified().await;
-
-    // Force the first update to exhaust its time budget, independent of the
-    // machine's speed. No additional results or completion signal will arrive.
-    tab.take_search_results(false, Duration::ZERO);
-    assert_eq!(tab.search_activity().unwrap().found, 1);
-    assert_status_bar(&tab, None, "search-batch-first-update");
-
-    while tab.search_activity().unwrap().found < MATCHES {
-        tokio::time::timeout(Duration::from_secs(2), ready.notify.notified())
-            .await
-            .expect("remaining results must wake the display");
-        tab.update(Message::SearchReady(false), Modifiers::empty());
-    }
-    let mut found: Vec<_> = tab
-        .items_opt()
-        .unwrap()
-        .iter()
-        .map(|item| item.name.clone())
-        .collect();
-    found.sort();
-    assert_eq!(found, expected);
-    assert_eq!(tab.search_activity().unwrap().found, MATCHES);
-    assert_status_bar(&tab, None, "search-batch-all-matches");
-
-    tab.update(Message::SearchStop, Modifiers::empty());
-    assert!(tab.search_stopped());
-    assert_eq!(tab.items_opt().unwrap().len(), MATCHES);
-    drop(sender);
+    assert!(!tab.search_missed_pdfs());
     Ok(())
 }
 
@@ -3232,7 +3178,7 @@ async fn pump_search(
     let mut finished = false;
     loop {
         let message = subscriptions.next().await;
-        finished |= matches!(message, Message::SearchReady(true));
+        finished |= matches!(message, Message::SearchFinished(..));
         tab.update(message, Modifiers::empty());
         if finished || until(tab) {
             return finished;
@@ -3308,7 +3254,7 @@ async fn stopping_one_search_keeps_its_results_labelled_and_the_other_running() 
     );
     assert_eq!(activity.term, term);
     assert!(activity.checked > 0 && activity.read > 0, "{activity:?}");
-    let progress = stopped.search_context.as_ref().unwrap().progress.clone();
+    let progress = stopped.search_progress_for_test();
     assert!(!tab_shows(&stopped, &partial, None));
 
     // Stopping it ends its subscription, and only its own
@@ -3406,11 +3352,14 @@ fn a_search_without_a_pdf_extractor_says_so_until_it_is_left() -> io::Result<()>
         false,
         Instant::now() - Duration::from_secs(1),
     );
-    tab.update(Message::SearchOutcome(earlier, missing), Modifiers::empty());
+    tab.update(
+        Message::SearchFinished(earlier, missing),
+        Modifiers::empty(),
+    );
     assert!(!shown(&tab, None));
 
     tab.update(
-        Message::SearchOutcome(tab.location.clone(), missing),
+        Message::SearchFinished(tab.location.clone(), missing),
         Modifiers::empty(),
     );
     assert!(shown(&tab, Some("search-pdf-extractor-missing")));

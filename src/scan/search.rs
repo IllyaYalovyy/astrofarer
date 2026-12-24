@@ -1,18 +1,21 @@
 use regex::Regex;
+use rustc_hash::FxHashMap;
 use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use crate::item::SearchItem;
 use crate::location::SearchLocation;
 use crate::scan::local_search::{self, IndexedContent};
+use crate::scan::search_feed::MAX_SEARCH_RESULTS;
+use crate::scan::tree_index::{IndexedFolder, TreeIndex};
 use crate::scan::uri_to_path;
 use crate::trash::{Trash, TrashExt};
 
@@ -179,7 +182,7 @@ struct ContentReader<'a> {
     /// Files read before the index answered that may still match its text.
     pending: Mutex<Vec<PendingContent>>,
     /// Number of files matched from `indexed`.
-    indexed_answers: std::sync::atomic::AtomicUsize,
+    indexed_answers: AtomicUsize,
 }
 
 /// A file whose direct read missed while the index was still working.
@@ -697,15 +700,132 @@ impl SearchProgress {
     }
 }
 
+/// Threads that look at the entries of a [`TreeIndex`], which wait for the disk when
+/// details or contents are read.
+fn searchers() -> usize {
+    thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+}
+
+/// Entries of an earlier search that are looked up again while the folder is listed.
+const MAX_LOOKED_UP: usize = MAX_SEARCH_RESULTS;
+
+/// An entry of an earlier search whose name matches.
+struct KnownEntry {
+    folder: Arc<IndexedFolder>,
+    position: usize,
+    /// Set by whichever finds it first: looking it up or listing its folder.
+    examined: AtomicBool,
+}
+
+/// One search of a [`TreeIndex`], shared by its threads.
+struct TreeSearch<'a, F> {
+    tree: &'a TreeIndex,
+    query: &'a SearchQuery,
+    reader: &'a ContentReader<'a>,
+    cancelled: &'a AtomicBool,
+    progress: &'a SearchProgress,
+    callback: &'a F,
+    /// Entries to look up first, as listing the folder may take long to reach them.
+    known: FxHashMap<PathBuf, KnownEntry>,
+    /// The next folder to look at.
+    next: AtomicUsize,
+}
+
+impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
+    fn run(&self) {
+        let known = Mutex::new(self.known.values());
+        thread::scope(|scope| {
+            for _ in 1..searchers() {
+                scope.spawn(|| self.search(&known));
+            }
+            self.search(&known);
+        });
+    }
+
+    fn search<'k>(&self, known: &Mutex<impl Iterator<Item = &'k KnownEntry>>) {
+        let next_known = || known.lock().unwrap_or_else(PoisonError::into_inner).next();
+        while !self.cancelled.load(Ordering::Relaxed)
+            && let Some(entry) = next_known()
+        {
+            if let Some(item) = entry.folder.entry(entry.position, true)
+                && !entry.examined.swap(true, Ordering::Relaxed)
+            {
+                self.examine(item);
+            }
+        }
+        while let Some(folder) = self
+            .tree
+            .folder(self.next.fetch_add(1, Ordering::Relaxed), self.cancelled)
+        {
+            self.progress
+                .checked
+                .fetch_add(folder.len() as u64, Ordering::Relaxed);
+            for (position, name) in folder.names() {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                if self.query.matches_name(name)
+                    && let Some(item) = folder.entry(position, false)
+                    && !item
+                        .path()
+                        .and_then(|path| self.known.get(path))
+                        .is_some_and(|known| known.examined.swap(true, Ordering::Relaxed))
+                {
+                    self.examine(item);
+                }
+            }
+        }
+    }
+
+    /// Reports `item`, whose name matches, if it passes the filters.
+    fn examine(&self, item: SearchItem) {
+        let item = match item {
+            #[cfg(feature = "gvfs")]
+            SearchItem::Gvfs(path, info) => {
+                if !self
+                    .query
+                    .matches_filters(&info.name, info.is_dir, info.size())
+                {
+                    return;
+                }
+                if !self.query.searches_contents() {
+                    (self.callback)(SearchItem::Gvfs(path, info));
+                    return;
+                }
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) => SearchItem::Path(path, info.name, metadata),
+                    Err(err) => {
+                        log::debug!("failed to read metadata of {}: {err}", path.display());
+                        return;
+                    }
+                }
+            }
+            item => item,
+        };
+        if let SearchItem::Path(path, name, metadata) = &item
+            && self
+                .query
+                .matches_entry(path, name, metadata, self.reader, self.progress)
+            && !self.cancelled.load(Ordering::Relaxed)
+        {
+            (self.callback)(item);
+        }
+    }
+}
+
 /// Searches `search_location` for `term`, passing each result to `callback`
 /// until it returns `false`. Setting `cancelled` stops the search promptly,
-/// also while a file's contents are read. A content search in a folder takes
-/// the matches of a running LocalSearch and reads the other files. What was
-/// looked at and read is counted in `progress`.
+/// also while a file's contents are read. The names in a folder are taken from
+/// `tree`, also while it is still being filled, or else listed for this search.
+/// A content search in a folder takes the matches of a running LocalSearch and
+/// reads the other files. What was looked at and read is counted in `progress`.
 pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
+    tree: Option<&TreeIndex>,
     cancelled: &AtomicBool,
     progress: &SearchProgress,
     callback: F,
@@ -714,6 +834,7 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
         search_location,
         term,
         show_hidden,
+        tree,
         cancelled,
         progress,
         || find_program(PDF_EXTRACTOR),
@@ -733,6 +854,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
+    tree: Option<&TreeIndex>,
     cancelled: &AtomicBool,
     progress: &SearchProgress,
     pdf_extractor: impl FnOnce() -> Option<PathBuf>,
@@ -767,56 +889,37 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             } else {
                 reader.indexed.set(IndexedContent::default()).unwrap();
             }
-            ignore::WalkBuilder::new(tab_path)
-                .standard_filters(false)
-                .hidden(!show_hidden)
-                .same_file_system(true)
-                .build_parallel()
-                .run(|| {
-                    Box::new(|entry_res| {
-                        if cancelled.load(Ordering::Relaxed) {
-                            return ignore::WalkState::Quit;
-                        }
-
-                        let Ok(entry) = entry_res else {
-                            return ignore::WalkState::Skip;
-                        };
-                        progress.checked.fetch_add(1, Ordering::Relaxed);
-
-                        let Some(file_name) = entry.file_name().to_str() else {
-                            return ignore::WalkState::Skip;
-                        };
-
-                        if query.matches_name(file_name) {
-                            let path = entry.path();
-
-                            let metadata = match entry.metadata() {
-                                Ok(ok) => ok,
-                                Err(err) => {
-                                    log::warn!(
-                                        "failed to read metadata for entry at {}: {}",
-                                        path.display(),
-                                        err
-                                    );
-                                    return ignore::WalkState::Continue;
-                                }
-                            };
-
-                            if query.matches_entry(path, file_name, &metadata, &reader, progress)
-                                && !cancelled.load(Ordering::Relaxed)
-                                && !callback(SearchItem::Path(
-                                    path.to_path_buf(),
-                                    file_name.to_string(),
-                                    metadata,
-                                ))
-                            {
-                                return ignore::WalkState::Quit;
-                            }
-                        }
-
-                        ignore::WalkState::Continue
-                    })
-                });
+            let opened;
+            let tree = match tree {
+                Some(tree) => tree,
+                None => {
+                    opened = TreeIndex::open(tab_path, show_hidden);
+                    &opened
+                }
+            };
+            let known = tree
+                .earlier_entries(|name| query.matches_name(name))
+                .take(MAX_LOOKED_UP)
+                .map(|(folder, position)| {
+                    let entry = KnownEntry {
+                        folder: folder.clone(),
+                        position,
+                        examined: AtomicBool::new(false),
+                    };
+                    (folder.path_of(position), entry)
+                })
+                .collect();
+            TreeSearch {
+                tree,
+                query: &query,
+                reader: &reader,
+                cancelled,
+                progress,
+                callback: &callback,
+                known,
+                next: AtomicUsize::new(0),
+            }
+            .run();
         }),
         SearchLocation::Recents => {
             reader.indexed.set(IndexedContent::default()).unwrap();
@@ -933,7 +1036,6 @@ mod tests {
     use super::*;
     use crate::scan::local_search::tests::{Behavior, StubFile, StubIndex, TestBus};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
 
     /// Searches `root` for `term` and returns the found paths relative to it.
     fn search(root: &Path, term: &str) -> Vec<String> {
@@ -942,6 +1044,7 @@ mod tests {
             &SearchLocation::Path(root.to_path_buf()),
             term,
             false,
+            None,
             &AtomicBool::new(false),
             &SearchProgress::default(),
             |item| {
@@ -1109,6 +1212,7 @@ mod tests {
                 &SearchLocation::Path(root.to_path_buf()),
                 term,
                 false,
+                None,
                 &AtomicBool::new(false),
                 &progress,
                 |_| true,
@@ -1161,6 +1265,7 @@ mod tests {
             &SearchLocation::Path(root.to_path_buf()),
             term,
             false,
+            None,
             &AtomicBool::new(false),
             &SearchProgress::default(),
             || pdf_extractor,
@@ -1302,6 +1407,7 @@ mod tests {
             &SearchLocation::Path(root.to_path_buf()),
             term,
             false,
+            None,
             &cancelled,
             &SearchProgress::default(),
             || None,
@@ -1459,6 +1565,7 @@ mod tests {
             &SearchLocation::Path(root.clone()),
             "content:budget size>=1",
             false,
+            None,
             cancelled,
             &SearchProgress::default(),
             || None,
@@ -1564,6 +1671,7 @@ mod tests {
             &SearchLocation::Path(root.to_path_buf()),
             "content:budget",
             false,
+            None,
             &cancelled,
             &SearchProgress::default(),
             || None,
@@ -1639,6 +1747,7 @@ mod tests {
             &SearchLocation::Path(root.to_path_buf()),
             "content:\"quarterly budget\"",
             false,
+            None,
             &cancelled,
             &SearchProgress::default(),
             |_| {
@@ -1660,6 +1769,7 @@ mod tests {
             &SearchLocation::Path(root.to_path_buf()),
             "content:budget",
             false,
+            None,
             &cancelled,
             &SearchProgress::default(),
             |_| {
