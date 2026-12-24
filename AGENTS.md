@@ -6,7 +6,9 @@ This fork accepts AI-assisted work under its own contribution policy.
 - Preserve existing edits. Inspect Git status and `ktask --json current` before
   editing; never compete with a live ktask attempt for the worktree.
 - Increase Astrofarer's version in `Cargo.toml` and `Cargo.lock` in every
-  commit, including ktask tasks. Use a patch bump for routine changes.
+  commit, so that every finished task has a new version, including ktask tasks.
+  Follow semantic versioning: major for a breaking change (`feat!:`), minor for a
+  feature (`feat:`), patch for anything else. CI checks this against the commit type.
 - Follow surrounding Rust style. Keep changes focused and documentation brief.
 - Document items with doc comments. A comment inside code must state what the
   code cannot: a constraint, an outside fact, a reason. Where a comment would

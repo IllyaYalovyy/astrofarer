@@ -23,9 +23,11 @@ same checks for pushes to `main` and for proposed changes.
    One logical change per commit; do not rewrite pushed history.
    Increase the root `astrofarer` package version in `Cargo.toml` and its
    `Cargo.lock` entry in every commit, including documentation and ktask
-   changes. Use a patch bump for routine changes. ktask checks the candidate
-   against its starting revision, and CI checks each new commit against its
-   first parent. Both version checks use Python 3.11 or newer.
+   changes. Follow [semantic versioning](https://semver.org/): a new major
+   version for a breaking change (`feat!:` or a `BREAKING CHANGE:` footer), a new
+   minor version for `feat:`, a patch bump for anything else. ktask checks the candidate
+   for an increase, and CI checks each new commit against its first parent and
+   its type. Both version checks use Python 3.11 or newer.
 5. **Record verification** in the linked issue or proposed change. Include the
    tests, evidence, and limitations described below.
 6. **User-visible changes add an entry** to the `Unreleased` section of

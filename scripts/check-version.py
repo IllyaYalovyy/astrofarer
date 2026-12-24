@@ -42,6 +42,28 @@ def check_version(base, revision=None):
         raise ValueError(f"{location}: Cargo.lock must record Astrofarer {current}")
 
 
+def required_part(message):
+    """The first version part a commit must increase by its Conventional Commit message."""
+    subject = message.partition("\n")[0]
+    kind = re.match(r"([a-z]+)(?:\([^)]*\))?(!?):", subject)
+    if (kind and kind[2]) or re.search(r"^BREAKING[ -]CHANGE:", message, re.MULTILINE):
+        return "major"
+    return "minor" if kind and kind[1] == "feat" else "patch"
+
+
+def check_semantic_version(base, commit):
+    check_version(base, commit)
+    part = required_part(git("log", "-1", "--format=%B", commit))
+    length = {"major": 1, "minor": 2, "patch": 3}[part]
+    previous = version_number(manifest_version(base))
+    current = version_number(manifest_version(commit))
+    if current[:length] <= previous[:length]:
+        raise ValueError(
+            f"{commit}: this kind of commit needs a new {part} version "
+            f"(found {'.'.join(map(str, current))} after {'.'.join(map(str, previous))})"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -57,7 +79,7 @@ def main():
     else:
         base, tip = args.commits
         for commit in git("rev-list", "--reverse", f"{base}..{tip}", "--").splitlines():
-            check_version(f"{commit}^1", commit)
+            check_semantic_version(f"{commit}^1", commit)
 
 
 if __name__ == "__main__":
