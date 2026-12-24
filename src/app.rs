@@ -92,6 +92,7 @@ use crate::sidebar::{self, FavoriteMove, FavoriteRow, FavoriteRows};
 use crate::spawn_detached::spawn_detached;
 use crate::split::{PaneFocus, Split};
 use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, Tab};
+use crate::tabs::Tabs;
 use crate::templates::Templates;
 use crate::trash::{Trash, TrashExt};
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
@@ -552,7 +553,10 @@ pub enum Message {
     TabActivate(Entity),
     TabNext,
     TabPrev,
+    /// Closes a pane, and its tab unless that is split
     TabClose(Option<Entity>),
+    /// Closes the tab that shows this pane, with both panes of a split view
+    TabCloseAllPanes(Entity),
     TabConfig(TabConfig),
     TabMessage(Option<Entity>, tab::Message),
     TabNew,
@@ -904,7 +908,7 @@ pub struct App {
     trash_is_empty: bool,
     trash_state_request: u64,
     trash_state_last_success: u64,
-    tab_model: segmented_button::Model<segmented_button::SingleSelect>,
+    tab_model: Tabs,
     config_handler: Option<cosmic_config::Config>,
     state_handler: Option<cosmic_config::Config>,
     config: Config,
@@ -939,8 +943,6 @@ pub struct App {
     /// Archive tests whose verdicts have not been put in a dialog yet
     unshown_tests: BTreeSet<u64>,
     scrollable_id: widget::Id,
-    /// Tabs shown side by side; `None` shows the active tab alone
-    split: Option<Split>,
     /// The byte comparison of the split view, while it runs
     content_run: Option<ContentRun>,
     /// The id of the next byte comparison
@@ -1435,21 +1437,11 @@ impl App {
             }
         };
 
-        let entity = self
-            .tab_model
-            .insert()
-            .text(tab.title())
-            .data(tab)
-            .closable();
-
-        let entity = if activate {
-            entity.activate().id()
-        } else {
-            entity.id()
-        };
+        let entity = self.tab_model.insert(tab.title(), tab);
 
         let mut tasks = Vec::with_capacity(4);
         if activate {
+            self.tab_model.activate(entity);
             self.split_sync();
             tasks.push(task::widget(unfocus()));
         }
@@ -1475,26 +1467,15 @@ impl App {
         .1
     }
 
-    /// The split view, while the tabs of both its panes are open.
+    /// The split view of the shown tab.
     fn split_panes(&self) -> Option<Split> {
-        self.split.filter(|split| {
-            split
-                .panes
-                .iter()
-                .all(|pane| self.tab_model.contains_item(*pane))
-        })
+        self.tab_model.split()
     }
 
-    /// Follows the active tab into the split view and gives each pane's tab the
-    /// scrollable of that pane. A tab no pane shows gives the second pane's back,
-    /// so it never scrolls the pane of another tab.
+    /// Gives each pane of the shown tab the scrollable of its side. A pane that is not
+    /// shown gives the second side's back, so it never scrolls the pane of another tab.
     fn split_sync(&mut self) {
-        let active = self.tab_model.active();
-        if let Some(split) = &mut self.split {
-            split.follow(active);
-        }
-        self.split = self.split_panes();
-        let split = self.split;
+        let split = self.split_panes();
         let entities: Vec<Entity> = self.tab_model.iter().collect();
         for entity in entities {
             let pane = split.and_then(|split| split.pane_of(entity));
@@ -1540,14 +1521,12 @@ impl App {
     /// panes of the split view whose bytes were not compared yet, showing its
     /// progress in a dialog that cancels it. The panes are compared from now on.
     fn split_compare_contents(&mut self) -> Task<Message> {
-        let Some(mut split) = self.split_panes() else {
-            return Task::none();
-        };
         if self.content_run.is_some() {
             return Task::none();
         }
-        split.compare = true;
-        self.split = Some(split);
+        let Some(split) = self.tab_model.edit_split(|split| split.compare = true) else {
+            return Task::none();
+        };
         let [Some(left), Some(right)] = split.panes.map(|pane| self.tab_model.data::<Tab>(pane))
         else {
             return Task::none();
@@ -1614,15 +1593,22 @@ impl App {
             .remove_where(|page| matches!(page, DialogPage::CompareContents))
     }
 
+    /// Ends the comparison of a split view that was closed or no longer compares. The
+    /// verdicts go with the last split view that shows them.
+    fn stop_split_comparison(&mut self) -> Task<Message> {
+        if !self.tab_model.comparing() {
+            self.content_verdicts.clear();
+        }
+        self.stop_content_compare()
+    }
+
     /// Selects in each pane of the split view the entries that differ from the
     /// other pane's: found there only, newer, or of other size or bytes. The
     /// panes are compared from now on, so the selection shows why.
     fn split_select_changed(&mut self) {
-        let Some(mut split) = self.split_panes() else {
+        let Some(split) = self.tab_model.edit_split(|split| split.compare = true) else {
             return;
         };
-        split.compare = true;
-        self.split = Some(split);
         let differences = self.split_differences(split);
         for (entity, differences) in split.panes.into_iter().zip(differences) {
             let (Some(tab), Some(differences)) =
@@ -1639,11 +1625,9 @@ impl App {
     /// none differ. Nothing is copied until the preview is confirmed, and
     /// nothing is ever deleted. The panes are compared from now on.
     fn split_sync_preview(&mut self) -> Task<Message> {
-        let Some(mut split) = self.split_panes() else {
+        let Some(split) = self.tab_model.edit_split(|split| split.compare = true) else {
             return Task::none();
         };
-        split.compare = true;
-        self.split = Some(split);
         let [Some(from), Some(to)] = [split.panes[split.focused], split.other()]
             .map(|pane| self.tab_model.data::<Tab>(pane))
         else {
@@ -1740,12 +1724,10 @@ impl App {
             return Task::none();
         }
         if let Some(split) = self.split_panes() {
-            self.split = None;
-            self.content_verdicts.clear();
             self.tab_model.remove(split.other());
             let active = self.tab_model.active();
             return Task::batch([
-                self.stop_content_compare(),
+                self.stop_split_comparison(),
                 self.update(Message::TabActivate(active)),
                 self.update_watcher(),
             ]);
@@ -1771,10 +1753,7 @@ impl App {
             self.split_scrollable_id.clone(),
             None,
         );
-        if let Some(position) = self.tab_model.position(active) {
-            self.tab_model.position_set(other, position + 1);
-        }
-        self.split = Some(Split::new(active, other));
+        self.tab_model.join(active, other);
         self.split_sync();
         Task::batch([
             task,
@@ -1801,18 +1780,12 @@ impl App {
     }
 
     /// Swaps the sides of the panes. The focus moves with its tab, so the same
-    /// selection stays focused; the tab bar lists the panes in their new order.
+    /// selection stays focused.
     fn split_swap(&mut self) -> Task<Message> {
-        let Some(mut split) = self.split_panes() else {
+        let Some(split) = self.tab_model.edit_split(Split::swap) else {
             return Task::none();
         };
-        split.panes.swap(0, 1);
-        split.focused = 1 - split.focused;
         let [left, right] = split.panes;
-        if self.tab_model.position(left) > self.tab_model.position(right) {
-            self.tab_model.position_swap(left, right);
-        }
-        self.split = Some(split);
         // Each side keeps its scrollable, so both are scrolled to their new tab's position
         self.split_sync();
         Task::batch([self.restore_scroll(left), self.restore_scroll(right)])
@@ -3812,7 +3785,7 @@ impl Application for App {
             trash_is_empty: true,
             trash_state_request: 0,
             trash_state_last_success: 0,
-            tab_model: segmented_button::ModelBuilder::default().build(),
+            tab_model: Tabs::default(),
             config_handler: flags.config_handler,
             state_handler: flags.state_handler,
             config: flags.config,
@@ -3845,7 +3818,6 @@ impl Application for App {
             archive_tests: BTreeMap::new(),
             unshown_tests: BTreeSet::new(),
             scrollable_id: widget::Id::new("File Scrollable"),
-            split: None,
             content_run: None,
             content_run_id: 0,
             content_verdicts: compare::Verdicts::default(),
@@ -3908,7 +3880,7 @@ impl Application for App {
             }
         }
 
-        if app.tab_model.entity_at(0).is_none() {
+        if app.tab_model.len() == 0 {
             if let Ok(current_dir) = env::current_dir() {
                 commands.push(app.open_tab(Location::Path(current_dir), true, None));
             } else {
@@ -5996,14 +5968,11 @@ impl Application for App {
                 return self.update_config();
             }
             Message::SplitCompare => {
-                if let Some(mut split) = self.split_panes() {
-                    split.compare = !split.compare;
-                    self.split = Some(split);
-                    if !split.compare {
-                        // Verdicts are only kept for the comparison they were made for
-                        self.content_verdicts.clear();
-                        return self.stop_content_compare();
-                    }
+                let split = self
+                    .tab_model
+                    .edit_split(|split| split.compare = !split.compare);
+                if split.is_some_and(|split| !split.compare) {
+                    return self.stop_split_comparison();
                 }
             }
             Message::SplitCompareContents => return self.split_compare_contents(),
@@ -6039,8 +6008,10 @@ impl Application for App {
                 let mut tasks = vec![];
 
                 self.tab_model.activate(entity);
-                // A tab outside the split view takes the place of the focused pane's
                 self.split_sync();
+                if let Some(split) = self.split_panes() {
+                    tasks.push(self.restore_scroll(split.other()));
+                }
                 if let Some(tab) = self.tab_model.data::<Tab>(entity) {
                     {
                         //Restore scroll
@@ -6060,31 +6031,12 @@ impl Application for App {
                 return Task::batch(tasks);
             }
             Message::TabNext => {
-                let len = self.tab_model.len();
-                let pos = (self
-                    .tab_model
-                    .position(self.tab_model.active())
-                    .expect("should always be at least one tab open")
-                    + 1)
-                    // Wraparound to 0 if i + 1 > num of tabs
-                    % len as u16;
-
-                let entity = self.tab_model.entity_at(pos);
-                if let Some(entity) = entity {
+                if let Some(entity) = self.tab_model.neighbor(1) {
                     return self.update(Message::TabActivate(entity));
                 }
             }
             Message::TabPrev => {
-                let pos = self
-                    .tab_model
-                    .position(self.tab_model.active())
-                    .expect("should always be at least one tab open")
-                    .checked_sub(1)
-                    // Subtraction underflow => last tab; i.e. it wraps around
-                    .unwrap_or_else(|| (self.tab_model.len() as u16).saturating_sub(1));
-
-                let entity = self.tab_model.entity_at(pos);
-                if let Some(entity) = entity {
+                if let Some(entity) = self.tab_model.neighbor(-1) {
                     return self.update(Message::TabActivate(entity));
                 }
             }
@@ -6092,41 +6044,46 @@ impl Application for App {
                 let mut tasks = Vec::with_capacity(2);
 
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+                let split = self.tab_model.split_of(entity);
 
-                // Closing a pane's tab leaves the other pane alone in the window
-                if let Some(split) = self.split_panes()
-                    && let Some(pane) = split.pane_of(entity)
-                {
-                    self.split = None;
-                    self.content_verdicts.clear();
-                    tasks.push(self.stop_content_compare());
-                    tasks.push(self.update(Message::TabActivate(split.panes[1 - pane])));
-                }
-
-                // If the last tab is closed, close the window
-                // Otherwise, activate closest item
-                if self.tab_model.len() == 1 {
+                if let Some(split) = split {
+                    // Closing a pane leaves the other one alone in its tab
+                    if self.tab_model.is_active(entity)
+                        && let Some(remaining) =
+                            split.panes.into_iter().find(|pane| *pane != entity)
+                    {
+                        self.tab_model.activate(remaining);
+                    }
+                } else if self.tab_model.bar().len() == 1 {
+                    // If the last tab is closed, close the window
                     tasks.push(Task::future(async move {
                         cosmic::action::app(Message::WindowClose)
                     }));
-                } else if entity == self.tab_model.active()
-                    && let Some(position) = self.tab_model.position(entity)
-                {
-                    let new_position = if position > 0 {
-                        position - 1
-                    } else {
-                        position + 1
-                    };
-
-                    if let Some(new_entity) = self.tab_model.entity_at(new_position) {
-                        tasks.push(self.update(Message::TabActivate(new_entity)));
+                } else if self.tab_model.is_active(entity) {
+                    // Otherwise, activate closest item
+                    let first = self.tab_model.position(entity) == Some(0);
+                    if let Some(closest) = self.tab_model.neighbor(if first { 1 } else { -1 }) {
+                        self.tab_model.activate(closest);
                     }
                 }
 
                 self.tab_model.remove(entity);
-
+                if split.is_some() {
+                    tasks.push(self.stop_split_comparison());
+                }
+                tasks.push(self.update(Message::TabActivate(self.tab_model.active())));
                 tasks.push(self.update_watcher());
 
+                return Task::batch(tasks);
+            }
+            Message::TabCloseAllPanes(entity) => {
+                let mut tasks = Vec::with_capacity(2);
+                let mut last = entity;
+                if let Some(split) = self.tab_model.split_of(entity) {
+                    last = split.panes[split.focused];
+                    tasks.push(self.update(Message::TabClose(Some(split.other()))));
+                }
+                tasks.push(self.update(Message::TabClose(Some(last))));
                 return Task::batch(tasks);
             }
             Message::TabConfig(config) => {
@@ -7142,12 +7099,10 @@ impl Application for App {
             Message::NetworkDriveOpenTabAfterMount { location } => {
                 return self.open_tab(location, false, None);
             }
-            Message::ReorderTab(ReorderEvent {
-                dragged,
-                target,
-                position,
-            }) => {
-                _ = self.tab_model.reorder(dragged, target, position);
+            Message::ReorderTab(event) => {
+                if let Some(entity) = self.tab_model.reorder(event) {
+                    return self.update(Message::TabActivate(entity));
+                }
             }
         }
 
@@ -8289,21 +8244,34 @@ impl Application for App {
             );
         }
 
-        if self.tab_model.len() > 1 {
+        if self.tab_model.bar().len() > 1 {
+            let panes = Rc::new(self.tab_model.bar_panes());
+            let on_pane = |message: fn(Entity) -> Message| {
+                let panes = Rc::clone(&panes);
+                move |item| panes.get(&item).copied().map_or(Message::None, message)
+            };
+            let entered = Rc::clone(&panes);
+            let dropped = Rc::clone(&panes);
             tab_column = tab_column.push(
                 widget::container(
-                    widget::tab_bar::horizontal(&self.tab_model)
+                    widget::tab_bar::horizontal(self.tab_model.bar())
                         .button_height(32)
                         .button_spacing(space_xxs)
                         .enable_tab_drag(String::from("x-astrofarer/tab-dnd"))
                         .on_reorder(Message::ReorderTab)
                         .tab_drag_threshold(25.)
-                        .on_activate(Message::TabActivate)
-                        .on_close(|entity| Message::TabClose(Some(entity)))
-                        .on_dnd_enter(Message::DndEnterTab)
+                        .on_activate(on_pane(Message::TabActivate))
+                        .on_close(on_pane(Message::TabCloseAllPanes))
+                        .on_dnd_enter(move |item, mimes| {
+                            entered
+                                .get(&item)
+                                .map_or(Message::None, |pane| Message::DndEnterTab(*pane, mimes))
+                        })
                         .on_dnd_leave(|_| Message::DndExitTab)
-                        .on_dnd_drop(|entity, data, action| {
-                            Message::DndDropTab(entity, data, action)
+                        .on_dnd_drop(move |item, data, action| {
+                            dropped.get(&item).map_or(Message::DndExitTab, |pane| {
+                                Message::DndDropTab(*pane, data, action)
+                            })
                         })
                         .drag_id(self.tab_drag_id),
                 )

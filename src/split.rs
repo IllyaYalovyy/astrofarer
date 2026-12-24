@@ -1,4 +1,4 @@
-//! The split view: two tabs shown side by side in one window.
+//! The split view: two panes shown side by side in one tab.
 
 use crate::pass_to_content::pass_to_content;
 use cosmic::iced::core::event::Event;
@@ -8,9 +8,8 @@ use cosmic::iced::core::{Clipboard, Layout, Rectangle, Shell, Widget, touch};
 use cosmic::widget::segmented_button::Entity;
 use cosmic::{Element, Renderer, Theme};
 
-/// The tabs of the two panes. The active tab is the focused pane; the other
-/// pane keeps its own tab, so its location, selection and scroll position stay
-/// as they are while the focused one is used.
+/// The two panes of a tab. The other pane keeps its location, selection and
+/// scroll position while the focused one is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Split {
     pub panes: [Entity; 2],
@@ -29,23 +28,20 @@ impl Split {
         }
     }
 
-    /// The pane showing `entity`.
+    /// The side of the pane `entity`.
     pub fn pane_of(&self, entity: Entity) -> Option<usize> {
         self.panes.iter().position(|pane| *pane == entity)
     }
 
-    /// The tab of the pane without the focus.
+    /// The pane without the focus.
     pub const fn other(&self) -> Entity {
         self.panes[1 - self.focused]
     }
 
-    /// Follows the newly active tab: a pane's own tab focuses that pane, any
-    /// other tab is shown in the focused pane instead of its tab.
-    pub fn follow(&mut self, active: Entity) {
-        match self.pane_of(active) {
-            Some(pane) => self.focused = pane,
-            None => self.panes[self.focused] = active,
-        }
+    /// Swaps the sides. The focus moves with its pane.
+    pub fn swap(&mut self) {
+        self.panes.swap(0, 1);
+        self.focused = 1 - self.focused;
     }
 }
 
@@ -106,37 +102,5 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for PaneFocus<'_, Message>
 impl<'a, Message: Clone + 'a> From<PaneFocus<'a, Message>> for Element<'a, Message> {
     fn from(pane: PaneFocus<'a, Message>) -> Self {
         Element::new(pane)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cosmic::widget::segmented_button::{Model, SingleSelect};
-
-    fn entities() -> (Entity, Entity, Entity) {
-        let mut model = Model::<SingleSelect>::default();
-        (
-            model.insert().id(),
-            model.insert().id(),
-            model.insert().id(),
-        )
-    }
-
-    #[test]
-    fn another_tab_replaces_only_the_focused_pane() {
-        let (left, right, third) = entities();
-        let mut split = Split::new(left, right);
-        assert_eq!(split.other(), right);
-
-        split.follow(right);
-        assert_eq!((split.panes, split.focused), ([left, right], 1));
-        assert_eq!(split.other(), left);
-
-        split.follow(third);
-        assert_eq!((split.panes, split.focused), ([left, third], 1));
-        split.follow(left);
-        assert_eq!((split.panes, split.focused), ([left, third], 0));
-        assert_eq!(split.pane_of(right), None);
     }
 }

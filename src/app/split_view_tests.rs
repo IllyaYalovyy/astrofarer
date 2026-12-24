@@ -4,6 +4,7 @@ use cosmic::iced::clipboard::dnd::{DndEvent, DndSurface, OfferEvent};
 use cosmic::iced::keyboard::key::{Code, Named};
 use cosmic::iced::mouse::Event as MouseEvent;
 use cosmic::iced::{Event, Point, Rectangle, Size};
+use cosmic::widget::segmented_button::InsertPosition;
 
 const WINDOW: Size = Size::new(1000.0, 600.0);
 
@@ -80,7 +81,7 @@ fn split_app(a: &Path, b: &Path) -> (App, Entity, Entity) {
         Some(AbsoluteOffset { x: 0.0, y: 120.0 });
 
     let _ = app.update(Message::SplitToggle);
-    let split = app.split.expect("split view is on");
+    let split = app.split_panes().expect("split view is on");
     assert_eq!(split.panes[0], left);
     let right = split.panes[1];
     assert!(
@@ -146,23 +147,111 @@ fn navigating_one_pane_leaves_the_other_unchanged() {
     assert_eq!(state(&app, right).2, ["banana.txt"]);
     assert_eq!(state(&app, right).3, Some(40.0));
 
-    // A tab chosen in the tab bar is shown in the focused pane only
-    let (third, _) = app.open_tab_entity(
-        Location::Path(a.clone()),
-        false,
-        None,
-        widget::Id::unique(),
-        None,
-    );
-    let _ = app.update(Message::TabActivate(third));
-    let split = app.split.unwrap();
-    assert_eq!((split.panes, split.focused), ([third, right], 0));
+    // Another tab is shown alone, and the split tab comes back as it was left
+    let _ = app.open_tab(Location::Path(a.clone()), true, None);
+    let third = app.tab_model.active();
+    assert!(![left, right].contains(&third));
+    assert_eq!(app.split_panes(), None);
     assert_eq!(scrollable_id(&app, third), app.scrollable_id);
-    assert_eq!(state(&app, right).2, ["banana.txt"]);
-    // The tab that left the pane is still open, and back in it when chosen again
     let _ = app.update(Message::TabActivate(left));
-    assert_eq!(app.split.unwrap().panes, [left, right]);
-    assert_eq!(app.tab_model.len(), 3);
+    let split = app.split_panes().unwrap();
+    assert_eq!((split.panes, split.focused), ([left, right], 0));
+    assert_eq!(scrollable_id(&app, right), app.split_scrollable_id);
+    assert_eq!(state(&app, right).2, ["banana.txt"]);
+    assert_eq!(state(&app, right).3, Some(40.0));
+}
+
+/// The titles of the tab bar, with the shown tab in brackets.
+fn tab_bar(app: &App) -> Vec<String> {
+    let bar = app.tab_model.bar();
+    bar.iter()
+        .map(|item| {
+            let title = bar.text(item).unwrap();
+            if bar.is_active(item) {
+                format!("[{title}]")
+            } else {
+                title.to_string()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_split_view_is_one_tab_which_keeps_its_panes() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (tmp, a, b) = folders();
+    let (mut app, left, right) = split_app(&a, &b);
+    unscroll(&mut app, [left, right]);
+    assert_eq!(tab_bar(&app), ["[a | b]"]);
+    let other = tmp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let _ = app.open_tab(Location::Path(other.clone()), true, None);
+    let third = app.tab_model.active();
+    assert_eq!(tab_bar(&app), ["a | b", "[other]"]);
+    save_window(&app, "split-other-tab-shown");
+
+    // The other tab can be split too, without a change to the first
+    let _ = app.update(Message::SplitToggle);
+    assert_eq!(tab_bar(&app), ["a | b", "[other | other]"]);
+    let _ = app.update(Action::TabNext.message(None));
+    assert!(
+        app.tab_model.is_active(right),
+        "the pane that had the focus"
+    );
+    assert_eq!(app.split_panes().unwrap().panes, [left, right]);
+    save_window(&app, "split-tab-shown");
+    let _ = app.update(Action::TabPrev.message(None));
+    assert!(app.tab_model.is_active(third));
+
+    // Closing that split leaves the first one alone
+    let _ = app.update(Message::SplitToggle);
+    assert_eq!(tab_bar(&app), ["a | b", "[other]"]);
+    let _ = app.update(Message::TabActivate(left));
+    assert_eq!(app.split_panes().unwrap().panes, [left, right]);
+
+    // The close button of a tab closes both its panes
+    let _ = app.update(Message::TabCloseAllPanes(left));
+    assert_eq!(tab_bar(&app), ["[other]"]);
+    assert_eq!(app.tab_model.len(), 1);
+    assert!(app.tab_model.is_active(third));
+}
+
+#[test]
+fn moving_a_split_tab_keeps_its_panes_together() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (tmp, a, b) = folders();
+    let (mut app, left, right) = split_app(&a, &b);
+    for name in ["c", "d"] {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let _ = app.open_tab(Location::Path(dir), false, None);
+    }
+    assert_eq!(tab_bar(&app), ["[a | b]", "c", "d"]);
+    let items: Vec<Entity> = app.tab_model.bar().iter().collect();
+    let drag = |app: &mut App, dragged: usize, target: usize, position: InsertPosition| {
+        let _ = app.update(Message::ReorderTab(ReorderEvent {
+            dragged: items[dragged],
+            target: items[target],
+            position,
+        }));
+    };
+    drag(&mut app, 0, 1, InsertPosition::After);
+    assert_eq!(tab_bar(&app), ["c", "[a | b]", "d"]);
+    drag(&mut app, 2, 0, InsertPosition::Before);
+    assert_eq!(tab_bar(&app), ["c", "[d]", "a | b"]);
+    drag(&mut app, 1, 0, InsertPosition::Before);
+    assert_eq!(tab_bar(&app), ["d", "[c]", "a | b"]);
+    assert_eq!(app.tab_model.bar().iter().last(), Some(items[0]));
+
+    // Swapped and closed, the split leaves its other pane in the same place
+    let _ = app.update(Message::TabActivate(left));
+    press_swap(&mut app);
+    assert_eq!(tab_bar(&app), ["d", "c", "[b | a]"]);
+    let _ = app.update(Message::TabClose(None));
+    assert_eq!(tab_bar(&app), ["d", "c", "[b]"]);
+    assert!(app.tab_model.is_active(right));
 }
 
 #[test]
@@ -181,7 +270,7 @@ fn closing_the_split_keeps_the_focused_pane_and_its_location() {
         let kept_state = state(&app, kept);
 
         let _ = app.update(Action::SplitView.message(None));
-        assert_eq!(app.split, None);
+        assert_eq!(app.split_panes(), None);
         assert_eq!(app.tab_model.len(), 1);
         assert!(!app.tab_model.contains_item(closed));
         assert!(app.tab_model.is_active(kept));
@@ -203,7 +292,7 @@ fn closing_a_panes_tab_leaves_the_other_pane() {
     let left_state = state(&app, left);
     // Ctrl+W in the focused right pane
     let _ = app.update(Action::TabClose.message(None));
-    assert_eq!(app.split, None);
+    assert_eq!(app.split_panes(), None);
     assert!(app.tab_model.is_active(left));
     assert!(!app.tab_model.contains_item(right));
     assert_eq!(state(&app, left), left_state);
@@ -331,7 +420,7 @@ fn press_open_opposite(app: &mut App) {
 /// The pane drawn as focused: the active tab, with the accent outline, and
 /// the other pane's tab with a muted selection.
 fn outlined(app: &App) -> Entity {
-    let split = app.split.expect("split view is on");
+    let split = app.split_panes().expect("split view is on");
     let focused = split.panes[split.focused];
     assert!(app.tab_model.is_active(focused));
     let flags = split
@@ -400,7 +489,7 @@ fn keyboard_actions_follow_the_outlined_pane() {
     assert!(!tab.unfocused_pane);
     press_f6(&mut app);
     press_swap(&mut app);
-    assert!(app.split.is_none() && app.tab_model.is_active(right));
+    assert!(app.split_panes().is_none() && app.tab_model.is_active(right));
 }
 
 #[test]
@@ -413,7 +502,7 @@ fn swapping_sides_keeps_the_focus_on_its_tab() {
     let (left_state, right_state) = (state(&app, left), state(&app, right));
 
     press_swap(&mut app);
-    let split = app.split.unwrap();
+    let split = app.split_panes().unwrap();
     assert_eq!((split.panes, split.focused), ([right, left], 0));
     assert_eq!(outlined(&app), right);
     // Each side keeps its scrollable; the tab bar lists the panes in their new order
@@ -431,7 +520,7 @@ fn swapping_sides_keeps_the_focus_on_its_tab() {
     assert_eq!(rename_with_f2(&mut app), [a.join("apple.txt")]);
 
     press_swap(&mut app);
-    let split = app.split.unwrap();
+    let split = app.split_panes().unwrap();
     assert_eq!((split.panes, split.focused), ([left, right], 0));
     assert_eq!(outlined(&app), left);
     assert_eq!(scrollable_id(&app, left), app.scrollable_id);
@@ -453,7 +542,7 @@ fn a_folder_opens_opposite_and_the_focus_stays() {
 
     // Without a split view, the folder opens in a new pane beside this one
     press_open_opposite(&mut app);
-    let split = app.split.expect("split view is on");
+    let split = app.split_panes().expect("split view is on");
     let right = split.panes[1];
     assert_eq!(split.panes[0], left);
     assert_eq!(outlined(&app), left);
@@ -992,12 +1081,16 @@ fn drops_from_outside_reach_the_pane_tab_or_folder_under_them_whichever_pane_is_
     fs::write(&outside, "outside").unwrap();
     let (mut app, left, right) = split_app(&a, &b);
     unscroll(&mut app, [left, right]);
+    let third = fs::canonicalize(tmp.path()).unwrap().join("third");
+    fs::create_dir(&third).unwrap();
+    let _ = app.open_tab(Location::Path(third.clone()), false, None);
+    let unsplit = app.tab_model.iter().last().unwrap();
     let below = |p: Point| Point::new(p.x, p.y + 200.0);
     let on_inbox = center_of(&app, "inbox");
     let on_left = below(center_of(&app, "avocado.\u{200b}txt"));
     let on_right = below(center_of(&app, "banana.\u{200b}txt"));
     let tabs = tab_bar_tabs(&app);
-    assert_eq!(tabs.len(), 2, "a tab for each pane");
+    assert_eq!(tabs.len(), 2, "one tab for both panes");
     let moved_to = |operation: Option<Operation>| match operation {
         Some(Operation::Move { paths, to, .. }) if paths == [outside.clone()] => to,
         other => panic!("unexpected {other:?}"),
@@ -1017,8 +1110,9 @@ fn drops_from_outside_reach_the_pane_tab_or_folder_under_them_whichever_pane_is_
             let (operation, _) = deliver_drop(&mut app, messages, pane, to, render);
             assert_eq!(&moved_to(operation), to, "focus on {focus:?}");
         }
-        // On the tab of each pane in the tab bar
-        for (at, pane, to) in [(tabs[0], left, &a), (tabs[1], right, &b)] {
+        // On the tab of the panes, which stands for the focused one, and on another tab
+        let focused = if focus == left { &a } else { &b };
+        for (at, pane, to) in [(tabs[0], focus, focused), (tabs[1], unsplit, &third)] {
             let (messages, _, _) = drop_at(&app, &[&outside], at);
             let drops: Vec<_> = messages
                 .into_iter()
@@ -1077,24 +1171,23 @@ fn files_resting_on_a_tab_show_it_but_passing_over_one_does_not() {
         (split.panes, split.panes[split.focused])
     };
 
-    // Passing over the third tab on the way to a pane, or dropping on a tab, keeps the panes
+    // Passing over the third tab on the way to a pane, or dropping on it, keeps the panes
     let _ = app.update(Message::DndEnterTab(third, files.clone()));
     let _ = app.update(Message::DndExitTab);
     rest(&mut app, third);
     assert_eq!(panes(&app), ([left, right], left));
-    let _ = app.update(Message::DndEnterTab(right, files.clone()));
-    let _ = app.update(Message::DndDropTab(right, None, DndAction::Move));
-    rest(&mut app, right);
+    let _ = app.update(Message::DndEnterTab(third, files.clone()));
+    let _ = app.update(Message::DndDropTab(third, None, DndAction::Move));
+    rest(&mut app, third);
     assert_eq!(panes(&app), ([left, right], left));
 
-    // Resting on the other pane's tab focuses that pane
-    let _ = app.update(Message::DndEnterTab(right, files.clone()));
-    rest(&mut app, right);
-    assert_eq!(panes(&app), ([left, right], right));
-    // Resting on another tab shows it in the focused pane only
-    let _ = app.update(Message::DndEnterTab(third, files));
+    // Resting on another tab shows it, and resting on the split tab brings both panes back
+    let _ = app.update(Message::DndEnterTab(third, files.clone()));
     rest(&mut app, third);
-    assert_eq!(panes(&app), ([left, third], third));
+    assert!(app.tab_model.is_active(third) && app.split_panes().is_none());
+    let _ = app.update(Message::DndEnterTab(left, files));
+    rest(&mut app, left);
+    assert_eq!(panes(&app), ([left, right], left));
 }
 
 #[test]
@@ -1297,8 +1390,9 @@ fn a_drop_after_edge_scrolling_reaches_the_folder_now_under_the_files() {
     unscroll(&mut app, [left, right]);
     let _ = app.update(Message::SplitFocus(left));
     let items = items_bounds(&app, right);
-    // In the bottom edge of the right pane, which scrolls down
-    let at = Point::new(items.x + 60.0, items.y + items.height - 10.0);
+    // In the bottom edge of the right pane, which scrolls down. Not over the last row: the one
+    // below it is only built once the scrolled pane is drawn anew, which this test does not do.
+    let at = Point::new(items.x + 60.0, items.y + items.height - 25.0);
     let (x, y) = (f64::from(at.x), f64::from(at.y));
     let offer = |id: u128, offer| Event::Dnd(DndEvent::Offer(Some(id), offer));
     let entered = |messages: &[Message]| -> Vec<Location> {
@@ -1520,7 +1614,7 @@ fn compare_folders_marks_one_sided_newer_and_resized_files_without_changing_them
     // Without a split view there is nothing to compare with
     let mut single = app_in(&a);
     press_compare(&mut single);
-    assert_eq!(single.split, None);
+    assert_eq!(single.split_panes(), None);
 
     let (mut app, left, right) = split_app(&a, &b);
     for entity in [left, right] {
@@ -1535,7 +1629,7 @@ fn compare_folders_marks_one_sided_newer_and_resized_files_without_changing_them
     save_window(&app, "compare-off");
 
     press_compare(&mut app);
-    assert!(app.split.unwrap().compare);
+    assert!(app.split_panes().unwrap().compare);
     let one_sided = Difference {
         one_sided: true,
         ..Difference::default()
@@ -1585,20 +1679,20 @@ fn compare_folders_marks_one_sided_newer_and_resized_files_without_changing_them
 
     // The marks go with their pane when the sides are swapped
     press_swap(&mut app);
-    assert!(app.split.unwrap().compare);
+    assert!(app.split_panes().unwrap().compare);
     assert_eq!(marks(&app, left), Some(left_marks));
     assert_eq!(marks(&app, right), Some(right_marks));
 
     press_compare(&mut app);
-    assert!(!app.split.unwrap().compare);
+    assert!(!app.split_panes().unwrap().compare);
     assert_eq!((marks(&app, left), marks(&app, right)), (None, None));
 
     // Closing the split ends the comparison; a new split starts without it
     press_compare(&mut app);
     let _ = app.update(Message::SplitToggle);
-    assert_eq!(app.split, None);
+    assert_eq!(app.split_panes(), None);
     let _ = app.update(Message::SplitToggle);
-    assert!(!app.split.expect("split view is on").compare);
+    assert!(!app.split_panes().expect("split view is on").compare);
 
     assert_eq!(tree(tmp.path()), before, "comparing changed no file");
 }
@@ -1852,7 +1946,7 @@ fn compare_contents_finds_equal_sized_files_with_other_bytes_and_can_be_cancelle
     let task = app.update(Action::SplitCompareContents.message(None));
     let cancel = content_run_cancel(&app);
     let _ = app.update(Message::SplitToggle);
-    assert_eq!(app.split, None);
+    assert_eq!(app.split_panes(), None);
     assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
     assert!(app.content_run.is_none());
     assert!(app.dialog_pages.front().is_none());
@@ -2181,7 +2275,7 @@ fn sync_preview_shows_direction_and_targets_and_cancelling_changes_nothing() {
             ("size.txt", compare::SyncAction::Replace),
         ]
     );
-    assert!(app.split.unwrap().compare, "the panes show why");
+    assert!(app.split_panes().unwrap().compare, "the panes show why");
 
     // It says which way and where each entry goes
     let (from, to) = (

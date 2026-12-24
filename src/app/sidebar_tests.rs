@@ -1395,6 +1395,7 @@ fn removing_a_saved_search_forgets_it_and_leaves_its_files() {
         entries,
         [
             NavMenuAction::OpenInNewTab(row),
+            NavMenuAction::OpenInSplitView(row),
             NavMenuAction::ChangeSidebarLabel(row),
             NavMenuAction::RemoveFromSidebar(row),
         ]

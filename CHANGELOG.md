@@ -13,9 +13,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and List directories first. A narrow window leaves out the split button.
 - **View -> Split view** (F3) shows a second file pane beside the first, opened
   at the same folder. Each pane keeps its own folder, history, selection and
-  scroll position; clicking in a pane, or choosing a tab in the tab bar, uses
-  that pane, and the menus and shortcuts act on it. Turning it off closes the
-  pane that is not focused and keeps the focused one where it is.
+  scroll position; clicking in a pane uses that pane, and the menus and shortcuts
+  act on it. Turning it off closes the pane that is not focused and keeps the
+  focused one where it is.
+- A split view belongs to its tab: the tab bar shows it as one tab named after
+  both folders, other tabs are shown alone or with a split of their own, and
+  going back to the tab brings back both panes. **Ctrl+W** closes the focused
+  pane; the tab's close button closes both.
 - In split view the focused pane has a thicker accent outline, and selections
   in the other pane are drawn muted. **F6** (View -> Switch pane) moves the
   focus to the other pane, **Ctrl+U** (View -> Swap panes) swaps the sides and

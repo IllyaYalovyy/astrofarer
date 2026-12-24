@@ -56,6 +56,7 @@ mod sidebar;
 mod spawn_detached;
 mod split;
 pub mod tab;
+mod tabs;
 mod templates;
 mod thumbnail_cacher;
 mod thumbnailer;

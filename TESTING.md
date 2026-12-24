@@ -14,6 +14,10 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] View -> Split view (F3): a second pane opens at the same folder. Select, scroll and open a folder in one pane;
       the other keeps its folder, selection and scroll position. A click in the other pane outlines it, and F2,
       Ctrl+A and Backspace act on it. F3 again closes the pane without the outline; the other stays where it was.
+- [ ] Split a tab, then open two more tabs (Ctrl+T) and split one of them: the tab bar shows each split as one tab
+      named after both folders. Ctrl+Tab and clicks show each tab with its own panes, folders and scroll positions.
+      Ctrl+W closes the outlined pane and leaves the other; the close button of a split tab closes both panes.
+      Drag a split tab to another place in the bar: its panes stay together.
 - [ ] In split view, F6 moves the accent outline to the other pane and mutes the first pane's selection; F2 then
       renames the outlined pane's selection. Ctrl+U swaps the sides with the outline staying on its folder.
       Ctrl+Shift+Enter on a selected folder (or with none selected) shows it in the other pane; without a split
@@ -43,9 +47,10 @@ This document provides a regression testing checklist for Astrofarer.
       Ctrl only once over the target. Drop a folder onto a folder inside it or onto a link to one: a message says it
       can't be copied or moved into itself and nothing changes.
 - [ ] In split view with the left pane focused, drag files from another app onto a folder and onto the empty area of
-      the right pane, onto each pane's tab and onto a favorite: each goes there and the outline stays. Pass over a
-      third tab on the way: it is not shown. Rest near the bottom, then the top edge of a long folder in the right
-      pane: it scrolls, faster closer to the edge, and stops when the files move to the middle or leave the window.
+      the right pane, onto the split tab (the outlined pane's folder), onto another tab and onto a favorite: each goes
+      there and the outline stays. Pass over another tab on the way: it is not shown. Rest near the bottom, then the
+      top edge of a long folder in the right pane: it scrolls, faster closer to the edge, and stops when the files
+      move to the middle or leave the window.
       Release without moving while it scrolls: the file goes into the highlighted folder now under the pointer.
 - [ ] Hover over the top item in the folder, then scroll down until it's out of view (while still hovered).
       On scrolling back up (with the mouse in a different position), the item should not have the hover highlight.
