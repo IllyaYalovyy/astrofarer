@@ -8207,6 +8207,14 @@ impl Application for App {
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
         let mut elements = Vec::with_capacity(2);
 
+        elements.push(menu::quick_access(
+            self.core.main_window_id(),
+            self.core.is_condensed(),
+            self.tab_model.active_data::<Tab>(),
+            &self.key_binds,
+            self.split_panes().is_some(),
+        ));
+
         if let Some(term) = self.search_get() {
             if self.core.is_condensed() {
                 elements.push(
@@ -8793,3 +8801,6 @@ mod search_activity_tests;
 
 #[cfg(test)]
 mod split_view_tests;
+
+#[cfg(test)]
+mod header_tests;

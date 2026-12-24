@@ -8,6 +8,9 @@ This document provides a regression testing checklist for Astrofarer.
 
 - [ ] Middle-click opens directory in a new tab (not focused).
 - [ ] Open two scrollable tabs. Scroll one tab, then switch to the other tab; it should not have scrolled.
+- [ ] Header buttons: grid, list and split are highlighted while in effect, and their tooltips name the shortcuts.
+      In split view they show and change the focused pane. The sort button opens a menu; choosing the current column
+      again reverses it. With its menu open, click the other pane showing Trash or an SFTP folder: nothing crashes.
 - [ ] View -> Split view (F3): a second pane opens at the same folder. Select, scroll and open a folder in one pane;
       the other keeps its folder, selection and scroll position. A click in the other pane outlines it, and F2,
       Ctrl+A and Backspace act on it. F3 again closes the pane without the outline; the other stays where it was.

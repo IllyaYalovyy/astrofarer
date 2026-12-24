@@ -7,6 +7,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The header has buttons for grid view, list view, sorting and split view, which
+  act on the focused pane and show what is in effect. The sort button lists each
+  column once; choosing the one in effect reverses it. Its menu also has Group by
+  and List directories first. A narrow window leaves out the split button.
 - **View -> Split view** (F3) shows a second file pane beside the first, opened
   at the same folder. Each pane keeps its own folder, history, selection and
   scroll position; clicking in a pane, or choosing a tab in the tab bar, uses

@@ -2,9 +2,12 @@
 
 use cosmic::app::Core;
 use cosmic::iced::keyboard::Modifiers;
+use cosmic::iced::window;
+use cosmic::widget::button::Catalog as _;
 use cosmic::widget::menu::action::MenuAction;
 use cosmic::widget::menu::key_bind::KeyBind;
 use cosmic::widget::menu::{self, ItemHeight, ItemWidth, MenuBar};
+use cosmic::widget::tooltip::Position;
 use cosmic::widget::{self, responsive_menu_bar};
 use cosmic::{Element, theme};
 use i18n_embed::LanguageLoader;
@@ -89,26 +92,23 @@ pub fn column_context_menu(columns: &ColumnConfig) -> Vec<menu::Tree<tab::Messag
     menu::items(&HashMap::new(), column_items(columns, true, TabAction))
 }
 
-/// The context menu entries that sort by a column, for the columns offered here.
-fn sort_entries(trash: bool) -> impl Iterator<Item = (String, HeadingOptions)> {
+/// The entries that sort by a column, in fixed slots. The tab may not offer all of them.
+fn sort_entries(trash: bool) -> [(String, HeadingOptions); 8] {
     let time = if trash {
         (fl!("sort-by-trashed"), HeadingOptions::TrashedOn)
     } else {
         (fl!("sort-by-modified"), HeadingOptions::Modified)
     };
-    let mut entries = vec![
+    [
         (fl!("sort-by-name"), HeadingOptions::Name),
         time,
         (fl!("sort-by-size"), HeadingOptions::Size),
-    ];
-    if !trash {
-        entries.push((fl!("sort-by-type"), HeadingOptions::Type));
-        entries.push((fl!("sort-by-created"), HeadingOptions::Created));
-        entries.push((fl!("sort-by-owner"), HeadingOptions::Owner));
-        entries.push((fl!("sort-by-permissions"), HeadingOptions::Permissions));
-        entries.push((fl!("sort-by-extension"), HeadingOptions::Extension));
-    }
-    entries.into_iter()
+        (fl!("sort-by-type"), HeadingOptions::Type),
+        (fl!("sort-by-created"), HeadingOptions::Created),
+        (fl!("sort-by-owner"), HeadingOptions::Owner),
+        (fl!("sort-by-permissions"), HeadingOptions::Permissions),
+        (fl!("sort-by-extension"), HeadingOptions::Extension),
+    ]
 }
 
 /// The fixed rows of the Sort menu, including those the tab cannot use.
@@ -187,18 +187,18 @@ pub fn context_menu(
     let sort_item = |(label, variant): (String, HeadingOptions)| {
         let entry = menu::Entry::new(label, TabAction(Action::ToggleSort(variant)));
         menu::Item::Entry(if sort_name == variant {
-            let icon_name = if sort_direction {
-                "view-sort-ascending-symbolic"
-            } else {
-                "view-sort-descending-symbolic"
-            };
-            entry.icon(widget::icon::from_name(icon_name).size(14).handle())
+            entry.icon(
+                widget::icon::from_name(sort_icon(sort_direction))
+                    .size(14)
+                    .handle(),
+            )
         } else {
             entry.reserve_icon()
         })
     };
     let sort_items = |trash: bool| {
         sort_entries(trash)
+            .into_iter()
             .filter(|&(_, column)| tab.can_sort_by(column))
             .map(sort_item)
     };
@@ -625,14 +625,10 @@ pub fn dialog_menu(
         ),
         menu::Tree::with_children(
             Element::from(
-                widget::button::icon(widget::icon::from_name(if sort_direction {
-                    "view-sort-ascending-symbolic"
-                } else {
-                    "view-sort-descending-symbolic"
-                }))
-                // This prevents the button from being shown as insensitive
-                .on_press(Message::None)
-                .padding(8),
+                widget::button::icon(widget::icon::from_name(sort_icon(sort_direction)))
+                    // This prevents the button from being shown as insensitive
+                    .on_press(Message::None)
+                    .padding(8),
             ),
             menu::items(key_binds, sort_items),
         ),
@@ -936,6 +932,152 @@ pub fn menu_bar<'a>(
         )
 }
 
+/// Each column once, in fixed slots: choosing the one in effect reverses it.
+fn quick_sort_items(tab_opt: Option<&Tab>) -> Vec<menu::Item<Action, String>> {
+    let sortable = tab_opt.filter(|tab| !matches!(tab.location, Location::Search(..)));
+    let trash = tab_opt.is_some_and(|tab| tab.location.is_trash());
+    let current = tab_opt.map(Tab::sort_options);
+    let mut items: Vec<_> = sort_entries(trash)
+        .into_iter()
+        .map(|(label, column)| {
+            let entry = menu::Entry::new(label, Action::ToggleSort(column))
+                .enabled(sortable.is_some_and(|tab| tab.can_sort_by(column)));
+            menu::Item::Entry(match current {
+                Some((sorted, ascending, _)) if sorted == column => entry.icon(
+                    widget::icon::from_name(sort_icon(ascending))
+                        .size(14)
+                        .handle(),
+                ),
+                _ => entry.reserve_icon(),
+            })
+        })
+        .collect();
+    items.extend([
+        menu::Item::Divider,
+        menu::Item::Folder(fl!("group-by"), group_by_items(tab_opt, |action| action)),
+        menu::Item::CheckBox(
+            fl!("list-directories-first"),
+            None,
+            tab_opt.is_some_and(|tab| tab.config.folders_first),
+            Action::ToggleFoldersFirst,
+        ),
+    ]);
+    items
+}
+
+const fn sort_icon(ascending: bool) -> &'static str {
+    if ascending {
+        "view-sort-ascending-symbolic"
+    } else {
+        "view-sort-descending-symbolic"
+    }
+}
+
+/// `label` with the shortcut of `action`, if it has one.
+fn label_with_shortcut(
+    label: String,
+    action: Action,
+    key_binds: &HashMap<KeyBind, Action>,
+) -> String {
+    match key_binds.iter().find(|(_, bound)| **bound == action) {
+        Some((key_bind, _)) => format!("{label} ({key_bind})"),
+        None => label,
+    }
+}
+
+/// An icon button that is filled while `on`. The `selected` state of libcosmic's own icon
+/// button changes neither its icon nor its background.
+fn toggle_class(on: bool) -> theme::Button {
+    if !on {
+        return theme::Button::Icon;
+    }
+    let filled = |theme: &cosmic::Theme, mut style: widget::button::Style| {
+        let cosmic = theme.cosmic();
+        let color = cosmic::iced::Color::from(cosmic.icon_button.selected_state_color());
+        style.background = Some(color.into());
+        style.icon_color = Some(cosmic.accent_text_color().into());
+        style
+    };
+    theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            filled(theme, theme.active(focused, true, &theme::Button::Icon))
+        }),
+        disabled: Box::new(|theme| theme.disabled(&theme::Button::Icon)),
+        hovered: Box::new(move |focused, theme| {
+            filled(theme, theme.hovered(focused, true, &theme::Button::Icon))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            filled(theme, theme.pressed(focused, true, &theme::Button::Icon))
+        }),
+    }
+}
+
+/// Header buttons for the view, the sorting and the split of the focused tab.
+pub fn quick_access<'a>(
+    window_id: Option<window::Id>,
+    condensed: bool,
+    tab_opt: Option<&Tab>,
+    key_binds: &HashMap<KeyBind, Action>,
+    split_view: bool,
+) -> Element<'a, Message> {
+    let toggle = |icon: &'static str, label: String, action: Action, on: bool| {
+        widget::tooltip(
+            widget::button::icon(widget::icon::from_name(icon))
+                .on_press(MenuAction::message(&action))
+                .padding(8)
+                .class(toggle_class(on)),
+            widget::text(label_with_shortcut(label, action, key_binds)),
+            Position::Bottom,
+        )
+    };
+    let view = tab_opt.map(|tab| tab.config.view);
+    let ascending = tab_opt.is_none_or(|tab| tab.sort_options().1);
+    let sort = menu::bar(vec![menu::Tree::with_children(
+        Element::from(
+            widget::button::icon(widget::icon::from_name(sort_icon(ascending)))
+                // Without a message the button would be drawn disabled
+                .on_press(Message::None)
+                .padding(8),
+        ),
+        menu::items(key_binds, quick_sort_items(tab_opt)),
+    )])
+    .item_height(ItemHeight::Dynamic(40))
+    .item_width(ItemWidth::Uniform(300))
+    .on_surface_action(Message::Surface)
+    .window_id_maybe(window_id);
+
+    let mut row = widget::row::with_capacity(4)
+        .spacing(theme::spacing().space_xxxs)
+        .push(toggle(
+            "view-grid-symbolic",
+            fl!("grid-view"),
+            Action::TabViewGrid,
+            view == Some(tab::View::Grid),
+        ))
+        .push(toggle(
+            "view-list-symbolic",
+            fl!("list-view"),
+            Action::TabViewList,
+            view == Some(tab::View::List),
+        ))
+        // Beside the button, where it does not cover the open menu
+        .push(widget::tooltip(
+            sort,
+            widget::text(fl!("sort")),
+            Position::Left,
+        ));
+    // Two panes have no room in a condensed window, so its header saves the space
+    if !condensed || split_view {
+        row = row.push(toggle(
+            "view-dual-symbolic",
+            fl!("split-view"),
+            Action::SplitView,
+            split_view,
+        ));
+    }
+    row.into()
+}
+
 pub fn location_context_menu(ancestor_index: usize) -> Vec<menu::Tree<tab::Message>> {
     menu::items(
         &HashMap::new(),
@@ -1061,6 +1203,7 @@ mod tests {
         let local = menu_tab(None);
         let view = menu_slots(view_menu_items(Some(&local), &config, true, true, true));
         let sort = menu_slots(sort_menu_items(Some(&local)));
+        let quick_sort = menu_slots(quick_sort_items(Some(&local)));
 
         let mut network = menu_tab(None);
         network.location = Location::Network("sftp://example.invalid/".into(), "SSH".into(), None);
@@ -1087,6 +1230,7 @@ mod tests {
                 view
             );
             assert_eq!(menu_slots(sort_menu_items(tab)), sort);
+            assert_eq!(menu_slots(quick_sort_items(tab)), quick_sort);
         }
         assert_eq!(
             menu_slots(view_menu_items(Some(&local), &config, false, false, false)),
