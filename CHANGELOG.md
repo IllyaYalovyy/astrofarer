@@ -186,6 +186,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Clicking the other split pane while the View or Sort menu is open no longer
+  crashes Astrofarer. Options the focused pane does not offer are shown disabled.
+- Opening the File menu after adding the first template to the Templates folder,
+  or removing the last one, no longer crashes Astrofarer.
 - When a copy or move of a folder fails, the message names the failed file by its
   place in that folder (for example `2023/May/report.pdf`), so files of one name
   in different subfolders can be told apart.

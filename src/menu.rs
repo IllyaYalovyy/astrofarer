@@ -43,36 +43,42 @@ const fn menu_button_optional(
 /// A check box for each column that can be hidden.
 fn column_items<A: MenuAction>(
     columns: &ColumnConfig,
+    enabled: bool,
     action: impl Fn(Action) -> A,
 ) -> Vec<menu::Item<A, String>> {
     OPTIONAL_COLUMNS
         .into_iter()
         .map(|column| {
-            menu::Item::CheckBox(
-                column.to_string(),
-                None,
-                columns.shows(column),
-                action(Action::ToggleColumn(column)),
+            menu::Item::Entry(
+                menu::Entry::new(column.to_string(), action(Action::ToggleColumn(column)))
+                    .checked(columns.shows(column))
+                    .enabled(enabled),
             )
         })
         .collect()
 }
 
-/// The "Group by" entries, with the choice in effect checked.
-fn group_by_items<A: MenuAction>(
-    tab: &Tab,
-    action: impl Fn(Action) -> A,
-) -> Vec<menu::Item<A, String>> {
-    let current = tab.group_by();
-    let trash = tab.location.is_trash();
+/// The labels and checked state of the grouping choices for this tab.
+fn group_by_entries(tab: Option<&Tab>) -> impl Iterator<Item = (String, bool, GroupBy)> {
+    let current = tab.map(Tab::group_by);
+    let trash = tab.is_some_and(|tab| tab.location.is_trash());
     GroupBy::ALL
         .into_iter()
-        .map(|group_by| {
-            menu::Item::CheckBox(
-                group_by.label(trash),
-                None,
-                current == group_by,
-                action(Action::SetGroupBy(group_by)),
+        .map(move |group_by| (group_by.label(trash), current == Some(group_by), group_by))
+}
+
+/// The "Group by" entries, with the choice in effect checked.
+fn group_by_items<A: MenuAction>(
+    tab: Option<&Tab>,
+    action: impl Fn(Action) -> A,
+) -> Vec<menu::Item<A, String>> {
+    let enabled = tab.is_some_and(Tab::groups_offered);
+    group_by_entries(tab)
+        .map(|(label, checked, group_by)| {
+            menu::Item::Entry(
+                menu::Entry::new(label, action(Action::SetGroupBy(group_by)))
+                    .checked(checked)
+                    .enabled(enabled),
             )
         })
         .collect()
@@ -80,7 +86,7 @@ fn group_by_items<A: MenuAction>(
 
 /// Menu of the list view header.
 pub fn column_context_menu(columns: &ColumnConfig) -> Vec<menu::Tree<tab::Message>> {
-    menu::items(&HashMap::new(), column_items(columns, TabAction))
+    menu::items(&HashMap::new(), column_items(columns, true, TabAction))
 }
 
 /// The context menu entries that sort by a column, for the columns offered here.
@@ -105,14 +111,16 @@ fn sort_entries(trash: bool) -> impl Iterator<Item = (String, HeadingOptions)> {
     entries.into_iter()
 }
 
-/// The entries of the Sort menu, without those for columns the tab does not offer.
-fn sort_menu_entries(tab_opt: Option<&Tab>) -> Vec<(String, HeadingOptions, bool)> {
+/// The fixed rows of the Sort menu, including those the tab cannot use.
+fn sort_menu_entries(
+    tab_opt: Option<&Tab>,
+) -> impl Iterator<Item = (String, HeadingOptions, bool, bool)> {
     let time = if tab_opt.is_some_and(|tab| tab.location.is_trash()) {
         HeadingOptions::TrashedOn
     } else {
         HeadingOptions::Modified
     };
-    let mut entries = vec![
+    [
         (fl!("sort-a-z"), HeadingOptions::Name, true),
         (fl!("sort-z-a"), HeadingOptions::Name, false),
         (fl!("sort-newest-first"), time, false),
@@ -137,14 +145,15 @@ fn sort_menu_entries(tab_opt: Option<&Tab>) -> Vec<(String, HeadingOptions, bool
         ),
         (fl!("sort-extension-a-z"), HeadingOptions::Extension, true),
         (fl!("sort-extension-z-a"), HeadingOptions::Extension, false),
-    ];
-    entries.retain(|&(_, column, _)| {
-        tab_opt.map_or_else(
-            || ColumnConfig::DEFAULT.shows(column),
-            |tab| tab.can_sort_by(column),
-        )
-    });
-    entries
+    ]
+    .into_iter()
+    .map(move |(label, sort, ascending)| {
+        let enabled = tab_opt.map_or_else(
+            || ColumnConfig::DEFAULT.shows(sort),
+            |tab| tab.can_sort_by(sort),
+        );
+        (label, sort, ascending, enabled)
+    })
 }
 
 /// A menu action dispatched to the tab the menu was opened on.
@@ -195,7 +204,7 @@ pub fn context_menu(
     };
     let group_by_folder = || {
         tab.groups_offered()
-            .then(|| menu::Item::Folder(fl!("group-by"), group_by_items(tab, TabAction)))
+            .then(|| menu::Item::Folder(fl!("group-by"), group_by_items(Some(tab), TabAction)))
     };
 
     let mut selected_dir = 0;
@@ -567,14 +576,13 @@ pub fn dialog_menu(
 ) -> Element<'static, Message> {
     let (sort_name, sort_direction, _) = tab.sort_options();
     let sort_items = sort_menu_entries(Some(tab))
-        .into_iter()
-        .map(|(label, sort, dir)| {
-            menu::Item::CheckBox(
+        .filter_map(|(label, sort, dir, enabled)| {
+            enabled.then_some(menu::Item::CheckBox(
                 label,
                 None,
                 sort_name == sort && sort_direction == dir,
                 Action::SetSort(sort, dir),
-            )
+            ))
         })
         .collect();
     let mut selected_gallery = 0;
@@ -671,6 +679,130 @@ pub fn dialog_menu(
     .into()
 }
 
+/// Sort entries stay in the same slots even when the focused tab cannot use them.
+fn sort_menu_items(tab_opt: Option<&Tab>) -> Vec<menu::Item<Action, String>> {
+    let sort_options = tab_opt.map(Tab::sort_options);
+    sort_menu_entries(tab_opt)
+        .map(|(label, sort, dir, enabled)| {
+            let checked = sort_options
+                .is_some_and(|(column, ascending, _)| column == sort && ascending == dir);
+            menu::Item::Entry(
+                menu::Entry::new(label, Action::SetSort(sort, dir))
+                    .checked(checked)
+                    .enabled(enabled),
+            )
+        })
+        .collect()
+}
+
+/// An open libcosmic popup uses the previous menu's item positions in the current
+/// widget tree. Keep the rows and submenu children in place when the tab changes.
+fn view_menu_items(
+    tab_opt: Option<&Tab>,
+    config: &Config,
+    split_view: bool,
+    split_compare: bool,
+    has_gallery_selection: bool,
+) -> Vec<menu::Item<Action, String>> {
+    let list_view = tab_opt.is_some_and(|tab| matches!(tab.config.view, tab::View::List));
+    vec![
+        menu::Item::Button(fl!("zoom-in"), None, Action::ZoomIn),
+        menu::Item::Button(fl!("default-size"), None, Action::ZoomDefault),
+        menu::Item::Button(fl!("zoom-out"), None, Action::ZoomOut),
+        menu::Item::Divider,
+        menu::Item::CheckBox(
+            fl!("grid-view"),
+            None,
+            tab_opt.is_some_and(|tab| matches!(tab.config.view, tab::View::Grid)),
+            Action::TabViewGrid,
+        ),
+        menu::Item::CheckBox(fl!("list-view"), None, list_view, Action::TabViewList),
+        menu::Item::Folder(
+            fl!("columns"),
+            column_items(
+                &config.tab.columns,
+                list_view && tab_opt.is_some_and(Tab::columns_customizable),
+                |action| action,
+            ),
+        ),
+        menu::Item::Folder(fl!("group-by"), group_by_items(tab_opt, |action| action)),
+        menu::Item::Divider,
+        menu_button_optional(
+            fl!("calculate-selected-folder-sizes"),
+            Action::CalculateSelectedFolderSizes,
+            tab_opt.is_some_and(|tab| tab.can_calculate_folder_sizes(true)),
+        ),
+        menu_button_optional(
+            fl!("calculate-all-folder-sizes"),
+            Action::CalculateAllFolderSizes,
+            tab_opt.is_some_and(|tab| tab.can_calculate_folder_sizes(false)),
+        ),
+        menu_button_optional(
+            fl!("stop-folder-sizes"),
+            Action::StopFolderSizes,
+            tab_opt.is_some_and(Tab::can_stop_folder_sizes),
+        ),
+        menu::Item::Entry(
+            menu::Entry::new(fl!("exact-sizes"), Action::ToggleExactSizes)
+                .checked(tab_opt.is_some_and(|tab| tab.config.exact_sizes))
+                .enabled(list_view),
+        ),
+        menu::Item::Divider,
+        menu::Item::CheckBox(
+            fl!("show-hidden-files"),
+            None,
+            tab_opt.is_some_and(|tab| tab.config.show_hidden),
+            Action::ToggleShowHidden,
+        ),
+        menu::Item::CheckBox(
+            fl!("list-directories-first"),
+            None,
+            tab_opt.is_some_and(|tab| tab.config.folders_first),
+            Action::ToggleFoldersFirst,
+        ),
+        menu::Item::CheckBox(
+            fl!("show-details"),
+            None,
+            config.show_details,
+            Action::Preview,
+        ),
+        menu::Item::CheckBox(fl!("split-view"), None, split_view, Action::SplitView),
+        menu_button_optional(fl!("switch-pane"), Action::SplitFocusOther, split_view),
+        menu_button_optional(fl!("swap-panes"), Action::SplitSwap, split_view),
+        menu::Item::Entry(
+            menu::Entry::new(fl!("compare-folders"), Action::SplitCompare)
+                .checked(split_compare)
+                .enabled(split_view),
+        ),
+        menu_button_optional(
+            fl!("compare-contents"),
+            Action::SplitCompareContents,
+            split_view,
+        ),
+        menu_button_optional(
+            fl!("select-changed"),
+            Action::SplitSelectChanged,
+            split_view,
+        ),
+        menu_button_optional(
+            fl!("sync-to-other-pane"),
+            Action::SplitSyncPreview,
+            split_view,
+        ),
+        menu::Item::Button(fl!("open-in-other-pane"), None, Action::SplitOpenOpposite),
+        menu::Item::Divider,
+        menu_button_optional(
+            fl!("gallery-preview"),
+            Action::Gallery,
+            has_gallery_selection,
+        ),
+        menu::Item::Divider,
+        menu::Item::Button(fl!("menu-settings"), None, Action::Settings),
+        menu::Item::Divider,
+        menu::Item::Button(fl!("menu-about"), None, Action::About),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn menu_bar<'a>(
     core: &Core,
@@ -683,20 +815,6 @@ pub fn menu_bar<'a>(
     split_view: bool,
     split_compare: bool,
 ) -> Element<'a, Message> {
-    let sort_options = tab_opt.map(Tab::sort_options);
-    let sort_items = sort_menu_entries(tab_opt)
-        .into_iter()
-        .map(|(label, sort, dir)| {
-            menu::Item::CheckBox(
-                label,
-                None,
-                sort_options.is_some_and(|(sort_name, sort_direction, _)| {
-                    sort_name == sort && sort_direction == dir
-                }),
-                Action::SetSort(sort, dir),
-            )
-        })
-        .collect();
     let in_trash = tab_opt.is_some_and(|tab| tab.location.is_trash());
 
     let mut selected_dir = 0;
@@ -724,134 +842,6 @@ pub fn menu_bar<'a>(
     } else {
         (fl!("move-to-trash"), Action::Delete)
     };
-
-    let mut view_items = vec![
-        menu::Item::Button(fl!("zoom-in"), None, Action::ZoomIn),
-        menu::Item::Button(fl!("default-size"), None, Action::ZoomDefault),
-        menu::Item::Button(fl!("zoom-out"), None, Action::ZoomOut),
-        menu::Item::Divider,
-        menu::Item::CheckBox(
-            fl!("grid-view"),
-            None,
-            tab_opt.is_some_and(|tab| matches!(tab.config.view, tab::View::Grid)),
-            Action::TabViewGrid,
-        ),
-        menu::Item::CheckBox(
-            fl!("list-view"),
-            None,
-            tab_opt.is_some_and(|tab| matches!(tab.config.view, tab::View::List)),
-            Action::TabViewList,
-        ),
-    ];
-    if let Some(tab) = tab_opt
-        && matches!(tab.config.view, tab::View::List)
-        && tab.columns_customizable()
-    {
-        view_items.push(menu::Item::Folder(
-            fl!("columns"),
-            column_items(&config.tab.columns, |action| action),
-        ));
-    }
-    if let Some(tab) = tab_opt
-        && tab.groups_offered()
-    {
-        view_items.push(menu::Item::Folder(
-            fl!("group-by"),
-            group_by_items(tab, |action| action),
-        ));
-    }
-    if let Some(tab) = tab_opt
-        && tab.folder_sizes_offered()
-    {
-        view_items.extend([
-            menu::Item::Divider,
-            menu_button_optional(
-                fl!("calculate-selected-folder-sizes"),
-                Action::CalculateSelectedFolderSizes,
-                tab.can_calculate_folder_sizes(true),
-            ),
-            menu_button_optional(
-                fl!("calculate-all-folder-sizes"),
-                Action::CalculateAllFolderSizes,
-                tab.can_calculate_folder_sizes(false),
-            ),
-            menu_button_optional(
-                fl!("stop-folder-sizes"),
-                Action::StopFolderSizes,
-                tab.can_stop_folder_sizes(),
-            ),
-        ]);
-    }
-    if let Some(tab) = tab_opt
-        && matches!(tab.config.view, tab::View::List)
-    {
-        view_items.push(menu::Item::CheckBox(
-            fl!("exact-sizes"),
-            None,
-            tab.config.exact_sizes,
-            Action::ToggleExactSizes,
-        ));
-    }
-    view_items.extend([
-        menu::Item::Divider,
-        menu::Item::CheckBox(
-            fl!("show-hidden-files"),
-            None,
-            tab_opt.is_some_and(|tab| tab.config.show_hidden),
-            Action::ToggleShowHidden,
-        ),
-        menu::Item::CheckBox(
-            fl!("list-directories-first"),
-            None,
-            tab_opt.is_some_and(|tab| tab.config.folders_first),
-            Action::ToggleFoldersFirst,
-        ),
-        menu::Item::CheckBox(
-            fl!("show-details"),
-            None,
-            config.show_details,
-            Action::Preview,
-        ),
-        menu::Item::CheckBox(fl!("split-view"), None, split_view, Action::SplitView),
-        menu_button_optional(fl!("switch-pane"), Action::SplitFocusOther, split_view),
-        menu_button_optional(fl!("swap-panes"), Action::SplitSwap, split_view),
-        if split_view {
-            menu::Item::CheckBox(
-                fl!("compare-folders"),
-                None,
-                split_compare,
-                Action::SplitCompare,
-            )
-        } else {
-            menu::Item::ButtonDisabled(fl!("compare-folders"), None, Action::SplitCompare)
-        },
-        menu_button_optional(
-            fl!("compare-contents"),
-            Action::SplitCompareContents,
-            split_view,
-        ),
-        menu_button_optional(
-            fl!("select-changed"),
-            Action::SplitSelectChanged,
-            split_view,
-        ),
-        menu_button_optional(
-            fl!("sync-to-other-pane"),
-            Action::SplitSyncPreview,
-            split_view,
-        ),
-        menu::Item::Button(fl!("open-in-other-pane"), None, Action::SplitOpenOpposite),
-        menu::Item::Divider,
-        menu_button_optional(
-            fl!("gallery-preview"),
-            Action::Gallery,
-            selected_gallery > 0,
-        ),
-        menu::Item::Divider,
-        menu::Item::Button(fl!("menu-settings"), None, Action::Settings),
-        menu::Item::Divider,
-        menu::Item::Button(fl!("menu-about"), None, Action::About),
-    ]);
 
     responsive_menu_bar()
         .item_height(ItemHeight::Dynamic(40))
@@ -931,8 +921,17 @@ pub fn menu_bar<'a>(
                         menu::Item::Button(fl!("history"), None, Action::EditHistory),
                     ],
                 ),
-                ((fl!("view")), view_items),
-                ((fl!("sort")), sort_items),
+                (
+                    fl!("view"),
+                    view_menu_items(
+                        tab_opt,
+                        config,
+                        split_view,
+                        split_compare,
+                        selected_gallery > 0,
+                    ),
+                ),
+                (fl!("sort"), sort_menu_items(tab_opt)),
             ],
         )
 }
@@ -982,8 +981,7 @@ mod tests {
             None,
         );
         sort_menu_entries(Some(&tab))
-            .into_iter()
-            .map(|(_, column, ascending)| (column, ascending))
+            .filter_map(|(_, column, ascending, enabled)| enabled.then_some((column, ascending)))
             .collect()
     }
 
@@ -1032,6 +1030,68 @@ mod tests {
         // Icon view has no columns, so hiding them there offers the same sorts as before
         config.view = tab::View::Grid;
         assert_eq!(sort_columns(config), defaults);
+    }
+
+    /// Widget slots shared with an already open menu, including each submenu's slots.
+    #[derive(Debug, PartialEq, Eq)]
+    enum MenuSlot {
+        Button,
+        Entry,
+        CheckBox,
+        Divider,
+        Folder(Vec<Self>),
+    }
+
+    fn menu_slots(items: Vec<menu::Item<Action, String>>) -> Vec<MenuSlot> {
+        items
+            .into_iter()
+            .map(|item| match item {
+                menu::Item::Button(..) | menu::Item::ButtonDisabled(..) => MenuSlot::Button,
+                menu::Item::Entry(..) => MenuSlot::Entry,
+                menu::Item::CheckBox(..) => MenuSlot::CheckBox,
+                menu::Item::Divider => MenuSlot::Divider,
+                menu::Item::Folder(_, children) => MenuSlot::Folder(menu_slots(children)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn view_and_sort_keep_the_same_widget_slots_when_focus_changes() {
+        let config = Config::default();
+        let local = menu_tab(None);
+        let view = menu_slots(view_menu_items(Some(&local), &config, true, true, true));
+        let sort = menu_slots(sort_menu_items(Some(&local)));
+
+        let mut network = menu_tab(None);
+        network.location = Location::Network("sftp://example.invalid/".into(), "SSH".into(), None);
+        let mut grid = menu_tab(None);
+        grid.config.view = tab::View::Grid;
+        let mut trash = menu_tab(Some(GroupBy::Modified));
+        trash.location = Location::Trash;
+        let mut hidden_size = menu_tab(None);
+        hidden_size.config.columns.toggle(HeadingOptions::Size);
+
+        assert!(local.folder_sizes_offered());
+        for unavailable in [&network, &grid, &trash, &hidden_size] {
+            assert!(!unavailable.folder_sizes_offered());
+        }
+        for tab in [
+            Some(&network),
+            Some(&grid),
+            Some(&trash),
+            Some(&hidden_size),
+            None,
+        ] {
+            assert_eq!(
+                menu_slots(view_menu_items(tab, &config, true, false, false)),
+                view
+            );
+            assert_eq!(menu_slots(sort_menu_items(tab)), sort);
+        }
+        assert_eq!(
+            menu_slots(view_menu_items(Some(&local), &config, false, false, false)),
+            view
+        );
     }
 
     // The menu bar's labels cannot be searched for either, so "View", "Columns" and the
@@ -1120,24 +1180,11 @@ mod tests {
         tab
     }
 
-    /// Label, whether checked, and the choice made by each "Group by" entry.
-    fn group_by_entries(tab: &Tab) -> Vec<(String, bool, GroupBy)> {
-        group_by_items(tab, |action| action)
-            .into_iter()
-            .map(|item| match item {
-                menu::Item::CheckBox(label, _, checked, Action::SetGroupBy(group_by)) => {
-                    (label, checked, group_by)
-                }
-                _ => panic!("a Group by check box"),
-            })
-            .collect()
-    }
-
     #[test]
     fn group_by_offers_four_choices_and_checks_the_one_in_effect() {
         let entry = |label: String, checked, group_by| (label, checked, group_by);
         assert_eq!(
-            group_by_entries(&menu_tab(None)),
+            group_by_entries(Some(&menu_tab(None))).collect::<Vec<_>>(),
             [
                 entry(fl!("group-by-none"), true, GroupBy::None),
                 entry(fl!("group-by-modified"), false, GroupBy::Modified),
@@ -1145,8 +1192,7 @@ mod tests {
                 entry(fl!("group-by-size"), false, GroupBy::Size),
             ]
         );
-        let checked: Vec<_> = group_by_entries(&menu_tab(Some(GroupBy::Kind)))
-            .into_iter()
+        let checked: Vec<_> = group_by_entries(Some(&menu_tab(Some(GroupBy::Kind))))
             .filter(|(_, checked, _)| *checked)
             .map(|(.., group_by)| group_by)
             .collect();
@@ -1155,7 +1201,10 @@ mod tests {
         // Trash has dates of deletion
         let mut trash = menu_tab(None);
         trash.location = Location::Trash;
-        assert_eq!(group_by_entries(&trash)[1].0, fl!("group-by-trashed"));
+        assert_eq!(
+            group_by_entries(Some(&trash)).nth(1).unwrap().0,
+            fl!("group-by-trashed")
+        );
     }
 
     /// Clicks into the "Group by" submenu of a menu that is open: `parent` is its entry,

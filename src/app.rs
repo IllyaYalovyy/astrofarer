@@ -422,7 +422,6 @@ pub enum Message {
     ExtractTo(Option<Entity>),
     ExtractToResult(DialogResult),
     VerifyArchive(Option<Entity>),
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     Focused(window::Id),
     /// The badges read for the files of these folders
     GitBadges(Vec<PathBuf>, Arc<GitBadges>),
@@ -3825,6 +3824,7 @@ impl Application for App {
             layer_sizes: FxHashMap::default(),
         };
 
+        app.templates.refresh();
         let mut commands = vec![
             app.update_config(),
             app.update(Message::CheckClipboard),
@@ -5590,9 +5590,6 @@ impl Application for App {
                 }
             }
             Message::CheckClipboard => {
-                // This runs at start, on focus and on a right click, when a menu may be about to
-                // open, so it is when the "New document" templates are read again
-                self.templates.refresh();
                 // Check if clipboard has any paste-able content and cache it
                 return clipboard::read_data::<ClipboardPaste>().map(|contents_opt| {
                     match contents_opt {
@@ -6095,9 +6092,11 @@ impl Application for App {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 // The context menu opens on right-button release, so refresh paste availability now
                 let right_click = matches!(tab_message, tab::Message::RightClick(..));
-                // A right click on an item checks the clipboard, which reads the templates again;
-                // one on the empty area does not
-                if matches!(tab_message, tab::Message::RightClickBackground) {
+                // The context menu is about to offer the templates. libcosmic panics if the menu
+                // bar's items change while its popup, which then has the focus, is still open.
+                if (right_click || matches!(tab_message, tab::Message::RightClickBackground))
+                    && self.core.focus_chain().len() <= 1
+                {
                     self.templates.refresh();
                 }
 
@@ -7038,15 +7037,23 @@ impl Application for App {
                     }
                 }
             }
-            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             Message::Focused(id) => {
+                // A menu popup gains the focus too, and libcosmic panics if the menu bar's items
+                // change while it is open
+                if self.core.main_window_id() == Some(id) || self.windows.contains_key(&id) {
+                    self.templates.refresh();
+                }
+                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
                 if let Some(w) = self.windows.get(&id)
                     && let WindowKind::Desktop(entity) = &w.kind
                 {
                     self.tab_model.activate(*entity);
                 }
                 // Check clipboard when window gains focus
+                #[cfg(not(all(feature = "wayland", feature = "desktop-applet")))]
+                return self.update(Message::CheckClipboard);
                 // HACK: Wait a moment for the data to be available.
+                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
                 return cosmic::task::future(async {
                     _ = tokio::time::sleep(Duration::from_millis(300)).await;
                     cosmic::action::app(Message::CheckClipboard)
@@ -8378,10 +8385,7 @@ impl Application for App {
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
                     Some(Message::ModifiersChanged(window_id, modifiers))
                 }
-                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
                 Event::Window(WindowEvent::Focused) => Some(Message::Focused(window_id)),
-                #[cfg(not(all(feature = "wayland", feature = "desktop-applet")))]
-                Event::Window(WindowEvent::Focused) => Some(Message::CheckClipboard),
                 Event::Window(WindowEvent::CloseRequested) => Some(Message::WindowClose),
                 Event::Window(WindowEvent::Opened { position: _, size }) => {
                     Some(Message::Size(window_id, size))

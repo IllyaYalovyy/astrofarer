@@ -15,6 +15,8 @@ This document provides a regression testing checklist for Astrofarer.
       renames the outlined pane's selection. Ctrl+U swaps the sides with the outline staying on its folder.
       Ctrl+Shift+Enter on a selected folder (or with none selected) shows it in the other pane; without a split
       it opens one. The outline does not move.
+- [ ] In split view with a local folder on the left and an SFTP folder or Trash on the right, open View and click
+      the other pane: the menu closes, the outline moves and nothing crashes. Repeat with Sort, and from right to left.
 - [ ] In split view, show two disposable folders and press Shift+F2 (View -> Compare folders): names in one pane
       only are bold and green, a file of the same name and kind is marked by a bold date where it is newer and a bold
       size where sizes differ, and a file facing a folder of its name counts as one-sided. Selected files keep their
@@ -177,13 +179,14 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Drag each column divider: the resize cursor shows, the divider follows the pointer, headings stay
       over their values, columns stop at a minimum width, and widths survive a restart. Double-click a
       divider to restore that column. Narrow the window until the condensed layout appears and widen it again.
-- [ ] Trash and search results show Trashed/Modified and Size only, without the column menu or dividers.
+- [ ] Trash and search results show Trashed/Modified and Size only, without dividers or a header menu, and the
+      entries of View -> Columns are disabled.
 - [ ] Folder sizes: opening a folder counts nothing. **Calculate selected folder sizes** and
       **Calculate all folder sizes** (View and right-click menus) count the chosen or all folders, including
       those scrolled out of view: running totals with a spinner and then the size, unreadable ones `≥ size`
       or `Unknown`. Sorting by Size orders them by bytes without counting again. Leaving the folder, grid
-      view or hiding the Size column stops the disk activity, and returning starts none. Network shares,
-      Trash, Recents and search results offer neither action.
+      view or hiding the Size column stops the disk activity, and returning starts none. In network shares,
+      Trash, Recents and search results both actions are disabled in View and absent from the right-click menu.
 - [ ] Stop folder sizes: while large folders are counted, **Stop calculating folder sizes** (View and
       right-click menus) ends the disk activity at once. Finished sizes stay, running and waiting folders
       show `Stopped`, and calculating them again counts them. With nothing being counted the action is
