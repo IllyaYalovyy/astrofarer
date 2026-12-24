@@ -150,6 +150,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The searches of a window together use at most 64 MB of memory to remember the names
+  in searched folders. **Settings -> Memory for searching** changes this or turns it off;
+  folders that do not fit are still searched, but read again for each search. The
+  names are never written to disk.
 - Search results no longer include the searched folder itself when its name
   matches, so selecting all of them to move or delete does not take that folder.
 - Searching lists the names in a folder once and answers each further letter from

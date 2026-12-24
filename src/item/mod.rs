@@ -286,6 +286,13 @@ impl GvfsInfo {
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(self.mtime))
     }
 
+    /// Bytes allocated for its texts.
+    pub(crate) fn text_bytes(&self) -> usize {
+        self.name.capacity()
+            + self.display_name.capacity()
+            + self.owner_opt.as_ref().map_or(0, String::capacity)
+    }
+
     /// Size in bytes, 0 for a folder.
     pub fn size(&self) -> u64 {
         self.size_opt.unwrap_or_default()

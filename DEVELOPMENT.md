@@ -71,12 +71,18 @@ A search never touches the disk or a server on the GUI thread. `scan::TreeIndex`
 lists the names below the folder in the background, once for all terms typed there;
 `scan::scan_search` looks at them as they arrive; `scan::SearchFeed` turns the newest
 hits into list items and hands them to the tab in batches. A finished index answers
-further terms for a minute, and the latest ones (250,000 names in all) are kept in
-memory as a first guess for the next search. On gvfs mounts folders are listed through
+further terms for a minute, and earlier ones are kept as a first guess for the next
+search. On gvfs mounts folders are listed through
 GIO, which describes all entries in one answer.
 
+Indexes are only kept in memory. `scan::index_memory` counts the bytes of all of them
+and lets them grow to the setting `search_memory_mb` together: indexes of earlier
+searches go first, then listing stops and each search lists the remaining folders
+itself, a part of at most 4,096 names per thread at a time.
+
 `app::search_activity_tests::probe_typing_a_search` types a word into the application
-in a folder of your choice and prints how long the GUI thread was busy, without drawing:
+in a folder of your choice and prints how long the GUI thread was busy, without drawing
+(`SEARCH_PROBE_MEMORY_MB` sets the memory limit):
 
 ```
 SEARCH_PROBE_DIR=<folder> SEARCH_PROBE_WORD=report cargo test --package astrofarer --lib probe_typing_a_search -- --ignored --nocapture

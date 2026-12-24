@@ -55,6 +55,11 @@ impl IndexedContent {
             .is_some_and(|&modified| modified == metadata.mtime())
     }
 
+    /// Whether the index found every phrase in some version of the file at `path`.
+    pub fn knows(&self, path: &Path) -> bool {
+        self.matches.contains_key(path)
+    }
+
     /// Number of files the index matched.
     #[cfg(test)]
     pub fn len(&self) -> usize {

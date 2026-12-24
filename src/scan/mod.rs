@@ -1,4 +1,5 @@
 mod desktop;
+mod index_memory;
 mod local_search;
 mod network;
 mod path;
@@ -8,6 +9,9 @@ mod search_feed;
 mod tree_index;
 
 pub use self::desktop::scan_desktop;
+#[cfg(test)]
+pub(crate) use self::index_memory::index_memory_limit;
+pub use self::index_memory::set_index_memory;
 pub use self::network::scan_network;
 pub use self::path::{parse_hidden_file, scan_path};
 pub use self::recents::{has_recents, scan_recents, uri_to_path};

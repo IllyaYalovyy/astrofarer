@@ -863,6 +863,7 @@ impl App {
     }
 
     fn update_config(&mut self) -> Task<Message> {
+        crate::scan::set_index_memory(self.flags.config.search_memory_mb);
         self.core.window.show_context = self.flags.config.dialog.show_details;
         let config = self.flags.config.dialog_tab();
         self.tab.config.view = config.view;
@@ -1050,6 +1051,7 @@ impl Application for App {
         core.window.show_maximize = false;
         core.window.show_minimize = false;
 
+        crate::scan::set_index_memory(flags.config.search_memory_mb);
         let title = flags.kind.title();
         let accept_label = flags.kind.accept_label();
 

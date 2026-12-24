@@ -523,6 +523,10 @@ error = Error
 settings = Settings
 single-click = Single click to open
 show-recents = Recents folder in the sidebar
+search-memory = Memory for searching
+search-memory-description = Remembers file names for quick searches in the same folder. What does not fit is read again for each search.
+search-memory-size = {$megabytes} MB
+search-memory-off = Off
 verify-copies = Verify copied files
 verify-copies-description = Read each copy back and compare it with the original before a move deletes it. Takes longer.
 

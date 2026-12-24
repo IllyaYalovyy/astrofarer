@@ -265,9 +265,38 @@ fn tab_shows(tab: &Tab, text: &str) -> bool {
     .is_ok()
 }
 
+#[test]
+fn the_memory_for_searching_can_be_chosen_in_the_settings() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    let shows = |app: &App, text: &str| {
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            cosmic::iced::Size::new(480.0, 1600.0),
+            app.settings(),
+        )
+        .find(text.to_owned())
+        .is_ok()
+    };
+    assert_eq!(app.config.search_memory_mb, 64);
+    assert!(shows(&app, "Memory for searching"));
+
+    // Tests running at the same time apply their settings to the same process
+    let mut applies = |megabytes: u16| {
+        (0..100).any(|_| {
+            let _ = app.update(Message::SetSearchMemory(megabytes));
+            crate::scan::index_memory_limit() == usize::from(megabytes) << 20
+        })
+    };
+    assert!(applies(128));
+    assert!(applies(64));
+}
+
 /// Types a search word in the folder `SEARCH_PROBE_DIR` and prints how long the GUI thread
 /// was busy with the application's messages. Drawing is not included.
-#[test]
+#[test_log::test]
 #[ignore = "a measurement of the folder in SEARCH_PROBE_DIR"]
 fn probe_typing_a_search() {
     use cosmic::iced::futures::StreamExt;
@@ -298,6 +327,10 @@ fn probe_typing_a_search() {
         }
     };
     let mut app = app_in(&root);
+    if let Ok(megabytes) = std::env::var("SEARCH_PROBE_MEMORY_MB") {
+        let megabytes = megabytes.parse().expect("SEARCH_PROBE_MEMORY_MB");
+        let _ = app.update(Message::SetSearchMemory(megabytes));
+    }
     let entity = app.tab_model.active();
     let mut subscriptions = crate::tab::tests::Subscriptions::new();
     let (mut longest, mut total) = (Duration::ZERO, Duration::ZERO);

@@ -520,6 +520,7 @@ pub enum Message {
     SetShowDetails(bool),
     SetShowRecents(bool),
     SetTypeToSearch(TypeToSearch),
+    SetSearchMemory(u16),
     SetVerifyCopies(bool),
     SystemThemeModeChange,
     Size(window::Id, Size),
@@ -976,6 +977,16 @@ pub struct App {
     git_reading: bool,
     file_dialog_opt: Option<Dialog<Message>>,
     clipboard_cache: ClipboardCache,
+}
+
+/// The offered sizes of [`Config::search_memory_mb`].
+const SEARCH_MEMORY_MB: [u16; 7] = [0, 16, 32, 64, 128, 256, 512];
+
+fn search_memory_label(megabytes: u16) -> String {
+    match megabytes {
+        0 => fl!("search-memory-off"),
+        _ => fl!("search-memory-size", megabytes = megabytes),
+    }
 }
 
 impl App {
@@ -2620,6 +2631,7 @@ impl App {
     }
 
     fn update_config(&mut self) -> Task<Message> {
+        crate::scan::set_index_memory(self.config.search_memory_mb);
         self.update_nav_model();
         // Tabs are collected first to placate the borrowck
         let tabs: Box<[_]> = self.tab_model.iter().collect();
@@ -3316,6 +3328,17 @@ impl App {
                         .description(fl!("verify-copies-description"))
                         .toggler(self.config.verify_copies, Message::SetVerifyCopies)
                 })
+                .add({
+                    settings::item::builder(fl!("search-memory"))
+                        .description(fl!("search-memory-description"))
+                        .control(widget::dropdown(
+                            SEARCH_MEMORY_MB.map(search_memory_label).to_vec(),
+                            SEARCH_MEMORY_MB
+                                .iter()
+                                .position(|&megabytes| megabytes == self.config.search_memory_mb),
+                            |index| Message::SetSearchMemory(SEARCH_MEMORY_MB[index]),
+                        ))
+                })
                 .into(),
         ])
         .into()
@@ -3762,6 +3785,7 @@ impl Application for App {
         if matches!(flags.mode, Mode::Desktop) {
             core.set_auto_blur(Auto::Window | Auto::Popup);
         }
+        crate::scan::set_index_memory(flags.config.search_memory_mb);
         let mut app = Self {
             core,
             about,
@@ -5928,6 +5952,10 @@ impl Application for App {
             }
             Message::SetTypeToSearch(type_to_search) => {
                 config_set!(type_to_search, type_to_search);
+                return self.update_config();
+            }
+            Message::SetSearchMemory(megabytes) => {
+                config_set!(search_memory_mb, megabytes);
                 return self.update_config();
             }
             Message::SetVerifyCopies(verify_copies) => {

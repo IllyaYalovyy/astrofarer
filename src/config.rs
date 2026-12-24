@@ -274,6 +274,10 @@ impl State {
     }
 }
 
+/// Enough for the names of about a million local files, or a quarter of that on network
+/// drives, where the details of files are remembered too.
+pub const DEFAULT_SEARCH_MEMORY_MB: u16 = 64;
+
 #[derive(Clone, CosmicConfigEntry, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -287,6 +291,8 @@ pub struct Config {
     pub saved_searches: Vec<SavedSearch>,
     pub show_details: bool,
     pub show_recents: bool,
+    /// Megabytes that searches may use to remember the names in searched folders; 0 for none
+    pub search_memory_mb: u16,
     pub tab: TabConfig,
     pub type_to_search: TypeToSearch,
     /// Compare copied files with their sources, before a move removes them
@@ -375,6 +381,7 @@ impl Default for Config {
             saved_searches: Vec::new(),
             show_details: false,
             show_recents: true,
+            search_memory_mb: DEFAULT_SEARCH_MEMORY_MB,
             tab: TabConfig::default(),
             type_to_search: TypeToSearch::Recursive,
             verify_copies: false,

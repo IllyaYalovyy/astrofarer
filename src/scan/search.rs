@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use crate::item::SearchItem;
 use crate::location::SearchLocation;
 use crate::scan::local_search::{self, IndexedContent};
 use crate::scan::search_feed::MAX_SEARCH_RESULTS;
-use crate::scan::tree_index::{IndexedFolder, TreeIndex};
+use crate::scan::tree_index::{IndexedFolder, POLL, TreeIndex};
 use crate::scan::uri_to_path;
 use crate::trash::{Trash, TrashExt};
 
@@ -179,8 +179,11 @@ struct ContentReader<'a> {
     pdf_skipped: AtomicBool,
     /// LocalSearch's matches, taken instead of reading those files.
     indexed: OnceLock<IndexedContent>,
-    /// Files read before the index answered that may still match its text.
+    /// Files read before the index answered that may still match its text, at most
+    /// [`MAX_PENDING`].
     pending: Mutex<Vec<PendingContent>>,
+    /// Signalled when the index answered.
+    answered: Condvar,
     /// Number of files matched from `indexed`.
     indexed_answers: AtomicUsize,
 }
@@ -188,10 +191,12 @@ struct ContentReader<'a> {
 /// A file whose direct read missed while the index was still working.
 struct PendingContent {
     path: PathBuf,
-    name: String,
-    metadata: fs::Metadata,
     pdf_skipped: bool,
 }
+
+/// Files remembered for the answer of the index, which take a few megabytes. Reading more
+/// waits for the answer.
+const MAX_PENDING: usize = 50_000;
 
 impl<'a> ContentReader<'a> {
     fn new(cancelled: &'a AtomicBool, pdf_extractor: Option<PathBuf>) -> Self {
@@ -201,6 +206,7 @@ impl<'a> ContentReader<'a> {
             pdf_skipped: AtomicBool::new(false),
             indexed: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
+            answered: Condvar::new(),
             indexed_answers: Default::default(),
         }
     }
@@ -209,7 +215,6 @@ impl<'a> ContentReader<'a> {
     fn entry_contains(
         &self,
         path: &Path,
-        name: &str,
         metadata: &fs::Metadata,
         phrases: &[ContentPhrase],
     ) -> bool {
@@ -235,6 +240,12 @@ impl<'a> ContentReader<'a> {
         };
         // Synchronize with the index publishing its answer and draining misses.
         let mut pending = self.pending.lock().unwrap();
+        while pending.len() >= MAX_PENDING
+            && self.indexed.get().is_none()
+            && !self.cancelled.load(Ordering::Relaxed)
+        {
+            pending = self.answered.wait_timeout(pending, POLL).unwrap().0;
+        }
         if let Some(index) = self.indexed.get() {
             if index.contains(path, metadata) {
                 return true;
@@ -245,8 +256,6 @@ impl<'a> ContentReader<'a> {
         } else {
             pending.push(PendingContent {
                 path: path.to_path_buf(),
-                name: name.to_owned(),
-                metadata: metadata.clone(),
                 pdf_skipped,
             });
         }
@@ -257,13 +266,20 @@ impl<'a> ContentReader<'a> {
     fn apply_index(&self, indexed: IndexedContent, callback: &impl Fn(SearchItem) -> bool) {
         self.indexed.set(indexed).unwrap();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        self.answered.notify_all();
         let indexed = self.indexed.get().unwrap();
         for entry in pending {
             if self.cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            if indexed.contains(&entry.path, &entry.metadata) {
-                if !callback(SearchItem::Path(entry.path, entry.name, entry.metadata)) {
+            let PendingContent { path, .. } = &entry;
+            if indexed.knows(path)
+                && let Ok(metadata) = fs::symlink_metadata(path)
+                && indexed.contains(path, &metadata)
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            {
+                let name = name.to_owned();
+                if !callback(SearchItem::Path(entry.path, name, metadata)) {
                     break;
                 }
             } else if entry.pdf_skipped {
@@ -596,7 +612,7 @@ impl SearchQuery {
             return false;
         }
         progress.read.fetch_add(1, Ordering::Relaxed);
-        reader.entry_contains(path, name, metadata, &self.contents)
+        reader.entry_contains(path, metadata, &self.contents)
     }
 }
 
@@ -731,6 +747,24 @@ struct TreeSearch<'a, F> {
     known: FxHashMap<PathBuf, KnownEntry>,
     /// The next folder to look at.
     next: AtomicUsize,
+    unkept: Mutex<UnkeptFolders>,
+    /// Signalled when folders were added to `unkept` or listed.
+    unkept_changed: Condvar,
+}
+
+/// The folders that the index had no memory for, which each search lists itself.
+#[derive(Default)]
+struct UnkeptFolders {
+    /// The next one named by the index.
+    next: usize,
+    /// Folders found below those. The last is taken first, which keeps them few.
+    found: Vec<PathBuf>,
+    /// Folders being listed now.
+    listing: usize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
@@ -745,7 +779,7 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
     }
 
     fn search<'k>(&self, known: &Mutex<impl Iterator<Item = &'k KnownEntry>>) {
-        let next_known = || known.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let next_known = || lock(known).next();
         while !self.cancelled.load(Ordering::Relaxed)
             && let Some(entry) = next_known()
         {
@@ -759,23 +793,82 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
             .tree
             .folder(self.next.fetch_add(1, Ordering::Relaxed), self.cancelled)
         {
-            self.progress
-                .checked
-                .fetch_add(folder.len() as u64, Ordering::Relaxed);
-            for (position, name) in folder.names() {
-                if self.cancelled.load(Ordering::Relaxed) {
-                    return;
-                }
-                if self.query.matches_name(name)
-                    && let Some(item) = folder.entry(position, false)
-                    && !item
-                        .path()
-                        .and_then(|path| self.known.get(path))
-                        .is_some_and(|known| known.examined.swap(true, Ordering::Relaxed))
-                {
-                    self.examine(item);
-                }
+            if !self.search_folder(&folder) {
+                return;
             }
+        }
+        self.search_unkept();
+    }
+
+    /// Reports the matching entries of `folder`. Returns `false` once cancelled.
+    fn search_folder(&self, folder: &IndexedFolder) -> bool {
+        self.progress
+            .checked
+            .fetch_add(folder.len() as u64, Ordering::Relaxed);
+        for (position, name) in folder.names() {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return false;
+            }
+            if self.query.matches_name(name)
+                && let Some(item) = folder.entry(position, false)
+                && !item
+                    .path()
+                    .and_then(|path| self.known.get(path))
+                    .is_some_and(|known| known.examined.swap(true, Ordering::Relaxed))
+            {
+                self.examine(item);
+            }
+        }
+        true
+    }
+
+    /// Lists and searches the folders that the index had no memory for.
+    fn search_unkept(&self) {
+        /// Counts a folder as listed even if that panicked, as the others wait for it.
+        struct Listed<'a, 'b, F>(&'a TreeSearch<'b, F>);
+        impl<F> Drop for Listed<'_, '_, F> {
+            fn drop(&mut self) {
+                lock(&self.0.unkept).listing -= 1;
+                self.0.unkept_changed.notify_all();
+            }
+        }
+        while let Some(path) = self.next_unkept() {
+            let _listed = Listed(self);
+            self.tree
+                .list(&path, self.cancelled, &mut |part, subfolders| {
+                    if !subfolders.is_empty() {
+                        lock(&self.unkept).found.extend(subfolders);
+                        self.unkept_changed.notify_all();
+                    }
+                    self.search_folder(&part)
+                });
+        }
+    }
+
+    /// The next folder to list, waiting for those being listed to add theirs.
+    fn next_unkept(&self) -> Option<PathBuf> {
+        let mut unkept = lock(&self.unkept);
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            let path = unkept.found.pop().or_else(|| {
+                let path = self.tree.unkept_folder(unkept.next)?;
+                unkept.next += 1;
+                Some(path)
+            });
+            if path.is_some() {
+                unkept.listing += 1;
+                return path;
+            }
+            if unkept.listing == 0 {
+                return None;
+            }
+            unkept = self
+                .unkept_changed
+                .wait_timeout(unkept, POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -918,6 +1011,8 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                 callback: &callback,
                 known,
                 next: AtomicUsize::new(0),
+                unkept: Mutex::default(),
+                unkept_changed: Condvar::new(),
             }
             .run();
         }),
@@ -1034,19 +1129,30 @@ pub(crate) fn text_pdf(lines: &[&str]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::index_memory::IndexMemory;
     use crate::scan::local_search::tests::{Behavior, StubFile, StubIndex, TestBus};
     use std::path::{Path, PathBuf};
 
     /// Searches `root` for `term` and returns the found paths relative to it.
     fn search(root: &Path, term: &str) -> Vec<String> {
+        let tree = TreeIndex::open(root, false);
+        search_tree(root, term, &tree, &SearchProgress::default())
+    }
+
+    fn search_tree(
+        root: &Path,
+        term: &str,
+        tree: &TreeIndex,
+        progress: &SearchProgress,
+    ) -> Vec<String> {
         let found = Mutex::new(Vec::<PathBuf>::new());
         scan_search(
             &SearchLocation::Path(root.to_path_buf()),
             term,
             false,
-            None,
+            Some(tree),
             &AtomicBool::new(false),
-            &SearchProgress::default(),
+            progress,
             |item| {
                 let SearchItem::Path(path, ..) = item else {
                     panic!("a folder search found a trash item");
@@ -1145,6 +1251,38 @@ mod tests {
         // Invalid filters are part of the name.
         assert!(search(root, "report size>lots").is_empty());
         assert!(search(root, "report type:").is_empty());
+    }
+
+    /// Folders that do not fit into the memory of the index are searched all the same, and
+    /// no result is found twice, whatever was kept of the folder.
+    #[test]
+    fn results_do_not_depend_on_the_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut expected = Vec::new();
+        for folder in 0..20 {
+            for file in 0..5 {
+                let name = format!("folder-{folder}/deep/report-{file}.txt");
+                write(root, &name, 1);
+                expected.push(name);
+            }
+        }
+        expected.sort();
+        for limit in [0, 1_000, 4_000, 8_000, 16_000, usize::MAX] {
+            let memory: &'static IndexMemory = Box::leak(Box::new(IndexMemory::new(limit)));
+            // Again with what the first search leaves
+            for _ in 0..2 {
+                let tree = TreeIndex::open_in(memory, root, false);
+                // Further terms use the same index
+                for term in ["repor", "report", "REPORT"] {
+                    let progress = SearchProgress::default();
+                    let found = search_tree(root, term, &tree, &progress);
+                    assert_eq!(found, expected, "{term} within {limit} bytes");
+                    assert_eq!(progress.checked(), 20 + 20 + 100, "within {limit} bytes");
+                }
+                assert!(memory.used() <= limit);
+            }
+        }
     }
 
     /// Selecting all results to delete them must not take the searched folder with them.
@@ -1640,7 +1778,7 @@ mod tests {
         let phrases = [ContentPhrase::new("budget").unwrap()];
         let scan = root.join("deep/scan.pdf");
         let metadata = fs::metadata(&scan).unwrap();
-        assert!(!reader.entry_contains(&scan, "scan.pdf", &metadata, &phrases));
+        assert!(!reader.entry_contains(&scan, &metadata, &phrases));
 
         let indexed = local_search::query(Some(&bus.address), &root, &["budget"], &cancelled);
         let recovered = Mutex::new(Vec::new());
@@ -1655,12 +1793,7 @@ mod tests {
         assert!(!reader.pdf_skipped.load(Ordering::Relaxed));
 
         let report = root.join("report.odt");
-        assert!(reader.entry_contains(
-            &report,
-            "report.odt",
-            &fs::metadata(&report).unwrap(),
-            &phrases
-        ));
+        assert!(reader.entry_contains(&report, &fs::metadata(&report).unwrap(), &phrases));
         assert_eq!(reader.indexed_answers.load(Ordering::Relaxed), 1);
     }
 
