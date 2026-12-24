@@ -17,7 +17,7 @@ jobs:
     container: registry.fedoraproject.org/fedora:45
     timeout-minutes: 50
     steps:
-      - run: dnf install -y cargo dnf5-plugins git jq rpm-build zstd
+      - run: dnf install -y cargo cpio dnf5-plugins git jq rpm-build zstd
       - uses: actions/checkout@v4
       - run: dnf builddep -y packaging/astrofarer.spec
       - run: |
@@ -28,7 +28,9 @@ jobs:
           dnf install -y cosmic-files ./target/rpm/RPMS/x86_64/*.rpm
           astrofarer --version
           mkdir source
-          cp target/rpm/SRPMS/*.src.rpm target/rpm/SOURCES/*.tar.gz source/
+          cp target/rpm/SRPMS/*.src.rpm source/
+          # rpmbuild removes the sources after building
+          (cd source && rpm2cpio ./*.src.rpm | cpio -i '*.tar.gz' && ls ./*.tar.gz)
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
