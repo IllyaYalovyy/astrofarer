@@ -1,7 +1,8 @@
 //! The search a tab shows: running it in the background and listing its results.
 
 use cosmic::iced::futures::{self, SinkExt};
-use cosmic::iced::{Subscription, stream};
+use cosmic::iced::{Alignment, Length, Subscription, stream};
+use cosmic::{Element, theme, widget};
 use rustc_hash::FxHashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::{Message, Tab};
 use crate::config::IconSizes;
+use crate::fl;
 use crate::item::Item;
 use crate::location::{Location, SearchLocation};
 use crate::scan::{
@@ -24,6 +26,10 @@ use crate::scan::{
 const NAME_DELAY: Duration = Duration::from_millis(50);
 /// The same before files are read, which costs far more.
 const CONTENT_DELAY: Duration = Duration::from_millis(300);
+/// How often the counts of a running search are shown anew.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+/// Fixed so that the items can be laid out in what is left of the view.
+pub(super) const SEARCH_STATUS_HEIGHT: f32 = 32.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
@@ -219,12 +225,17 @@ impl SearchRun {
             delivered.deliver(sizes, |batch| sender.blocking_send(batch).is_ok());
         });
         let scan = tokio::task::spawn_blocking(move || self.scan(&cancelled, &progress, &feed));
-        while let Some(batch) = batches.recv().await {
-            if output
-                .send(Message::SearchResults(location.clone(), batch))
-                .await
-                .is_err()
-            {
+        let mut redraw = tokio::time::interval(PROGRESS_INTERVAL);
+        redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let message = tokio::select! {
+                batch = batches.recv() => match batch {
+                    Some(batch) => Message::SearchResults(location.clone(), batch),
+                    None => break,
+                },
+                _ = redraw.tick() => Message::SearchProgressed,
+            };
+            if output.send(message).await.is_err() {
                 return;
             }
         }
@@ -421,6 +432,54 @@ impl Tab {
     /// Whether the search shown may still find more.
     pub(super) fn is_searching(&self) -> bool {
         matches!(self.location, Location::Search(..)) && self.search.phase == Phase::Running
+    }
+
+    /// The row under the results that tells whether the search still runs. A stopped search
+    /// has a note of its own instead.
+    pub(super) fn search_status(&self) -> Option<Element<'_, Message>> {
+        let Location::Search(_, term, ..) = &self.location else {
+            return None;
+        };
+        SearchQuery::parse(term)?;
+        let icon: Element<'_, Message> = match self.search.phase {
+            Phase::Running => widget::indeterminate_circular().size(16.0).into(),
+            Phase::Finished => widget::icon::from_name("object-select-symbolic")
+                .size(16)
+                .icon()
+                .into(),
+            Phase::Stopped => return None,
+        };
+        let spacing = theme::spacing();
+        let row = widget::row::with_capacity(2)
+            .push(icon)
+            .push(widget::text::body(self.search_status_label()))
+            .align_y(Alignment::Center)
+            .spacing(spacing.space_xxs);
+        Some(
+            widget::container(row)
+                .padding([0, spacing.space_s])
+                .width(Length::Fill)
+                .height(Length::Fixed(SEARCH_STATUS_HEIGHT))
+                .align_y(Alignment::Center)
+                .into(),
+        )
+    }
+
+    pub(super) fn search_status_label(&self) -> String {
+        if self.search.phase != Phase::Running {
+            return fl!("search-finished");
+        }
+        let counts = self.search.context.as_ref().map(|context| {
+            let progress = &context.progress;
+            (progress.checked(), progress.read())
+        });
+        match counts {
+            None | Some((0, _)) => fl!("searching"),
+            Some((checked, 0)) => fl!("search-running-names", checked = checked),
+            Some((checked, read)) => {
+                fl!("search-running-contents", checked = checked, read = read)
+            }
+        }
     }
 
     /// The running search of this tab, if it reads file contents.

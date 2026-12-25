@@ -16,6 +16,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `size > 5MB`.
 - In list view, a file found by its contents shows the line with the found words. In grid
   view the line is in the tooltip.
+- A row under the results shows whether a search still runs: a spinner with the number of
+  items checked and files read, and then "Search finished".
 - The details pane shows what a file says about itself:
   - Images: dimensions, color depth, and from Exif data when, where and with what camera,
     lens and exposure a photo was taken.

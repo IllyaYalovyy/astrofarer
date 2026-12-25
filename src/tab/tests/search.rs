@@ -192,3 +192,62 @@ fn another_term_asks_nothing_about_the_folder() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_row_tells_whether_the_search_still_runs() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    put(dir.path(), &["report.txt", "notes.txt"]);
+    let finished = crate::fl!("search-finished");
+    let mut tab = content_search_tab(dir.path(), "content:text");
+    assert!(tab_shows(&tab, &crate::fl!("searching"), None));
+
+    // Results alone do not mean that the search is done
+    let progress = tab.begin_search_for_test();
+    let found = Location::Path(dir.path().to_owned())
+        .scan(IconSizes::default())
+        .1;
+    tab.update(
+        Message::SearchResults(tab.location.clone(), found),
+        Modifiers::empty(),
+    );
+    progress.set(1200, 0);
+    let names = crate::fl!("search-running-names", checked = 1200);
+    assert!(tab_shows(&tab, &names, None));
+    progress.set(1200, 340);
+    let contents = crate::fl!("search-running-contents", checked = 1200, read = 340);
+    assert!(tab_shows(&tab, &contents, Some("search-running")));
+    assert!(!tab_shows(&tab, &finished, None));
+
+    finish(&mut tab).await;
+    assert!(tab_shows(&tab, &finished, Some("search-finished")));
+    assert!(!tab_shows(&tab, &contents, None));
+
+    // No term, no search
+    type_term(&mut tab, "");
+    assert!(!tab_shows(&tab, &finished, None));
+    let folder = Location::Path(dir.path().to_owned());
+    tab.change_location(&folder, None);
+    assert!(!tab_shows(&tab, &finished, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_long_search_shows_its_counts_anew_without_results() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    put(dir.path(), &["one.txt", "two.txt", "three.txt"]);
+    let _hold = crate::scan::SearchHold::after(dir.path(), 1);
+    let tab = content_search_tab(dir.path(), "content:absent");
+    let mut subscriptions = Subscriptions::new();
+    subscriptions.track(tab.subscription());
+    let mut redraws = 0;
+    while redraws < 3 {
+        match subscriptions.next().await {
+            Message::SearchProgressed => redraws += 1,
+            Message::SearchContext(..) => {}
+            message => panic!("the search is held: {message:?}"),
+        }
+    }
+    subscriptions.track(cosmic::iced::Subscription::none());
+    subscriptions.ended().await;
+    Ok(())
+}

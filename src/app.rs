@@ -458,8 +458,6 @@ pub enum Message {
     PendingPauseAll(bool),
     /// Feed running operations' progress to their estimators and refresh the display.
     ProgressTick,
-    /// Redraws the running searches in the operations panel.
-    SearchProgressTick,
     PermanentlyDelete(Option<Entity>),
     Preview,
     /// Start reading the Git badges that refreshed tabs want
@@ -5269,7 +5267,6 @@ impl Application for App {
                 self.update_progress_trackers();
             }
             Message::ProgressTick => self.update_progress_trackers(),
-            Message::SearchProgressTick => {}
             Message::PermanentlyDelete(entity_opt) => {
                 let paths: Box<[_]> = self.selected_paths(entity_opt).collect();
                 if !paths.is_empty() {
@@ -7946,17 +7943,6 @@ impl Application for App {
                 .iter()
                 .map(|(key, mounter)| Self::trash_subscription(*key, mounter.trash_changes())),
         );
-
-        // Searches count in their own threads; redraw the panel to show how far they got.
-        if self.core.window.show_context
-            && matches!(self.context_page, ContextPage::EditHistory)
-            && !self.search_activities().is_empty()
-        {
-            subscriptions.push(
-                cosmic::iced::time::every(Duration::from_millis(500))
-                    .map(|_| Message::SearchProgressTick),
-            );
-        }
 
         if !self.pending_operations.is_empty() {
             if self.core.main_window_id().is_some() {

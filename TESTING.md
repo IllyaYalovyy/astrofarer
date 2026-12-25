@@ -155,6 +155,9 @@ take a screenshot or recording of the panel and the footer for each case.
       the window keeps responding (scroll, open a menu) throughout, "Searching..." shows until something is found,
       results appear while the search goes on, and those matching the longer word stay in place. Disconnect the
       network during a search: the window still responds and clearing the search works.
+- [ ] Search a large folder for `content:absent`: under the results a spinner turns and the counts rise until the row
+      says "Search finished". The same row appears in an Open dialog. Stopping the search leaves only the note about
+      partial results.
 - [ ] In a disposable folder, search `content:"quarterly budget"`: text files (also in subfolders) containing it in
       any case appear, whatever their names; binary files, folders and Trash do not. Search a large folder for a
       missing phrase and clear the search: disk reading stops at once.

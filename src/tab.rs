@@ -454,6 +454,8 @@ pub enum Message {
     /// Further results of the search of the location.
     SearchResults(Location, Vec<Item>),
     SearchFinished(Location, SearchOutcome),
+    /// Redraws the counts of the running search.
+    SearchProgressed,
     /// Stops the running search and keeps what it found.
     SearchStop,
     SelectAll,
@@ -2434,6 +2436,7 @@ impl Tab {
                 self.add_search_results(&location, results);
             }
             Message::SearchFinished(location, outcome) => self.search_finished(&location, outcome),
+            Message::SearchProgressed => {}
             Message::SearchStop => self.stop_search(),
             Message::SelectAll => {
                 self.select_all();
@@ -4787,6 +4790,10 @@ impl Tab {
         if status_bar {
             view_size.height = (view_size.height - status_bar::STATUS_BAR_HEIGHT).max(0.0);
         }
+        let search_status = self.search_status();
+        if search_status.is_some() {
+            view_size.height = (view_size.height - search::SEARCH_STATUS_HEIGHT).max(0.0);
+        }
         self.size_opt.set(Some(view_size));
 
         let cosmic_theme::Spacing {
@@ -4959,6 +4966,7 @@ impl Tab {
             }
             _ => {}
         }
+        tab_column = tab_column.push_maybe(search_status);
         // Notes under search results on what the search left out
         let mut search_notes = Vec::new();
         if self.search_stopped() {
