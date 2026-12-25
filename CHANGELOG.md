@@ -18,6 +18,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     file, as in `audio: beethoven`.
   - `-draft`, `-type:pdf` or `-in:backup` leave out a word, a type or a folder with all
     below it. `in:reports` finds only what is below a folder of that name.
+  - `name:*.tar.*` compares the whole name, with `*` for any text and `?` for any
+    character. `regex:^IMG_\d{4}` finds a regular expression in the name.
 - The path bar has a button that opens the parent folder (Alt+Up) and one that
   copies the path of the current folder.
 - The header has buttons for grid view, list view, sorting and split view, which

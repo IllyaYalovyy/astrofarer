@@ -119,6 +119,31 @@ fn parse_folder(word: &str) -> Option<String> {
     (filter.eq_ignore_ascii_case("in") && !folder.is_empty()).then(|| folder.to_lowercase())
 }
 
+/// Parses `name:PATTERN`, where `*` stands for any text and `?` for any character of the
+/// whole name, or `regex:PATTERN`, which finds a regular expression in the name.
+fn parse_name_pattern(word: &str) -> Option<Regex> {
+    let (filter, value) = word.split_once(':')?;
+    let value = unquote(value);
+    if value.is_empty() {
+        return None;
+    }
+    let pattern = match filter.to_ascii_lowercase().as_str() {
+        "regex" => value.to_string(),
+        "name" => {
+            let pattern = regex::escape(value)
+                .replace(r"\*", ".*")
+                .replace(r"\?", ".");
+            format!("(?s)^{pattern}$")
+        }
+        _ => return None,
+    };
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(true)
+        .build()
+        .inspect_err(|err| log::debug!("failed to parse {word:?}: {err}"))
+        .ok()
+}
+
 /// Finds `text` in a name, ignoring case.
 fn name_regex(text: &str) -> Option<Regex> {
     regex::RegexBuilder::new(&regex::escape(text))
@@ -531,11 +556,14 @@ impl<'a> EntryFacts<'a> {
 ///   and drop folders.
 /// - `modified` and `created` are followed by a [`TimeRange`].
 /// - `in:FOLDER` keeps what is anywhere below a folder of that name.
+/// - `name:PATTERN` compares the whole name, with `*` for any text and `?` for
+///   any character; `regex:PATTERN` finds a regular expression in the name.
+///   Both ignore case, and may be quoted.
 /// - `content:WORD` or `content:"a phrase"` keeps plain text files, PDFs and
 ///   the documents of [`DocumentKind`] containing it, ignoring case; only these words read files, and PDFs only
 ///   with [`PDF_EXTRACTOR`] installed.
 ///
-/// `-` before a plain word, `type:`, a kind or `in:` drops what matches it.
+/// `-` before a plain word, `type:`, a kind, `in:`, `name:` or `regex:` drops what matches it.
 /// Words that are not valid filters are part of the name.
 #[derive(Clone, Debug, Default)]
 pub struct SearchQuery {
@@ -605,6 +633,10 @@ impl SearchQuery {
             self.folders.push(folder);
             return true;
         }
+        if let Some(pattern) = parse_name_pattern(word) {
+            self.names.push(pattern);
+            return true;
+        }
         for (filter, range) in [
             ("modified", &mut self.modified),
             ("created", &mut self.created),
@@ -652,6 +684,8 @@ impl SearchQuery {
             self.excluded_types.extend(types);
         } else if let Some(folder) = parse_folder(word) {
             self.excluded_folders.push(folder);
+        } else if let Some(pattern) = parse_name_pattern(word) {
+            self.excluded_names.push(pattern);
         } else {
             let name = unquote(word);
             // An empty text, as in a quote just opened, is part of every name
@@ -2339,6 +2373,26 @@ mod tests {
         assert!(!keeps("-image:", "a.png") && keeps("-image:", "a.txt"));
         assert!(!keeps("document: -type:pdf", "a.pdf") && keeps("document: -type:pdf", "a.odt"));
         assert!(!keeps("code:", ".rs") && !keeps("type:code", "rs"));
+    }
+
+    #[test]
+    fn names_can_be_matched_by_patterns() {
+        let keeps = |term: &str, name: &str| SearchQuery::parse(term).unwrap().matches_name(name);
+        assert!(keeps("name:*.tar.*", "Backup.TAR.gz") && !keeps("name:*.tar.*", "tar.gz"));
+        assert!(keeps("name:report", "Report") && !keeps("name:report", "report.txt"));
+        assert!(keeps("name:img_????.jpg", "IMG_0042.jpg"));
+        assert!(!keeps("name:img_????.jpg", "IMG_00042.jpg"));
+        assert!(keeps("name:\"a b*\"", "A b\nc") && !keeps("name:a.c", "abc"));
+        assert!(keeps("name:?", "é") && !keeps("name:?", "éé"));
+
+        assert!(keeps(r"regex:^img_\d{4}", "IMG_0042.jpg"));
+        assert!(!keeps(r"regex:^img_\d{4}", "my IMG_0042.jpg"));
+        assert!(keeps(r"regex:(?-i)^IMG", "IMG") && !keeps(r"regex:(?-i)^IMG", "img"));
+        assert!(keeps("regex:\"a b$\" -regex:^x", "a b") && !keeps("regex:b$ -regex:^x", "xb"));
+        assert!(!keeps("report -name:*.bak", "report.bak"));
+        // Not yet a pattern, or not a valid one: part of the name
+        assert!(!keeps("regex:(", "a") && keeps("regex:(", "regex:("));
+        assert!(!keeps("name:", "a") && keeps("name:", "my name: x"));
     }
 
     #[test]
