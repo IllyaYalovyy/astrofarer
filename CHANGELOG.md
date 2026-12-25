@@ -32,6 +32,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `content:"two words"` also finds the words where a line ends between them, as in most
   PDF files, and words written with joined letters (ﬁ, ﬂ) or a typographic apostrophe.
+- The status bar shows the available space together with the size of the drive, as in
+  `1.2 TB of 4.0 TB available`.
 
 ## [1.18.3] - 2026-12-25
 

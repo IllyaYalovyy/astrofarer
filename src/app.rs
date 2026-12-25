@@ -368,7 +368,7 @@ impl MenuAction for NavMenuAction {
 pub enum Message {
     AddToSidebar(Option<Entity>),
     AppTheme(AppTheme),
-    AvailableSpace(Entity, PathBuf, Option<u64>),
+    AvailableSpace(Entity, PathBuf, Option<tab::Space>),
     CloseToast(widget::ToastId),
     Compress(Option<Entity>),
     Config(Config),

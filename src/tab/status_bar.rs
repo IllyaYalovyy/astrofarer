@@ -19,12 +19,33 @@ use crate::{fl, format_size};
 /// Fixed so that the items can be laid out in what is left of the view.
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 
-/// Bytes available to the user on the filesystem holding `path`, if it says.
+/// Bytes of a filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    /// What the user can still write, without the blocks reserved for root.
+    pub available: u64,
+    pub total: u64,
+}
+
+impl Space {
+    pub fn label(self) -> String {
+        fl!(
+            "status-available",
+            size = format_size(self.available),
+            total = format_size(self.total)
+        )
+    }
+}
+
+/// Space of the filesystem holding `path`, if it says.
 /// This can block, notably on network filesystems.
-pub(crate) fn available_space(path: &Path) -> Option<u64> {
+pub(crate) fn available_space(path: &Path) -> Option<Space> {
     let stat = rustix::fs::statvfs(path).ok()?;
     // Some virtual and remote filesystems report no blocks instead of failing
-    (stat.f_blocks != 0).then(|| stat.f_bavail.saturating_mul(stat.f_frsize))
+    (stat.f_blocks != 0).then(|| Space {
+        available: stat.f_bavail.saturating_mul(stat.f_frsize),
+        total: stat.f_blocks.saturating_mul(stat.f_frsize),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,14 +162,14 @@ impl Tab {
     }
 
     /// Takes the answer for `path`, ignoring one for a location since left.
-    pub(crate) fn set_available_space(&mut self, path: PathBuf, space: Option<u64>) {
+    pub(crate) fn set_available_space(&mut self, path: PathBuf, space: Option<Space>) {
         if self.location.path_opt() == Some(&path) {
             self.available_space = space.map(|space| (path, space));
         }
     }
 
     /// Available space of the current location, if known.
-    pub(super) fn available_space(&self) -> Option<u64> {
+    pub(super) fn available_space(&self) -> Option<Space> {
         self.available_space
             .as_ref()
             .filter(|(path, _)| self.location.path_opt() == Some(path))
@@ -171,7 +192,7 @@ impl Tab {
             .spacing(spacing.space_s)
             .push(line(summary).width(Length::Fill));
         if let Some(space) = self.available_space() {
-            row = row.push(line(fl!("status-available", size = format_size(space))));
+            row = row.push(line(space.label()));
         }
 
         widget::container(row)

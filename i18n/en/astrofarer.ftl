@@ -36,7 +36,7 @@ status-items = {$items} {$items ->
     *[other] items
   }
 status-selected = {$selected} selected
-status-available = {$size} available
+status-available = {$size} of {$total} available
 
 # Progress footer
 details = Details

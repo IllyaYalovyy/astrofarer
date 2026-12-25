@@ -234,7 +234,7 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Left sidebar can be collapsed and expanded.
 - [ ] Status bar: item and selected counts and sizes follow mouse, keyboard and rubber-band selection, hidden
       files, and tabs. Folders show no size of their own (`≥` totals) until a folder size action or **Calculate** in
-      the details pane counted them, and selecting causes no disk activity. Available space matches `df`, follows navigation and a
+      the details pane counted them, and selecting causes no disk activity. Available space and drive size match `df -H`, follows navigation and a
       copy or delete, and is absent in Trash, Recents and Networks. File dialogs and the desktop have no bar.
 
 ### External filesystems

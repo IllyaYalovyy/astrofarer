@@ -2402,17 +2402,21 @@ fn walks_started(tab: &Tab) -> u64 {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The status bar summary without the direction marks around translated values.
-fn status(tab: &Tab) -> String {
-    let mut label = tab.status_summary().expect("loaded").label();
+/// A label without the direction marks around translated values.
+fn without_marks(mut label: String) -> String {
     label.retain(|c| !matches!(c, '\u{2068}' | '\u{2069}'));
     label
 }
 
+/// The status bar summary without direction marks.
+fn status(tab: &Tab) -> String {
+    without_marks(tab.status_summary().expect("loaded").label())
+}
+
 /// Draws the tab and finds the text of the status bar below the files.
-fn assert_status_bar(tab: &Tab, space: Option<&str>, render: &str) {
+fn assert_status_bar(tab: &Tab, space: Option<super::Space>, render: &str) {
     let mut texts = vec![tab.status_summary().expect("loaded").label()];
-    texts.extend(space.map(|size| crate::fl!("status-available", size = size)));
+    texts.extend(space.map(super::Space::label));
     let key_binds = HashMap::new();
     let modifiers = Modifiers::empty();
     {
@@ -2684,8 +2688,13 @@ async fn status_bar_follows_selection_without_counting_folders() -> io::Result<(
 
     tab.update(Message::SelectAll, Modifiers::empty());
     assert_eq!(status(&tab), "3 items · 3 selected (≥ 2.0 KB)");
-    tab.set_available_space(dir.path().to_path_buf(), Some(12_300_000_000));
-    assert_status_bar(&tab, Some("12.3 GB"), "status-bar-all-selected");
+    let space = super::Space {
+        available: 1_200_000_000_000,
+        total: 4_000_000_000_000,
+    };
+    tab.set_available_space(dir.path().to_path_buf(), Some(space));
+    assert_eq!(without_marks(space.label()), "1.2 TB of 4.0 TB available");
+    assert_status_bar(&tab, Some(space), "status-bar-all-selected");
 
     // Selecting started no walk, of the list's kind or of the details pane's
     subscriptions.track(tab.subscription());
@@ -2792,20 +2801,25 @@ fn status_bar_leaves_a_short_folder_without_scrolling() -> io::Result<()> {
 fn available_space_belongs_to_the_shown_folder() -> io::Result<()> {
     let dir = size_fixture(&[("inner", 0, 0)])?;
     let inner = dir.path().join("inner");
-    assert!(super::available_space(dir.path()).is_some());
+    let space = |available| super::Space {
+        available,
+        total: 10,
+    };
+    let actual = super::available_space(dir.path()).expect("space");
+    assert!(actual.available <= actual.total && actual.total > 0);
     assert_eq!(super::available_space(&dir.path().join("missing")), None);
 
     let mut tab = size_tab(dir.path(), TabConfig::default());
     assert_eq!(tab.available_space(), None);
-    tab.set_available_space(dir.path().to_path_buf(), Some(1));
-    assert_eq!(tab.available_space(), Some(1));
+    tab.set_available_space(dir.path().to_path_buf(), Some(space(1)));
+    assert_eq!(tab.available_space(), Some(space(1)));
 
     go_to(&mut tab, &inner);
     assert_eq!(tab.available_space(), None, "not asked for this folder");
-    tab.set_available_space(inner.clone(), Some(2));
+    tab.set_available_space(inner.clone(), Some(space(2)));
     // A late answer for the folder that was left
-    tab.set_available_space(dir.path().to_path_buf(), Some(3));
-    assert_eq!(tab.available_space(), Some(2));
+    tab.set_available_space(dir.path().to_path_buf(), Some(space(3)));
+    assert_eq!(tab.available_space(), Some(space(2)));
 
     // A later query that gets no answer does not leave the old one
     tab.set_available_space(inner, None);

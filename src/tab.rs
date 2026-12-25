@@ -79,6 +79,7 @@ mod search;
 mod status_bar;
 
 pub use self::search::{SearchActivity, SearchContext, set_search_contents};
+pub use self::status_bar::Space;
 pub(crate) use self::status_bar::available_space;
 use list_groups::{GROUP_HEADER_HEIGHT, ListEntry, ListMetrics, Motion};
 
@@ -648,7 +649,7 @@ pub struct Tab {
     /// Names of the owners looked up for the Owner column; `None` for users without one
     user_names: FxHashMap<u32, Option<String>>,
     /// Last answer about available space, with the folder it was asked for
-    available_space: Option<(PathBuf, u64)>,
+    available_space: Option<(PathBuf, Space)>,
     /// Folders the user asked Details to count
     dir_sizes: FxHashMap<PathBuf, dir_sizes::DirCount>,
     dir_size_listing: Option<Arc<dir_sizes::Listing>>,
