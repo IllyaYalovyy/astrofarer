@@ -213,6 +213,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Tabs and windows showing a network folder are named after the folder, not its
+  address.
 - Searching no longer freezes the window, for minutes on network drives and in
   short stalls on local disks. Files, folders and servers are asked about results
   and typed letters in the background only.

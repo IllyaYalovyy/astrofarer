@@ -111,11 +111,17 @@ fn a_network_folder_goes_up_by_uri_and_shows_its_mount() -> io::Result<()> {
     );
     let mut tab = tab_at(books, Places::of(&[(&root, "media on nas")], &[]));
     assert_eq!(crumb_names(&tab), ["media on nas", "Books"]);
+    assert_eq!(tab.title(), "Books");
     assert!(tab_shows(&tab, "media on nas", Some("path-bar-network")));
 
     tab.update(Message::LocationUp, Modifiers::empty());
     assert!(matches!(&tab.location, Location::Network(uri, ..) if uri == "smb://nas/media/"));
     assert_eq!(crumb_names(&tab), ["media on nas"]);
+    assert_eq!(tab.title(), "media on nas");
+
+    let server = Location::Network("smb://nas/".into(), "NAS".into(), None);
+    assert_eq!(server.title(), "NAS");
+    assert_eq!(tab_at(server, Places::default()).title(), "NAS");
     Ok(())
 }
 

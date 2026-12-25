@@ -271,6 +271,7 @@ impl Location {
             Self::Desktop(path, ..)
             | Self::Path(path)
             | Self::Search(SearchLocation::Path(path), ..) => folder_name(path).0,
+            Self::Network(_, name, _) => name.clone(),
             _ => String::new(),
         };
         self.title_in(&folder)
@@ -279,7 +280,7 @@ impl Location {
     /// The title, where `folder` is the name of the folder shown or searched.
     pub(crate) fn title_in(&self, folder: &str) -> String {
         match self {
-            Self::Desktop(..) | Self::Path(_) => folder.to_owned(),
+            Self::Desktop(..) | Self::Path(_) | Self::Network(..) => folder.to_owned(),
             Self::Search(location, term, ..) => {
                 let name = match location {
                     SearchLocation::Path(_) => folder.to_owned(),
@@ -296,7 +297,6 @@ impl Location {
             Self::Recents => {
                 fl!("recents")
             }
-            Self::Network(display_name, ..) => display_name.clone(),
         }
     }
 
