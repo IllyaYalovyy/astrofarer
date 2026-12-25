@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.21.0"
+version = "1.21.1"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -15,7 +15,6 @@ anyhow = "1"
 jiff = "0.2"
 jiff-icu = "0.2"
 icu = { version = "2.4.0", features = ["compiled_data"] }
-cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", optional = true }
 cosmic-mime-apps = { git = "https://github.com/pop-os/cosmic-mime-apps.git", optional = true }
 dirs = "7.0.0"
 # Reads documents that are not in UTF-8 when their contents are searched
@@ -46,7 +45,6 @@ url = "2.5"
 percent-encoding = "2.3"
 rustix = { version = "1.1", features = ["fs", "process"] }
 walkdir = "2.5.0"
-wayland-client = { version = "0.31.15", optional = true }
 xdg = { version = "3.0", optional = true }
 xdg-mime = { git = "https://github.com/ebassi/xdg-mime-rs" }
 # Asks a running LocalSearch for indexed file contents
@@ -136,12 +134,11 @@ default = [
 ]
 dbus-config = ["libcosmic/dbus-config"]
 desktop = ["libcosmic/desktop", "dep:cosmic-mime-apps", "dep:xdg"]
-desktop-applet = []
 gvfs = ["dep:gio", "dep:glib", "compio/time"]
 io-uring = ["compio/io-uring"]
 jemalloc = ["dep:tikv-jemallocator"]
 notify = ["dep:notify-rust"]
-wayland = ["libcosmic/wayland", "dep:cctk", "dep:wayland-client"]
+wayland = ["libcosmic/wayland"]
 wgpu = ["libcosmic/wgpu"]
 
 [profile.dev]
@@ -187,7 +184,7 @@ tokio = { version = "1", features = ["rt", "macros", "time"] }
 # smithay-clipboard = { path = "../smithay-clipboard" }
 
 [workspace]
-members = ["astrofarer-applet", "astrofarer-thumbnailer", "astrofarer-core"]
+members = ["astrofarer-thumbnailer", "astrofarer-core"]
 
 [workspace.dependencies]
 image = "0.25"

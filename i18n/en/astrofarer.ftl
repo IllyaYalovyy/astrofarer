@@ -18,16 +18,6 @@ recents = Recents
 undo = Undo
 today = Today
 
-# Desktop view options
-desktop-view-options = Desktop view options...
-show-on-desktop = Show on Desktop
-desktop-folder-content = Desktop folder content
-mounted-drives = Mounted drives
-trash-folder-icon = Trash folder icon
-icon-size-and-spacing = Icon size and spacing
-icon-size = Icon size
-grid-spacing = Grid spacing
-
 # List view
 name = Name
 modified = Modified
@@ -636,11 +626,6 @@ sort-by-owner = Sort by owner
 sort-by-permissions = Sort by permissions
 sort-by-extension = Sort by extension
 remove-from-recents = Remove from recents
-
-## Desktop
-change-wallpaper = Change wallpaper...
-desktop-appearance = Desktop appearance...
-display-settings = Display settings...
 
 # Menu
 

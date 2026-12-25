@@ -500,7 +500,7 @@ impl From<AppMessage> for Message {
         match app_message {
             AppMessage::None => Self::None,
             AppMessage::OpenItemLocation(_) => Self::OpenItemLocation,
-            AppMessage::Preview(_entity_opt) => Self::Preview,
+            AppMessage::Preview => Self::Preview,
             AppMessage::SearchActivate => Self::SearchActivate,
             AppMessage::ScrollTab(_entity, scroll_speed) => Self::ScrollTab(scroll_speed),
             AppMessage::TabMessage(_entity_opt, tab_message) => Self::TabMessage(tab_message),

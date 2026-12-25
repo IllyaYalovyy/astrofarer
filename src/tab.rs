@@ -111,7 +111,6 @@ struct ItemLook {
     cut: bool,
     accent: bool,
     condensed_radius: bool,
-    desktop: bool,
 }
 
 fn button_appearance(theme: &theme::Theme, look: ItemLook, focused: bool) -> widget::button::Style {
@@ -121,7 +120,6 @@ fn button_appearance(theme: &theme::Theme, look: ItemLook, focused: bool) -> wid
         cut,
         accent,
         condensed_radius,
-        desktop,
     } = look;
     let cosmic = theme.cosmic();
     let mut appearance = widget::button::Style::new();
@@ -152,16 +150,6 @@ fn button_appearance(theme: &theme::Theme, look: ItemLook, focused: bool) -> wid
         } else {
             appearance.background = Some(Color::from(cosmic.bg_component_color()).into());
         }
-    } else if desktop {
-        appearance.background = Some(Color::from(cosmic.bg_color()).into());
-        appearance.icon_color = Some(Color::from(cosmic.on_bg_color()));
-        if cut {
-            appearance.text_color = Some(Color::from(
-                cosmic.background(theme.transparent).component.disabled,
-            ));
-        } else {
-            appearance.text_color = Some(Color::from(cosmic.on_bg_color()));
-        }
     } else if cut {
         appearance.text_color = Some(Color::from(
             cosmic.background(theme.transparent).component.on_disabled,
@@ -187,7 +175,6 @@ fn button_style(
     cut: bool,
     accent: bool,
     condensed_radius: bool,
-    desktop: bool,
 ) -> theme::Button {
     let look = ItemLook {
         selected,
@@ -195,7 +182,6 @@ fn button_style(
         cut,
         accent,
         condensed_radius,
-        desktop,
     };
     theme::Button::Custom {
         active: Box::new(move |focused, theme| button_appearance(theme, look, focused)),
@@ -401,7 +387,6 @@ pub enum Command {
     OpenFile(Vec<PathBuf>),
     OpenInNewTab(PathBuf),
     OpenInNewWindow(PathBuf),
-    OpenTrash,
     Preview(PreviewKind),
     RunContextAction(usize),
     SetOpenWith(Mime, String),
@@ -597,7 +582,6 @@ impl HeadingOptions {
 #[derive(Clone, Debug)]
 pub enum Mode {
     App,
-    Desktop,
     Dialog(DialogKind),
 }
 
@@ -605,7 +589,7 @@ impl Mode {
     /// Whether multiple files can be selected in this mode
     pub fn multiple(&self) -> bool {
         match self {
-            Self::App | Self::Desktop => true,
+            Self::App => true,
             Self::Dialog(dialog) => dialog.multiple(),
         }
     }
@@ -2263,7 +2247,6 @@ impl Tab {
                         enum ResolveResult {
                             Open(Option<PathBuf>),
                             OpenInTab(Option<PathBuf>),
-                            OpenTrash,
                             OpenProperties,
                             Cd(Location),
                             Skip,
@@ -2293,10 +2276,6 @@ impl Tab {
                                             ResolveResult::OpenInTab(path_opt.cloned())
                                         }
                                     }
-                                    Mode::Desktop => match location {
-                                        Location::Trash => ResolveResult::OpenTrash,
-                                        _ => ResolveResult::Open(path_opt.cloned()),
-                                    },
                                     Mode::Dialog(_) => {
                                         if is_only_one_selected {
                                             ResolveResult::Cd(location.clone())
@@ -2320,7 +2299,6 @@ impl Tab {
                                         commands.push(Command::OpenInNewTab(p))
                                     }
                                     ResolveResult::Cd(loc) => cd = Some(loc),
-                                    ResolveResult::OpenTrash => commands.push(Command::OpenTrash),
                                     ResolveResult::OpenProperties => {}
                                     _ => {}
                                 }
@@ -2572,13 +2550,11 @@ impl Tab {
                 if !matches!(self.location, Location::Search(..)) {
                     self.sort_name = heading_option;
                     self.sort_direction = dir;
-                    if !matches!(self.location, Location::Desktop(..)) {
-                        commands.push(Command::SetSort(
-                            self.location.normalize().to_string(),
-                            heading_option,
-                            self.sort_direction,
-                        ));
-                    }
+                    commands.push(Command::SetSort(
+                        self.location.normalize().to_string(),
+                        heading_option,
+                        self.sort_direction,
+                    ));
                 }
             }
             Message::TabComplete(path, completions) => {
@@ -2643,13 +2619,11 @@ impl Tab {
                         )
                     };
 
-                    if !matches!(self.location, Location::Desktop(..)) {
-                        commands.push(Command::SetSort(
-                            self.location.normalize().to_string(),
-                            heading_option,
-                            heading_sort,
-                        ));
-                    }
+                    commands.push(Command::SetSort(
+                        self.location.normalize().to_string(),
+                        heading_option,
+                        heading_sort,
+                    ));
 
                     self.sort_direction = heading_sort;
                     self.sort_name = heading_option;
@@ -2678,9 +2652,7 @@ impl Tab {
                     from.kind = drop_kind(action, true);
                 }
                 match to {
-                    Location::Desktop(to, ..)
-                    | Location::Path(to)
-                    | Location::Network(_, _, Some(to)) => {
+                    Location::Path(to) | Location::Network(_, _, Some(to)) => {
                         // A move of an overlapping selection is passed on whole, to be refused.
                         let overlapping = matches!(from.kind, ClipboardKind::Cut { is_dnd }
                             if crate::operation::overlapping_move(&from.paths, &to, is_dnd).is_some());
@@ -2861,41 +2833,28 @@ impl Tab {
         // Change directory if requested
         if let Some(mut location) = cd {
             location = location.normalize();
-            if matches!(self.mode, Mode::Desktop) {
-                match location {
-                    Location::Path(path) => {
-                        commands.push(Command::OpenFile(vec![path]));
+            // Select parent if location is not directory
+            let mut selected_paths = None;
+            if let Some(path) = location.path_opt()
+                && !path.is_dir()
+                && let Some(parent) = path.parent()
+            {
+                selected_paths = Some(vec![path.clone()]);
+                location = location.with_path(parent.to_path_buf());
+            }
+            if location != self.location || selected_paths.is_some() {
+                if location.path_opt().is_none_or(|path| path.is_dir()) {
+                    if selected_paths.is_none() {
+                        selected_paths = self.location.path_opt().map(|path| vec![path.clone()]);
                     }
-                    Location::Trash => {
-                        commands.push(Command::OpenTrash);
-                    }
-                    _ => {}
-                }
-            } else {
-                // Select parent if location is not directory
-                let mut selected_paths = None;
-                if let Some(path) = location.path_opt()
-                    && !path.is_dir()
-                    && let Some(parent) = path.parent()
-                {
-                    selected_paths = Some(vec![path.clone()]);
-                    location = location.with_path(parent.to_path_buf());
-                }
-                if location != self.location || selected_paths.is_some() {
-                    if location.path_opt().is_none_or(|path| path.is_dir()) {
-                        if selected_paths.is_none() {
-                            selected_paths =
-                                self.location.path_opt().map(|path| vec![path.clone()]);
-                        }
-                        self.change_location(&location, history_i_opt);
-                        commands.push(Command::ChangeLocation(
-                            self.title(),
-                            location,
-                            selected_paths,
-                        ));
-                    } else {
-                        log::warn!("tried to cd to {location:?} which is not a directory");
-                    }
+                    self.change_location(&location, history_i_opt);
+                    commands.push(Command::ChangeLocation(
+                        self.title(),
+                        location,
+                        selected_paths,
+                    ));
+                } else {
+                    log::warn!("tried to cd to {location:?} which is not a directory");
                 }
             }
         }
@@ -2919,7 +2878,7 @@ impl Tab {
     }
 
     /// Whether the user chooses and resizes the columns here. Trash and Search have their own
-    /// columns, and dialogs and the desktop keep the default ones.
+    /// columns, and dialogs keep the default ones.
     /// Whether items here live in other folders, so "Open item location" is offered.
     pub(crate) fn offers_item_location(&self) -> bool {
         self.location.is_recents() || matches!(self.location, Location::Search(..))
@@ -3400,8 +3359,7 @@ impl Tab {
     ) -> Element<'a, Message> {
         let is_dnd_hovered = self.dnd_hovered.as_ref().map(|(l, _)| l) == Some(location);
         let mut container = widget::container(drop_target(location, element, modifiers));
-        // Desktop will not show DnD indicator
-        if is_dnd_hovered && !matches!(self.mode, Mode::Desktop) {
+        if is_dnd_hovered {
             container = container.style(|t| {
                 let mut a = widget::container::Style::default();
                 let t = t.cosmic();
@@ -3843,8 +3801,7 @@ impl Tab {
 
         let mut children: Vec<Element<_>> = Vec::new();
         match &self.location {
-            Location::Desktop(..)
-            | Location::Path(_)
+            Location::Path(_)
             | Location::Network(..)
             | Location::Search(SearchLocation::Path(_), ..) => {
                 let excess_str = "...";
@@ -3988,7 +3945,6 @@ impl Tab {
                     })
                     .into(),
                 ]),
-                Mode::Desktop => widget::column::with_capacity(0),
             }
             .align_x(Alignment::Center)
             .spacing(space_xxs),
@@ -4016,15 +3972,11 @@ impl Tab {
 
         let TabConfig {
             show_hidden,
-            mut icon_sizes,
+            icon_sizes,
             ..
         } = self.config;
 
-        let mut grid_spacing = space_xxs;
-        if let Location::Desktop(_path, _output, desktop_config) = &self.location {
-            icon_sizes.grid = desktop_config.icon_size;
-            grid_spacing = desktop_config.grid_spacing_for(space_xxs);
-        }
+        let grid_spacing = space_xxs;
 
         let text_height = 3 * 20; // 3 lines of text
         let item_width = (3 * space_xxs + icon_sizes.grid() + 3 * space_xxs) as usize;
@@ -4050,12 +4002,6 @@ impl Tab {
                 .unwrap_or(0)
                 .saturating_sub(item_width);
             (cols, spacing as u16)
-        };
-
-        let rows = {
-            let height_m1 = height.saturating_sub(item_height);
-            let rows_m1 = height_m1 / (item_height + grid_spacing as usize);
-            rows_m1 + 1
         };
 
         let visible_rect = {
@@ -4089,7 +4035,6 @@ impl Tab {
             let mut count = 0;
             let mut col = 0;
             let mut row = 0;
-            let mut page_row = 0;
             let mut hidden = 0;
             let mut grid_elements = Vec::new();
             for &(i, item) in &items {
@@ -4151,7 +4096,6 @@ impl Tab {
                             item.state.cut,
                             false,
                             false,
-                            false,
                         ))
                         .into(),
                         widget::tooltip(
@@ -4169,7 +4113,6 @@ impl Tab {
                                 item.state.cut,
                                 !self.unfocused_pane,
                                 true,
-                                matches!(self.mode, Mode::Desktop),
                             )),
                             widget::text::body(tooltip),
                             widget::tooltip::Position::Bottom,
@@ -4225,23 +4168,10 @@ impl Tab {
                 }
 
                 count += 1;
-                if matches!(self.mode, Mode::Desktop) {
+                col += 1;
+                if col >= cols {
+                    col = 0;
                     row += 1;
-                    if row >= page_row + rows {
-                        row = 0;
-                        col += 1;
-                    }
-                    if col >= cols {
-                        col = 0;
-                        page_row += rows;
-                        row = page_row;
-                    }
-                } else {
-                    col += 1;
-                    if col >= cols {
-                        col = 0;
-                        row += 1;
-                    }
                 }
             }
 
@@ -4318,7 +4248,6 @@ impl Tab {
                                 item.state.cut,
                                 false,
                                 false,
-                                false,
                             )),
                             widget::button::custom(Item::grid_display_name(
                                 item.display_name.clone(),
@@ -4332,7 +4261,6 @@ impl Tab {
                                 item.state.cut,
                                 !self.unfocused_pane,
                                 true,
-                                false,
                             )),
                         ];
 
@@ -4701,7 +4629,6 @@ impl Tab {
                                         item.state.cut,
                                         !self.unfocused_pane,
                                         true,
-                                        false,
                                     )),
                             )
                             .on_press(move |_| Message::Click(Some(i)))
@@ -4868,11 +4795,7 @@ impl Tab {
             ..
         } = theme::spacing();
 
-        let location_view_opt = if matches!(self.mode, Mode::Desktop) {
-            None
-        } else {
-            Some(self.location_view(*modifiers))
-        };
+        let location_view = self.location_view(*modifiers);
         let (drag_list, mut item_view, can_scroll) = match self.config.view {
             View::Grid => self.grid_view(*modifiers, differences),
             View::List => self.list_view(*modifiers, differences),
@@ -4975,9 +4898,7 @@ impl Tab {
         }
 
         let mut tab_column = widget::column::with_capacity(4);
-        if let Some(location_view) = location_view_opt {
-            tab_column = tab_column.push(location_view);
-        }
+        tab_column = tab_column.push(location_view);
         tab_column = if status_bar {
             // Keeps the status bar at the bottom whatever the items need
             tab_column.push(widget::container(context_menu).height(Length::Fill))
@@ -5079,10 +5000,7 @@ impl Tab {
             .height(Length::Fill)
             .width(Length::Fill);
 
-        // Desktop will not show DnD indicator
-        if self.dnd_hovered.as_ref().map(|(l, _)| l) == Some(&tab_location)
-            && !matches!(self.mode, Mode::Desktop)
-        {
+        if self.dnd_hovered.as_ref().map(|(l, _)| l) == Some(&tab_location) {
             tab_view = tab_view.style(|t| {
                 let mut a = widget::container::Style::default();
                 let c = t.cosmic();

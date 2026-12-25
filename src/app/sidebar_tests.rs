@@ -88,7 +88,6 @@ impl Fixture {
                 config: self.saved(),
                 state_handler: None,
                 state: State::default(),
-                mode: Mode::App,
                 locations: vec![Location::Path(self.path(open))],
                 uris: Vec::new(),
             },
@@ -1170,7 +1169,7 @@ fn other_windows_show_the_new_order_once_and_completely() {
 
     // A rename left open in the second window must still hit the same favorite
     let delta = second.config.favorites[3].clone();
-    let _ = second
+    second
         .dialog_pages
         .push_back(DialogPage::ChangeSidebarLabel {
             favorite: delta,

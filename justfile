@@ -16,10 +16,6 @@ thumbnailer-bin-name := name + '-thumbnailer'
 thumbnailer-bin-src := cargo-target-dir / 'release' / thumbnailer-bin-name
 thumbnailer-bin-dst := base-dir / 'bin' / thumbnailer-bin-name
 
-applet-name := name + '-applet'
-applet-src := cargo-target-dir / 'release' / applet-name
-applet-dst := base-dir / 'bin' / applet-name
-
 desktop := APPID + '.desktop'
 desktop-src := 'target/xdgen' / desktop
 desktop-dst := clean(rootdir / prefix) / 'share' / 'applications' / desktop
@@ -52,7 +48,6 @@ clean-dist: clean clean-vendor
 # Compiles with debug profile
 build-debug *args:
     cargo build {{args}}
-    cargo build --package {{applet-name}} {{args}}
     cargo build --package {{thumbnailer-bin-name}} {{args}}
 
 # Compiles with release profile
@@ -105,13 +100,9 @@ install:
         install -Dm0644 "{{icons-src}}/$size/apps/{{APPID}}.svg" "{{icons-dst}}/$size/apps/{{APPID}}.svg"; \
     done
 
-# Installs applet files
-install-applet:
-    install -Dm0755 {{applet-src}} {{applet-dst}}
-
 # Uninstalls installed files
 uninstall:
-    rm -f {{bin-dst}} {{thumbnailer-bin-dst}} {{applet-dst}} {{thumbnailer-dst}}
+    rm -f {{bin-dst}} {{thumbnailer-bin-dst}} {{thumbnailer-dst}}
 
 # Vendor dependencies locally
 vendor:

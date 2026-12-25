@@ -116,19 +116,6 @@ fn group_digits(locale: &icu::locale::Locale, number: u64) -> String {
     )
 }
 
-pub fn desktop_dir() -> PathBuf {
-    if let Some(path) = dirs::desktop_dir() {
-        path
-    } else {
-        let path = home_dir().join("Desktop");
-        log::warn!(
-            "failed to locate desktop directory, falling back to {}",
-            path.display()
-        );
-        path
-    }
-}
-
 pub fn home_dir() -> PathBuf {
     if let Some(home) = dirs::home_dir() {
         home
@@ -147,56 +134,6 @@ pub fn is_wayland() -> bool {
         cosmic::app::cosmic::windowing_system(),
         Some(cosmic::app::cosmic::WindowingSystem::Wayland)
     )
-}
-
-/// Runs application in desktop mode
-#[rustfmt::skip]
-pub fn desktop() -> Result<(), Box<dyn std::error::Error>> {
-    let log_format = tracing_subscriber::fmt::format()
-        .pretty()
-        .without_time()
-        .with_line_number(true)
-        .with_file(true)
-        .with_target(false)
-        .with_thread_names(true);
-
-    let log_layer = tracing_subscriber::fmt::Layer::default()
-        .with_writer(std::io::stderr)
-        .event_format(log_format);
-
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::from_env("RUST_LOG"))
-        .with(log_layer)
-        .init();
-
-    localize::localize();
-
-    let (config_handler, config) = Config::load();
-    let (state_handler, state) = State::load();
-
-    let mut settings = Settings::default();
-    settings = settings.theme(config.app_theme.theme());
-    settings = settings.size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
-    settings = settings.exit_on_close(false);
-    settings = settings.transparent(true);
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    {
-        settings = settings.no_main_window(true);
-    }
-
-    let locations = vec![Location::Desktop(desktop_dir(), String::new(), config.desktop)];
-    let flags = Flags {
-        config_handler,
-        config,
-        state_handler,
-        state,
-        mode: app::Mode::Desktop,
-        locations,
-        uris: Vec::new()
-    };
-    cosmic::app::run::<App>(settings, flags)?;
-
-    Ok(())
 }
 
 /// Runs application with these settings
@@ -296,7 +233,6 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         config,
         state_handler,
         state,
-        mode: app::Mode::App,
         locations,
         uris
     };

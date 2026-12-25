@@ -262,9 +262,8 @@ pub fn context_menu(
     let mut children: Vec<menu::Item<TabAction, String>> = Vec::new();
     match (&tab.mode, &tab.location) {
         (
-            tab::Mode::App | tab::Mode::Desktop,
-            Location::Desktop(..)
-            | Location::Path(..)
+            tab::Mode::App,
+            Location::Path(..)
             | Location::Search(SearchLocation::Path(..), ..)
             | Location::Search(SearchLocation::Recents, ..)
             | Location::Recents
@@ -450,22 +449,6 @@ pub fn context_menu(
                     children.push(menu_item(fl!("save-search"), Action::SaveSearch));
                 }
 
-                if matches!(tab.mode, tab::Mode::Desktop) {
-                    children.push(menu::Item::Divider);
-                    children.push(menu_item(
-                        fl!("change-wallpaper"),
-                        Action::CosmicSettingsWallpaper,
-                    ));
-                    children.push(menu_item(
-                        fl!("desktop-appearance"),
-                        Action::CosmicSettingsDesktop,
-                    ));
-                    children.push(menu_item(
-                        fl!("display-settings"),
-                        Action::CosmicSettingsDisplays,
-                    ));
-                }
-
                 children.push(menu::Item::Divider);
                 children.extend(sort_items(false));
                 children.extend(group_by_folder());
@@ -479,19 +462,11 @@ pub fn context_menu(
                 if tab.can_stop_folder_sizes() {
                     children.push(menu_item(fl!("stop-folder-sizes"), Action::StopFolderSizes));
                 }
-                if matches!(tab.location, Location::Desktop(..)) {
-                    children.push(menu::Item::Divider);
-                    children.push(menu_item(
-                        fl!("desktop-view-options"),
-                        Action::DesktopViewOptions,
-                    ));
-                }
             }
         }
         (
             tab::Mode::Dialog(dialog_kind),
-            Location::Desktop(..)
-            | Location::Path(..)
+            Location::Path(..)
             | Location::Search(SearchLocation::Path(..), ..)
             | Location::Search(SearchLocation::Recents, ..)
             | Location::Recents

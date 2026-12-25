@@ -10,15 +10,6 @@ trash = Paperera
 recents = Recents
 undo = Desfés
 today = Avui
-# Desktop view options
-desktop-view-options = Opcions de visualització de l'escriptori
-show-on-desktop = Mostra a l'escriptori
-desktop-folder-content = Contingut de la carpeta de l'escriptori
-mounted-drives = Unitats muntades
-trash-folder-icon = Icona de la paperera
-icon-size-and-spacing = Mida i espaiat de les icones
-icon-size = Mida de les icones
-grid-spacing = Espaiat de la quadrícula
 # List view
 name = Nom
 modified = Modificat
@@ -302,12 +293,6 @@ sort-by-name = Ordena per nom
 sort-by-modified = Ordena per data de modificació
 sort-by-size = Ordena per mida
 sort-by-trashed = Ordena per data de supressió
-
-## Desktop
-
-change-wallpaper = Canvia el fons de pantalla...
-desktop-appearance = Aparença de l'escriptori...
-display-settings = Configuració de pantalla...
 
 # Menu
 

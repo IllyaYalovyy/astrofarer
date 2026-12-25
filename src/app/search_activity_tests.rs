@@ -61,7 +61,7 @@ fn search_tab(app: &mut App, root: &Path, term: &str) -> (Entity, Arc<SearchProg
         false,
         Instant::now(),
     );
-    let (entity, _) = app.open_tab_entity(location, false, None, widget::Id::unique(), None);
+    let (entity, _) = app.open_tab_entity(location, false, None, widget::Id::unique());
     let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
     let progress = tab.begin_search_for_test();
     (entity, progress)

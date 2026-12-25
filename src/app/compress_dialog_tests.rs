@@ -14,7 +14,6 @@ pub(super) fn app_in(dir: &Path) -> App {
             config: Config::default(),
             state_handler: None,
             state: State::default(),
-            mode: Mode::App,
             locations: vec![Location::Path(dir.to_path_buf())],
             uris: Vec::new(),
         },

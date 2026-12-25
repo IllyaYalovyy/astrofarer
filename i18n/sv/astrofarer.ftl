@@ -12,15 +12,6 @@ trash = Papperskorg
 recents = Senaste
 undo = Ångra
 today = Idag
-# Skrivbordsvyalternativ
-desktop-view-options = Skrivbordsvyalternativ...
-show-on-desktop = Visa på skrivbord
-desktop-folder-content = Skrivbordsmappinnehåll
-mounted-drives = Monterade enheter
-trash-folder-icon = Ikon för papperskorgen
-icon-size-and-spacing = Ikonstorlek och mellanrum
-icon-size = Ikonstorlek
-
 # Dialogruta
 
 
@@ -284,9 +275,6 @@ sort-by-trashed = Sortera efter borttagningstid
 
 ## Skrivbord
 
-change-wallpaper = Byt bakgrund...
-desktop-appearance = Skrivbordsutseende...
-display-settings = Skärminställningar...
 
 # Meny
 
@@ -334,7 +322,6 @@ sort-largest-to-smallest = Största till minsta
 remove = Ta bort
 repository = Källkod
 support = Support
-grid-spacing = Rutnätsmellanrum
 extract-password-required = Lösenord krävs
 extract-to = Packa upp till...
 extract-to-title = Packa upp till mapp

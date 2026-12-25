@@ -283,7 +283,6 @@ pub const DEFAULT_SEARCH_MEMORY_MB: u16 = 64;
 pub struct Config {
     pub app_theme: AppTheme,
     pub dialog: DialogConfig,
-    pub desktop: DesktopConfig,
     pub context_actions: Vec<ContextActionPreset>,
     pub thumb_cfg: ThumbCfg,
     pub favorites: Vec<Favorite>,
@@ -370,7 +369,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             app_theme: AppTheme::System,
-            desktop: DesktopConfig::default(),
             dialog: DialogConfig::default(),
             context_actions: Vec::new(),
             thumb_cfg: ThumbCfg::default(),
@@ -392,34 +390,6 @@ impl Default for Config {
             use_desktop_index: false,
             verify_copies: false,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, CosmicConfigEntry, Deserialize, Serialize)]
-#[serde(default)]
-pub struct DesktopConfig {
-    pub grid_spacing: NonZeroU16,
-    pub icon_size: NonZeroU16,
-    pub show_content: bool,
-    pub show_mounted_drives: bool,
-    pub show_trash: bool,
-}
-
-impl Default for DesktopConfig {
-    fn default() -> Self {
-        Self {
-            grid_spacing: 100.try_into().unwrap(),
-            icon_size: 100.try_into().unwrap(),
-            show_content: true,
-            show_mounted_drives: false,
-            show_trash: false,
-        }
-    }
-}
-
-impl DesktopConfig {
-    pub fn grid_spacing_for(&self, space: u16) -> u16 {
-        percent!(self.grid_spacing, space) as _
     }
 }
 

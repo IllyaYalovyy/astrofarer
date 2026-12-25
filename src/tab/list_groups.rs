@@ -247,7 +247,6 @@ impl Tab {
                 false,
                 true,
                 true,
-                false,
             ));
 
         let (press, double_click) = (key.clone(), key.clone());

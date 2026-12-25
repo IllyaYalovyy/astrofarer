@@ -3070,14 +3070,9 @@ fn only_listed_folders_of_local_directories_are_counted() -> io::Result<()> {
     assert_eq!(counted(&mut tab), ["folder"]);
     tab.size_opt.set(None);
     tab.config.columns.toggle(HeadingOptions::Size);
-    for mode in [
-        super::Mode::Desktop,
-        super::Mode::Dialog(crate::dialog::DialogKind::OpenFile),
-    ] {
-        tab.mode = mode;
-        assert!(counted(&mut tab).is_empty(), "{:?}", tab.mode);
-        assert!(!tab.can_calculate_folder_sizes(false));
-    }
+    tab.mode = super::Mode::Dialog(crate::dialog::DialogKind::OpenFile);
+    assert!(counted(&mut tab).is_empty());
+    assert!(!tab.can_calculate_folder_sizes(false));
     tab.mode = super::Mode::App;
     assert_eq!(counted(&mut tab), ["folder"]);
 

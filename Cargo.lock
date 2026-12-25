@@ -391,14 +391,13 @@ checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
 name = "astrofarer"
-version = "1.21.0"
+version = "1.21.1"
 dependencies = [
  "anyhow",
  "astrofarer-core",
  "bstr",
  "bzip2",
  "compio",
- "cosmic-client-toolkit",
  "cosmic-mime-apps",
  "dirs 7.0.0",
  "encoding_rs",
@@ -459,22 +458,12 @@ dependencies = [
  "url",
  "uzers",
  "walkdir",
- "wayland-client",
  "xdg",
  "xdg-mime",
  "xdgen",
  "zbus 6.2.1",
  "zip",
  "zstd",
-]
-
-[[package]]
-name = "astrofarer-applet"
-version = "1.11.1"
-dependencies = [
- "astrofarer",
- "log",
- "zbus 6.2.1",
 ]
 
 [[package]]

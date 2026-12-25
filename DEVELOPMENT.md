@@ -4,9 +4,9 @@
 runs every stage and checks the version against the base revision when ktask
 supplies one. CI runs `fmt`, `clippy`, and `test` separately. The script checks formatting,
 Clippy, property tests, 5,000 Shuttle schedules, the application's tests with and
-without default features, the tests of the thumbnailer and applet crates, and all
-workspace targets with all features (which add only `jemalloc` and `desktop-applet`,
-so they are compiled but their tests are not run a third time). Every compiler and Clippy warning
+without default features, the tests of the thumbnailer crate, and all workspace
+targets with all features (which add only `jemalloc`, so they are compiled but
+their tests are not run a third time). Every compiler and Clippy warning
 fails the check, with all features and without the default ones. A build without
 some default features may leave what only they use unused. It builds with `CARGO_INCREMENTAL=0`, so
 its many variants do not pile up incremental caches in `target`; `cargo build`

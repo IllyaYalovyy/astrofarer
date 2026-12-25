@@ -10,14 +10,6 @@ trash = Papelera
 recents = Recientes
 undo = Deshacer
 today = Hoy
-# Desktop view options
-desktop-view-options = Opciones de vista del escritorio...
-show-on-desktop = Mostrar en el escritorio
-desktop-folder-content = Contenido de la carpeta del escritorio
-mounted-drives = Unidades montadas
-trash-folder-icon = Icono de la papelera
-icon-size-and-spacing = Tamaño y espaciado de los iconos
-icon-size = Tamaño del icono
 # List view
 name = Nombre
 modified = Modificado
@@ -235,12 +227,6 @@ sort-by-modified = Ordenar por modificado
 sort-by-size = Ordenar por tamaño
 sort-by-trashed = Ordenar por fecha de eliminación
 
-## Desktop
-
-change-wallpaper = Cambiar fondo de pantalla...
-desktop-appearance = Apariencia del escritorio...
-display-settings = Configuración de pantalla...
-
 # Menu
 
 
@@ -290,7 +276,6 @@ details = Detalles
 dismiss = Descartar mensaje
 remove = Eliminar
 cancelled = Canceladas
-grid-spacing = Espaciado de cuadrícula
 operations-running =
     { $running ->
         [one] Operación de { $running }

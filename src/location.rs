@@ -6,11 +6,11 @@ use std::{fmt, fs};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DesktopConfig, IconSizes};
+use crate::config::IconSizes;
 use crate::fl;
 use crate::item::{Item, folder_name, item_from_path};
 use crate::mounter::MOUNTERS;
-use crate::scan::{scan_desktop, scan_network, scan_path, scan_recents};
+use crate::scan::{scan_network, scan_path, scan_recents};
 use crate::trash::{Trash, TrashExt};
 
 #[derive(Clone, Debug)]
@@ -79,7 +79,6 @@ impl From<Location> for EditLocation {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Location {
-    Desktop(PathBuf, String, DesktopConfig),
     Network(String, String, Option<PathBuf>),
     Path(PathBuf),
     Recents,
@@ -90,9 +89,6 @@ pub enum Location {
 impl std::fmt::Display for Location {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Desktop(path, display, ..) => {
-                write!(f, "{} on display {display}", path.display())
-            }
             Self::Network(uri, ..) => write!(f, "{uri}"),
             Self::Path(path) => write!(f, "{}", path.display()),
             Self::Recents => write!(f, "recents"),
@@ -195,7 +191,6 @@ impl Location {
 
     pub const fn path_opt(&self) -> Option<&PathBuf> {
         match self {
-            Self::Desktop(path, ..) => Some(path),
             Self::Path(path) => Some(path),
             Self::Search(SearchLocation::Path(path), ..) => Some(path),
             Self::Network(_, _, path) => path.as_ref(),
@@ -205,7 +200,6 @@ impl Location {
 
     pub(crate) fn into_path_opt(self) -> Option<PathBuf> {
         match self {
-            Self::Desktop(path, ..) => Some(path),
             Self::Path(path) => Some(path),
             Self::Search(SearchLocation::Path(path), ..) => Some(path),
             Self::Network(_, _, path) => path,
@@ -216,9 +210,6 @@ impl Location {
     pub fn with_path(&self, path: PathBuf) -> Self {
         let path = Self::expand_tilde(path);
         match self {
-            Self::Desktop(_, display, desktop_config) => {
-                Self::Desktop(path, display.clone(), *desktop_config)
-            }
             Self::Path(..) => Self::Path(path),
             Self::Search(SearchLocation::Path(_), term, show_hidden, time) => Self::Search(
                 SearchLocation::Path(path),
@@ -241,9 +232,6 @@ impl Location {
 
     pub fn scan(&self, sizes: IconSizes) -> (Option<Box<Item>>, Vec<Item>) {
         let items = match self {
-            Self::Desktop(path, display, desktop_config) => {
-                scan_desktop(path, display, *desktop_config, sizes)
-            }
             Self::Path(path) => scan_path(path, sizes),
             Self::Search(..) => {
                 // Search is done incrementally
@@ -268,9 +256,7 @@ impl Location {
 
     pub fn title(&self) -> String {
         let folder = match self {
-            Self::Desktop(path, ..)
-            | Self::Path(path)
-            | Self::Search(SearchLocation::Path(path), ..) => folder_name(path).0,
+            Self::Path(path) | Self::Search(SearchLocation::Path(path), ..) => folder_name(path).0,
             Self::Network(_, name, _) => name.clone(),
             _ => String::new(),
         };
@@ -280,7 +266,7 @@ impl Location {
     /// The title, where `folder` is the name of the folder shown or searched.
     pub(crate) fn title_in(&self, folder: &str) -> String {
         match self {
-            Self::Desktop(..) | Self::Path(_) | Self::Network(..) => folder.to_owned(),
+            Self::Path(_) | Self::Network(..) => folder.to_owned(),
             Self::Search(location, term, ..) => {
                 let name = match location {
                     SearchLocation::Path(_) => folder.to_owned(),
@@ -334,11 +320,7 @@ impl Location {
     pub fn supports_paste(&self) -> bool {
         matches!(
             self,
-            Self::Desktop(..)
-                | Self::Path(..)
-                | Self::Search(..)
-                | Self::Recents
-                | Self::Network(_, _, Some(_))
+            Self::Path(..) | Self::Search(..) | Self::Recents | Self::Network(_, _, Some(_))
         )
     }
 }

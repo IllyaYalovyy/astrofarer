@@ -4,7 +4,6 @@
 use crate::scan::has_recents;
 use crate::trash::TrashItem;
 use cosmic::app::{self, Core, Task, context_drawer};
-use cosmic::core::Auto;
 use cosmic::cosmic_config::{self, ConfigSet};
 use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::core::SmolStr;
@@ -12,31 +11,18 @@ use cosmic::iced::core::widget::operation::focusable::unfocus;
 use cosmic::iced::futures::{self, SinkExt};
 use cosmic::iced::keyboard::key::Physical;
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers};
-#[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-use cosmic::iced::platform_specific::shell::wayland::commands::overlap_notify::overlap_notify;
 use cosmic::iced::runtime::{clipboard, task};
 use cosmic::iced::widget::button::focus;
 use cosmic::iced::widget::scrollable;
 use cosmic::iced::widget::scrollable::AbsoluteOffset;
 use cosmic::iced::window::{self, Event as WindowEvent, Id as WindowId};
 use cosmic::iced::{self, Alignment, Event, Length, Size, Subscription, event, mouse, stream};
-#[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-use cosmic::iced::{
-    Limits, Point, Rectangle,
-    event::wayland::{Event as WaylandEvent, OutputEvent, OverlapNotifyEvent},
-    platform_specific::runtime::wayland::layer_surface::{
-        IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
-    },
-    platform_specific::shell::wayland::commands::layer_surface::{
-        Anchor, KeyboardInteractivity, Layer, destroy_layer_surface,
-    },
-};
 use cosmic::widget::about::About;
 use cosmic::widget::dnd_destination::DragId;
 use cosmic::widget::menu::action::MenuAction;
 use cosmic::widget::menu::key_bind::KeyBind;
 use cosmic::widget::segmented_button::{self, Entity, ReorderEvent};
-use cosmic::widget::{self, icon, settings, space};
+use cosmic::widget::{self, icon, settings};
 use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, surface, theme};
 use mime_guess::Mime;
 use notify_debouncer_full::notify::{self, RecommendedWatcher};
@@ -46,7 +32,6 @@ use slotmap::Key as SlotMapKey;
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -54,8 +39,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::{self, Duration, Instant};
 use std::{env, fmt, fs, io, process};
 use tokio::sync::{mpsc, watch};
-#[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-use wayland_client::{Proxy, protocol::wl_output::WlOutput};
 
 pub use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::clipboard::{
@@ -64,8 +47,8 @@ use crate::clipboard::{
 };
 use crate::compare::{self, Difference};
 use crate::config::{
-    AppTheme, Config, DesktopConfig, Favorite, IconSizes, SavedSearch, State, TIME_CONFIG_ID,
-    TabConfig, TimeConfig, TypeToSearch,
+    AppTheme, Config, Favorite, IconSizes, SavedSearch, State, TIME_CONFIG_ID, TabConfig,
+    TimeConfig, TypeToSearch,
 };
 use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
 use crate::folder_size;
@@ -129,18 +112,11 @@ pub(crate) static REPLACE_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("replace-button"));
 
 #[derive(Clone, Debug)]
-pub enum Mode {
-    App,
-    Desktop,
-}
-
-#[derive(Clone, Debug)]
 pub struct Flags {
     pub config_handler: Option<cosmic_config::Config>,
     pub config: Config,
     pub state_handler: Option<cosmic_config::Config>,
     pub state: State,
-    pub mode: Mode,
     pub locations: Vec<Location>,
     pub uris: Vec<url::Url>,
 }
@@ -157,10 +133,6 @@ pub enum Action {
     CopyPath,
     CopyTo,
     Cut,
-    CosmicSettingsDesktop,
-    CosmicSettingsDisplays,
-    CosmicSettingsWallpaper,
-    DesktopViewOptions,
     Delete,
     EditHistory,
     EditLocation,
@@ -253,11 +225,7 @@ impl Action {
             Self::CopyPath => Message::CopyPath(entity_opt),
             Self::CopyTo => Message::CopyTo(entity_opt),
             Self::Cut => Message::Cut(entity_opt),
-            Self::CosmicSettingsDesktop => Message::CosmicSettings("desktop"),
-            Self::CosmicSettingsDisplays => Message::CosmicSettings("displays"),
-            Self::CosmicSettingsWallpaper => Message::CosmicSettings("wallpaper"),
             Self::Delete => Message::Delete(entity_opt),
-            Self::DesktopViewOptions => Message::DesktopViewOptions,
             Self::EditHistory => Message::ToggleContextPage(ContextPage::EditHistory),
             Self::EditLocation => Message::TabMessage(entity_opt, tab::Message::EditLocationEnable),
             Self::Eject => Message::Eject,
@@ -296,7 +264,7 @@ impl Action {
             }
             Self::Paste => Message::Paste(entity_opt),
             Self::PermanentlyDelete => Message::PermanentlyDelete(entity_opt),
-            Self::Preview => Message::Preview(entity_opt),
+            Self::Preview => Message::Preview,
             Self::Reload => Message::TabMessage(entity_opt, tab::Message::Reload),
             Self::RemoveFromRecents => Message::RemoveFromRecents(entity_opt),
             Self::Rename => Message::Rename(entity_opt),
@@ -408,12 +376,8 @@ pub enum Message {
     CopyPath(Option<Entity>),
     CopyTo(Option<Entity>),
     CopyToResult(DialogResult),
-    CosmicSettings(&'static str),
     Cut(Option<Entity>),
     Delete(Option<Entity>),
-    DesktopConfig(DesktopConfig),
-    DesktopViewOptions,
-    DesktopDialogs(bool),
     DialogCancel,
     DialogComplete,
     Eject,
@@ -470,8 +434,6 @@ pub enum Message {
     OpenWithDialog(Option<Entity>),
     OpenWithSelection(usize),
     OpenWithSearchClear,
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    Overlap(window::Id, OverlapNotifyEvent),
     Paste(Option<Entity>),
     PasteContents(PathBuf, ClipboardPaste),
     PasteImage(PathBuf),
@@ -499,7 +461,7 @@ pub enum Message {
     /// Redraws the running searches in the operations panel.
     SearchProgressTick,
     PermanentlyDelete(Option<Entity>),
-    Preview(Option<Entity>),
+    Preview,
     /// Start reading the Git badges that refreshed tabs want
     ReadGitBadges,
     ReloadMimeAppCache,
@@ -596,8 +558,6 @@ pub enum Message {
     DndDropTab(Entity, Option<ClipboardPaste>, DndAction),
     DndDropNav(Entity, Option<ClipboardPaste>, DndAction),
     Recents,
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    OutputEvent(OutputEvent, WlOutput),
     Cosmic(app::Action),
     None,
     Surface(surface::Action<Message>),
@@ -790,35 +750,16 @@ impl DialogPages {
         self.pages.front_mut()
     }
 
-    pub fn push_back(&mut self, page: DialogPage) -> Task<Message> {
-        let task = if self.pages.is_empty() {
-            Task::done(cosmic::Action::App(Message::DesktopDialogs(true)))
-        } else {
-            Task::none()
-        };
+    pub fn push_back(&mut self, page: DialogPage) {
         self.pages.push_back(page);
-        task
     }
 
-    pub fn push_front(&mut self, page: DialogPage) -> Task<Message> {
-        let task = if self.pages.is_empty() {
-            Task::done(cosmic::Action::App(Message::DesktopDialogs(true)))
-        } else {
-            Task::none()
-        };
+    pub fn push_front(&mut self, page: DialogPage) {
         self.pages.push_front(page);
-        task
     }
 
-    #[must_use]
-    pub fn pop_front(&mut self) -> Option<(DialogPage, Task<Message>)> {
-        let page = self.pages.pop_front()?;
-        let task = if self.pages.is_empty() {
-            Task::done(cosmic::Action::App(Message::DesktopDialogs(false)))
-        } else {
-            Task::none()
-        };
-        Some((page, task))
+    pub fn pop_front(&mut self) -> Option<DialogPage> {
+        self.pages.pop_front()
     }
 
     pub fn update_front(&mut self, page: DialogPage) {
@@ -828,14 +769,8 @@ impl DialogPages {
     }
 
     /// Removes the pages that `remove` picks.
-    pub fn remove_where(&mut self, remove: impl Fn(&DialogPage) -> bool) -> Task<Message> {
-        let had_pages = !self.pages.is_empty();
+    pub fn remove_where(&mut self, remove: impl Fn(&DialogPage) -> bool) {
         self.pages.retain(|page| !remove(page));
-        if had_pages && self.pages.is_empty() {
-            Task::done(cosmic::Action::App(Message::DesktopDialogs(false)))
-        } else {
-            Task::none()
-        }
     }
 }
 
@@ -857,15 +792,6 @@ pub struct FavoriteIndex(usize);
 pub struct SavedSearchIndex(usize);
 
 pub struct MounterData(MounterKey, MounterItem);
-
-#[derive(Clone, Debug)]
-pub enum WindowKind {
-    Desktop(Entity),
-    DesktopViewOptions,
-    Dialogs(widget::Id),
-    FileDialog(Option<Box<[PathBuf]>>),
-    Preview(Option<Entity>, PreviewKind),
-}
 
 pub struct WatcherWrapper {
     watcher_opt: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
@@ -889,20 +815,6 @@ impl PartialEq for WatcherWrapper {
     }
 }
 
-struct Window {
-    kind: WindowKind,
-    modifiers: Modifiers,
-}
-
-impl Window {
-    fn new(kind: WindowKind) -> Self {
-        Self {
-            kind,
-            modifiers: Modifiers::empty(),
-        }
-    }
-}
-
 pub struct App {
     core: Core,
     about: About,
@@ -916,14 +828,12 @@ pub struct App {
     state_handler: Option<cosmic_config::Config>,
     config: Config,
     state: State,
-    mode: Mode,
     app_themes: Vec<String>,
     compio_tx: mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>,
     context_page: ContextPage,
     dialog_pages: DialogPages,
     dialog_text_input: widget::Id,
     key_binds: HashMap<KeyBind, Action>,
-    margin: FxHashMap<window::Id, (f32, f32, f32, f32)>,
     mime_app_cache: MimeAppCache,
     modifiers: Modifiers,
     mounter_items: FxHashMap<MounterKey, MounterItems>,
@@ -933,8 +843,6 @@ pub struct App {
     network_drive_input: String,
     #[cfg(feature = "notify")]
     notification_opt: Option<Arc<std::sync::Mutex<notify_rust::NotificationHandle>>>,
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    overlap: FxHashMap<String, (window::Id, Rectangle)>,
     pending_operation_id: u64,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
     progress_operations: BTreeSet<u64>,
@@ -957,19 +865,14 @@ pub struct App {
     split_scrollable_id: widget::Id,
     search_id: widget::Id,
     size: Option<Size>,
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    layer_sizes: FxHashMap<window::Id, Size>,
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    surface_ids: FxHashMap<WlOutput, WindowId>,
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    surface_names: FxHashMap<WindowId, String>,
     templates: Templates,
     toasts: widget::toaster::Toasts<Message>,
     watcher_opt: Option<(
         Debouncer<RecommendedWatcher, RecommendedCache>,
         FxHashSet<PathBuf>,
     )>,
-    windows: FxHashMap<window::Id, Window>,
+    /// The windows of destination dialogs, with the paths each was opened for
+    windows: FxHashMap<window::Id, Box<[PathBuf]>>,
     nav_dnd_hover: Option<(Location, Instant)>,
     tab_dnd_hover: Option<(Entity, Instant)>,
     type_select_prefix: String,
@@ -1003,12 +906,8 @@ impl App {
     }
 
     fn push_dialog(&mut self, page: DialogPage, focus_id: Option<widget::Id>) -> Task<Message> {
-        let t = self.dialog_pages.push_back(page);
-        if let Some(focus_id) = focus_id {
-            Task::batch([t, focus(focus_id)])
-        } else {
-            t
-        }
+        self.dialog_pages.push_back(page);
+        focus_id.map_or_else(Task::none, focus)
     }
 
     fn open_file(&mut self, paths: &[impl AsRef<Path>]) -> Task<Message> {
@@ -1281,9 +1180,7 @@ impl App {
             dialog.set_accept_label(accept_label);
             self.windows.insert(
                 dialog.window_id(),
-                Window::new(WindowKind::FileDialog(Some(
-                    paths.iter().map(|x| x.as_ref().to_path_buf()).collect(),
-                ))),
+                paths.iter().map(|x| x.as_ref().to_path_buf()).collect(),
             );
             self.file_dialog_opt = Some(dialog);
             tasks.push(set_title_task);
@@ -1313,11 +1210,8 @@ impl App {
         let DialogResult::Open(chosen) = result else {
             return None;
         };
-        let window = self.windows.remove(&file_dialog.window_id())?;
-        let WindowKind::FileDialog(paths) = window.kind else {
-            return None;
-        };
-        Some((paths?, chosen.into_iter().next()?))
+        let paths = self.windows.remove(&file_dialog.window_id())?;
+        Some((paths, chosen.into_iter().next()?))
     }
 
     fn move_to(&mut self, paths: &[impl AsRef<Path>]) -> Task<Message> {
@@ -1338,92 +1232,12 @@ impl App {
         )
     }
 
-    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-    fn handle_overlap(&mut self) {
-        let mut overlaps: FxHashMap<_, _> = self
-            .windows
-            .keys()
-            .map(|k| (*k, (0., 0., 0., 0.)))
-            .collect();
-        let mut sorted_overlaps: Box<[_]> = self.overlap.values().collect();
-        sorted_overlaps
-            .sort_by(|a, b| (b.1.width * b.1.height).total_cmp(&(a.1.width * b.1.height)));
-
-        for (w_id, overlap) in sorted_overlaps {
-            let Some((bl, br, tl, tr, size)) = self.layer_sizes.get(w_id).map(|s| {
-                (
-                    Rectangle::new(
-                        Point::new(0., s.height / 2.),
-                        Size::new(s.width / 2., s.height / 2.),
-                    ),
-                    Rectangle::new(
-                        Point::new(s.width / 2., s.height / 2.),
-                        Size::new(s.width / 2., s.height / 2.),
-                    ),
-                    Rectangle::new(Point::new(0., 0.), Size::new(s.width / 2., s.height / 2.)),
-                    Rectangle::new(
-                        Point::new(s.width / 2., 0.),
-                        Size::new(s.width / 2., s.height / 2.),
-                    ),
-                    *s,
-                )
-            }) else {
-                continue;
-            };
-            let tl = tl.intersects(overlap);
-            let tr = tr.intersects(overlap);
-            let bl = bl.intersects(overlap);
-            let br = br.intersects(overlap);
-            let Some((top, left, bottom, right)) = overlaps.get_mut(w_id) else {
-                continue;
-            };
-            if tl && tr {
-                *top += overlap.height;
-            }
-            if tl && bl {
-                *left += overlap.width;
-            }
-            if bl && br {
-                *bottom += overlap.height;
-            }
-            if tr && br {
-                *right += overlap.width;
-            }
-
-            let min_dim =
-                if overlap.width / size.width.max(1.) > overlap.height / size.height.max(1.) {
-                    (0., overlap.height)
-                } else {
-                    (overlap.width, 0.)
-                };
-            // just one quadrant with overlap
-            if tl && !(tr || bl) {
-                *top += min_dim.1;
-                *left += min_dim.0;
-            }
-            if tr && !(tl || br) {
-                *top += min_dim.1;
-                *right += min_dim.0;
-            }
-            if bl && !(br || tl) {
-                *bottom += min_dim.1;
-                *left += min_dim.0;
-            }
-            if br && !(bl || tr) {
-                *bottom += min_dim.1;
-                *right += min_dim.0;
-            }
-        }
-        self.margin = overlaps;
-    }
-
     fn open_tab_entity(
         &mut self,
         location: Location,
         activate: bool,
         selection_paths: Option<Vec<PathBuf>>,
         scrollable_id: widget::Id,
-        window_id: Option<window::Id>,
     ) -> (Entity, Task<Message>) {
         let mut tab = Tab::new(
             location.clone(),
@@ -1431,16 +1245,8 @@ impl App {
             self.config.thumb_cfg,
             Some(&self.state.sort_names),
             scrollable_id,
-            window_id,
+            None,
         );
-        tab.mode = match self.mode {
-            Mode::App => tab::Mode::App,
-            Mode::Desktop => {
-                tab.config.view = tab::View::Grid;
-                tab::Mode::Desktop
-            }
-        };
-
         tab.set_places(&self.places);
 
         let entity = self.tab_model.insert(tab.title(), tab);
@@ -1468,7 +1274,6 @@ impl App {
             activate,
             selection_paths,
             self.scrollable_id.clone(),
-            None,
         )
         .1
     }
@@ -1583,29 +1388,27 @@ impl App {
             },
         ))
         .map(cosmic::Action::App);
-        Task::batch([
-            self.dialog_pages.push_back(DialogPage::CompareContents),
-            compare,
-        ])
+        self.dialog_pages.push_back(DialogPage::CompareContents);
+        compare
     }
 
     /// Cancels the byte comparison, if one runs, and closes its dialog. The
     /// pairs compared so far keep their verdicts; the rest stay unread.
-    fn stop_content_compare(&mut self) -> Task<Message> {
+    fn stop_content_compare(&mut self) {
         if let Some(run) = self.content_run.take() {
             run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.dialog_pages
-            .remove_where(|page| matches!(page, DialogPage::CompareContents))
+            .remove_where(|page| matches!(page, DialogPage::CompareContents));
     }
 
     /// Ends the comparison of a split view that was closed or no longer compares. The
     /// verdicts go with the last split view that shows them.
-    fn stop_split_comparison(&mut self) -> Task<Message> {
+    fn stop_split_comparison(&mut self) {
         if !self.tab_model.comparing() {
             self.content_verdicts.clear();
         }
-        self.stop_content_compare()
+        self.stop_content_compare();
     }
 
     /// Selects in each pane of the split view the entries that differ from the
@@ -1648,7 +1451,8 @@ impl App {
         );
         match plan {
             Some(plan) if !plan.entries.is_empty() => {
-                self.dialog_pages.push_back(DialogPage::SyncPreview(plan))
+                self.dialog_pages.push_back(DialogPage::SyncPreview(plan));
+                Task::none()
             }
             _ => self
                 .toasts
@@ -1726,14 +1530,11 @@ impl App {
     /// Opens a second pane at the active tab's location, or closes the pane
     /// without the focus; the focused pane stays where it is.
     fn split_toggle(&mut self) -> Task<Message> {
-        if !matches!(self.mode, Mode::App) {
-            return Task::none();
-        }
         if let Some(split) = self.split_panes() {
             self.tab_model.remove(split.other());
             let active = self.tab_model.active();
+            self.stop_split_comparison();
             return Task::batch([
-                self.stop_split_comparison(),
                 self.update(Message::TabActivate(active)),
                 self.update_watcher(),
             ]);
@@ -1752,13 +1553,8 @@ impl App {
     /// Opens a second pane at `location` beside the active tab, which keeps the focus.
     fn split_open(&mut self, location: Location) -> Task<Message> {
         let active = self.tab_model.active();
-        let (other, task) = self.open_tab_entity(
-            location,
-            false,
-            None,
-            self.split_scrollable_id.clone(),
-            None,
-        );
+        let (other, task) =
+            self.open_tab_entity(location, false, None, self.split_scrollable_id.clone());
         self.tab_model.join(active, other);
         self.split_sync();
         Task::batch([
@@ -1801,9 +1597,6 @@ impl App {
     /// folder when no folder is selected, in the other pane, opening that pane
     /// when the window is not split. The focus stays where it is.
     fn split_open_opposite(&mut self, entity_opt: Option<Entity>) -> Task<Message> {
-        if !matches!(self.mode, Mode::App) {
-            return Task::none();
-        }
         let source = entity_opt.unwrap_or_else(|| self.tab_model.active());
         let Some(tab) = self.tab_model.data::<Tab>(source) else {
             return Task::none();
@@ -1818,9 +1611,6 @@ impl App {
     /// Shows `location` in the pane beside that of `source`, opening that pane when the
     /// window is not split. The focus stays where it is.
     fn split_open_beside(&mut self, source: Entity, location: Location) -> Task<Message> {
-        if !matches!(self.mode, Mode::App) {
-            return Task::none();
-        }
         let Some(split) = self.split_panes() else {
             if !self.tab_model.is_active(source) {
                 return Task::none();
@@ -2088,10 +1878,10 @@ impl App {
                     {
                         self.waiting_for_password
                             .insert(id, (op, controller.progress()));
-                        tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
+                        self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
                             password: Password::default(),
-                        }));
+                        });
                         continue;
                     }
                     _ if let Some(path) = test => {
@@ -2124,10 +1914,10 @@ impl App {
                         *progress = resume;
                         self.waiting_for_password
                             .insert(id, (op, controller.progress()));
-                        tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
+                        self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
                             password: Password::default(),
-                        }));
+                        });
                         continue;
                     }
                 }
@@ -2137,10 +1927,8 @@ impl App {
             }
         }
         if !failed.is_empty() {
-            tasks.push(
-                self.dialog_pages
-                    .push_back(DialogPage::FailedOperations(failed)),
-            );
+            self.dialog_pages
+                .push_back(DialogPage::FailedOperations(failed));
             tasks.push(widget::text_input::focus(self.dialog_text_input.clone()));
         }
 
@@ -2219,13 +2007,15 @@ impl App {
         }
         let ids = std::mem::take(&mut self.unshown_tests);
         self.dialog_pages
-            .push_back(DialogPage::TestResults(ids.into_iter().collect()))
+            .push_back(DialogPage::TestResults(ids.into_iter().collect()));
+        Task::none()
     }
 
     /// Handles a dialog closed without being confirmed.
     fn dialog_dismissed(&mut self, page: &DialogPage) -> Task<Message> {
         if matches!(page, DialogPage::CompareContents) {
-            return self.stop_content_compare();
+            self.stop_content_compare();
+            return Task::none();
         }
         if let DialogPage::ExtractPassword { id, .. } = page
             && let Some((operation, progress)) = self.waiting_for_password.remove(id)
@@ -2269,14 +2059,6 @@ impl App {
             if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
                 apply(tab);
             }
-        }
-    }
-
-    fn remove_window(&mut self, id: &window::Id) {
-        if let Some(window) = self.windows.remove(id)
-            && let WindowKind::Desktop(entity) = window.kind
-        {
-            self.tab_model.remove(entity);
         }
     }
 
@@ -2636,31 +2418,6 @@ impl App {
         Task::batch(commands)
     }
 
-    fn update_desktop(&mut self) -> Task<Message> {
-        let needs_reload: Box<[_]> = (self.tab_model.iter())
-            .filter_map(|entity| {
-                let tab = self.tab_model.data::<Tab>(entity)?;
-                if let Location::Desktop(path, output, _) = &tab.location {
-                    Some((
-                        entity,
-                        Location::Desktop(path.clone(), output.clone(), self.config.desktop),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let mut commands = Vec::with_capacity(needs_reload.len());
-        for (entity, location) in needs_reload {
-            if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
-                tab.location = location.clone();
-            }
-            commands.push(self.update_tab(entity, location, None));
-        }
-        Task::batch(commands)
-    }
-
     fn activate_nav_model_location(&mut self, location: &Location) {
         let nav_bar_id = self.nav_model.iter().find(|&id| {
             self.nav_model
@@ -2968,83 +2725,6 @@ impl App {
         .into()
     }
 
-    fn desktop_view_options(&self) -> Element<'_, Message> {
-        let cosmic_theme::Spacing {
-            space_m, space_l, ..
-        } = theme::spacing();
-        let config = self.config.desktop;
-
-        let show_on_desktop = settings::section()
-            .title(fl!("show-on-desktop"))
-            .add(
-                settings::item::builder(fl!("desktop-folder-content")).toggler(
-                    config.show_content,
-                    move |show_content| {
-                        Message::DesktopConfig(DesktopConfig {
-                            show_content,
-                            ..config
-                        })
-                    },
-                ),
-            )
-            .add(settings::item::builder(fl!("mounted-drives")).toggler(
-                config.show_mounted_drives,
-                move |show_mounted_drives| {
-                    Message::DesktopConfig(DesktopConfig {
-                        show_mounted_drives,
-                        ..config
-                    })
-                },
-            ))
-            .add(settings::item::builder(fl!("trash-folder-icon")).toggler(
-                config.show_trash,
-                move |show_trash| {
-                    Message::DesktopConfig(DesktopConfig {
-                        show_trash,
-                        ..config
-                    })
-                },
-            ));
-
-        let icon_size = config.icon_size;
-        let grid_spacing = config.grid_spacing;
-        let icon_size_and_spacing = settings::section()
-            .title(fl!("icon-size-and-spacing"))
-            .add(
-                settings::item::builder(fl!("icon-size"))
-                    .description(format!("{icon_size}%"))
-                    .control(
-                        widget::slider(50..=500, icon_size.get(), move |new_value| {
-                            Message::DesktopConfig(DesktopConfig {
-                                icon_size: NonZeroU16::new(new_value).unwrap_or(icon_size),
-                                ..config
-                            })
-                        })
-                        .step(25u16),
-                    ),
-            )
-            .add(
-                settings::item::builder(fl!("grid-spacing"))
-                    .description(format!("{grid_spacing}%"))
-                    .control(
-                        widget::slider(50..=500, grid_spacing.get(), move |new_value| {
-                            Message::DesktopConfig(DesktopConfig {
-                                grid_spacing: NonZeroU16::new(new_value).unwrap_or(grid_spacing),
-                                ..config
-                            })
-                        })
-                        .step(25u16),
-                    ),
-            );
-
-        widget::column::with_capacity(2)
-            .padding([0, space_l, space_l, space_l])
-            .spacing(space_m)
-            .push(show_on_desktop)
-            .push(icon_size_and_spacing)
-            .into()
-    }
-
     /// The running content searches of all tabs, in tab order.
     fn search_activities(&self) -> Vec<(Entity, tab::SearchActivity)> {
         self.tab_model
@@ -3166,35 +2846,22 @@ impl App {
             .into()
     }
 
-    /// The previews that are visible, in the drawer or in windows of their own, with their tabs.
-    fn shown_previews(&self) -> impl Iterator<Item = (Entity, &PreviewKind)> {
-        let drawer = match &self.context_page {
+    /// The preview that is visible, with its tab.
+    fn shown_preview(&self) -> Option<(Entity, &PreviewKind)> {
+        match &self.context_page {
             ContextPage::Preview(entity_opt, kind) if self.core.window.show_context => {
-                Some((entity_opt, kind))
+                let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+                Some((entity, kind))
             }
             _ => None,
-        };
-        let windows = self
-            .windows
-            .values()
-            .filter_map(|window| match &window.kind {
-                WindowKind::Preview(entity_opt, kind) => Some((entity_opt, kind)),
-                _ => None,
-            });
-        drawer.into_iter().chain(windows).map(|(entity_opt, kind)| {
-            let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
-            (entity, kind)
-        })
+        }
     }
 
     fn preview<'a>(
         &'a self,
         entity_opt: &Option<Entity>,
         kind: &'a PreviewKind,
-        context_drawer: bool,
     ) -> Element<'a, tab::Message> {
-        let cosmic_theme::Spacing { space_l, .. } = theme::spacing();
-
         let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
         let military_time = self.config.tab.military_time;
         let mime_apps = Some(&self.mime_app_cache);
@@ -3205,13 +2872,7 @@ impl App {
             }
             (None, _) => None,
         };
-        widget::column::with_children(preview)
-            .padding(if context_drawer {
-                [0, 0, 0, 0]
-            } else {
-                [0, space_l, space_l, space_l]
-            })
-            .into()
+        widget::column::with_children(preview).into()
     }
 
     fn settings(&self) -> Element<'_, Message> {
@@ -3339,8 +3000,8 @@ impl App {
 
     /// Shows a dialog that asks for a name, with the name selected for typing over.
     fn push_name_dialog(&mut self, page: DialogPage) -> Task<Message> {
+        self.dialog_pages.push_back(page);
         Task::batch([
-            self.dialog_pages.push_back(page),
             widget::text_input::focus(self.dialog_text_input.clone()),
             widget::text_input::select_all(self.dialog_text_input.clone()),
         ])
@@ -3729,27 +3390,11 @@ impl Application for App {
     /// Creates the application, and optionally emits command on initialize.
     fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
         core.window.context_is_overlay = false;
-        match flags.mode {
-            Mode::App => {
-                core.window.show_context = flags.config.show_details;
-            }
-            Mode::Desktop => {
-                core.window.content_container = false;
-                core.window.show_window_menu = false;
-                core.window.show_headerbar = false;
-                core.window.sharp_corners = false;
-                core.window.show_maximize = false;
-                core.window.show_minimize = false;
-                core.window.use_template = true;
-            }
-        }
+        core.window.show_context = flags.config.show_details;
 
         let app_themes = vec![fl!("match-desktop"), fl!("dark"), fl!("light")];
 
-        let key_binds = key_binds(&match flags.mode {
-            Mode::App => tab::Mode::App,
-            Mode::Desktop => tab::Mode::Desktop,
-        });
+        let key_binds = key_binds(&tab::Mode::App);
 
         // Create a dedicated thread for the compio runtime to handle operations on.
         // Supports io_uring on Linux, IOPC on Windows, and polling everywhere else.
@@ -3769,9 +3414,6 @@ impl Application for App {
 
         let about = crate::about::about(Self::APP_ID);
 
-        if matches!(flags.mode, Mode::Desktop) {
-            core.set_auto_blur(Auto::Window | Auto::Popup);
-        }
         crate::scan::set_index_memory(flags.config.search_memory_mb);
         crate::scan::set_use_desktop_index(flags.config.use_desktop_index);
         crate::tab::set_search_contents(flags.config.search_contents);
@@ -3788,14 +3430,12 @@ impl Application for App {
             state_handler: flags.state_handler,
             config: flags.config,
             state: flags.state,
-            mode: flags.mode,
             app_themes,
             compio_tx,
             context_page: ContextPage::Preview(None, PreviewKind::Selected),
             dialog_pages: DialogPages::new(),
             dialog_text_input: widget::Id::new("Dialog Text Input"),
             key_binds,
-            margin: FxHashMap::default(),
             mime_app_cache: MimeAppCache::new(),
             modifiers: Modifiers::empty(),
             mounter_items: FxHashMap::default(),
@@ -3805,8 +3445,6 @@ impl Application for App {
             network_drive_input: String::new(),
             #[cfg(feature = "notify")]
             notification_opt: None,
-            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-            overlap: FxHashMap::default(),
             pending_operation_id: 0,
             pending_operations: BTreeMap::new(),
             progress_operations: BTreeSet::new(),
@@ -3823,10 +3461,6 @@ impl Application for App {
             split_scrollable_id: widget::Id::new("File Scrollable 2"),
             search_id: widget::Id::new("File Search"),
             size: None,
-            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-            surface_ids: FxHashMap::default(),
-            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-            surface_names: FxHashMap::default(),
             templates: Templates::default(),
             toasts: widget::toaster::Toasts::new(Message::CloseToast),
             watcher_opt: None,
@@ -3842,8 +3476,6 @@ impl Application for App {
             git_reading: false,
             file_dialog_opt: None,
             clipboard_cache: ClipboardCache::Empty,
-            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-            layer_sizes: FxHashMap::default(),
         };
 
         app.templates.refresh();
@@ -4143,10 +3775,7 @@ impl Application for App {
     }
 
     fn nav_model(&self) -> Option<&segmented_button::SingleSelectModel> {
-        match self.mode {
-            Mode::App => Some(&self.nav_model),
-            Mode::Desktop => None,
-        }
+        Some(&self.nav_model)
     }
 
     fn on_nav_select(&mut self, entity: Entity) -> Task<Self::Message> {
@@ -4263,7 +3892,7 @@ impl Application for App {
         if let ContextPage::Preview(..) = self.context_page {
             // Persist state of preview page
             if self.core.window.show_context != self.config.show_details {
-                return self.update(Message::Preview(None));
+                return self.update(Message::Preview);
             }
         }
         Task::none()
@@ -4273,8 +3902,8 @@ impl Application for App {
         let entity = self.tab_model.active();
 
         // Close dialog if open
-        if let Some((page, task)) = self.dialog_pages.pop_front() {
-            return Task::batch([task, self.dialog_dismissed(&page)]);
+        if let Some(page) = self.dialog_pages.pop_front() {
+            return self.dialog_dismissed(&page);
         }
 
         // Close gallery mode if open
@@ -4506,16 +4135,6 @@ impl Application for App {
             Message::CloseToast(id) => {
                 self.toasts.remove(id);
             }
-            Message::CosmicSettings(arg) => {
-                let mut command = process::Command::new("cosmic-settings");
-                command.arg(arg);
-                match spawn_detached(&mut command) {
-                    Ok(()) => {}
-                    Err(err) => {
-                        log::warn!("failed to run cosmic-settings {arg}: {err}");
-                    }
-                }
-            }
             Message::Delete(entity_opt) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 if let Some(tab) = self.tab_model.data::<Tab>(entity) {
@@ -4546,70 +4165,9 @@ impl Application for App {
                     }
                 }
             }
-            Message::DesktopConfig(config) => {
-                if config != self.config.desktop {
-                    config_set!(desktop, config);
-                    return self.update_desktop();
-                }
-            }
-            Message::DesktopViewOptions => {
-                let mut settings = window::Settings {
-                    decorations: true,
-                    min_size: Some(Size::new(360.0, 180.0)),
-                    resizable: true,
-                    size: Size::new(480.0, 444.0),
-                    transparent: true,
-                    ..Default::default()
-                };
-
-                #[cfg(target_os = "linux")]
-                {
-                    settings.platform_specific.application_id = crate::dialog::DIALOG_APP_ID.into();
-                }
-
-                let (id, command) = window::open(settings);
-                self.windows
-                    .insert(id, Window::new(WindowKind::DesktopViewOptions));
-                return command.map(|_id| cosmic::action::none());
-            }
-            Message::DesktopDialogs(show) => {
-                if matches!(self.mode, Mode::Desktop) {
-                    if show {
-                        let mut settings = window::Settings {
-                            decorations: false,
-                            level: window::Level::AlwaysOnTop,
-                            max_size: Some(Size::new(1280.0, 640.0)),
-                            min_size: Some(Size::new(320.0, 180.0)),
-                            position: window::Position::Centered,
-                            resizable: false,
-                            size: Size::new(640.0, 320.0),
-                            transparent: true,
-                            ..Default::default()
-                        };
-
-                        #[cfg(target_os = "linux")]
-                        {
-                            settings.platform_specific.application_id =
-                                crate::dialog::DIALOG_APP_ID.into();
-                        }
-
-                        let (id, command) = window::open(settings);
-                        self.windows
-                            .insert(id, Window::new(WindowKind::Dialogs(widget::Id::unique())));
-                        return command.map(|_id| cosmic::Action::None);
-                    }
-
-                    let tasks = self
-                        .windows
-                        .iter()
-                        .filter(|(_, window)| matches!(window.kind, WindowKind::Dialogs(_)))
-                        .map(|(id, _)| window::close(*id));
-                    return Task::batch(tasks);
-                }
-            }
             Message::DialogCancel => {
-                if let Some((page, task)) = self.dialog_pages.pop_front() {
-                    let task = Task::batch([task, self.dialog_dismissed(&page)]);
+                if let Some(page) = self.dialog_pages.pop_front() {
+                    let task = self.dialog_dismissed(&page);
                     if matches!(page, DialogPage::OpenWith { .. }) {
                         close_open_with(
                             &mut self.mime_app_cache,
@@ -4633,8 +4191,8 @@ impl Application for App {
                 {
                     return Task::none();
                 }
-                if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
-                    let mut tasks = vec![task];
+                if let Some(dialog_page) = self.dialog_pages.pop_front() {
+                    let mut tasks = Vec::new();
                     match dialog_page {
                         DialogPage::Compress {
                             paths,
@@ -4790,7 +4348,7 @@ impl Application for App {
                             tasks.push(self.operation(Operation::SetExecutableAndLaunch { path }));
                         }
                         DialogPage::CompareContents => {
-                            tasks.push(self.stop_content_compare());
+                            self.stop_content_compare();
                         }
                         DialogPage::SyncPreview(plan) => {
                             // Each copy asks before replacing, as any other copy does
@@ -4883,11 +4441,7 @@ impl Application for App {
                 }
             }
             Message::Key(window_id, modifiers, key, physical_key, text) => {
-                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                let in_surface_ids = self.surface_ids.values().any(|id| *id == window_id);
-                #[cfg(not(all(feature = "wayland", feature = "desktop-applet")))]
-                let in_surface_ids = false;
-                if self.core.main_window_id() == Some(window_id) || in_surface_ids {
+                if self.core.main_window_id() == Some(window_id) {
                     let entity = self.tab_model.active();
                     for (key_bind, action) in &self.key_binds {
                         if key_bind.matches(modifiers, &key, Some(&physical_key)) {
@@ -4896,8 +4450,7 @@ impl Application for App {
                     }
 
                     // Uncaptured keys with only shift modifiers go to the search or location box
-                    if matches!(self.mode, Mode::App)
-                        && !modifiers.logo()
+                    if !modifiers.logo()
                         && !modifiers.control()
                         && !modifiers.alt()
                         && matches!(key, Key::Character(_))
@@ -4970,15 +4523,8 @@ impl Application for App {
                 }
             },
             Message::ModifiersChanged(window_id, modifiers) => {
-                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                let in_surface_ids = self.surface_ids.values().any(|id| *id == window_id);
-                #[cfg(not(all(feature = "wayland", feature = "desktop-applet")))]
-                let in_surface_ids = false;
-                if self.core.main_window_id() == Some(window_id) || in_surface_ids {
+                if self.core.main_window_id() == Some(window_id) {
                     self.modifiers = modifiers;
-                }
-                if let Some(window) = self.windows.get_mut(&window_id) {
-                    window.modifiers = modifiers;
                 }
             }
             Message::MounterItems(mounter_key, mounter_items) => {
@@ -5042,9 +4588,6 @@ impl Application for App {
                 // Update nav bar
                 //TODO: this could change favorites IDs while they are in use
                 self.update_nav_model();
-
-                // Update desktop tabs
-                commands.push(self.update_desktop());
 
                 return Task::batch(commands);
             }
@@ -5140,7 +4683,7 @@ impl Application for App {
                     }
                     Err(error) => {
                         log::warn!("failed to connect to {uri:?}: {error}");
-                        return self.dialog_pages.push_back(DialogPage::NetworkError {
+                        self.dialog_pages.push_back(DialogPage::NetworkError {
                             mounter_key,
                             uri,
                             error,
@@ -5168,14 +4711,12 @@ impl Application for App {
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
                     && let Some(path) = tab.location.path_opt()
                 {
-                    return Task::batch([
-                        self.dialog_pages.push_back(DialogPage::NewItem {
-                            parent: path.clone(),
-                            name: String::new(),
-                            dir,
-                        }),
-                        widget::text_input::focus(self.dialog_text_input.clone()),
-                    ]);
+                    self.dialog_pages.push_back(DialogPage::NewItem {
+                        parent: path.clone(),
+                        name: String::new(),
+                        dir,
+                    });
+                    return widget::text_input::focus(self.dialog_text_input.clone());
                 }
             }
             #[cfg(feature = "notify")]
@@ -5366,14 +4907,11 @@ impl Application for App {
                 }));
             }
             Message::OpenWithBrowse => match self.dialog_pages.pop_front() {
-                Some((
-                    DialogPage::OpenWith {
-                        mime,
-                        store_opt: Some(app),
-                        ..
-                    },
-                    task,
-                )) => {
+                Some(DialogPage::OpenWith {
+                    mime,
+                    store_opt: Some(app),
+                    ..
+                }) => {
                     let url = format!("mime:///{mime}");
                     if let Some(mut command) =
                         app.command(&[&url]).and_then(|v| v.into_iter().next())
@@ -5388,11 +4926,10 @@ impl Application for App {
                             app.id
                         );
                     }
-                    return task;
                 }
-                Some((dialog_page, task)) => {
+                Some(dialog_page) => {
                     log::warn!("tried to open with browse from the wrong dialog");
-                    return Task::batch([task, self.dialog_pages.push_front(dialog_page)]);
+                    self.dialog_pages.push_front(dialog_page);
                 }
                 None => {}
             },
@@ -5742,48 +5279,12 @@ impl Application for App {
                     );
                 }
             }
-            Message::Preview(entity_opt) => match self.mode {
-                Mode::App => {
-                    let show_details = !self.config.show_details;
-                    self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
-                    self.core.window.show_context = show_details;
-                    return cosmic::task::message(Message::SetShowDetails(show_details));
-                }
-                Mode::Desktop => {
-                    let preview_kind = {
-                        let mut selected_paths = self.selected_paths(entity_opt);
-                        match (selected_paths.next(), selected_paths.next()) {
-                            (Some(_), Some(_)) => Some(PreviewKind::Selected),
-                            (Some(path), None) => Some(PreviewKind::Location(Location::Path(path))),
-                            _ => None,
-                        }
-                    };
-
-                    if let Some(preview_kind) = preview_kind {
-                        let mut settings = window::Settings {
-                            decorations: true,
-                            min_size: Some(Size::new(360.0, 180.0)),
-                            resizable: true,
-                            size: Size::new(480.0, 600.0),
-                            transparent: true,
-                            ..Default::default()
-                        };
-
-                        #[cfg(target_os = "linux")]
-                        {
-                            settings.platform_specific.application_id =
-                                crate::dialog::DIALOG_APP_ID.into();
-                        }
-
-                        let (id, command) = window::open(settings);
-                        self.windows.insert(
-                            id,
-                            Window::new(WindowKind::Preview(entity_opt, preview_kind)),
-                        );
-                        return command.map(|_id| cosmic::action::none());
-                    }
-                }
-            },
+            Message::Preview => {
+                let show_details = !self.config.show_details;
+                self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
+                self.core.window.show_context = show_details;
+                return cosmic::task::message(Message::SetShowDetails(show_details));
+            }
             Message::RemoveFromRecents(entity_opt) => {
                 let paths: Box<[_]> = self.selected_paths(entity_opt).collect();
                 return self.operation(Operation::RemoveFromRecents { paths });
@@ -5795,11 +5296,7 @@ impl Application for App {
                 return self.rescan_recents();
             }
             Message::RescanTrash => {
-                return Task::batch([
-                    self.refresh_trash_state(),
-                    self.rescan_trash(),
-                    self.update_desktop(),
-                ]);
+                return Task::batch([self.refresh_trash_state(), self.rescan_trash()]);
             }
             Message::TrashStateLoaded { request, result } => match result {
                 Ok(is_empty) if request > self.trash_state_last_success => {
@@ -5835,35 +5332,37 @@ impl Application for App {
                         .collect();
                     if !selected.is_empty() {
                         let mut last_name = String::new();
-                        let tasks: Vec<_> = selected
-                            .into_iter()
-                            .filter_map(|path| {
-                                let parent = path.parent()?.to_path_buf();
-                                let name = path.file_name()?.to_str()?.to_string();
-                                let dir = path.is_dir();
-                                last_name = name.clone();
-                                Some(self.dialog_pages.push_back(DialogPage::RenameItem {
-                                    from: path,
-                                    parent,
-                                    name,
-                                    dir,
-                                }))
-                            })
-                            .collect();
-                        let tasks = tasks.into_iter().chain([
+                        for path in selected {
+                            let (Some(parent), Some(name)) = (
+                                path.parent(),
+                                path.file_name().and_then(|name| name.to_str()),
+                            ) else {
+                                continue;
+                            };
+                            let (parent, name) = (parent.to_path_buf(), name.to_string());
+                            let dir = path.is_dir();
+                            last_name.clone_from(&name);
+                            self.dialog_pages.push_back(DialogPage::RenameItem {
+                                from: path,
+                                parent,
+                                name,
+                                dir,
+                            });
+                        }
+                        let tasks = [
                             widget::text_input::focus(self.dialog_text_input.clone()),
                             widget::text_input::select_until_last(
                                 self.dialog_text_input.clone(),
                                 &last_name,
                                 '.',
                             ),
-                        ]);
+                        ];
                         return Task::batch(tasks);
                     }
                 }
             }
             Message::ReplaceResult(replace_result) => {
-                if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
+                if let Some(dialog_page) = self.dialog_pages.pop_front() {
                     match dialog_page {
                         DialogPage::Replace { tx, .. } => {
                             return Task::future(async move {
@@ -5873,7 +5372,7 @@ impl Application for App {
                         }
                         other => {
                             log::warn!("tried to send replace result to the wrong dialog");
-                            return Task::batch([task, self.dialog_pages.push_front(other)]);
+                            self.dialog_pages.push_front(other);
                         }
                     }
                 }
@@ -5979,7 +5478,7 @@ impl Application for App {
                     .tab_model
                     .edit_split(|split| split.compare = !split.compare);
                 if split.is_some_and(|split| !split.compare) {
-                    return self.stop_split_comparison();
+                    self.stop_split_comparison();
                 }
             }
             Message::SplitCompareContents => return self.split_compare_contents(),
@@ -5995,7 +5494,7 @@ impl Application for App {
             }
             Message::SplitContentsDone(id) => {
                 if self.content_run.as_ref().is_some_and(|run| run.id == id) {
-                    return self.stop_content_compare();
+                    self.stop_content_compare();
                 }
             }
             Message::SplitSelectChanged => self.split_select_changed(),
@@ -6076,7 +5575,7 @@ impl Application for App {
 
                 self.tab_model.remove(entity);
                 if split.is_some() {
-                    tasks.push(self.stop_split_comparison());
+                    self.stop_split_comparison();
                 }
                 tasks.push(self.update(Message::TabActivate(self.tab_model.active())));
                 tasks.push(self.update_watcher());
@@ -6255,16 +5754,6 @@ impl Application for App {
                                 log::error!("failed to get current executable path: {err}");
                             }
                         },
-                        tab::Command::OpenTrash => {
-                            let mut command = process::Command::new("astrofarer");
-                            command.arg("--trash");
-                            match spawn_detached(&mut command) {
-                                Ok(()) => {}
-                                Err(err) => {
-                                    log::warn!("failed to run astrofarer --trash: {err}");
-                                }
-                            }
-                        }
                         tab::Command::Preview(kind) => {
                             self.context_page = ContextPage::Preview(Some(entity), kind);
                             self.set_show_context(true);
@@ -6421,10 +5910,6 @@ impl Application for App {
             Message::TabView(entity_opt, view) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
-                    if matches!(tab.mode, tab::Mode::Desktop) {
-                        return Task::none();
-                    }
-
                     tab.set_view(view);
                 }
                 let mut config = self.config.tab;
@@ -6500,7 +5985,7 @@ impl Application for App {
                 }
             }
             Message::WindowCloseRequested(id) => {
-                self.remove_window(&id);
+                self.windows.remove(&id);
             }
             Message::WindowMaximize(id, maximized) => {
                 return window::maximize(id, maximized);
@@ -6516,9 +6001,7 @@ impl Application for App {
                         self.tab_model.data::<Tab>(entity).map(|tab| &tab.location);
                     match active_tab_location {
                         Some(
-                            Location::Desktop(path, ..)
-                            | Location::Path(path)
-                            | Location::Search(SearchLocation::Path(path), ..),
+                            Location::Path(path) | Location::Search(SearchLocation::Path(path), ..),
                         ) => {
                             command.arg(path);
                         }
@@ -6907,9 +6390,9 @@ impl Application for App {
                     ) {
                         let favorite = favorite.clone();
                         let label = favorite.display_name().unwrap_or_else(|| fl!("filesystem"));
+                        self.dialog_pages
+                            .push_back(DialogPage::ChangeSidebarLabel { favorite, label });
                         return Task::batch([
-                            self.dialog_pages
-                                .push_back(DialogPage::ChangeSidebarLabel { favorite, label }),
                             widget::text_input::focus(self.dialog_text_input.clone()),
                             widget::text_input::select_all(self.dialog_text_input.clone()),
                         ]);
@@ -6921,125 +6404,13 @@ impl Application for App {
                     return self.open_tab(Location::Recents, false, None);
                 }
             }
-            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-            Message::OutputEvent(output_event, output) => match output_event {
-                OutputEvent::Created(output_info_opt) => {
-                    let output_id = output.id();
-                    log::info!("output {output_id}: created");
-
-                    let surface_id = WindowId::unique();
-                    if let Some(old_surface_id) =
-                        self.surface_ids.insert(output.clone(), surface_id)
-                    {
-                        log::warn!("output {output_id}: already had surface ID {old_surface_id:?}");
-                    }
-
-                    let display = match output_info_opt {
-                        Some(output_info) => match output_info.name {
-                            Some(output_name) => {
-                                self.surface_names.insert(surface_id, output_name.clone());
-                                output_name
-                            }
-                            None => {
-                                log::warn!("output {output_id}: no output name");
-                                String::new()
-                            }
-                        },
-                        None => {
-                            log::warn!("output {output_id}: no output info");
-                            String::new()
-                        }
-                    };
-
-                    let (entity, command) = self.open_tab_entity(
-                        Location::Desktop(crate::desktop_dir(), display, self.config.desktop),
-                        false,
-                        None,
-                        widget::Id::unique(),
-                        Some(surface_id),
-                    );
-                    self.windows
-                        .insert(surface_id, Window::new(WindowKind::Desktop(entity)));
-                    return Task::batch([
-                        command,
-                        cosmic::task::message(cosmic::Action::Surface(
-                            cosmic::surface::action::app_layer_shell(
-                                |_| Default::default(),
-                                move |_: &mut App| SctkLayerSurfaceSettings {
-                                    id: surface_id,
-                                    layer: Layer::Bottom,
-                                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                                    input_zone: None,
-                                    anchor: Anchor::TOP
-                                        | Anchor::BOTTOM
-                                        | Anchor::LEFT
-                                        | Anchor::RIGHT,
-                                    output: IcedOutput::Output(output.clone()),
-                                    namespace: "astrofarer-applet".into(),
-                                    size: Some((None, None)),
-                                    margin: IcedMargin {
-                                        top: 0,
-                                        bottom: 0,
-                                        left: 0,
-                                        right: 0,
-                                    },
-                                    exclusive_zone: 0,
-                                    size_limits: Limits::NONE.min_width(1.0).min_height(1.0),
-                                },
-                                None,
-                            ),
-                        )),
-                        #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                        overlap_notify(surface_id, true),
-                    ]);
-                }
-                OutputEvent::Removed => {
-                    log::info!("output {}: removed", output.id());
-                    match self.surface_ids.remove(&output) {
-                        Some(surface_id) => {
-                            self.remove_window(&surface_id);
-                            self.surface_names.remove(&surface_id);
-                            return destroy_layer_surface(surface_id);
-                        }
-                        None => {
-                            log::warn!("output {}: no surface found", output.id());
-                        }
-                    }
-                }
-                OutputEvent::InfoUpdate(_output_info) => {
-                    log::info!("output {}: info update", output.id());
-                }
-            },
             Message::Cosmic(cosmic) => {
                 return Task::perform(async move { cosmic }, cosmic::action::cosmic);
             }
             Message::None => {}
-            #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-            Message::Overlap(w_id, overlap_notify_event) => match overlap_notify_event {
-                OverlapNotifyEvent::OverlapLayerAdd {
-                    identifier,
-                    namespace,
-                    logical_rect,
-                    exclusive,
-                    ..
-                } => {
-                    if exclusive > 0 || namespace == "Dock" || namespace == "Panel" {
-                        self.overlap.insert(identifier, (w_id, logical_rect));
-                        self.handle_overlap();
-                    }
-                }
-                OverlapNotifyEvent::OverlapLayerRemove { identifier } => {
-                    self.overlap.remove(&identifier);
-                    self.handle_overlap();
-                }
-                _ => {}
-            },
             Message::Size(window_id, size) => {
                 if self.core.main_window_id() == Some(window_id) {
                     self.size = Some(size);
-                } else {
-                    #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                    self.layer_sizes.insert(window_id, size);
                 }
             }
             Message::Eject => {
@@ -7069,21 +6440,9 @@ impl Application for App {
                 if self.core.main_window_id() == Some(id) || self.windows.contains_key(&id) {
                     self.templates.refresh();
                 }
-                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                if let Some(w) = self.windows.get(&id)
-                    && let WindowKind::Desktop(entity) = &w.kind
-                {
-                    self.tab_model.activate(*entity);
-                }
                 // Check clipboard when window gains focus
-                #[cfg(not(all(feature = "wayland", feature = "desktop-applet")))]
                 return self.update(Message::CheckClipboard);
                 // HACK: Wait a moment for the data to be available.
-                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                return cosmic::task::future(async {
-                    _ = tokio::time::sleep(Duration::from_millis(300)).await;
-                    cosmic::action::app(Message::CheckClipboard)
-                });
             }
             Message::Surface(action) => {
                 return cosmic::task::message(cosmic::Action::Surface(action));
@@ -7175,7 +6534,7 @@ impl Application for App {
                     })
                     .unwrap_or_else(|| widget::space::horizontal().into());
                 context_drawer::context_drawer(
-                    self.preview(entity_opt, kind, true)
+                    self.preview(entity_opt, kind)
                         .map(move |x| Message::TabMessage(Some(entity), x)),
                     Message::ToggleContextPage(ContextPage::Preview(Some(entity), kind.clone())),
                 )
@@ -8314,81 +7673,18 @@ impl Application for App {
     }
 
     fn view_window(&self, id: WindowId) -> Element<'_, Self::Message> {
-        let content = match self.windows.get(&id) {
-            Some(window) => match &window.kind {
-                WindowKind::Desktop(entity) => {
-                    let mut tab_column = widget::column::with_capacity(3);
-
-                    let tab_view = match self.tab_model.data::<Tab>(*entity) {
-                        Some(tab) => tab
-                            .view(
-                                &self.key_binds,
-                                &window.modifiers,
-                                self.clipboard_has_content(),
-                                &self.config.context_actions,
-                                &self.templates,
-                            )
-                            .map(move |message| Message::TabMessage(Some(*entity), message)),
-                        None => widget::space::vertical().into(),
-                    };
-
-                    tab_column = tab_column.push(tab_view);
-
-                    // The toaster is added on top of an empty element to ensure that it does not override context menus
-                    tab_column =
-                        tab_column.push(widget::toaster(&self.toasts, widget::space::horizontal()));
-                    return if let Some(margin) = self.margin.get(&id) {
-                        if margin.0 >= 0. || margin.2 >= 0. {
-                            tab_column = widget::column::with_children([
-                                space::vertical().height(margin.0).into(),
-                                tab_column.into(),
-                                space::vertical().height(margin.2).into(),
-                            ]);
-                        }
-                        if margin.1 >= 0. || margin.3 >= 0. {
-                            Element::from(widget::row::with_children([
-                                space::horizontal().width(margin.1).into(),
-                                tab_column.into(),
-                                space::horizontal().width(margin.3).into(),
-                            ]))
-                        } else {
-                            tab_column.into()
-                        }
-                    } else {
-                        tab_column.into()
-                    };
-                }
-                WindowKind::DesktopViewOptions => self.desktop_view_options(),
-                WindowKind::Dialogs(id) => match self.dialog() {
-                    Some(element) => return widget::autosize::autosize(element, id.clone()).into(),
-                    None => widget::space::horizontal().into(),
-                },
-                WindowKind::Preview(entity_opt, kind) => self
-                    .preview(entity_opt, kind, false)
-                    .map(|x| Message::TabMessage(*entity_opt, x)),
-                WindowKind::FileDialog(..) => match &self.file_dialog_opt {
-                    Some(dialog) => return dialog.view(id),
-                    None => widget::text("Unknown window ID").into(),
-                },
+        match self.windows.get(&id) {
+            Some(_) => match &self.file_dialog_opt {
+                Some(dialog) => dialog.view(id),
+                None => widget::text("Unknown window ID").into(),
             },
-            None => {
-                return self.view_main().map(|message| match message {
-                    cosmic::Action::App(app) => app,
-                    cosmic::Action::Cosmic(cosmic) => Message::Cosmic(cosmic),
-                    cosmic::Action::Surface(action) => Message::Surface(action),
-                    cosmic::Action::None => Message::None,
-                });
-            }
-        };
-
-        widget::container(widget::id_container(
-            widget::scrollable(content),
-            widget::Id::new("main container for files"),
-        ))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .class(theme::Container::WindowBackground)
-        .into()
+            None => self.view_main().map(|message| match message {
+                cosmic::Action::App(app) => app,
+                cosmic::Action::Cosmic(cosmic) => Message::Cosmic(cosmic),
+                cosmic::Action::Surface(action) => Message::Surface(action),
+                cosmic::Action::None => Message::None,
+            }),
+        }
     }
 
     fn system_theme_update(
@@ -8402,11 +7698,7 @@ impl Application for App {
     fn subscription(&self) -> Subscription<Self::Message> {
         struct WatcherSubscription;
         struct TimeSubscription;
-        #[cfg(all(
-            not(feature = "desktop-applet"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        ))]
+        #[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
         struct RecentsWatcherSubscription;
 
         let mut subscriptions = vec![
@@ -8436,19 +7728,6 @@ impl Application for App {
                     Some(Message::Size(window_id, size))
                 }
                 Event::Window(WindowEvent::Resized(s)) => Some(Message::Size(window_id, s)),
-                #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
-                Event::PlatformSpecific(event::PlatformSpecific::Wayland(wayland_event)) => {
-                    match wayland_event {
-                        WaylandEvent::Output(output_event, output) => {
-                            Some(Message::OutputEvent(output_event, output))
-                        }
-                        #[cfg(feature = "desktop")]
-                        WaylandEvent::OverlapNotify(event, ..) => {
-                            Some(Message::Overlap(window_id, event))
-                        }
-                        _ => None,
-                    }
-                }
                 _ => None,
             }),
             Config::subscription().map(|update| {
@@ -8569,11 +7848,7 @@ impl Application for App {
                     },
                 )
             }),
-            #[cfg(all(
-                not(feature = "desktop-applet"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            ))]
+            #[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
             Subscription::run_with(TypeId::of::<RecentsWatcherSubscription>(), |_| {
                 stream::channel(
                     1,
@@ -8745,7 +8020,7 @@ impl Application for App {
             )
         }));
 
-        subscriptions.extend(self.shown_previews().filter_map(|(entity, kind)| {
+        subscriptions.extend(self.shown_preview().and_then(|(entity, kind)| {
             let tab = self.tab_model.data::<Tab>(entity)?;
             Some(
                 tab.file_details_subscription(kind)?

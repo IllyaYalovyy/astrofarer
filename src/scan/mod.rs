@@ -1,4 +1,3 @@
-mod desktop;
 mod document;
 mod filter;
 mod index_memory;
@@ -11,7 +10,6 @@ mod search;
 mod search_feed;
 mod tree_index;
 
-pub use self::desktop::scan_desktop;
 #[cfg(test)]
 pub(crate) use self::index_memory::index_memory_limit;
 pub use self::index_memory::set_index_memory;

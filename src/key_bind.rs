@@ -72,8 +72,7 @@ pub fn key_binds(mode: &tab::Mode) -> HashMap<KeyBind, Action> {
         bind!([Ctrl], Key::Character("n".into()), WindowNew);
     }
 
-    // App and desktop only keys
-    if matches!(mode, tab::Mode::App | tab::Mode::Desktop) {
+    if matches!(mode, tab::Mode::App) {
         bind!([Ctrl], Key::Character("c".into()), Copy);
         bind!([Ctrl, Shift], Key::Character("c".into()), CopyPath);
         bind!([Ctrl], Key::Character("x".into()), Cut);

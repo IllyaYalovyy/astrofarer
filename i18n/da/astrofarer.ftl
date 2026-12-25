@@ -10,14 +10,6 @@ trash = Papirkurv
 recents = Seneste
 undo = Fortryd
 today = I dag
-# Desktop view options
-desktop-view-options = Valgmuligheder for skrivebordsvisning...
-show-on-desktop = Vis på Skrivebord
-desktop-folder-content = Skrivebords-mappeindhold
-mounted-drives = Monterede drev
-trash-folder-icon = Papirkurv-ikon
-icon-size-and-spacing = Ikonstørrelse og -afstand
-icon-size = Ikonstørrelse
 # List view
 name = Navn
 modified = Ændret
@@ -265,12 +257,6 @@ sort-by-modified = Sortér efter ændret
 sort-by-size = Sortér efter størrelse
 sort-by-trashed = Sortér efter sletningsdato
 
-## Desktop
-
-change-wallpaper = Skift baggrundsbillede...
-desktop-appearance = Skrivebordsudseende...
-display-settings = Skærmindstillinger...
-
 # Menu
 
 
@@ -317,7 +303,6 @@ sort-largest-to-smallest = Største til mindste
 delete = Slet
 run = Kør
 repository = Pakkearkiv
-grid-spacing = Gitter-afstand
 extract-password-required = Adgangskode påkrævet
 extract-to = Udpak Til...
 extract-to-title = Udpak til mappe

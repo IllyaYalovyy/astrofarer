@@ -34,7 +34,6 @@ stage_test() {
     cargo test --locked --package astrofarer --no-default-features
     cargo test --locked --package astrofarer
     cargo test --locked --package astrofarer-thumbnailer
-    cargo test --locked --package astrofarer-applet
     cargo check --locked --workspace --all-targets --all-features
 }
 

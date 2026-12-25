@@ -64,7 +64,6 @@ size = Μέγεθος
 related-apps = Σχετικές εφαρμογές
 zoom-in = Μεγέθυνση
 select-all = Επιλογή όλων
-icon-size-and-spacing = Μέγεθος και απόσταση εικονιδίων
 new-window = Νέο παράθυρο
 zoom-out = Σμίκρυνση
 default-size = Προεπιλεγμένο μέγεθος
@@ -74,13 +73,8 @@ rename-folder = Μετονομασία φακέλου
 folder-name = Όνομα φακέλου
 connect-anonymously = Ανώνυμη σύνδεση
 replace-with = Αντικατάσταση με
-mounted-drives = Προσαρτημένες μονάδες
-desktop-view-options = Επιλογές προβολής επιφάνειας εργασίας...
-show-on-desktop = Εμφάνιση στην επιφάνεια εργασίας
-trash-folder-icon = Εικονίδιο φακέλου απορριμμάτων
 open-with = Άνοιγμα με
 keep-both = Διατήρηση αμφότερων
-icon-size = Μέγεθος εικονιδίων
 open-with-title = Πώς θέλετε να ανοίξετε το «{ $name }»;
 extract-password-required = Απαιτείται κωδικός πρόσβασης
 rename-file = Μετονομασία αρχείου
@@ -166,7 +160,6 @@ open-in-terminal = Άνοιγμα σε τερματικό
 open-multiple-folders = Άνοιγμα πολλαπλών φακέλων
 remember-password = Απομνημόνευση κωδικού πρόσβασης
 show-details = Εμφάνιση λεπτομερειών...
-grid-spacing = Απόσταση πλέγματος
 extract-to = Αποσυμπίεση σε...
 add-network-drive = Προσθήκη μονάδας δικτύου
 copying =
@@ -198,7 +191,6 @@ moving =
         [one] στοιχείου
        *[other] στοιχείων
     } από τον φάκελο «{ $from }» στον φάκελο «{ $to }» ({ $progress })...
-change-wallpaper = Αλλαγή ταπετσαρίας...
 network-drive-description =
     Οι διευθύνσεις διακομιστών αποτελούνται από ένα πρόθεμα πρωτοκόλλου και μια διεύθυνση.
     Παραδείγματα: ssh://192.168.0.1, ftp://[2001:db8::1]
@@ -266,7 +258,6 @@ permanently-deleted =
     }
 complete = Ολοκληρωμένες
 write-execute = Εγγραφή και εκτέλεση
-desktop-folder-content = Περιεχόμενο φακέλου επιφάνειας εργασίας
 renaming = Μετονομασία από «{ $from }» σε «{ $to }»
 set-executable-and-launch-description = Θέλετε να ορίσετε το «{ $name }» ως εκτελέσιμο και να το εκκινήσετε;
 no-history = Δεν υπάρχουν στοιχεία στο ιστορικό.
@@ -284,11 +275,9 @@ unknown-folder = άγνωστος φάκελος
 created = Έγινε δημιουργία του «{ $name }» στον φάκελο «{ $parent }»
 delete-permanently = Οριστική διαγραφή
 write-only = Μόνο εγγραφή
-display-settings = Ρυθμίσεις οθόνης...
 new-tab = Νέα καρτέλα
 failed = Αποτυχημένες
 modified = Ημερομηνία τροποποίησης
-desktop-appearance = Εμφάνιση επιφάνειας εργασίας...
 file-already-exists = Υπάρχει ήδη ένα αρχείο με αυτό το όνομα
 permanently-delete-warning = Θα διαγραφούν οριστικά τα εξής: { $target }. Δεν είναι δυνατή η αναίρεση αυτής της ενέργειας.
 favorite-path-error-description =
