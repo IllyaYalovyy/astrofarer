@@ -186,6 +186,45 @@ fn parse_size(value: &str) -> Option<u64> {
 /// Bytes read from a file at a time by a content search.
 const CONTENT_CHUNK: usize = 64 * 1024;
 
+/// The most space that may separate two words of a phrase, as where a line ends.
+const MAX_SPACE: usize = 32;
+
+/// Letters that documents also store as one character.
+const LIGATURES: [(&str, &str); 5] = [
+    ("ffi", "(?:ffi|\u{fb03}|\u{fb00}i|f\u{fb01})"),
+    ("ffl", "(?:ffl|\u{fb04}|\u{fb00}l|f\u{fb02})"),
+    ("ff", "(?:ff|\u{fb00})"),
+    ("fi", "(?:fi|\u{fb01})"),
+    ("fl", "(?:fl|\u{fb02})"),
+];
+
+/// A pattern for `phrase` as documents may write it: broken into lines anywhere between
+/// words, with ligatures and with typographic apostrophes.
+fn phrase_pattern(phrase: &str) -> String {
+    let mut pattern = String::new();
+    let mut rest = phrase;
+    while let Some(first) = rest.chars().next() {
+        let ligature = LIGATURES.iter().find(|(letters, _)| {
+            rest.get(..letters.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(letters))
+        });
+        if let Some((letters, written)) = ligature {
+            pattern.push_str(written);
+            rest = &rest[letters.len()..];
+        } else if first.is_whitespace() {
+            pattern.push_str(&format!(r"\s{{1,{MAX_SPACE}}}"));
+            rest = rest.trim_start();
+        } else {
+            match first {
+                '\'' | '\u{2019}' => pattern.push_str("['\u{2019}]"),
+                _ => pattern.push_str(&regex::escape(first.encode_utf8(&mut [0; 4]))),
+            }
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    pattern
+}
+
 /// A phrase searched in file contents, matched case-insensitively.
 #[derive(Clone, Debug)]
 struct ContentPhrase {
@@ -198,7 +237,7 @@ struct ContentPhrase {
 
 impl ContentPhrase {
     fn new(phrase: &str) -> Option<Self> {
-        let pattern = regex::escape(phrase);
+        let pattern = phrase_pattern(phrase);
         match regex::bytes::RegexBuilder::new(&pattern)
             .case_insensitive(true)
             .build()
@@ -206,7 +245,10 @@ impl ContentPhrase {
             Ok(regex) => Some(Self {
                 text: phrase.to_string(),
                 regex,
-                max_len: phrase.chars().count() * 4,
+                max_len: phrase
+                    .chars()
+                    .map(|c| if c.is_whitespace() { MAX_SPACE * 4 } else { 4 })
+                    .sum(),
             }),
             Err(err) => {
                 log::warn!("failed to parse regex {pattern:?}: {err}");
@@ -1855,6 +1897,34 @@ mod tests {
         assert!(find("content:\"absent phrase\"").0.is_empty());
         // The real `scan_search` finds the installed extractor.
         assert_eq!(search(root, "content:holiday"), ["other.pdf"]);
+    }
+
+    #[test]
+    fn phrases_are_found_however_a_document_writes_them() {
+        let finds = |phrase: &str, text: &str| {
+            let phrase = ContentPhrase::new(phrase).unwrap();
+            phrase.regex.is_match(text.as_bytes())
+        };
+        assert!(finds("quarterly budget", "the Quarterly\n    budget"));
+        assert!(finds("quarterly budget", "quarterly\u{a0}budget"));
+        assert!(!finds("quarterly budget", "quarterlybudget"));
+        assert!(!finds("quarterly budget", "quarterly, budget"));
+        assert!(finds("Office files", "o\u{fb03}ce \u{fb01}les") && finds("office", "OFFICE"));
+        assert!(finds("difficult", "di\u{fb00}icult") && finds("offline", "of\u{fb02}ine"));
+        assert!(finds("don't", "don\u{2019}t") && finds("don\u{2019}t", "don't"));
+        assert!(finds("a.b*c", "a.b*c") && !finds("a.b*c", "aXbbc"));
+    }
+
+    #[test]
+    fn a_phrase_over_two_lines_of_a_pdf_is_found() {
+        let extractor = find_program(PDF_EXTRACTOR).expect("pdftotext is needed for this test");
+        let dir = tempfile::tempdir().unwrap();
+        let lines = ["the quarterly) Tj 0 -14 Td (budget"];
+        fs::write(dir.path().join("wrapped.pdf"), text_pdf(&lines)).unwrap();
+        assert_eq!(
+            search_with(dir.path(), "content:\"quarterly budget\"", Some(extractor)).0,
+            ["wrapped.pdf"]
+        );
     }
 
     #[test]

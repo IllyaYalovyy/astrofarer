@@ -5,6 +5,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `content:"two words"` also finds the words where a line ends between them, as in most
+  PDF files, and words written with joined letters (ﬁ, ﬂ) or a typographic apostrophe.
+
 ## [1.18.3] - 2026-12-25
 
 ### Added
