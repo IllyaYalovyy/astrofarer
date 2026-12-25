@@ -2,7 +2,7 @@ use cosmic::iced::Subscription;
 use cosmic::{Task, widget};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{mpsc, watch};
 
@@ -98,9 +98,27 @@ impl MounterItem {
             Self::None => unreachable!(),
         }
     }
+
+    /// A local drive called `name` that is mounted at `path`.
+    #[cfg(all(test, feature = "gvfs"))]
+    pub fn mounted_at(name: &str, path: &Path) -> Self {
+        Self::Gvfs(gvfs::GvfsItem::mounted_at(name, path))
+    }
 }
 
 pub type MounterItems = Vec<MounterItem>;
+
+/// Removes the drive mounted at `path` from `items`, so that a favorite of the same folder
+/// can stand for it in the sidebar.
+pub fn take_mounted_at<'a>(
+    items: &mut Vec<(MounterKey, &'a MounterItem)>,
+    path: &Path,
+) -> Option<(MounterKey, &'a MounterItem)> {
+    items
+        .iter()
+        .position(|(_, item)| item.is_mounted() && item.path().as_deref() == Some(path))
+        .map(|i| items.remove(i))
+}
 
 #[derive(Clone, Debug)]
 pub enum MounterMessage {

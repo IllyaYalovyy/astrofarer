@@ -354,6 +354,21 @@ pub struct GvfsItem {
 }
 
 impl GvfsItem {
+    #[cfg(test)]
+    pub fn mounted_at(name: &str, path: &std::path::Path) -> Self {
+        Self {
+            uri: gio::File::for_path(path).uri().into(),
+            kind: ItemKind::Mount,
+            index: 0,
+            name: name.to_string(),
+            is_mounted: true,
+            is_remote: false,
+            icon_opt: None,
+            icon_symbolic_opt: None,
+            path_opt: Some(path.to_path_buf()),
+        }
+    }
+
     pub fn name(&self) -> String {
         self.name.clone()
     }

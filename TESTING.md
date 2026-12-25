@@ -244,6 +244,8 @@ take a screenshot or recording of the panel and the footer for each case.
 
 - [ ] Add a network drive (e.g. SFTP) and navigate into it.
 - [ ] Plug in a USB drive; able to mount, browse, and eject.
+- [ ] Mount a drive (rclone, sshfs) on a folder below home that is in the sidebar: the sidebar and file dialogs show it
+      once, and its eject button in the sidebar unmounts it and keeps the folder's row.
 
 ### Integrations
 

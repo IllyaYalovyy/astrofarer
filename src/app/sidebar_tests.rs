@@ -1487,3 +1487,51 @@ fn a_saved_search_is_kept_once_and_can_be_renamed() {
     open_row(&mut app, "Renamed");
     assert_eq!(run_shown_search(&app), ["report.txt"]);
 }
+
+#[cfg(feature = "gvfs")]
+#[test]
+fn a_drive_mounted_on_a_favorite_has_one_row() {
+    let fixture = Fixture::new();
+    let mut app = fixture.start("alpha");
+    let key = MounterKey("test");
+    let rows = |app: &App, path: &Path| -> Vec<(String, bool, bool)> {
+        app.nav_model
+            .iter()
+            .filter(|&e| {
+                app.nav_model.data::<Location>(e) == Some(&Location::Path(path.to_path_buf()))
+            })
+            .map(|e| {
+                (
+                    app.nav_model.text(e).unwrap().to_string(),
+                    app.nav_model.data::<FavoriteIndex>(e).is_some(),
+                    app.nav_model.data::<MounterData>(e).is_some() && app.nav_model.is_closable(e),
+                )
+            })
+            .collect()
+    };
+    let (bravo, delta, inner) = (
+        fixture.path("bravo"),
+        fixture.path("delta"),
+        fixture.path("bravo/inner"),
+    );
+
+    let _ = app.update(Message::MounterItems(
+        key,
+        vec![
+            MounterItem::mounted_at("bravo", &bravo),
+            MounterItem::mounted_at("remote:", &delta),
+            MounterItem::mounted_at("inner", &inner),
+        ],
+    ));
+
+    assert_eq!(rows(&app, &bravo), [("bravo".to_string(), true, true)]);
+    assert_eq!(
+        rows(&app, &delta),
+        [("Delta share".to_string(), true, true)]
+    );
+    assert_eq!(rows(&app, &inner), [("inner".to_string(), false, true)]);
+    assert_eq!(row_names(&app), START);
+
+    let _ = app.update(Message::MounterItems(key, Vec::new()));
+    assert_eq!(rows(&app, &bravo), [("bravo".to_string(), true, false)]);
+}

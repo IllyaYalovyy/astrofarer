@@ -36,6 +36,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   PDF files, and words written with joined letters (ﬁ, ﬂ) or a typographic apostrophe.
 - The status bar shows the available space together with the size of the drive, as in
   `1.2 TB of 4.0 TB available`.
+- A drive mounted on a folder that is in the sidebar, such as an rclone mount in the home
+  folder, no longer has a second row. The folder's own row has the eject button. File
+  dialogs also show such drives and saved network shares once.
 
 ## [1.18.3] - 2026-12-25
 

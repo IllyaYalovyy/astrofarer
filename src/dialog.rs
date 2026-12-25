@@ -40,7 +40,9 @@ use crate::item::{Item, folder_icon_symbolic};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
-use crate::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
+use crate::mounter::{
+    MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage, take_mounted_at,
+};
 use crate::name_check::NameCheck;
 use crate::path_bar::Places;
 use crate::tab::{self, HeadingOptions, Tab};
@@ -864,11 +866,17 @@ impl App {
             });
         }
 
+        let mut nav_items = Vec::new();
+        for (key, items) in &self.mounter_items {
+            nav_items.extend(items.iter().map(|item| (*key, item)));
+        }
+
         for favorite in &self.flags.config.favorites {
             if let Some(path) = favorite.path_opt() {
                 let Some(name) = favorite.display_name() else {
                     continue;
                 };
+                take_mounted_at(&mut nav_items, &path);
                 nav_model = nav_model.insert(move |b| {
                     b.text(name.clone())
                         .icon(
@@ -886,11 +894,6 @@ impl App {
             }
         }
 
-        // Collect all mounter items
-        let mut nav_items = Vec::new();
-        for (key, items) in &self.mounter_items {
-            nav_items.extend(items.iter().map(|item| (*key, item)));
-        }
         // Sort by name lexically
         nav_items.sort_unstable_by(|a, b| LANGUAGE_SORTER.compare(&a.1.name(), &b.1.name()));
         // Add items to nav model

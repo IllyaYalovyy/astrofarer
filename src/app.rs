@@ -60,7 +60,7 @@ use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
 use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
 use crate::mounter::{
-    MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
+    MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage, take_mounted_at,
 };
 use crate::name_check::NameCheck;
 use crate::operation::progress_text::{
@@ -2451,16 +2451,6 @@ impl App {
         b
     }
 
-    fn take_remote_item<'a>(
-        items: &mut Vec<(MounterKey, &'a MounterItem)>,
-        path: &Path,
-    ) -> Option<(MounterKey, &'a MounterItem)> {
-        items
-            .iter()
-            .position(|(_, item)| item.is_remote() && item.path().as_deref() == Some(path))
-            .map(|i| items.remove(i))
-    }
-
     fn sorted_mounter_items(&self) -> Vec<(MounterKey, &MounterItem)> {
         let mut items: Vec<_> = self
             .mounter_items
@@ -2512,11 +2502,7 @@ impl App {
 
         for (favorite_i, favorite) in self.config.favorites.iter().enumerate() {
             if let Some(path) = favorite.path_opt() {
-                let mounter_item = if matches!(favorite, Favorite::Network { .. }) {
-                    Self::take_remote_item(&mut nav_items, &path)
-                } else {
-                    None
-                };
+                let mounter_item = take_mounted_at(&mut nav_items, &path);
                 let name = favorite.display_name().unwrap_or_else(|| fl!("filesystem"));
                 nav_model = nav_model.insert(move |b| {
                     let mut b = b

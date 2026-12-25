@@ -104,3 +104,44 @@ fn clicking_a_linked_favorite_keeps_that_row_active() {
         }
     }
 }
+
+#[cfg(feature = "gvfs")]
+#[test]
+fn a_drive_mounted_on_a_favorite_has_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = dir.path().join("pinned");
+    let other = dir.path().join("other");
+    let (mut app, _) = App::init(
+        Core::default(),
+        Flags {
+            kind: DialogKind::OpenFile,
+            path_opt: Some(dir.path().to_path_buf()),
+            window_id: window::Id::unique(),
+            config_handler: None,
+            config: Config {
+                favorites: vec![Favorite::Path(pinned.clone())],
+                ..Config::default()
+            },
+            state_handler: None,
+            state: State::default(),
+        },
+    );
+
+    let _ = app.update(Message::MounterItems(
+        MounterKey("test"),
+        vec![
+            MounterItem::mounted_at("pinned", &pinned),
+            MounterItem::mounted_at("other", &other),
+        ],
+    ));
+
+    for path in [pinned, other] {
+        let location = Location::Path(path);
+        let rows = app
+            .nav_model
+            .iter()
+            .filter(|&e| app.nav_model.data::<Location>(e) == Some(&location))
+            .count();
+        assert_eq!(rows, 1, "{location:?}");
+    }
+}
