@@ -3210,6 +3210,47 @@ fn tab_shows(tab: &Tab, text: &str, render: Option<&str>) -> bool {
 }
 
 #[tokio::test]
+async fn files_found_by_their_contents_are_listed_after_those_found_by_name() -> io::Result<()> {
+    async fn names(root: &Path) -> Vec<String> {
+        let mut tab = content_search_tab(root, "budget");
+        let mut subscriptions = Subscriptions::new();
+        subscriptions.track(tab.subscription());
+        assert!(pump_search(&mut subscriptions, &mut tab, |_| false).await);
+        let shown = tab.column_sort().expect("items");
+        shown.into_iter().map(|(_, i)| i.name.clone()).collect()
+    }
+    let dir = TempDir::new()?;
+    let put = |name: &str, text: &[u8], age| {
+        fs::write(dir.path().join(name), text)?;
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join(name))?
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+    };
+    put("budget old.txt", b"-", 900)?;
+    put("budget new.txt", b"-", 600)?;
+    put("scan.pdf", &crate::scan::text_pdf(&["the budget"]), 300)?;
+    put("notes.txt", b"the budget", 0)?;
+    put("other.txt", b"nothing", 0)?;
+    let by_name = ["budget new.txt", "budget old.txt"];
+    let all = [&by_name[..], &["notes.txt", "scan.pdf"]].concat();
+
+    // Tests running at the same time apply their settings to the same process
+    let mut turned_off = false;
+    for _ in 0..20 {
+        super::set_search_contents(false);
+        turned_off |= names(dir.path()).await == by_name;
+        super::set_search_contents(true);
+        if turned_off {
+            break;
+        }
+    }
+    assert!(turned_off);
+    assert_eq!(names(dir.path()).await, all);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stopping_one_search_keeps_its_results_labelled_and_the_other_running() -> io::Result<()> {
     const STOPPED_FILES: usize = 200;
     const OTHER_FILES: usize = 40;

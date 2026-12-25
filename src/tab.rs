@@ -77,7 +77,7 @@ mod list_groups;
 mod search;
 mod status_bar;
 
-pub use self::search::{SearchActivity, SearchContext};
+pub use self::search::{SearchActivity, SearchContext, set_search_contents};
 pub(crate) use self::status_bar::available_space;
 use list_groups::{GROUP_HEADER_HEIGHT, ListEntry, ListMetrics, Motion};
 
@@ -3275,6 +3275,7 @@ impl Tab {
                         check_reverse(a_modified.cmp(&b_modified), sort_direction)
                     }
                 });
+                items.sort_by_key(|(_, item)| self.is_found_by_contents(item));
             }
             HeadingOptions::TrashedOn => {
                 let time_deleted = |x: &Item| match &x.metadata {
@@ -5015,6 +5016,9 @@ impl Tab {
         }
         if self.search_missed_creation_times() {
             search_notes.push(fl!("search-creation-time-missing"));
+        }
+        if self.search_missed_remote_contents() {
+            search_notes.push(fl!("search-remote-contents-left-out"));
         }
         for note in search_notes {
             tab_column = tab_column.push(

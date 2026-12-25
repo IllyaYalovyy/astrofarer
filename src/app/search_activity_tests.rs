@@ -280,6 +280,7 @@ fn the_desktop_index_is_asked_only_if_chosen() {
     .find("Use the desktop's search index".to_owned())
     .is_ok();
     assert!(found);
+    assert!(app.config.search_contents, "on unless turned off");
     let _ = app.update(Message::SetUseDesktopIndex(true));
     assert!(app.config.use_desktop_index);
     let _ = app.update(Message::SetUseDesktopIndex(false));

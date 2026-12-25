@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use crate::item::SearchItem;
+use crate::item::{FsKind, SearchItem};
 use crate::location::SearchLocation;
 use crate::scan::document::{self, DocumentKind};
 use crate::scan::filter::{TimeRange, kind_extensions, split_words, unquote};
@@ -327,7 +327,7 @@ impl<'a> ContentReader<'a> {
         &self,
         path: &Path,
         metadata: &fs::Metadata,
-        phrases: &[ContentPhrase],
+        phrases: &[&ContentPhrase],
     ) -> bool {
         #[cfg(test)]
         throttle::wait(path, self.cancelled);
@@ -403,7 +403,7 @@ impl<'a> ContentReader<'a> {
     /// searched in the text its extractor prints; any other file only if it is
     /// plain text. Returns `Ok(None)` if a PDF needs a missing extractor, or
     /// `Ok(Some(false))` once the search is cancelled.
-    fn file_contains(&self, path: &Path, phrases: &[ContentPhrase]) -> io::Result<Option<bool>> {
+    fn file_contains(&self, path: &Path, phrases: &[&ContentPhrase]) -> io::Result<Option<bool>> {
         let mut file = fs::File::open(path)?;
         let mut head = Vec::with_capacity(PDF_MAGIC.len());
         file.by_ref()
@@ -440,7 +440,7 @@ impl<'a> ContentReader<'a> {
     fn pdf_contains(
         &self,
         path: &Path,
-        phrases: &[ContentPhrase],
+        phrases: &[&ContentPhrase],
         extractor: &Path,
     ) -> io::Result<bool> {
         // A relative path starting with `-` would be read as an option.
@@ -506,7 +506,7 @@ impl<'a> ContentReader<'a> {
 /// `cancelled` is set.
 fn contains_phrases(
     reader: impl Read,
-    phrases: &[ContentPhrase],
+    phrases: &[&ContentPhrase],
     cancelled: &AtomicBool,
     text_only: bool,
 ) -> io::Result<bool> {
@@ -517,7 +517,7 @@ fn contains_phrases(
 /// [`contains_phrases`] for one of several parts, noting in `found` which phrases were found.
 fn find_phrases(
     mut reader: impl Read,
-    phrases: &[ContentPhrase],
+    phrases: &[&ContentPhrase],
     found: &mut [bool],
     cancelled: &AtomicBool,
     text_only: bool,
@@ -583,6 +583,18 @@ impl<'a> EntryFacts<'a> {
     }
 }
 
+/// The shortest word searched in contents too, in bytes; a shorter one is in most files.
+const MIN_CONTENT_WORD: usize = 3;
+/// The largest file read for a search that does not ask for contents, in bytes.
+const MAX_IMPLICIT_READ: u64 = 64 << 20;
+
+/// A plain word of a search.
+#[derive(Clone, Debug)]
+struct Word {
+    in_name: Regex,
+    in_contents: ContentPhrase,
+}
+
 /// A filename search with optional filters, parsed from the search term.
 ///
 /// Plain words must all be part of the name, in any order and ignoring case;
@@ -605,11 +617,19 @@ impl<'a> EntryFacts<'a> {
 ///   the documents of [`DocumentKind`] containing it, ignoring case; only these words read files, and PDFs only
 ///   with [`PDF_EXTRACTOR`] installed.
 ///
+/// A search without `content:` can go on in the contents of the other files, see
+/// [`Self::for_contents`].
+///
 /// `-` before a plain word, `type:`, a kind, `in:`, `name:` or `regex:` drops what matches it.
 /// Words that are not valid filters are part of the name.
 #[derive(Clone, Debug, Default)]
 pub struct SearchQuery {
-    /// Texts the name must all contain.
+    /// Plain words, which the name must all contain.
+    words: Vec<Word>,
+    /// Look for the words missing in the name in the contents, and pass over the entries
+    /// that have them all in the name.
+    words_in_contents: bool,
+    /// Patterns the name must all match.
     names: Vec<Regex>,
     /// Texts the name must not contain.
     excluded_names: Vec<Regex>,
@@ -715,9 +735,14 @@ impl SearchQuery {
     }
 
     fn add_name(&mut self, word: &str) -> bool {
-        let name = name_regex(unquote(word));
-        self.names.extend(name.clone());
-        name.is_some()
+        let text = unquote(word);
+        let word = name_regex(text).zip(ContentPhrase::new(text));
+        let is_valid = word.is_some();
+        self.words.extend(word.map(|(in_name, in_contents)| Word {
+            in_name,
+            in_contents,
+        }));
+        is_valid
     }
 
     /// Drops what `word` matches.
@@ -741,9 +766,30 @@ impl SearchQuery {
         true
     }
 
+    /// The search for the entries that this one passes over as their names lack some of the
+    /// plain words, while their contents have those. `None` if contents are searched
+    /// already or a word is too short.
+    pub fn for_contents(&self) -> Option<Self> {
+        let is_long = |word: &Word| word.in_contents.text.len() >= MIN_CONTENT_WORD;
+        (!self.searches_contents() && !self.words.is_empty() && self.words.iter().all(is_long))
+            .then(|| Self {
+                words_in_contents: true,
+                ..self.clone()
+            })
+    }
+
     /// Whether the search reads file contents.
     pub fn searches_contents(&self) -> bool {
-        !self.contents.is_empty()
+        self.words_in_contents || !self.contents.is_empty()
+    }
+
+    /// The phrases that contents may have to contain.
+    fn content_phrases(&self) -> Vec<&ContentPhrase> {
+        if self.words_in_contents {
+            self.words.iter().map(|word| &word.in_contents).collect()
+        } else {
+            self.contents.iter().collect()
+        }
     }
 
     /// Whether the name, type and size of an entry tell if it is a result.
@@ -758,6 +804,7 @@ impl SearchQuery {
     /// Whether the name part of the search matches `name`.
     pub fn matches_name(&self, name: &str) -> bool {
         self.names.iter().all(|regex| regex.is_match(name))
+            && self.words.iter().all(|word| word.in_name.is_match(name)) != self.words_in_contents
             && !self.excluded_names.iter().any(|regex| regex.is_match(name))
     }
 
@@ -858,14 +905,30 @@ impl SearchQuery {
         if !self.passes(&EntryFacts::new(name, metadata), progress) {
             return false;
         }
-        if self.contents.is_empty() {
+        if !self.searches_contents() {
             return true;
         }
         if !metadata.is_file() {
             return false;
         }
+        let mut phrases = self.content_phrases();
+        if self.words_in_contents {
+            if metadata.len() > MAX_IMPLICIT_READ {
+                return false;
+            }
+            if FsKind::new(metadata) != FsKind::Local {
+                progress.remote_contents.store(true, Ordering::Relaxed);
+                return false;
+            }
+            phrases = self
+                .words
+                .iter()
+                .filter(|word| !word.in_name.is_match(name))
+                .map(|word| &word.in_contents)
+                .collect();
+        }
         progress.read.fetch_add(1, Ordering::Relaxed);
-        reader.entry_contains(path, metadata, &self.contents)
+        reader.entry_contains(path, metadata, &phrases)
     }
 }
 
@@ -941,6 +1004,20 @@ pub struct SearchOutcome {
     pub pdf_extractor_missing: bool,
     /// Entries were left out as the drive does not tell when they were created.
     pub creation_time_missing: bool,
+    /// Only names were searched, as the files are on a network drive.
+    pub remote_contents_left_out: bool,
+}
+
+impl SearchOutcome {
+    /// The outcome of this search and a later part of it.
+    pub fn and(self, later: Self) -> Self {
+        Self {
+            pdf_extractor_missing: self.pdf_extractor_missing || later.pdf_extractor_missing,
+            creation_time_missing: self.creation_time_missing || later.creation_time_missing,
+            remote_contents_left_out: self.remote_contents_left_out
+                || later.remote_contents_left_out,
+        }
+    }
 }
 
 /// How far a running search got, counted while it runs and read by the
@@ -953,6 +1030,8 @@ pub struct SearchProgress {
     read: AtomicU64,
     /// An entry was left out as its creation time is not known.
     creation_time_missing: AtomicBool,
+    /// Contents were not read, as they are on a network drive.
+    remote_contents: AtomicBool,
 }
 
 impl SearchProgress {
@@ -1060,9 +1139,12 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
 
     /// Reports the matching entries of `folder`. Returns `false` once cancelled.
     fn search_folder(&self, folder: &IndexedFolder) -> bool {
-        self.progress
-            .checked
-            .fetch_add(folder.len() as u64, Ordering::Relaxed);
+        // The search for names counted them before
+        if !self.query.words_in_contents {
+            self.progress
+                .checked
+                .fetch_add(folder.len() as u64, Ordering::Relaxed);
+        }
         if !self.query.matches_folder(self.root, folder.path()) {
             return true;
         }
@@ -1199,15 +1281,54 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
         cancelled,
         progress,
         || find_program(PDF_EXTRACTOR),
-        |root, phrases| {
-            if local_search::uses_desktop_index() {
-                local_search::query(None, root, phrases, cancelled)
-            } else {
-                IndexedContent::default()
-            }
-        },
+        |root, phrases| desktop_index(root, phrases, cancelled),
         callback,
     )
+}
+
+/// Continues a finished [`scan_search`] for names with the files that have the words of
+/// `term` in their contents, or some of them there and the others in the name. Files on
+/// network drives are left out, as each one would be fetched.
+pub fn scan_search_contents<F: Fn(SearchItem) -> bool + Sync>(
+    search_location: &SearchLocation,
+    term: &str,
+    show_hidden: bool,
+    tree: Option<&TreeIndex>,
+    cancelled: &AtomicBool,
+    progress: &SearchProgress,
+    callback: F,
+) -> SearchOutcome {
+    let Some(query) = SearchQuery::parse(term).and_then(|query| query.for_contents()) else {
+        return SearchOutcome::default();
+    };
+    if let SearchLocation::Path(root) = search_location
+        && fs::metadata(root).is_ok_and(|root| FsKind::new(&root) != FsKind::Local)
+    {
+        return SearchOutcome {
+            remote_contents_left_out: true,
+            ..SearchOutcome::default()
+        };
+    }
+    scan_query(
+        search_location,
+        &query,
+        show_hidden,
+        tree,
+        cancelled,
+        progress,
+        || find_program(PDF_EXTRACTOR),
+        |root, phrases| desktop_index(root, phrases, cancelled),
+        callback,
+    )
+}
+
+/// The matches of the desktop's index, if it is to be used.
+fn desktop_index(root: &Path, phrases: &[&str], cancelled: &AtomicBool) -> IndexedContent {
+    if local_search::uses_desktop_index() {
+        local_search::query(None, root, phrases, cancelled)
+    } else {
+        IndexedContent::default()
+    }
 }
 
 /// [`scan_search`] with the PDF extractor found by `pdf_extractor` and the
@@ -1231,6 +1352,32 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     let Some(query) = SearchQuery::parse(term) else {
         return SearchOutcome::default();
     };
+    scan_query(
+        search_location,
+        &query,
+        show_hidden,
+        tree,
+        cancelled,
+        progress,
+        pdf_extractor,
+        index,
+        callback,
+    )
+}
+
+/// [`scan_search_with`] for a parsed search.
+#[allow(clippy::too_many_arguments, reason = "those of scan_search_with")]
+fn scan_query<F: Fn(SearchItem) -> bool + Sync>(
+    search_location: &SearchLocation,
+    query: &SearchQuery,
+    show_hidden: bool,
+    tree: Option<&TreeIndex>,
+    cancelled: &AtomicBool,
+    progress: &SearchProgress,
+    pdf_extractor: impl FnOnce() -> Option<PathBuf>,
+    index: impl FnOnce(&Path, &[&str]) -> IndexedContent + Send,
+    callback: F,
+) -> SearchOutcome {
     let reader = ContentReader::new(
         cancelled,
         if query.searches_contents() {
@@ -1249,10 +1396,13 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     match search_location {
         SearchLocation::Path(tab_path) => thread::scope(|scope| {
             if query.searches_contents() {
-                let phrases: Vec<&str> = query.contents.iter().map(|p| p.text.as_str()).collect();
+                let phrases = query.content_phrases();
                 let reader = &reader;
                 let callback = &callback;
-                scope.spawn(move || reader.apply_index(index(tab_path, &phrases), callback));
+                scope.spawn(move || {
+                    let phrases: Vec<&str> = phrases.iter().map(|p| p.text.as_str()).collect();
+                    reader.apply_index(index(tab_path, &phrases), callback);
+                });
             } else {
                 reader.indexed.set(IndexedContent::default()).unwrap();
             }
@@ -1280,7 +1430,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
             TreeSearch {
                 root: tab_path,
                 tree,
-                query: &query,
+                query,
                 reader: &reader,
                 cancelled,
                 progress,
@@ -1306,7 +1456,9 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
                 if cancelled.load(Ordering::Relaxed) {
                     break;
                 }
-                progress.checked.fetch_add(1, Ordering::Relaxed);
+                if !query.words_in_contents {
+                    progress.checked.fetch_add(1, Ordering::Relaxed);
+                }
                 let path = uri_to_path(bookmark.href);
                 if let Some(path) = path
                     && path.exists()
@@ -1348,7 +1500,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
         SearchLocation::Trash => {
             // Trashed files are not read; a content search finds nothing there.
             if !query.searches_contents() {
-                Trash::scan_search(callback, &query);
+                Trash::scan_search(callback, query);
             }
         }
     }
@@ -1361,6 +1513,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
     SearchOutcome {
         pdf_extractor_missing: reader.pdf_skipped.load(Ordering::Relaxed),
         creation_time_missing: progress.creation_time_missing.load(Ordering::Relaxed),
+        remote_contents_left_out: progress.remote_contents.load(Ordering::Relaxed),
     }
 }
 
@@ -1900,6 +2053,65 @@ mod tests {
     }
 
     #[test]
+    fn plain_words_are_also_found_in_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let put = |name: &str, text: &[u8]| {
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), text).unwrap();
+        };
+        put("budget report.txt", b"the budget report");
+        put("report.txt", b"about the Budget");
+        put("deep/notes.txt", b"a report, with the budget");
+        put("deep/scan.pdf", &text_pdf(&["budget ", "report"]));
+        put("half.txt", b"only a report");
+        put("binary.bin", b"\0budget report");
+        fs::create_dir(root.join("report")).unwrap();
+        let contents = |term: &str| {
+            let found = Mutex::new(Vec::new());
+            let progress = SearchProgress::default();
+            let outcome = scan_search_contents(
+                &SearchLocation::Path(root.to_path_buf()),
+                term,
+                false,
+                None,
+                &AtomicBool::new(false),
+                &progress,
+                |item| {
+                    let SearchItem::Path(_, name, _) = item else {
+                        unreachable!()
+                    };
+                    found.lock().unwrap().push(name);
+                    true
+                },
+            );
+            assert_eq!(outcome, SearchOutcome::default());
+            assert_eq!(progress.checked(), 0, "counted by the search for names");
+            let mut found = found.into_inner().unwrap();
+            found.sort();
+            found
+        };
+        assert_eq!(search(root, "budget report"), ["budget report.txt"]);
+        assert_eq!(
+            contents("budget report"),
+            ["notes.txt", "report.txt", "scan.pdf"]
+        );
+        assert_eq!(contents("\"budget report\""), ["scan.pdf"]);
+        assert_eq!(contents("budget type:pdf"), ["scan.pdf"]);
+        assert_eq!(contents("budget name:*.txt -notes"), ["report.txt"]);
+        // Asked for already, too short, or nothing to look for
+        for term in [
+            "content:budget",
+            "budget content:report",
+            "re",
+            "type:pdf",
+            "",
+        ] {
+            assert_eq!(contents(term), [""; 0], "{term:?}");
+        }
+    }
+
+    #[test]
     fn phrases_are_found_however_a_document_writes_them() {
         let finds = |phrase: &str, text: &str| {
             let phrase = ContentPhrase::new(phrase).unwrap();
@@ -1983,7 +2195,8 @@ mod tests {
         fs::set_permissions(&extractor, fs::Permissions::from_mode(0o755)).unwrap();
         let pdf = root.join("a.pdf");
         fs::write(&pdf, text_pdf(&["budget"])).unwrap();
-        let phrases = [ContentPhrase::new("budget").unwrap()];
+        let budget = ContentPhrase::new("budget").unwrap();
+        let phrases = [&budget];
 
         // Another test forking while the script was open for writing makes
         // running it fail with "text file busy" for a moment.
@@ -2237,7 +2450,8 @@ mod tests {
         );
         let cancelled = AtomicBool::new(false);
         let reader = ContentReader::new(&cancelled, None);
-        let phrases = [ContentPhrase::new("budget").unwrap()];
+        let budget = ContentPhrase::new("budget").unwrap();
+        let phrases = [&budget];
         let scan = root.join("deep/scan.pdf");
         let metadata = fs::metadata(&scan).unwrap();
         assert!(!reader.entry_contains(&scan, &metadata, &phrases));
@@ -2388,7 +2602,8 @@ mod tests {
             },
         );
         assert_eq!(found.into_inner(), 0);
-        let phrases = [ContentPhrase::new("budget").unwrap()];
+        let budget = ContentPhrase::new("budget").unwrap();
+        let phrases = [&budget];
         let path = root.join("0.txt");
         let not_cancelled = AtomicBool::new(false);
         let reader = ContentReader::new(&not_cancelled, None);

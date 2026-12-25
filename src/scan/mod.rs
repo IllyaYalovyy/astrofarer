@@ -21,8 +21,9 @@ pub use self::recents::{has_recents, scan_recents, uri_to_path};
 pub(crate) use self::search::find_program;
 pub use self::search::{
     EntryFacts, PDF_EXTRACTOR, SearchOutcome, SearchProgress, SearchQuery, scan_search,
+    scan_search_contents,
 };
 #[cfg(test)]
 pub(crate) use self::search::{text_pdf, throttle::SearchHold};
-pub(crate) use self::search_feed::{MAX_SEARCH_RESULTS, SearchFeed};
+pub(crate) use self::search_feed::{FoundBy, MAX_SEARCH_RESULTS, SearchFeed};
 pub use self::tree_index::TreeIndex;

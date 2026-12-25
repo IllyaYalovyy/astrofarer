@@ -155,6 +155,9 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] In a disposable folder, search `content:"quarterly budget"`: text files (also in subfolders) containing it in
       any case appear, whatever their names; binary files, folders and Trash do not. Search a large folder for a
       missing phrase and clear the search: disk reading stops at once.
+- [ ] In a folder with a file named "budget" and a PDF, a `.docx` and a text file that only contain the word, search
+      `budget`: the first appears at once and stays on top, the others follow. Turn off Settings -> Search inside
+      files: only the first is found. On a network drive a note says that only names were searched.
 - [ ] With poppler-utils installed, `content:"quarterly budget"` also finds a text PDF containing it. Without
       `pdftotext` on `PATH`, the same search still finds the text files and notes under the results that PDFs were
       not searched.

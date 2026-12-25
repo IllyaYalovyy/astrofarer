@@ -9,33 +9,44 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::config::IconSizes;
 use crate::item::{Item, SearchItem, item_from_search_item};
 
-/// Results shown for a search: those changed last.
+/// Results shown for a search: those found by name and then those changed last.
 pub(crate) const MAX_SEARCH_RESULTS: usize = 200;
 /// The shortest time between two batches, as each one lays out the list again.
 const BATCH_INTERVAL: Duration = Duration::from_millis(100);
 
+/// What a result was found by. The later ones are shown first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FoundBy {
+    Contents,
+    Name,
+}
+
+/// The results to show are those with the highest rank.
+type Rank = (FoundBy, Option<SystemTime>);
+
 #[derive(Default)]
 struct FeedState {
-    waiting: Vec<SearchItem>,
-    /// Modification times of the newest items handed out.
-    newest: BinaryHeap<Reverse<Option<SystemTime>>>,
+    waiting: Vec<(Rank, SearchItem)>,
+    /// The highest ranks handed out.
+    best: BinaryHeap<Reverse<Rank>>,
+    /// How many results were found by name.
+    named: usize,
     finished: bool,
 }
 
 impl FeedState {
-    /// Whether an item changed at `modified` is among those shown.
-    fn wants(&self, modified: Option<SystemTime>) -> bool {
-        self.newest.len() < MAX_SEARCH_RESULTS
+    /// Whether an item of `rank` is among those shown.
+    fn wants(&self, rank: Rank) -> bool {
+        self.best.len() < MAX_SEARCH_RESULTS
             || self
-                .newest
+                .best
                 .peek()
-                .is_none_or(|Reverse(oldest)| modified > *oldest)
+                .is_none_or(|Reverse(lowest)| rank > *lowest)
     }
 
     /// Forgets the waiting results that cannot be shown.
     fn prune(&mut self) {
-        self.waiting
-            .sort_by_cached_key(|item| Reverse(item.modified()));
+        self.waiting.sort_by_key(|(rank, _)| Reverse(*rank));
         self.waiting.truncate(MAX_SEARCH_RESULTS);
     }
 }
@@ -52,16 +63,25 @@ impl SearchFeed {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn push(&self, item: SearchItem) {
+    pub(crate) fn push(&self, item: SearchItem, found_by: FoundBy) {
+        let rank = (found_by, item.modified());
         let mut state = self.lock();
-        if !state.wants(item.modified()) {
+        if found_by == FoundBy::Name {
+            state.named += 1;
+        }
+        if !state.wants(rank) {
             return;
         }
-        state.waiting.push(item);
+        state.waiting.push((rank, item));
         if state.waiting.len() >= 2 * MAX_SEARCH_RESULTS {
             state.prune();
         }
         self.changed.notify_all();
+    }
+
+    /// Whether so many results were found by name that no others can be shown.
+    pub(crate) fn is_full(&self) -> bool {
+        self.lock().named >= MAX_SEARCH_RESULTS
     }
 
     /// Says that no more results come.
@@ -90,16 +110,15 @@ impl SearchFeed {
                 std::mem::take(&mut state.waiting).into_iter()
             };
             let mut batch = Vec::new();
-            for item in waiting.by_ref() {
+            for (rank, item) in waiting.by_ref() {
                 {
                     let mut state = self.lock();
-                    let modified = item.modified();
-                    if !state.wants(modified) {
+                    if !state.wants(rank) {
                         continue;
                     }
-                    state.newest.push(Reverse(modified));
-                    if state.newest.len() > MAX_SEARCH_RESULTS {
-                        state.newest.pop();
+                    state.best.push(Reverse(rank));
+                    if state.best.len() > MAX_SEARCH_RESULTS {
+                        state.best.pop();
                     }
                 }
                 batch.push(item_from_search_item(item, sizes));
@@ -154,7 +173,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let feed = SearchFeed::default();
         for age in 0..HITS {
-            feed.push(hit(dir.path(), &format!("note-{age}.txt"), age));
+            feed.push(
+                hit(dir.path(), &format!("note-{age}.txt"), age),
+                FoundBy::Name,
+            );
         }
         let (sender, batches) = std::sync::mpsc::channel();
         thread::scope(|scope| {
@@ -176,12 +198,37 @@ mod tests {
     }
 
     #[test]
+    fn results_found_by_name_displace_those_found_by_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = SearchFeed::default();
+        for age in 0..150 {
+            feed.push(
+                hit(dir.path(), &format!("c{age}"), 500 + age),
+                FoundBy::Contents,
+            );
+            feed.push(hit(dir.path(), &format!("n{age}"), age), FoundBy::Name);
+        }
+        assert!(!feed.is_full());
+        feed.finish();
+        let shown = Mutex::new(Vec::new());
+        feed.deliver(IconSizes::default(), |batch| {
+            shown.lock().unwrap().extend(batch);
+            true
+        });
+        let shown = shown.into_inner().unwrap();
+        assert_eq!(shown.len(), MAX_SEARCH_RESULTS);
+        let by_name = shown.iter().filter(|item| item.name.starts_with('n'));
+        assert_eq!(by_name.count(), 150);
+        assert!(shown.iter().any(|item| item.name == "c149"));
+    }
+
+    #[test]
     fn only_results_that_can_be_shown_become_items() {
         const HITS: u64 = 1_000;
         let dir = tempfile::tempdir().unwrap();
         let feed = SearchFeed::default();
         for age in 0..HITS {
-            feed.push(hit(dir.path(), &format!("{age}"), age));
+            feed.push(hit(dir.path(), &format!("{age}"), age), FoundBy::Name);
         }
         assert!(feed.lock().waiting.len() < 2 * MAX_SEARCH_RESULTS);
         // Too old to be shown beside the ones above
@@ -191,7 +238,9 @@ mod tests {
             shown.lock().unwrap().extend(batch);
             true
         });
-        feed.push(hit(dir.path(), "old", 5));
+        feed.push(hit(dir.path(), "old", 5), FoundBy::Name);
+        assert!(feed.is_full());
+        feed.push(hit(dir.path(), "new", 9_999), FoundBy::Contents);
         assert!(feed.lock().waiting.is_empty());
 
         let mut shown: Vec<u64> = shown

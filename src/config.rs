@@ -293,6 +293,8 @@ pub struct Config {
     pub show_recents: bool,
     /// Megabytes that searches may use to remember the names in searched folders; 0 for none
     pub search_memory_mb: u16,
+    /// Let searches for names go on in the contents of files
+    pub search_contents: bool,
     pub tab: TabConfig,
     pub type_to_search: TypeToSearch,
     /// Let content searches ask the desktop's file indexer
@@ -384,6 +386,7 @@ impl Default for Config {
             show_details: false,
             show_recents: true,
             search_memory_mb: DEFAULT_SEARCH_MEMORY_MB,
+            search_contents: true,
             tab: TabConfig::default(),
             type_to_search: TypeToSearch::Recursive,
             use_desktop_index: false,

@@ -5,6 +5,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Searches also look inside files, without `content:`. Files with matching names are
+  found first and stay on top; then those follow that have the words in their text, or
+  some there and the others in the name. This leaves out words shorter than 3 letters,
+  files over 64 MB and network drives, where `content:` still searches everything.
+  **Settings -> Search inside files** turns it off.
+
 ### Fixed
 
 - `content:"two words"` also finds the words where a line ends between them, as in most

@@ -15,8 +15,8 @@ use crate::config::IconSizes;
 use crate::item::Item;
 use crate::location::{Location, SearchLocation};
 use crate::scan::{
-    EntryFacts, MAX_SEARCH_RESULTS, SearchFeed, SearchOutcome, SearchProgress, SearchQuery,
-    TreeIndex, scan_search,
+    EntryFacts, FoundBy, MAX_SEARCH_RESULTS, SearchFeed, SearchOutcome, SearchProgress,
+    SearchQuery, TreeIndex, scan_search, scan_search_contents,
 };
 
 /// How long a term must stand before names are searched, so that a word typed at once is
@@ -47,6 +47,23 @@ pub(super) struct TabSearch {
     /// Results of the previous term which this one has not found yet. They match it too,
     /// so they are shown meanwhile.
     unconfirmed: FxHashSet<PathBuf>,
+    /// Results whose names do not match, listed after the others.
+    by_contents: FxHashSet<PathBuf>,
+}
+
+/// Whether plain words are also searched in contents.
+static SEARCH_CONTENTS: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether a search for names goes on in the contents of files.
+pub fn set_search_contents(search: bool) {
+    SEARCH_CONTENTS.store(search, Ordering::Relaxed);
+}
+
+/// Whether the search for `query` in `scope` goes on in contents after the names.
+fn continues_in_contents(scope: &SearchLocation, query: &SearchQuery) -> bool {
+    SEARCH_CONTENTS.load(Ordering::Relaxed)
+        && !matches!(scope, SearchLocation::Trash)
+        && query.for_contents().is_some()
 }
 
 /// What a running search tells while it runs.
@@ -106,19 +123,25 @@ impl SearchRun {
         let Location::Search(scope, term, show_hidden, start) = &self.location else {
             return SearchOutcome::default();
         };
-        let delay = match SearchQuery::parse(term) {
-            Some(query) if query.searches_contents() => CONTENT_DELAY,
-            Some(_) => NAME_DELAY,
-            None => return SearchOutcome::default(),
+        let Some(query) = SearchQuery::parse(term) else {
+            return SearchOutcome::default();
         };
-        while start.elapsed() < delay {
-            if cancelled.load(Ordering::Relaxed) {
-                return SearchOutcome::default();
+        // Returns `false` if the search was cancelled meanwhile
+        let wait = |delay| {
+            while start.elapsed() < delay && !cancelled.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
             }
-            thread::sleep(Duration::from_millis(5));
+            !cancelled.load(Ordering::Relaxed)
+        };
+        if !wait(if query.searches_contents() {
+            CONTENT_DELAY
+        } else {
+            NAME_DELAY
+        }) {
+            return SearchOutcome::default();
         }
         let begun = Instant::now();
-        let outcome = scan_search(
+        let mut outcome = scan_search(
             scope,
             term,
             *show_hidden,
@@ -126,10 +149,25 @@ impl SearchRun {
             cancelled,
             progress,
             |item| {
-                feed.push(item);
+                feed.push(item, FoundBy::Name);
                 true
             },
         );
+        if continues_in_contents(scope, &query) && !feed.is_full() && wait(CONTENT_DELAY) {
+            log::info!("searched names for {term:?} in {:?}", begun.elapsed());
+            outcome = outcome.and(scan_search_contents(
+                scope,
+                term,
+                *show_hidden,
+                self.tree.as_deref(),
+                cancelled,
+                progress,
+                |item| {
+                    feed.push(item, FoundBy::Contents);
+                    true
+                },
+            ));
+        }
         log::info!(
             "searched for {term:?} in {scope} in {:?}{}",
             begun.elapsed(),
@@ -151,14 +189,16 @@ impl SearchRun {
                 self.0.store(true, Ordering::Relaxed);
             }
         }
-        let Location::Search(_, term, ..) = &self.location else {
+        let Location::Search(scope, term, ..) = &self.location else {
             return;
         };
         let location = self.location.clone();
         let progress = Arc::new(SearchProgress::default());
         let context = SearchContext {
             progress: progress.clone(),
-            reads_contents: SearchQuery::parse(term).is_some_and(|query| query.searches_contents()),
+            reads_contents: SearchQuery::parse(term).is_some_and(|query| {
+                query.searches_contents() || continues_in_contents(scope, &query)
+            }),
         };
         if output
             .send(Message::SearchContext(location.clone(), context))
@@ -281,6 +321,11 @@ impl Tab {
         if *location != self.location || self.search.phase != Phase::Running {
             return;
         }
+        let query = match location {
+            Location::Search(_, term, ..) => SearchQuery::parse(term),
+            _ => None,
+        };
+        let mut by_contents = std::mem::take(&mut self.search.by_contents);
         self.change_search_items(|items, unconfirmed| {
             for mut item in results {
                 if let Some(path) = item.path_opt()
@@ -293,12 +338,21 @@ impl Tab {
                     }
                     item.state = old.state;
                 }
-                let modified = item.metadata.modified();
-                let index = items.partition_point(|other| other.metadata.modified() >= modified);
+                if let Some(path) = item.path_opt()
+                    && query.as_ref().is_some_and(|q| !q.matches_name(&item.name))
+                {
+                    by_contents.insert(path.clone());
+                }
+                let rank = |item: &Item| {
+                    let by_name = item.path_opt().is_none_or(|p| !by_contents.contains(p));
+                    (by_name, item.metadata.modified())
+                };
+                let index = items.partition_point(|other| rank(other) >= rank(&item));
                 items.insert(index, item);
             }
             items.truncate(MAX_SEARCH_RESULTS);
         });
+        self.search.by_contents = by_contents;
     }
 
     pub(super) fn search_finished(&mut self, location: &Location, outcome: SearchOutcome) {
@@ -348,6 +402,20 @@ impl Tab {
         if range.is_some() {
             self.select_range = range.and_then(|(start, end)| index_of(start).zip(index_of(end)));
         }
+    }
+
+    /// Whether `item` was found by its contents and not by its name.
+    pub(super) fn is_found_by_contents(&self, item: &Item) -> bool {
+        !self.search.by_contents.is_empty()
+            && item
+                .path_opt()
+                .is_some_and(|path| self.search.by_contents.contains(path))
+    }
+
+    /// Whether the finished search left out the contents of files on a network drive.
+    pub(super) fn search_missed_remote_contents(&self) -> bool {
+        matches!(self.location, Location::Search(..))
+            && self.search.outcome.remote_contents_left_out
     }
 
     /// Whether the search shown may still find more.
