@@ -179,7 +179,7 @@ the failed job; the GitHub release stays.
 
 ### COPR setup
 
-Once, with a [Fedora account](https://accounts.fedoraproject.org/):
+Without `COPR_PROJECT` releases skip COPR. To set it up once, with a [Fedora account](https://accounts.fedoraproject.org/):
 
 1. Copy the token from <https://copr.fedorainfracloud.org/api/> to `~/.config/copr`.
 2. Create the project:

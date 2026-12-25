@@ -75,6 +75,8 @@ jobs:
   copr:
     name: COPR
     needs: github
+    # Skipped until COPR is set up
+    if: vars.COPR_PROJECT != ''
     runs-on: ubuntu-24.04
     container: registry.fedoraproject.org/fedora:45
     timeout-minutes: 300
@@ -90,8 +92,8 @@ jobs:
           COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
           COPR_PROJECT: ${{ vars.COPR_PROJECT }}
         run: |
-          if [[ -z "$COPR_CONFIG" || -z "$COPR_PROJECT" ]]; then
-            echo '::error::Set COPR_CONFIG and COPR_PROJECT; see "Releases" in DEVELOPMENT.md.'
+          if [[ -z "$COPR_CONFIG" ]]; then
+            echo '::error::Set COPR_CONFIG; see "Releases" in DEVELOPMENT.md.'
             exit 1
           fi
           umask 077
