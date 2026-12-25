@@ -12,6 +12,17 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   some there and the others in the name. This leaves out words shorter than 3 letters,
   files over 64 MB and network drives, where `content:` still searches everything.
   **Settings -> Search inside files** turns it off.
+- The details pane shows what a file says about itself:
+  - Images: dimensions, color depth, and from Exif data when, where and with what camera,
+    lens and exposure a photo was taken.
+  - Audio: title, artist, album, track, year, genre, duration, format and bit rate.
+  - Videos: duration, dimensions, frame rate, codecs, audio and subtitle languages, recording
+    time, camera and place. This needs `ffprobe` from FFmpeg.
+  - Documents: title, author, pages, words, slides or sheets, dates and application of
+    PDF (with `pdfinfo` from poppler-utils), Word, Excel, PowerPoint and OpenDocument
+    files, and title, authors and publisher of EPUB books.
+
+  Files are read in the background, and only while the pane shows them.
 
 ### Fixed
 

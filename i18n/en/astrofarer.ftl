@@ -521,6 +521,61 @@ checksum = {$kind} checksum
 calculate = Calculate
 error = Error
 
+## What a file says about itself
+detail-title = Title: {$value}
+detail-artist = Artist: {$value}
+detail-album = Album: {$value}
+detail-album-artist = Album artist: {$value}
+detail-track = Track: {$value}
+detail-disc = Disc: {$value}
+detail-genre = Genre: {$value}
+detail-composer = Composer: {$value}
+detail-published = Published: {$value}
+detail-publisher = Publisher: {$value}
+detail-author = Author: {$value}
+detail-subject = Subject: {$value}
+detail-keywords = Keywords: {$value}
+detail-description = Description: {$value}
+detail-language = Language: {$value}
+detail-taken = Taken: {$value}
+detail-camera = Camera: {$value}
+detail-lens = Lens: {$value}
+detail-exposure = Exposure: {$value}
+detail-focal-length = Focal length: {$value}
+detail-location = Location: {$value}
+detail-altitude = Altitude: {$value}
+detail-copyright = Copyright: {$value}
+detail-software = Software: {$value}
+detail-dimensions = Dimensions: {$value}
+detail-color-depth = Color depth: {$value} bits per pixel
+detail-duration = Duration: {$value}
+detail-video = Video: {$value}
+detail-audio = Audio: {$value}
+detail-subtitles = Subtitles: {$value}
+detail-frame-rate = Frame rate: {$value} fps
+detail-bit-rate = Bit rate: {$value}
+detail-container = Container: {$value}
+detail-created = Content created: {$value}
+detail-edited = Content edited: {$value}
+detail-edited-by = Edited by: {$value}
+detail-application = Application: {$value}
+detail-producer = Producer: {$value}
+detail-pages = Pages: {$value}
+detail-page-size = Page size: {$value}
+detail-pdf-version = PDF version: {$value}
+detail-sheets = Sheets: {$value}
+detail-slides = Slides: {$value}
+detail-words = Words: {$value}
+# As in track 3 of 9
+detail-position = {$number} of {$total}
+detail-channels = {$count ->
+    [1] mono
+    [2] stereo
+    *[other] {$count} channels
+  }
+# $program is the name of a command, such as ffprobe
+detail-missing-program = Install {$program} to see more about this file.
+
 ## Settings
 settings = Settings
 single-click = Single click to open

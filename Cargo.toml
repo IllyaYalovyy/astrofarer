@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.19.0"
+version = "1.20.0"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -41,7 +41,7 @@ serde = { version = "1", features = ["serde_derive"] }
 shlex = { version = "2.0" }
 tempfile = "3"
 tikv-jemallocator = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["process", "sync"] }
+tokio = { version = "1", features = ["process", "sync", "time"] }
 url = "2.5"
 percent-encoding = "2.3"
 rustix = { version = "1.1", features = ["fs", "process"] }
@@ -80,6 +80,11 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 thiserror = "2.0.21"
 bstr = "1.13.1"
+# Read what files say about themselves, for the details pane
+kamadak-exif = "0.6"
+lofty = { version = "0.26", default-features = false }
+quick-xml = "0.41"
+serde_json = "1"
 
 # Completion-based IO runtime to enable io_uring / IOCP file IO support.
 [dependencies.compio]

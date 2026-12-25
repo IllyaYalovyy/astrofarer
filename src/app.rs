@@ -3166,6 +3166,27 @@ impl App {
             .into()
     }
 
+    /// The previews that are visible, in the drawer or in windows of their own, with their tabs.
+    fn shown_previews(&self) -> impl Iterator<Item = (Entity, &PreviewKind)> {
+        let drawer = match &self.context_page {
+            ContextPage::Preview(entity_opt, kind) if self.core.window.show_context => {
+                Some((entity_opt, kind))
+            }
+            _ => None,
+        };
+        let windows = self
+            .windows
+            .values()
+            .filter_map(|window| match &window.kind {
+                WindowKind::Preview(entity_opt, kind) => Some((entity_opt, kind)),
+                _ => None,
+            });
+        drawer.into_iter().chain(windows).map(|(entity_opt, kind)| {
+            let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+            (entity, kind)
+        })
+    }
+
     fn preview<'a>(
         &'a self,
         entity_opt: &Option<Entity>,
@@ -3174,79 +3195,17 @@ impl App {
     ) -> Element<'a, tab::Message> {
         let cosmic_theme::Spacing { space_l, .. } = theme::spacing();
 
-        let mut children = Vec::with_capacity(1);
         let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
         let military_time = self.config.tab.military_time;
-        match kind {
-            PreviewKind::Custom(PreviewItem(item)) => {
-                let dir_size = self
-                    .tab_model
-                    .data::<Tab>(entity)
-                    .and_then(|tab| tab.dir_size(item));
-                children.push(item.preview_view(
-                    Some(&self.mime_app_cache),
-                    military_time,
-                    dir_size,
-                ));
+        let mime_apps = Some(&self.mime_app_cache);
+        let preview = match (self.tab_model.data::<Tab>(entity), kind) {
+            (Some(tab), _) => tab.preview(kind, mime_apps, military_time),
+            (None, PreviewKind::Custom(PreviewItem(item))) => {
+                Some(item.preview_view(mime_apps, military_time, None, None))
             }
-            PreviewKind::Location(location) => {
-                if let Some(tab) = self.tab_model.data::<Tab>(entity)
-                    && let Some(items) = tab.items_opt()
-                {
-                    for item in items {
-                        if item.location_opt.as_ref() == Some(location) {
-                            children.push(item.preview_view(
-                                Some(&self.mime_app_cache),
-                                military_time,
-                                tab.dir_size(item),
-                            ));
-                            // Only show one property view to avoid issues like hangs when generating
-                            // preview images on thousands of files
-                            break;
-                        }
-                    }
-                }
-            }
-            PreviewKind::Selected => {
-                if let Some(tab) = self.tab_model.data::<Tab>(entity)
-                    && let Some(items) = tab.items_opt()
-                {
-                    let preview_opt = {
-                        let mut selected = items.iter().filter(|item| item.state.selected);
-
-                        match (selected.next(), selected.next()) {
-                            // At least two selected items
-                            (Some(_), Some(_)) => {
-                                Some(tab.multi_preview_view(Some(&self.mime_app_cache)))
-                            }
-                            // Exactly one selected item
-                            (Some(item), None) => Some(item.preview_view(
-                                Some(&self.mime_app_cache),
-                                military_time,
-                                tab.dir_size(item),
-                            )),
-                            // No selected items
-                            _ => None,
-                        }
-                    };
-
-                    if let Some(preview) = preview_opt {
-                        children.push(preview);
-                    }
-
-                    if children.is_empty()
-                        && let Some(item) = &tab.parent_item_opt
-                    {
-                        children.push(item.preview_view(
-                            Some(&self.mime_app_cache),
-                            military_time,
-                            tab.dir_size(item),
-                        ));
-                    }
-                }
-            }
-        }
-        widget::column::with_children(children)
+            (None, _) => None,
+        };
+        widget::column::with_children(preview)
             .padding(if context_drawer {
                 [0, 0, 0, 0]
             } else {
@@ -8786,6 +8745,15 @@ impl Application for App {
             )
         }));
 
+        subscriptions.extend(self.shown_previews().filter_map(|(entity, kind)| {
+            let tab = self.tab_model.data::<Tab>(entity)?;
+            Some(
+                tab.file_details_subscription(kind)?
+                    .with(entity)
+                    .map(|(entity, tab_msg)| Message::TabMessage(Some(entity), tab_msg)),
+            )
+        }));
+
         if let Some(dialog) = &self.file_dialog_opt {
             subscriptions.push(dialog.subscription());
         };
@@ -8824,6 +8792,9 @@ mod extract_tests;
 
 #[cfg(test)]
 mod sidebar_tests;
+
+#[cfg(test)]
+mod file_details_tests;
 
 #[cfg(test)]
 mod git_badge_tests;

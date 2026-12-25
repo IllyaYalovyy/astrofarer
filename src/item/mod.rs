@@ -14,6 +14,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use crate::config::IconSizes;
+use crate::file_details::FileDetails;
 use crate::format_time::{date_time_formatter, format_time, time_formatter};
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
@@ -771,6 +772,7 @@ impl Item {
         mime_app_cache_opt: Option<&'a mime_app::MimeAppCache>,
         military_time: bool,
         dir_size: Option<&DirSize>,
+        file_details: Option<&FileDetails>,
     ) -> Element<'a, Message> {
         let cosmic_theme::Spacing {
             space_xxxs,
@@ -940,13 +942,15 @@ impl Item {
             }
         }
 
-        if let Some(path) = self.path_opt()
-            && let Ok(img) = image::image_dimensions(path)
-        {
-            let (width, height) = img;
-            details = details.push(widget::text::body(format!("{width}x{height}")));
-        }
         column = column.push(details);
+
+        let lines = file_details.map_or_else(Vec::new, |details| details.lines(military_time));
+        if !lines.is_empty() {
+            let lines = lines
+                .into_iter()
+                .map(|line| widget::selectable_text::body(line).into());
+            column = column.push(widget::column::with_children(lines).spacing(space_xxxs));
+        }
 
         if let Some(metadata) = self.file_metadata()
             && !metadata.is_dir()

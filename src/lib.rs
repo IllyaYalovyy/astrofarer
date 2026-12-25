@@ -32,6 +32,7 @@ mod context_action;
 pub mod dialog;
 mod dir_size;
 mod edge_scroll;
+mod file_details;
 mod folder_size;
 pub mod format_time;
 mod git_status;

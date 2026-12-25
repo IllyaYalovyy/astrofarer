@@ -73,6 +73,7 @@ use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
 
 mod dir_sizes;
+mod file_details;
 mod list_groups;
 mod search;
 mod status_bar;
@@ -480,6 +481,12 @@ pub enum Message {
     ZoomOut,
     HighlightDeactivate(usize),
     HighlightActivate(usize),
+    /// What a file said about itself in this version
+    FileDetails(
+        PathBuf,
+        file_details::FileVersion,
+        crate::file_details::FileDetails,
+    ),
     /// Count the contents of these folders, as asked in Details
     CalculateDirSizes(Vec<PathBuf>),
     /// Outcome of the Details walk with this identifier
@@ -644,6 +651,8 @@ pub struct Tab {
     /// Folders the user asked Details to count
     dir_sizes: FxHashMap<PathBuf, dir_sizes::DirCount>,
     dir_size_listing: Option<Arc<dir_sizes::Listing>>,
+    /// What files that were previewed said about themselves
+    file_details: file_details::KeptDetails,
     /// Git badges as last read for the folder, shared by the tabs read together
     git_badges: Arc<GitBadges>,
 }
@@ -750,6 +759,7 @@ impl Tab {
             user_names: FxHashMap::default(),
             available_space: None,
             dir_sizes: FxHashMap::default(),
+            file_details: FxHashMap::default(),
             dir_size_listing: None,
             git_badges: Arc::default(),
         };
@@ -1345,6 +1355,7 @@ impl Tab {
             if !same_search {
                 self.dir_sizes.clear();
                 self.dir_size_listing = None;
+                self.file_details.clear();
             }
             self.group_by_opt = None;
             self.reset_groups();
@@ -2716,6 +2727,9 @@ impl Tab {
             }
             Message::ZoomOut => {
                 commands.push(Command::Action(Action::ZoomOut));
+            }
+            Message::FileDetails(path, version, details) => {
+                self.keep_file_details(path, version, details);
             }
             Message::CalculateDirSizes(paths) => {
                 self.calculate_dir_sizes(paths);

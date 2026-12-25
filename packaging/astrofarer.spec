@@ -31,8 +31,10 @@ Requires:       gvfs-fuse
 Requires:       xdg-utils
 # Loaded when present, to read RAR archives
 Recommends:     libarchive
-# Runs pdftotext, when present, to search the text of PDFs
+# Runs pdftotext, when present, to search the text of PDFs, and pdfinfo for their details
 Recommends:     poppler-utils
+# Tells the details of videos, when present; both ffmpeg and ffmpeg-free have it
+Recommends:     /usr/bin/ffprobe
 
 %description
 Independent file manager for the COSMIC desktop. Includes the Astrofarer

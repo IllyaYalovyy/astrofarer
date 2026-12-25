@@ -2452,7 +2452,7 @@ fn press_in_details(tab: &Tab, button: &str, shown: &[String], render: &str) -> 
         .filter(|item| item.state.selected)
         .collect();
     let element = match selected[..] {
-        [item] => item.preview_view(None, false, tab.dir_size(item)),
+        [item] => item.preview_view(None, false, tab.dir_size(item), None),
         _ => tab.multi_preview_view(None),
     };
     let mut ui = iced_test::Simulator::with_size(

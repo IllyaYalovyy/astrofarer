@@ -37,6 +37,13 @@ pub fn time_formatter(military_time: bool) -> DateTimeFormatter<fieldsets::T> {
     DateTimeFormatter::try_new(prefs, fs).expect("failed to create DateTimeFormatter")
 }
 
+/// A date and time without a time zone, such as the one a camera writes.
+pub fn format_civil(time: jiff::civil::DateTime, military_time: bool) -> String {
+    date_time_formatter(military_time)
+        .format(&DateTime::convert_from(time))
+        .to_string()
+}
+
 pub struct FormatTime<'a> {
     pub time: SystemTime,
     pub date_time_formatter: &'a DateTimeFormatter<fieldsets::YMDT>,

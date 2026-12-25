@@ -135,6 +135,9 @@ take a screenshot or recording of the panel and the footer for each case.
       `pdftocairo` on `PATH` (and no PDF thumbnailer registered) it keeps the PDF icon and no fail marker is cached.
 - [ ] Gallery preview shows with Spacebar.
 - [ ] Details pane shows with Ctrl+Spacebar.
+- [ ] With the details pane open, select a photo from a camera, an MP3, a video, a PDF, a `.docx`, an `.odt` and an
+      EPUB: each shows its own details below the dates. Hold an arrow key through a folder of photos: moving stays
+      smooth. Without `ffprobe` on `PATH`, a video says that it is needed. Edit a tag of the shown file: it is updated.
 - [ ] Details of folders (one, several, the current folder, a sidebar entry) show `Not calculated`; selecting
       back and forth causes no disk activity. **Calculate** shows running and then final file count and size,
       `Partial` if a subfolder is unreadable; **Recalculate** picks up changes. Leaving the folder stops a count.

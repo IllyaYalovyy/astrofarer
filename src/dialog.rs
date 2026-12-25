@@ -32,9 +32,7 @@ use std::sync::Arc;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
 
-use crate::app::{
-    Action, ContextPage, Message as AppMessage, PreviewItem, PreviewKind, REPLACE_BUTTON_ID,
-};
+use crate::app::{Action, ContextPage, Message as AppMessage, PreviewKind, REPLACE_BUTTON_ID};
 use crate::config::{
     Config, DialogConfig, State, TIME_CONFIG_ID, ThumbCfg, TimeConfig, TypeToSearch,
 };
@@ -703,63 +701,7 @@ impl App {
 
     fn preview<'a>(&'a self, kind: &'a PreviewKind) -> Element<'a, tab::Message> {
         let military_time = self.tab.config.military_time;
-        let mut children = Vec::with_capacity(1);
-        match kind {
-            PreviewKind::Custom(PreviewItem(item)) => {
-                children.push(item.preview_view(None, military_time, self.tab.dir_size(item)));
-            }
-            PreviewKind::Location(location) => {
-                if let Some(items) = self.tab.items_opt() {
-                    for item in items {
-                        if item.location_opt.as_ref() == Some(location) {
-                            children.push(item.preview_view(
-                                None,
-                                military_time,
-                                self.tab.dir_size(item),
-                            ));
-                            // Only show one property view to avoid issues like hangs when generating
-                            // preview images on thousands of files
-                            break;
-                        }
-                    }
-                }
-            }
-            PreviewKind::Selected => {
-                if let Some(items) = self.tab.items_opt() {
-                    let preview_opt = {
-                        let mut selected = items.iter().filter(|item| item.state.selected);
-
-                        match (selected.next(), selected.next()) {
-                            // At least two selected items
-                            (Some(_), Some(_)) => Some(self.tab.multi_preview_view(None)),
-                            // Exactly one selected item
-                            (Some(item), None) => Some(item.preview_view(
-                                None,
-                                military_time,
-                                self.tab.dir_size(item),
-                            )),
-                            // No selected items
-                            _ => None,
-                        }
-                    };
-
-                    if let Some(preview) = preview_opt {
-                        children.push(preview);
-                    }
-
-                    if children.is_empty()
-                        && let Some(item) = &self.tab.parent_item_opt
-                    {
-                        children.push(item.preview_view(
-                            None,
-                            military_time,
-                            self.tab.dir_size(item),
-                        ));
-                    }
-                }
-            }
-        }
-        widget::column::with_children(children).into()
+        widget::column::with_children(self.tab.preview(kind, None, military_time)).into()
     }
 
     fn rescan_tab(&self, selection_paths: Option<Vec<PathBuf>>) -> Task<Message> {
@@ -2163,6 +2105,13 @@ impl Application for App {
             }),
             self.tab.subscription().map(Message::TabMessage),
         ];
+
+        if self.core.window.show_context
+            && let ContextPage::Preview(_, kind) = &self.context_page
+        {
+            let details = self.tab.file_details_subscription(kind);
+            subscriptions.extend(details.map(|details| details.map(Message::TabMessage)));
+        }
 
         if let Some(scroll_speed) = self.auto_scroll_speed {
             subscriptions.push(
