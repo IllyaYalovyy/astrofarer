@@ -32,17 +32,18 @@ Create the file with a list containing this entry if needed.
 ## Build the RPM
 
 On Fedora install the tools and build dependencies, then run the script from a clean
-checkout.
+checkout. Rust from rustup works as well as Fedora's `cargo`.
 
 ```sh
-sudo dnf install cargo dnf5-plugins git jq rpm-build zstd
+sudo dnf install cargo dnf5-plugins git jq rpm-build
 sudo dnf builddep packaging/astrofarer.spec
 ./scripts/package-rpm.sh
 ```
 
-The RPM is written to `target/rpm/RPMS/` and the source RPM, which builds without
-network access, to `target/rpm/SRPMS/`. Unless the commit has its release tag, the RPM's
-release includes the time of the commit and its hash.
+The script reuses the release build in `target/`, so only changes are compiled. The RPM
+is written to `target/rpm/RPMS/` and the source RPM to `target/rpm/SRPMS/`. Unless the
+commit has its release tag, the RPM's release includes the time of the commit and its
+hash.
 
 ## Build the DEB
 

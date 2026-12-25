@@ -17,7 +17,7 @@ jobs:
     container: registry.fedoraproject.org/fedora:45
     timeout-minutes: 50
     steps:
-      - run: dnf install -y cargo cpio dnf5-plugins git jq rpm-build zstd
+      - run: dnf install -y cargo cpio dnf5-plugins git jq rpm-build
       - uses: actions/checkout@v4
       - run: dnf builddep -y packaging/astrofarer.spec
       - run: |

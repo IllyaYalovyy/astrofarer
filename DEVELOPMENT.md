@@ -162,8 +162,8 @@ pushes directly.
 
 ## Releases
 
-`packages.yml` builds the RPM and the DEB for every push to `main`. The RPM is rebuilt
-from a source RPM that contains all crates, the same way COPR builds it.
+`packages.yml` builds the RPM and the DEB for every push to `main`. COPR builds the source
+RPM instead, with network access to download the crates.
 
 To publish a release:
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Writes a source RPM with all crates to target/rpm/SRPMS, for COPR and package-rpm.sh.
+# Writes a source RPM to target/rpm/SRPMS, for COPR and package-rpm.sh. Building it downloads the crates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for tool in cargo jq rpmbuild zstd; do
+for tool in cargo jq rpmbuild; do
     command -v "$tool" >/dev/null || { echo "$tool is needed." >&2; exit 1; }
 done
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -23,15 +23,6 @@ top="$PWD/target/rpm"
 rm -rf "$top/SOURCES" "$top/SPECS" "$top/SRPMS"
 mkdir -p "$top/SOURCES" "$top/SPECS"
 git archive --prefix="astrofarer-$version/" -o "$top/SOURCES/astrofarer-$version.tar.gz" HEAD
-
-stage=$(mktemp -d "$PWD/target/astrofarer-vendor.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
-mkdir "$stage/.cargo"
-cargo vendor --locked --versioned-dirs "$stage/vendor" > "$stage/config"
-sed "s|\"$stage/vendor\"|\"vendor\"|" "$stage/config" > "$stage/.cargo/config.toml"
-grep -Fxq 'directory = "vendor"' "$stage/.cargo/config.toml"
-tar --zstd --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
-    -C "$stage" -cf "$top/SOURCES/astrofarer-$version-vendor.tar.zst" .cargo vendor
 
 {
     echo "%global astrofarer_version $version"

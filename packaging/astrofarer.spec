@@ -14,8 +14,6 @@ Summary:        File manager for the COSMIC desktop
 License:        GPL-3.0-only
 URL:            https://github.com/IllyaYalovyy/astrofarer
 Source0:        astrofarer-%{version}.tar.gz
-# The crates in Cargo.lock, as package builders have no network
-Source1:        astrofarer-%{version}-vendor.tar.zst
 
 BuildRequires:  cargo >= 1.95
 BuildRequires:  rust >= 1.95
@@ -24,7 +22,6 @@ BuildRequires:  desktop-file-utils
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
 BuildRequires:  just
-BuildRequires:  zstd
 BuildRequires:  pkgconfig(glib-2.0)
 BuildRequires:  pkgconfig(xkbcommon)
 
@@ -42,11 +39,12 @@ Independent file manager for the COSMIC desktop. Includes the Astrofarer
 application and thumbnailer.
 
 %prep
-%autosetup -a 1
+%autosetup
 
 %build
-export ASTROFARER_BUILD_ID="%{astrofarer_build_id}"
-just build-release --frozen
+# A checkout tells its own identity
+[ -e .git ] || export ASTROFARER_BUILD_ID="%{astrofarer_build_id}"
+just build-release --locked
 
 %install
 just rootdir="%{buildroot}" install
