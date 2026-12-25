@@ -1,3 +1,9 @@
+astrofarer (1.18.3) noble; urgency=medium
+
+  * See /CHANGELOG.md in the source for the changes in 1.18.3.
+
+ -- Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>  Fri, 25 Dec 2026 03:17:28 +0000
+
 astrofarer (1.11.1) noble; urgency=medium
 
   * Package Astrofarer with its own executables and desktop identity.
