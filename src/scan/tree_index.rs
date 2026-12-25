@@ -768,9 +768,10 @@ mod tests {
         assert_eq!(hidden_too.earlier_entries(|_| true).count(), 0);
     }
 
-    /// Waits until `tree` is complete or its memory is used up.
+    /// Waits until `tree` is complete or its memory is used up, and its thread has ended,
+    /// which until then keeps the memory of the index.
     fn settle(tree: &TreeIndex) {
-        while lock(&tree.walk.state).finished.is_none() {
+        while lock(&tree.walk.state).finished.is_none() || Arc::strong_count(&tree.walk) > 1 {
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -857,5 +858,34 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(lengths, [PART_NAMES, 1]);
         assert_eq!(listed(&tree, dir.path()).len(), PART_NAMES + 1);
+    }
+
+    /// A thread that finds no index left to drop must wait for the one being dropped.
+    #[test]
+    fn threads_that_need_memory_at_once_all_get_it() {
+        let dir = wide_tree();
+        for _ in 0..50 {
+            let whole = memory(usize::MAX);
+            let tree = TreeIndex::open_in(whole, dir.path(), false);
+            settle(&tree);
+            let limit = whole.used();
+            drop(tree);
+            whole.set_limit(limit);
+            let start = std::sync::Barrier::new(4);
+            thread::scope(|scope| {
+                let threads: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            let reserved = whole.reserve(limit / 4);
+                            let got = reserved.is_some();
+                            start.wait();
+                            got
+                        })
+                    })
+                    .collect();
+                assert!(threads.into_iter().all(|thread| thread.join().unwrap()));
+            });
+        }
     }
 }

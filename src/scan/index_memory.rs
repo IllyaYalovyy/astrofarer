@@ -51,23 +51,32 @@ impl IndexMemory {
     /// Reserves `bytes`, for which earlier indexes may be dropped. `None` if there is not
     /// enough room even so.
     pub(super) fn reserve(&'static self, bytes: usize) -> Option<Reserved> {
-        loop {
-            let limit = self.limit.load(Ordering::Relaxed);
-            let reserved = self
-                .used
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(bytes).filter(|&used| used <= limit)
-                });
-            if reserved.is_ok() {
-                return Some(Reserved {
-                    memory: self,
-                    bytes,
-                });
-            }
-            if !self.forget_oldest() {
-                return None;
-            }
+        if let Some(reserved) = self.reserve_free(bytes) {
+            return Some(reserved);
         }
+        // Held until there is room: another thread may be dropping the last index, whose
+        // memory is free only after that.
+        let mut retained = self.retained();
+        loop {
+            if let Some(reserved) = self.reserve_free(bytes) {
+                return Some(reserved);
+            }
+            drop(retained.pop_front()?);
+        }
+    }
+
+    /// Reserves `bytes` if they are free.
+    fn reserve_free(&'static self, bytes: usize) -> Option<Reserved> {
+        let limit = self.limit.load(Ordering::Relaxed);
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&used| used <= limit)
+            })
+            .ok()?;
+        Some(Reserved {
+            memory: self,
+            bytes,
+        })
     }
 
     fn retained(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<Walk>>> {
