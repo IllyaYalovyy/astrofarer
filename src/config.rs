@@ -295,6 +295,8 @@ pub struct Config {
     pub search_memory_mb: u16,
     pub tab: TabConfig,
     pub type_to_search: TypeToSearch,
+    /// Let content searches ask the desktop's file indexer
+    pub use_desktop_index: bool,
     /// Compare copied files with their sources, before a move removes them
     pub verify_copies: bool,
 }
@@ -384,6 +386,7 @@ impl Default for Config {
             search_memory_mb: DEFAULT_SEARCH_MEMORY_MB,
             tab: TabConfig::default(),
             type_to_search: TypeToSearch::Recursive,
+            use_desktop_index: false,
             verify_copies: false,
         }
     }

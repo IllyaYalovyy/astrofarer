@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.16.1"
+version = "1.17.0"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -18,6 +18,8 @@ icu = { version = "2.4.0", features = ["compiled_data"] }
 cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", optional = true }
 cosmic-mime-apps = { git = "https://github.com/pop-os/cosmic-mime-apps.git", optional = true }
 dirs = "7.0.0"
+# Reads documents that are not in UTF-8 when their contents are searched
+encoding_rs = "0.8"
 gio = { version = "0.22", optional = true }
 glib = { version = "0.22", optional = true }
 # Reads the status of working trees in this process, so that no command a repository

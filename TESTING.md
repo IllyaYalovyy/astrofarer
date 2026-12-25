@@ -158,7 +158,9 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] With poppler-utils installed, `content:"quarterly budget"` also finds a text PDF containing it. Without
       `pdftotext` on `PATH`, the same search still finds the text files and notes under the results that PDFs were
       not searched.
-- [ ] With LocalSearch running and indexing a disposable folder (outside hidden folders), add a `.odt` containing
+- [ ] In a folder with an EPUB, a `.docx`, an `.odt` and an RTF file made by real programs, `content:` with a
+      phrase from each finds that file.
+- [ ] With Settings -> Use the desktop's search index on, and LocalSearch running and indexing a disposable folder (outside hidden folders), add a `.odt` containing
       "quarterly budget": `content:"quarterly budget"` in that folder finds it and the text files; the log says
       `LocalSearch matched N files under <folder> in <duration>` (match the folder path after `under`).
       While the index is slow, matching text files appear before that message. Repeat with 180 matching short

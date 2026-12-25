@@ -524,6 +524,7 @@ pub enum Message {
     SetShowRecents(bool),
     SetTypeToSearch(TypeToSearch),
     SetSearchMemory(u16),
+    SetUseDesktopIndex(bool),
     SetVerifyCopies(bool),
     SystemThemeModeChange,
     Size(window::Id, Size),
@@ -2619,6 +2620,7 @@ impl App {
 
     fn update_config(&mut self) -> Task<Message> {
         crate::scan::set_index_memory(self.config.search_memory_mb);
+        crate::scan::set_use_desktop_index(self.config.use_desktop_index);
         self.update_nav_model();
         // Tabs are collected first to placate the borrowck
         let tabs: Box<[_]> = self.tab_model.iter().collect();
@@ -3335,6 +3337,11 @@ impl App {
                         .toggler(self.config.verify_copies, Message::SetVerifyCopies)
                 })
                 .add({
+                    settings::item::builder(fl!("use-desktop-index"))
+                        .description(fl!("use-desktop-index-description"))
+                        .toggler(self.config.use_desktop_index, Message::SetUseDesktopIndex)
+                })
+                .add({
                     settings::item::builder(fl!("search-memory"))
                         .description(fl!("search-memory-description"))
                         .control(widget::dropdown(
@@ -3800,6 +3807,7 @@ impl Application for App {
             core.set_auto_blur(Auto::Window | Auto::Popup);
         }
         crate::scan::set_index_memory(flags.config.search_memory_mb);
+        crate::scan::set_use_desktop_index(flags.config.use_desktop_index);
         let mut app = Self {
             core,
             about,
@@ -5978,6 +5986,10 @@ impl Application for App {
             }
             Message::SetTypeToSearch(type_to_search) => {
                 config_set!(type_to_search, type_to_search);
+                return self.update_config();
+            }
+            Message::SetUseDesktopIndex(use_desktop_index) => {
+                config_set!(use_desktop_index, use_desktop_index);
                 return self.update_config();
             }
             Message::SetSearchMemory(megabytes) => {

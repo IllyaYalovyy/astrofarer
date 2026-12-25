@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::item::SearchItem;
 use crate::location::SearchLocation;
+use crate::scan::document::{self, DocumentKind};
 use crate::scan::filter::{TimeRange, kind_extensions, split_words, unquote};
 use crate::scan::local_search::{self, IndexedContent};
 use crate::scan::search_feed::MAX_SEARCH_RESULTS;
@@ -348,12 +349,22 @@ impl<'a> ContentReader<'a> {
                 None => Ok(None),
             };
         }
-        contains_phrases(
-            io::Cursor::new(head).chain(file),
-            phrases,
-            self.cancelled,
-            true,
-        )
+        let kind = DocumentKind::of(path, &head);
+        // Those who write markup search for it too
+        let as_stored = !matches!(kind, Some(DocumentKind::Zip(_)))
+            && contains_phrases(
+                io::Cursor::new(head).chain(file),
+                phrases,
+                self.cancelled,
+                true,
+            )?;
+        let Some(kind) = kind.filter(|_| !as_stored) else {
+            return Ok(Some(as_stored));
+        };
+        let mut found = vec![false; phrases.len()];
+        document::search_text(fs::File::open(path)?, kind, self.cancelled, |text| {
+            find_phrases(text, phrases, &mut found, self.cancelled, false)
+        })
         .map(Some)
     }
 
@@ -427,8 +438,20 @@ impl<'a> ContentReader<'a> {
 /// chunk holding a NUL byte, which marks binary data. Returns `Ok(false)` once
 /// `cancelled` is set.
 fn contains_phrases(
+    reader: impl Read,
+    phrases: &[ContentPhrase],
+    cancelled: &AtomicBool,
+    text_only: bool,
+) -> io::Result<bool> {
+    let mut found = vec![false; phrases.len()];
+    find_phrases(reader, phrases, &mut found, cancelled, text_only)
+}
+
+/// [`contains_phrases`] for one of several parts, noting in `found` which phrases were found.
+fn find_phrases(
     mut reader: impl Read,
     phrases: &[ContentPhrase],
+    found: &mut [bool],
     cancelled: &AtomicBool,
     text_only: bool,
 ) -> io::Result<bool> {
@@ -439,7 +462,6 @@ fn contains_phrases(
         .max()
         .unwrap_or(0)
         .saturating_sub(1);
-    let mut found = vec![false; phrases.len()];
     let mut buf = Vec::with_capacity(CONTENT_CHUNK + overlap);
     loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -509,8 +531,8 @@ impl<'a> EntryFacts<'a> {
 ///   and drop folders.
 /// - `modified` and `created` are followed by a [`TimeRange`].
 /// - `in:FOLDER` keeps what is anywhere below a folder of that name.
-/// - `content:WORD` or `content:"a phrase"` keeps plain text files and PDFs
-///   containing it, ignoring case; only these words read files, and PDFs only
+/// - `content:WORD` or `content:"a phrase"` keeps plain text files, PDFs and
+///   the documents of [`DocumentKind`] containing it, ignoring case; only these words read files, and PDFs only
 ///   with [`PDF_EXTRACTOR`] installed.
 ///
 /// `-` before a plain word, `type:`, a kind or `in:` drops what matches it.
@@ -1101,7 +1123,13 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
         cancelled,
         progress,
         || find_program(PDF_EXTRACTOR),
-        |root, phrases| local_search::query(None, root, phrases, cancelled),
+        |root, phrases| {
+            if local_search::uses_desktop_index() {
+                local_search::query(None, root, phrases, cancelled)
+            } else {
+                IndexedContent::default()
+            }
+        },
         callback,
     )
 }
@@ -1547,6 +1575,70 @@ mod tests {
         if fs::metadata(root).unwrap().created().is_ok() {
             assert_eq!(search(root, "created<1h"), ["new.txt", "old.txt"]);
         }
+    }
+
+    #[test]
+    fn documents_are_searched_by_their_text() {
+        fn zip(path: PathBuf, parts: &[(&str, &str)]) {
+            let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            for (name, text) in parts {
+                let options = zip::write::SimpleFileOptions::default();
+                zip.start_file(*name, options).unwrap();
+                io::Write::write_all(&mut zip, text.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Split by markup, so that the stored bytes do not hold the phrase
+        let html = "<p>annual bud<b>get</b></p>";
+        zip(
+            root.join("book.epub"),
+            &[
+                ("a.xhtml", "<p>annual</p>"),
+                ("b.xhtml", html),
+                ("c.css", "stylish"),
+            ],
+        );
+        zip(root.join("book.fb2.zip"), &[("book.fb2", html)]);
+        zip(
+            root.join("letter.docx"),
+            &[("word/document.xml", html), ("word/styles.xml", "stylish")],
+        );
+        zip(root.join("sheet.xlsx"), &[("xl/sharedStrings.xml", html)]);
+        zip(root.join("talk.pptx"), &[("ppt/slides/slide1.xml", html)]);
+        zip(
+            root.join("text.odt"),
+            &[("content.xml", html), ("meta.xml", "stylish")],
+        );
+        zip(root.join("other.zip"), &[("content.xml", html)]);
+        fs::write(root.join("page.html"), html).unwrap();
+        fs::write(root.join("note.rtf"), r"{\rtf1 annual bud{\b get}}").unwrap();
+        fs::write(root.join("broken.docx"), b"PK\x03\x04 annual budget").unwrap();
+
+        assert_eq!(
+            search(root, "content:\"annual budget\""),
+            [
+                "book.epub",
+                "book.fb2.zip",
+                "letter.docx",
+                "note.rtf",
+                "page.html",
+                "sheet.xlsx",
+                "talk.pptx",
+                "text.odt"
+            ]
+        );
+        assert_eq!(
+            search(root, "content:budget type:epub,odt"),
+            ["book.epub", "text.odt"]
+        );
+        assert!(search(root, "content:stylish").is_empty());
+        assert_eq!(
+            search(root, "content:<b>get"),
+            ["page.html"],
+            "markup is found as stored"
+        );
     }
 
     /// Selecting all results to delete them must not take the searched folder with them.

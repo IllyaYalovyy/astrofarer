@@ -7,6 +7,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `content:` also searches the text of EPUB and FB2 books, Word, Excel and PowerPoint
+  files (`.docx`, `.xlsx`, `.pptx`), OpenDocument files, HTML pages and RTF files,
+  without any other program. Files with a password are left out.
 - Searches can be narrowed down further, and all filters can be combined:
   - `modified<6h` finds what changed in the last 6 hours and `modified>30d` what did
     not change for 30 days (`m`, `h`, `d`, `w`, `y`). `created` works the same.
@@ -169,6 +172,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Content searches no longer ask LocalSearch, the desktop's file indexer, unless
+  **Settings -> Use the desktop's search index** is on. Astrofarer reads the files itself.
 - The words of a search are found in any order: `annual report` also finds
   "Report annual.txt". Put them in quotes, `"annual report"`, to find them exactly so.
   This also applies to saved searches.

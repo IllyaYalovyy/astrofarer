@@ -266,6 +266,26 @@ fn tab_shows(tab: &Tab, text: &str) -> bool {
 }
 
 #[test]
+fn the_desktop_index_is_asked_only_if_chosen() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    assert!(!app.config.use_desktop_index);
+    let found = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        cosmic::iced::Size::new(480.0, 1600.0),
+        app.settings(),
+    )
+    .find("Use the desktop's search index".to_owned())
+    .is_ok();
+    assert!(found);
+    let _ = app.update(Message::SetUseDesktopIndex(true));
+    assert!(app.config.use_desktop_index);
+    let _ = app.update(Message::SetUseDesktopIndex(false));
+}
+
+#[test]
 fn the_memory_for_searching_can_be_chosen_in_the_settings() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _runtime = runtime.enter();

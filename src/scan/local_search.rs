@@ -37,6 +37,17 @@ const MAX_ANSWER_BYTES: usize = 64 << 20;
 /// The most columns a row of answers may have.
 const MAX_COLUMNS: usize = 64;
 
+static USE_DESKTOP_INDEX: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether content searches ask LocalSearch, if it runs, before reading files.
+pub fn set_use_desktop_index(use_it: bool) {
+    USE_DESKTOP_INDEX.store(use_it, Ordering::Relaxed);
+}
+
+pub(super) fn uses_desktop_index() -> bool {
+    USE_DESKTOP_INDEX.load(Ordering::Relaxed)
+}
+
 /// The files of one folder whose indexed text contains every phrase, with
 /// their modification times in whole seconds since the Unix epoch; empty
 /// when LocalSearch was not asked or could not answer.
