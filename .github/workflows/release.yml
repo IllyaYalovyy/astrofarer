@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: python3 scripts/release.py notes "$GITHUB_REF_NAME" > notes.md
+      - run: scripts/release.sh notes "$GITHUB_REF_NAME" > notes.md
       - uses: actions/upload-artifact@v4
         with:
           name: release-notes

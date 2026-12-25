@@ -30,7 +30,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           TIP: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 scripts/check-version.py --commits "$BASE" "$TIP"
+        run: scripts/check-version.sh --commits "$BASE" "$TIP"
 
   fmt:
     name: Format

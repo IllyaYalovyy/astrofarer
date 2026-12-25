@@ -137,3 +137,19 @@ vendor:
 vendor-extract:
     rm -rf vendor
     tar pxf vendor.tar
+
+# Builds the RPM for this Fedora release
+rpm:
+    ./scripts/package-rpm.sh
+
+# Builds the DEB, on Pop!_OS or Ubuntu 24.04
+deb:
+    ./scripts/package-deb.sh
+
+# Sets the version, dates the changelog and commits that
+release version:
+    ./scripts/release.sh prepare {{version}}
+
+# Pushes main and the release tag after asking, which publishes the packages
+publish:
+    ./scripts/release.sh publish

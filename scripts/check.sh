@@ -41,7 +41,7 @@ stage_test() {
 case "${1:-all}" in
     all)
         if [[ -n ${KTASK_BASE_COMMIT:-} ]]; then
-            python3 scripts/check-version.py --worktree "$KTASK_BASE_COMMIT"
+            scripts/check-version.sh --worktree "$KTASK_BASE_COMMIT"
         fi
         remove_stale_artifacts
         stage_fmt

@@ -162,14 +162,15 @@ pushes directly.
 
 ## Releases
 
-`packages.yml` builds the RPM and the DEB for every push to `main`. COPR builds the source
-RPM instead, with network access to download the crates.
+`packages.yml` builds the RPM and the DEB for every push to `main`; `just rpm` and
+`just deb` build them here. COPR builds the source RPM instead, with network access to
+download the crates.
 
 To publish a release:
 
-1. `python3 scripts/release.py prepare 1.15.0` sets the version and dates the changelog.
-2. Review and commit that, push `main` and wait for its checks.
-3. `git tag v1.15.0 && git push origin v1.15.0`
+1. `just release 1.19.0` sets the version, dates the changelog and commits that.
+2. Review the commit.
+3. `just publish` asks for confirmation, then pushes `main` and the tag `v1.19.0`.
 
 `release.yml` then checks that the tag matches the version, is on `main` and has a
 changelog section, and repeats Quality, Core safety and Packages. Only if all pass does it

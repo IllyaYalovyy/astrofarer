@@ -27,7 +27,7 @@ same checks for pushes to `main` and for proposed changes.
    version for a breaking change (`feat!:` or a `BREAKING CHANGE:` footer), a new
    minor version for `feat:`, a patch bump for anything else. ktask checks the candidate
    for an increase, and CI checks each new commit against its first parent and
-   its type. Both version checks use Python 3.11 or newer.
+   its type.
 5. **Record verification** in the linked issue or proposed change. Include the
    tests, evidence, and limitations described below.
 6. **User-visible changes add an entry** to the `Unreleased` section of
