@@ -148,8 +148,8 @@ impl SearchRun {
             self.tree.as_deref(),
             cancelled,
             progress,
-            |item| {
-                feed.push(item, FoundBy::Name);
+            |item, line| {
+                feed.push(item, line, FoundBy::Name);
                 true
             },
         );
@@ -162,8 +162,8 @@ impl SearchRun {
                 self.tree.as_deref(),
                 cancelled,
                 progress,
-                |item| {
-                    feed.push(item, FoundBy::Contents);
+                |item, line| {
+                    feed.push(item, line, FoundBy::Contents);
                     true
                 },
             ));

@@ -1255,7 +1255,7 @@ fn run_shown_search(app: &App) -> Vec<String> {
         None,
         &std::sync::atomic::AtomicBool::new(false),
         &crate::scan::SearchProgress::default(),
-        |item| {
+        |item, _| {
             if let crate::item::SearchItem::Path(path, ..) = item {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 found.lock().unwrap().push(name);

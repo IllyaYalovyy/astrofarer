@@ -3251,6 +3251,52 @@ async fn files_found_by_their_contents_are_listed_after_those_found_by_name() ->
 }
 
 #[tokio::test]
+async fn the_matching_line_is_shown_below_a_file_found_by_its_contents() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    fs::write(dir.path().join("budget.txt"), b"-")?;
+    fs::write(
+        dir.path().join("notes.txt"),
+        b"Agenda\nwe agreed on the Budget for 2027\n",
+    )?;
+    fs::write(
+        dir.path().join("scan.pdf"),
+        crate::scan::text_pdf(&["the quarterly budget"]),
+    )?;
+    let mut tab = content_search_tab(dir.path(), "budget");
+    tab.config.view = super::View::List;
+    let mut subscriptions = Subscriptions::new();
+    super::set_search_contents(true);
+    subscriptions.track(tab.subscription());
+    assert!(pump_search(&mut subscriptions, &mut tab, |_| false).await);
+    tab.size_opt.set(Some(COLUMNS_FRAME));
+
+    let shown = tab.column_sort().expect("items");
+    let lines: Vec<_> = shown
+        .iter()
+        .map(|(_, item)| {
+            let line = item.matching_line.as_ref()?;
+            Some([&*line.before, &line.found, &line.after].concat())
+        })
+        .collect();
+    assert_eq!(lines[0], None, "found by its name");
+    assert!(lines.contains(&Some("we agreed on the Budget for 2027".into())));
+    assert!(lines.contains(&Some("the quarterly budget".into())));
+
+    // The rows with a line are taller, and what is clicked is where it is drawn
+    tab_shows(&tab, "notes.txt", Some("search-matching-lines"));
+    let rects: Vec<_> = shown
+        .iter()
+        .map(|(_, item)| item.state.rect_opt.get().expect("a place"))
+        .collect();
+    assert!(rects[1].height > rects[0].height);
+    assert_eq!(rects[1].height, rects[2].height);
+    for pair in rects.windows(2) {
+        assert_eq!(pair[0].y + pair[0].height + 1.0, pair[1].y);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stopping_one_search_keeps_its_results_labelled_and_the_other_running() -> io::Result<()> {
     const STOPPED_FILES: usize = 200;
     const OTHER_FILES: usize = 40;

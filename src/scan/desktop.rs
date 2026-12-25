@@ -89,6 +89,7 @@ pub fn scan_desktop(
             icon_handle_list_condensed,
             thumbnail_opt: Some(ItemThumbnail::NotImage),
             countable: false,
+            matching_line: None,
             state: ItemState::default(),
         });
     }

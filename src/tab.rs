@@ -67,7 +67,7 @@ use crate::large_image::{
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
 use crate::path_bar::Places;
-use crate::scan::SearchOutcome;
+use crate::scan::{MatchingLine, SearchOutcome};
 use crate::templates::Templates;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
@@ -203,6 +203,23 @@ fn button_style(
         hovered: Box::new(move |focused, theme| button_appearance(theme, look, focused)),
         pressed: Box::new(move |focused, theme| button_appearance(theme, look, focused)),
     }
+}
+
+/// The line that a search found in a file, with the found text in bold.
+fn matching_line_view(line: &MatchingLine) -> Element<'static, Message> {
+    let spans: Vec<text::Span<'static, ()>> = vec![
+        cosmic::iced::widget::span(line.before.clone()),
+        cosmic::iced::widget::span(line.found.clone()).font(cosmic::font::bold()),
+        cosmic::iced::widget::span(line.after.clone()),
+    ];
+    let line = cosmic::iced::widget::rich_text(spans)
+        .size(12)
+        .font(cosmic::font::default())
+        .wrapping(text::Wrapping::None);
+    widget::container(line)
+        .width(Length::Fill)
+        .clip(true)
+        .into()
 }
 
 /// Text of an item marked as different from the other pane of a split view:
@@ -4107,6 +4124,9 @@ impl Tab {
                         Some(path) => path.display().to_string(),
                         None => item.name.clone(),
                     };
+                    if let Some(line) = &item.matching_line {
+                        tooltip = format!("{tooltip}\n{}{}{}", line.before, line.found, line.after);
+                    }
                     let git_badge = self.git_badge(item);
                     let descriptions = [
                         difference.description(),
@@ -4365,7 +4385,7 @@ impl Tab {
             condensed,
             is_search,
             icon_size,
-            row_height,
+            ..
         } = self.list_metrics();
         let layout = self.arrange_list();
 
@@ -4620,9 +4640,10 @@ impl Tab {
                                 )
                                 .into(),
                             ])
+                            .extend(item.matching_line.as_ref().map(matching_line_view))
                             .into(),
                         ])
-                        .height(Length::Fixed(f32::from(row_height)))
+                        .height(Length::Fixed(item_rect.height))
                         .align_y(Alignment::Center)
                         .spacing(space_xxs)
                     } else if is_search {
@@ -4646,11 +4667,12 @@ impl Tab {
                                 ))
                                 .into(),
                             ])
+                            .extend(item.matching_line.as_ref().map(matching_line_view))
                             .width(Length::Fill)
                             .into(),
                         ])
                         .extend(column_cells())
-                        .height(Length::Fixed(f32::from(row_height)))
+                        .height(Length::Fixed(item_rect.height))
                         .align_y(Alignment::Center)
                         .spacing(space_xxs)
                     } else {
@@ -4661,7 +4683,7 @@ impl Tab {
                                 .into(),
                         ])
                         .extend(column_cells())
-                        .height(Length::Fixed(f32::from(row_height)))
+                        .height(Length::Fixed(item_rect.height))
                         .align_y(Alignment::Center)
                         .spacing(space_xxs)
                     };
@@ -4705,9 +4727,7 @@ impl Tab {
 
                     if item.state.selected || !drag_items.is_empty() {
                         let dnd_row = if !item.state.selected {
-                            Element::from(
-                                space::vertical().height(Length::Fixed(f32::from(row_height))),
-                            )
+                            Element::from(space::vertical().height(Length::Fixed(item_rect.height)))
                         } else if condensed {
                             widget::row::with_children([
                                 widget::icon::icon(item.icon_handle_list_condensed.clone())
@@ -4782,7 +4802,7 @@ impl Tab {
                 } else {
                     widget::column::with_capacity(0)
                         .width(Length::Fill)
-                        .height(Length::Fixed(f32::from(row_height)))
+                        .height(Length::Fixed(item_rect.height))
                         .into()
                 };
 

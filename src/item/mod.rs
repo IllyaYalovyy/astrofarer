@@ -18,6 +18,7 @@ use crate::file_details::FileDetails;
 use crate::format_time::{date_time_formatter, format_time, time_formatter};
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
+use crate::scan::MatchingLine;
 use crate::tab::{
     MODE_NAMES, MODE_SHIFT_GROUP, MODE_SHIFT_OTHER, MODE_SHIFT_USER, Message, THUMBNAIL_SIZE,
     get_mode_part, set_mode_part, text_editor_class,
@@ -422,6 +423,7 @@ pub fn item_from_gvfs_info(path: PathBuf, info: GvfsInfo, sizes: IconSizes) -> I
             None
         },
         countable,
+        matching_line: None,
         state: ItemState::default(),
     }
 }
@@ -531,6 +533,7 @@ pub fn item_from_entry(
         icon_handle_list_condensed,
         thumbnail_opt: remote.then_some(ItemThumbnail::NotImage),
         countable,
+        matching_line: None,
         state: ItemState::default(),
     }
 }
@@ -639,6 +642,8 @@ pub struct Item {
     pub thumbnail_opt: Option<ItemThumbnail>,
     /// A local folder whose contents Details can count when asked.
     pub countable: bool,
+    /// The text that a search found in it.
+    pub matching_line: Option<MatchingLine>,
     pub state: ItemState,
 }
 

@@ -132,6 +132,7 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
         icon_handle_list_condensed,
         thumbnail_opt: (!can_thumbnail).then_some(ItemThumbnail::NotImage),
         countable: false,
+        matching_line: None,
         state: ItemState::default(),
     }
 }

@@ -19,6 +19,9 @@ use crate::{fl, mouse_area};
 /// Height of a section header.
 pub(super) const GROUP_HEADER_HEIGHT: u16 = 32;
 
+/// Height that a line of text found in a file adds to its row.
+const MATCHING_LINE_HEIGHT: u16 = 18;
+
 /// The sizes the list view draws with at the current view width.
 pub(super) struct ListMetrics {
     pub condensed: bool,
@@ -196,7 +199,11 @@ impl Tab {
                 }
             }
 
-            let rect = place(&mut y, row_height);
+            let line_height = item
+                .matching_line
+                .as_ref()
+                .map_or(0, |_| MATCHING_LINE_HEIGHT);
+            let rect = place(&mut y, row_height + f32::from(line_height));
             item.state.pos_opt.set(Some((row, 0)));
             item.state.rect_opt.set(Some(rect));
             row += 1;

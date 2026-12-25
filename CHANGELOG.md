@@ -12,6 +12,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   some there and the others in the name. This leaves out words shorter than 3 letters,
   files over 64 MB and network drives, where `content:` still searches everything.
   **Settings -> Search inside files** turns it off.
+- Filters may have spaces around their value, as in `content: word`, `in: reports` or
+  `size > 5MB`.
+- In list view, a file found by its contents shows the line with the found words. In grid
+  view the line is in the tooltip.
 - The details pane shows what a file says about itself:
   - Images: dimensions, color depth, and from Exif data when, where and with what camera,
     lens and exposure a photo was taken.

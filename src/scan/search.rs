@@ -2,8 +2,10 @@ use jiff::Zoned;
 use regex::Regex;
 use rustc_hash::FxHashMap;
 use rustix::process::{Pid, Signal, kill_process};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,6 +19,7 @@ use crate::location::SearchLocation;
 use crate::scan::document::{self, DocumentKind};
 use crate::scan::filter::{TimeRange, kind_extensions, split_words, unquote};
 use crate::scan::local_search::{self, IndexedContent};
+use crate::scan::matching_line::{BYTES_AFTER, BYTES_BEFORE, MatchingLine};
 use crate::scan::search_feed::MAX_SEARCH_RESULTS;
 use crate::scan::tree_index::{IndexedFolder, POLL, TreeIndex};
 use crate::scan::uri_to_path;
@@ -117,6 +120,38 @@ fn parse_folder(word: &str) -> Option<String> {
     let (filter, folder) = word.split_once(':')?;
     let folder = unquote(folder).trim_end_matches('/');
     (filter.eq_ignore_ascii_case("in") && !folder.is_empty()).then(|| folder.to_lowercase())
+}
+
+/// Takes the first of `words`, with those after it that belong to the same filter: in
+/// `content: word` or `size > 5MB` spaces are around the value.
+fn take_spaced_filter<'a>(words: &mut &[&'a str], now: &Zoned) -> Cow<'a, str> {
+    const FILTERS: [&str; 8] = [
+        "content", "type", "in", "name", "regex", "size", "modified", "created",
+    ];
+    const SIGNS: [char; 4] = [':', '<', '>', '='];
+    let is_filter = |word: &str| SearchQuery::default().add_filter(word, now);
+
+    let first = words[0];
+    let plain = first.strip_prefix('-').unwrap_or(first);
+    let filter = plain.trim_end_matches(SIGNS).to_ascii_lowercase();
+    if FILTERS.contains(&filter.as_str()) {
+        let mut joined = plain.to_string();
+        for (position, word) in words.iter().enumerate().skip(1) {
+            let continues = joined.ends_with(SIGNS) || word.starts_with(['<', '>']);
+            // `content: type:pdf` has no text to look for yet
+            if !continues || word.starts_with('-') || is_filter(word) {
+                break;
+            }
+            joined.push_str(word);
+            if is_filter(&joined) {
+                *words = &words[position + 1..];
+                let sign = &first[..first.len() - plain.len()];
+                return Cow::Owned(format!("{sign}{joined}"));
+            }
+        }
+    }
+    *words = &words[1..];
+    Cow::Borrowed(first)
 }
 
 /// Parses `name:PATTERN`, where `*` stands for any text and `?` for any character of the
@@ -322,13 +357,13 @@ impl<'a> ContentReader<'a> {
         }
     }
 
-    /// Whether the regular file at `path` matches the index or its own text.
+    /// What makes the regular file at `path` match: the index or its own text.
     fn entry_contains(
         &self,
         path: &Path,
         metadata: &fs::Metadata,
         phrases: &[&ContentPhrase],
-    ) -> bool {
+    ) -> Option<ContentMatch> {
         #[cfg(test)]
         throttle::wait(path, self.cancelled);
         // The index cannot rule a file out: its extracted text may omit markup.
@@ -338,12 +373,12 @@ impl<'a> ContentReader<'a> {
             .is_some_and(|index| index.contains(path, metadata))
         {
             self.indexed_answers.fetch_add(1, Ordering::Relaxed);
-            return true;
+            return Some(ContentMatch::default());
         }
         let pdf_skipped = match self.file_contains(path, phrases) {
-            Ok(Some(true)) => return true,
-            Ok(Some(false)) => false,
-            Ok(None) => true,
+            Ok(Answer::Found(found)) => return Some(found),
+            Ok(Answer::Missing) => false,
+            Ok(Answer::NoExtractor) => true,
             Err(err) => {
                 log::debug!("failed to search contents of {}: {}", path.display(), err);
                 false
@@ -359,7 +394,7 @@ impl<'a> ContentReader<'a> {
         }
         if let Some(index) = self.indexed.get() {
             if index.contains(path, metadata) {
-                return true;
+                return Some(ContentMatch::default());
             }
             if pdf_skipped {
                 self.pdf_skipped.store(true, Ordering::Relaxed);
@@ -370,11 +405,15 @@ impl<'a> ContentReader<'a> {
                 pdf_skipped,
             });
         }
-        false
+        None
     }
 
     /// Publishes the index for future reads and revisits earlier misses.
-    fn apply_index(&self, indexed: IndexedContent, callback: &impl Fn(SearchItem) -> bool) {
+    fn apply_index(
+        &self,
+        indexed: IndexedContent,
+        callback: &impl Fn(SearchItem, Option<MatchingLine>) -> bool,
+    ) {
         self.indexed.set(indexed).unwrap();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         self.answered.notify_all();
@@ -390,7 +429,7 @@ impl<'a> ContentReader<'a> {
                 && let Some(name) = path.file_name().and_then(|name| name.to_str())
             {
                 let name = name.to_owned();
-                if !callback(SearchItem::Path(entry.path, name, metadata)) {
+                if !callback(SearchItem::Path(entry.path, name, metadata), None) {
                     break;
                 }
             } else if entry.pdf_skipped {
@@ -401,9 +440,8 @@ impl<'a> ContentReader<'a> {
 
     /// Whether the regular file at `path` contains every phrase. A PDF is
     /// searched in the text its extractor prints; any other file only if it is
-    /// plain text. Returns `Ok(None)` if a PDF needs a missing extractor, or
-    /// `Ok(Some(false))` once the search is cancelled.
-    fn file_contains(&self, path: &Path, phrases: &[&ContentPhrase]) -> io::Result<Option<bool>> {
+    /// plain text or a document.
+    fn file_contains(&self, path: &Path, phrases: &[&ContentPhrase]) -> io::Result<Answer> {
         let mut file = fs::File::open(path)?;
         let mut head = Vec::with_capacity(PDF_MAGIC.len());
         file.by_ref()
@@ -412,27 +450,25 @@ impl<'a> ContentReader<'a> {
         if head == PDF_MAGIC {
             drop(file);
             return match &self.pdf_extractor {
-                Some(extractor) => self.pdf_contains(path, phrases, extractor).map(Some),
-                None => Ok(None),
+                Some(extractor) => self.pdf_contains(path, phrases, extractor),
+                None => Ok(Answer::NoExtractor),
             };
         }
         let kind = DocumentKind::of(path, &head);
+        if let Some(kind) = kind {
+            let mut finder = Finder::new(phrases);
+            let text = fs::File::open(path)?;
+            let read = document::search_text(text, kind, self.cancelled, |part| {
+                finder.read(part, self.cancelled, false)
+            });
+            if matches!(kind, DocumentKind::Zip(_)) || matches!(read, Ok(true)) {
+                return read.map(|_| finder.answer());
+            }
+        }
         // Those who write markup search for it too
-        let as_stored = !matches!(kind, Some(DocumentKind::Zip(_)))
-            && contains_phrases(
-                io::Cursor::new(head).chain(file),
-                phrases,
-                self.cancelled,
-                true,
-            )?;
-        let Some(kind) = kind.filter(|_| !as_stored) else {
-            return Ok(Some(as_stored));
-        };
-        let mut found = vec![false; phrases.len()];
-        document::search_text(fs::File::open(path)?, kind, self.cancelled, |text| {
-            find_phrases(text, phrases, &mut found, self.cancelled, false)
-        })
-        .map(Some)
+        let mut finder = Finder::new(phrases);
+        finder.read(io::Cursor::new(head).chain(file), self.cancelled, true)?;
+        Ok(finder.answer())
     }
 
     /// Whether the text of the PDF at `path` contains every phrase. The extractor is
@@ -442,7 +478,7 @@ impl<'a> ContentReader<'a> {
         path: &Path,
         phrases: &[&ContentPhrase],
         extractor: &Path,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Answer> {
         // A relative path starting with `-` would be read as an option.
         let path = if path.is_absolute() {
             path.to_path_buf()
@@ -480,7 +516,10 @@ impl<'a> ContentReader<'a> {
                     }
                 }
             });
-            let found = contains_phrases(stdout, phrases, self.cancelled, false);
+            let mut finder = Finder::new(phrases);
+            let found = finder
+                .read(stdout, self.cancelled, false)
+                .map(|_| finder.answer());
             drop(done_tx);
             found
         });
@@ -488,7 +527,8 @@ impl<'a> ContentReader<'a> {
         let _ = child.kill();
         let status = child.wait()?;
         let found = found?;
-        if !found && !status.success() && !self.cancelled.load(Ordering::Relaxed) {
+        if found == Answer::Missing && !status.success() && !self.cancelled.load(Ordering::Relaxed)
+        {
             log::debug!(
                 "{} failed for {}: {}",
                 extractor.display(),
@@ -500,63 +540,114 @@ impl<'a> ContentReader<'a> {
     }
 }
 
-/// Whether `reader` yields every phrase. It is read in chunks, so its size does
-/// not matter. With `text_only`, reading stops without a match at the first
-/// chunk holding a NUL byte, which marks binary data. Returns `Ok(false)` once
-/// `cancelled` is set.
-fn contains_phrases(
-    reader: impl Read,
-    phrases: &[&ContentPhrase],
-    cancelled: &AtomicBool,
-    text_only: bool,
-) -> io::Result<bool> {
-    let mut found = vec![false; phrases.len()];
-    find_phrases(reader, phrases, &mut found, cancelled, text_only)
+/// What a search found in the contents of an entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ContentMatch {
+    /// The line with the first phrase found, unless the contents were not read here.
+    line: Option<MatchingLine>,
 }
 
-/// [`contains_phrases`] for one of several parts, noting in `found` which phrases were found.
-fn find_phrases(
-    mut reader: impl Read,
-    phrases: &[&ContentPhrase],
-    found: &mut [bool],
-    cancelled: &AtomicBool,
-    text_only: bool,
-) -> io::Result<bool> {
-    // Keep enough of the previous chunk to find a phrase split across chunks.
-    let overlap = phrases
-        .iter()
-        .map(|phrase| phrase.max_len)
-        .max()
-        .unwrap_or(0)
-        .saturating_sub(1);
-    let mut buf = Vec::with_capacity(CONTENT_CHUNK + overlap);
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(false);
+/// The answer of reading a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answer {
+    Found(ContentMatch),
+    /// Also once the search is cancelled.
+    Missing,
+    /// It is a PDF, and no extractor is installed.
+    NoExtractor,
+}
+
+/// The phrases found so far in the parts of a file.
+struct Finder<'a> {
+    phrases: &'a [&'a ContentPhrase],
+    found: Vec<bool>,
+    line: Option<MatchingLine>,
+}
+
+impl<'a> Finder<'a> {
+    fn new(phrases: &'a [&'a ContentPhrase]) -> Self {
+        Self {
+            phrases,
+            found: vec![false; phrases.len()],
+            line: None,
         }
-        let kept = buf.len();
-        buf.resize(kept + CONTENT_CHUNK, 0);
-        let read = match reader.read(&mut buf[kept..]) {
-            Ok(read) => read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+    }
+
+    fn found_all(&self) -> bool {
+        self.found.iter().all(|found| *found)
+    }
+
+    fn answer(self) -> Answer {
+        if self.found_all() {
+            Answer::Found(ContentMatch { line: self.line })
+        } else {
+            Answer::Missing
+        }
+    }
+
+    /// Reads one part until every phrase was found, and returns whether that is so. It is
+    /// read in chunks, so its size does not matter. With `text_only`, reading stops at the
+    /// first chunk holding a NUL byte, which marks binary data. Setting `cancelled` stops
+    /// it too.
+    fn read(
+        &mut self,
+        mut reader: impl Read,
+        cancelled: &AtomicBool,
+        text_only: bool,
+    ) -> io::Result<bool> {
+        // Keep enough of the previous chunk to find a phrase split across chunks and to
+        // show what is before it.
+        let overlap = self
+            .phrases
+            .iter()
+            .map(|phrase| phrase.max_len)
+            .max()
+            .unwrap_or(0)
+            .max(BYTES_BEFORE);
+        let mut buf = Vec::with_capacity(CONTENT_CHUNK + overlap);
+        // Where the phrase to show is, until the rest of its line was read
+        let mut to_show: Option<Range<usize>> = None;
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let kept = buf.len();
+            buf.resize(kept + CONTENT_CHUNK, 0);
+            let read = match reader.read(&mut buf[kept..]) {
+                Ok(read) => read,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    buf.truncate(kept);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            buf.truncate(kept + read);
+            let ended = read == 0 || (text_only && buf[kept..].contains(&0));
+            if ended {
                 buf.truncate(kept);
-                continue;
+            } else {
+                for (phrase, found) in self.phrases.iter().zip(&mut self.found) {
+                    if !*found && let Some(place) = phrase.regex.find(&buf) {
+                        *found = true;
+                        if self.line.is_none() && to_show.is_none() {
+                            to_show = Some(place.range());
+                        }
+                    }
+                }
             }
-            Err(err) => return Err(err),
-        };
-        buf.truncate(kept + read);
-        if read == 0 || (text_only && buf[kept..].contains(&0)) {
-            return Ok(false);
-        }
-        for (phrase, found) in phrases.iter().zip(found.iter_mut()) {
-            if !*found && phrase.regex.is_match(&buf) {
-                *found = true;
+            if let Some(place) = to_show.take_if(|place| {
+                let rest = &buf[place.end..];
+                ended || rest.len() >= BYTES_AFTER || rest.contains(&b'\n')
+            }) {
+                self.line = Some(MatchingLine::new(&buf, place));
+            }
+            if ended || (to_show.is_none() && self.found_all()) {
+                return Ok(self.found_all());
+            }
+            if to_show.is_none() {
+                buf.drain(..buf.len().saturating_sub(overlap));
             }
         }
-        if found.iter().all(|found| *found) {
-            return Ok(true);
-        }
-        buf.drain(..buf.len().saturating_sub(overlap));
     }
 }
 
@@ -617,6 +708,8 @@ struct Word {
 ///   the documents of [`DocumentKind`] containing it, ignoring case; only these words read files, and PDFs only
 ///   with [`PDF_EXTRACTOR`] installed.
 ///
+/// Spaces may be around the value of a filter, as in `content: word` or `size > 5MB`.
+///
 /// A search without `content:` can go on in the contents of the other files, see
 /// [`Self::for_contents`].
 ///
@@ -662,7 +755,10 @@ impl SearchQuery {
             return None;
         }
         let mut query = Self::default();
-        for word in words {
+        let mut words = words.as_slice();
+        while !words.is_empty() {
+            let word = take_spaced_filter(&mut words, now);
+            let word = word.as_ref();
             let excluded = word.strip_prefix('-').filter(|word| !word.is_empty());
             let parsed = match excluded {
                 Some(word) => query.exclude(word),
@@ -892,8 +988,8 @@ impl SearchQuery {
         self.matches_filters(entry)
     }
 
-    /// Whether an entry with a matching name passes all filters, reading the
-    /// file if the search has content phrases. Only regular files are read.
+    /// What makes an entry with a matching name a result, if it passes all filters. The
+    /// file is read if the search has content phrases. Only regular files are read.
     fn matches_entry(
         &self,
         path: &Path,
@@ -901,24 +997,24 @@ impl SearchQuery {
         metadata: &fs::Metadata,
         reader: &ContentReader<'_>,
         progress: &SearchProgress,
-    ) -> bool {
+    ) -> Option<ContentMatch> {
         if !self.passes(&EntryFacts::new(name, metadata), progress) {
-            return false;
+            return None;
         }
         if !self.searches_contents() {
-            return true;
+            return Some(ContentMatch::default());
         }
         if !metadata.is_file() {
-            return false;
+            return None;
         }
         let mut phrases = self.content_phrases();
         if self.words_in_contents {
             if metadata.len() > MAX_IMPLICIT_READ {
-                return false;
+                return None;
             }
             if FsKind::new(metadata) != FsKind::Local {
                 progress.remote_contents.store(true, Ordering::Relaxed);
-                return false;
+                return None;
             }
             phrases = self
                 .words
@@ -1104,7 +1200,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
+impl<F: Fn(SearchItem, Option<MatchingLine>) -> bool + Sync> TreeSearch<'_, F> {
     fn run(&self) {
         let known = Mutex::new(self.known.values());
         thread::scope(|scope| {
@@ -1234,7 +1330,7 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
                     return;
                 }
                 if !self.query.searches_contents() {
-                    (self.callback)(SearchItem::Gvfs(path, info));
+                    (self.callback)(SearchItem::Gvfs(path, info), None);
                     return;
                 }
                 match fs::symlink_metadata(&path) {
@@ -1248,23 +1344,23 @@ impl<F: Fn(SearchItem) -> bool + Sync> TreeSearch<'_, F> {
             item => item,
         };
         if let SearchItem::Path(path, name, metadata) = &item
-            && self
-                .query
-                .matches_entry(path, name, metadata, self.reader, self.progress)
+            && let Some(found) =
+                self.query
+                    .matches_entry(path, name, metadata, self.reader, self.progress)
             && !self.cancelled.load(Ordering::Relaxed)
         {
-            (self.callback)(item);
+            (self.callback)(item, found.line);
         }
     }
 }
 
 /// Searches `search_location` for `term`, passing each result to `callback`
-/// until it returns `false`. Setting `cancelled` stops the search promptly,
+/// with the matching line, if its contents were read, until it returns `false`. Setting `cancelled` stops the search promptly,
 /// also while a file's contents are read. The names in a folder are taken from
 /// `tree`, also while it is still being filled, or else listed for this search.
 /// A content search in a folder takes the matches of a running LocalSearch and
 /// reads the other files. What was looked at and read is counted in `progress`.
-pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
+pub fn scan_search<F: Fn(SearchItem, Option<MatchingLine>) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
@@ -1289,7 +1385,7 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
 /// Continues a finished [`scan_search`] for names with the files that have the words of
 /// `term` in their contents, or some of them there and the others in the name. Files on
 /// network drives are left out, as each one would be fetched.
-pub fn scan_search_contents<F: Fn(SearchItem) -> bool + Sync>(
+pub fn scan_search_contents<F: Fn(SearchItem, Option<MatchingLine>) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
@@ -1338,7 +1434,7 @@ fn desktop_index(root: &Path, phrases: &[&str], cancelled: &AtomicBool) -> Index
     clippy::too_many_arguments,
     reason = "the arguments of scan_search and two stand-ins"
 )]
-fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
+fn scan_search_with<F: Fn(SearchItem, Option<MatchingLine>) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
@@ -1367,7 +1463,7 @@ fn scan_search_with<F: Fn(SearchItem) -> bool + Sync>(
 
 /// [`scan_search_with`] for a parsed search.
 #[allow(clippy::too_many_arguments, reason = "those of scan_search_with")]
-fn scan_query<F: Fn(SearchItem) -> bool + Sync>(
+fn scan_query<F: Fn(SearchItem, Option<MatchingLine>) -> bool + Sync>(
     search_location: &SearchLocation,
     query: &SearchQuery,
     show_hidden: bool,
@@ -1386,8 +1482,8 @@ fn scan_query<F: Fn(SearchItem) -> bool + Sync>(
             None
         },
     );
-    let callback = |item| {
-        if !callback(item) {
+    let callback = |item, line| {
+        if !callback(item, line) {
             cancelled.store(true, Ordering::Relaxed);
             return false;
         }
@@ -1472,14 +1568,17 @@ fn scan_query<F: Fn(SearchItem) -> bool + Sync>(
                         {
                             match path.metadata() {
                                 Ok(metadata) => {
-                                    if query.matches_entry(
+                                    if let Some(found) = query.matches_entry(
                                         &path, &file_name, &metadata, &reader, progress,
                                     ) && !cancelled.load(Ordering::Relaxed)
-                                        && !callback(SearchItem::Path(
-                                            path.to_path_buf(),
-                                            file_name.to_string(),
-                                            metadata,
-                                        ))
+                                        && !callback(
+                                            SearchItem::Path(
+                                                path.to_path_buf(),
+                                                file_name.to_string(),
+                                                metadata,
+                                            ),
+                                            found.line,
+                                        )
                                     {
                                         break;
                                     }
@@ -1500,7 +1599,7 @@ fn scan_query<F: Fn(SearchItem) -> bool + Sync>(
         SearchLocation::Trash => {
             // Trashed files are not read; a content search finds nothing there.
             if !query.searches_contents() {
-                Trash::scan_search(callback, query);
+                Trash::scan_search(|item| callback(item, None), query);
             }
         }
     }
@@ -1586,7 +1685,7 @@ mod tests {
             Some(tree),
             &AtomicBool::new(false),
             progress,
-            |item| {
+            |item, _| {
                 let SearchItem::Path(path, ..) = item else {
                     panic!("a folder search found a trash item");
                 };
@@ -1953,7 +2052,7 @@ mod tests {
                 None,
                 &AtomicBool::new(false),
                 &progress,
-                |_| true,
+                |_, _| true,
             );
             (progress.checked(), progress.read())
         };
@@ -2008,7 +2107,7 @@ mod tests {
             &SearchProgress::default(),
             || pdf_extractor,
             |_, _| IndexedContent::default(),
-            |item| {
+            |item, _| {
                 let SearchItem::Path(path, ..) = item else {
                     panic!("a folder search found a trash item");
                 };
@@ -2077,7 +2176,7 @@ mod tests {
                 None,
                 &AtomicBool::new(false),
                 &progress,
-                |item| {
+                |item, _| {
                     let SearchItem::Path(_, name, _) = item else {
                         unreachable!()
                     };
@@ -2108,6 +2207,44 @@ mod tests {
             "",
         ] {
             assert_eq!(contents(term), [""; 0], "{term:?}");
+        }
+    }
+
+    #[test]
+    fn the_line_with_the_first_phrase_found_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let reader = ContentReader::new(&cancelled, find_program(PDF_EXTRACTOR));
+        let budget = ContentPhrase::new("budget").unwrap();
+        let report = ContentPhrase::new("report").unwrap();
+        let line = |name: &str, text: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            match reader.file_contains(&path, &[&budget, &report]).unwrap() {
+                Answer::Found(ContentMatch { line: Some(line) }) => {
+                    [line.before, line.found, line.after].concat()
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        assert_eq!(line("a.txt", b"x\na Budget b\na report"), "a Budget b");
+        assert_eq!(
+            line("a.html", b"<p class=x>the <b>budget</b> report</p>"),
+            "the budget report"
+        );
+        assert_eq!(
+            line("a.pdf", &text_pdf(&["the budget ", "report"])),
+            "the budget report"
+        );
+        // Across the chunks that are read, wherever these end
+        for shift in 0..40 {
+            let mut text = vec![b'x'; CONTENT_CHUNK - shift];
+            text.extend_from_slice(b"\nthe budget of the report\n");
+            assert_eq!(
+                line("long.txt", &text),
+                "the budget of the report",
+                "{shift}"
+            );
         }
     }
 
@@ -2212,7 +2349,7 @@ mod tests {
                 reader.file_contains(&pdf, &phrases)
             });
             if started.exists() {
-                assert_eq!(found.unwrap(), Some(false));
+                assert_eq!(found.unwrap(), Answer::Missing);
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
                     "extraction stopped after {:?}",
@@ -2239,7 +2376,7 @@ mod tests {
             &SearchProgress::default(),
             || None,
             |root, phrases| local_search::query(Some(bus), root, phrases, &cancelled),
-            |item| {
+            |item, _| {
                 let SearchItem::Path(path, ..) = item else {
                     panic!("a folder search found a trash item");
                 };
@@ -2403,7 +2540,7 @@ mod tests {
                     .expect("waiting for direct matches");
                 local_search::query(Some(address), root, phrases, cancelled)
             },
-            |item| {
+            |item, _| {
                 let SearchItem::Path(path, ..) = item else {
                     unreachable!()
                 };
@@ -2454,11 +2591,11 @@ mod tests {
         let phrases = [&budget];
         let scan = root.join("deep/scan.pdf");
         let metadata = fs::metadata(&scan).unwrap();
-        assert!(!reader.entry_contains(&scan, &metadata, &phrases));
+        assert_eq!(reader.entry_contains(&scan, &metadata, &phrases), None);
 
         let indexed = local_search::query(Some(&bus.address), &root, &["budget"], &cancelled);
         let recovered = Mutex::new(Vec::new());
-        reader.apply_index(indexed, &|item| {
+        reader.apply_index(indexed, &|item, _| {
             let SearchItem::Path(path, ..) = item else {
                 unreachable!()
             };
@@ -2469,7 +2606,10 @@ mod tests {
         assert!(!reader.pdf_skipped.load(Ordering::Relaxed));
 
         let report = root.join("report.odt");
-        assert!(reader.entry_contains(&report, &fs::metadata(&report).unwrap(), &phrases));
+        assert_eq!(
+            reader.entry_contains(&report, &fs::metadata(&report).unwrap(), &phrases),
+            Some(ContentMatch::default())
+        );
         assert_eq!(reader.indexed_answers.load(Ordering::Relaxed), 1);
     }
 
@@ -2500,7 +2640,7 @@ mod tests {
             &SearchProgress::default(),
             || None,
             |root, phrases| local_search::query(Some(&bus.address), root, phrases, &cancelled),
-            |_| {
+            |_, _| {
                 // The direct read can complete even before the query reaches the service.
                 while roots.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(5) {
                     thread::sleep(Duration::from_millis(10));
@@ -2574,7 +2714,7 @@ mod tests {
             None,
             &cancelled,
             &SearchProgress::default(),
-            |_| {
+            |_, _| {
                 found.fetch_add(1, Ordering::SeqCst);
                 cancelled.store(true, Ordering::SeqCst);
                 true
@@ -2596,7 +2736,7 @@ mod tests {
             None,
             &cancelled,
             &SearchProgress::default(),
-            |_| {
+            |_, _| {
                 found.fetch_add(1, Ordering::SeqCst);
                 true
             },
@@ -2607,9 +2747,15 @@ mod tests {
         let path = root.join("0.txt");
         let not_cancelled = AtomicBool::new(false);
         let reader = ContentReader::new(&not_cancelled, None);
-        assert_eq!(reader.file_contains(&path, &phrases).unwrap(), Some(true));
+        assert!(matches!(
+            reader.file_contains(&path, &phrases).unwrap(),
+            Answer::Found(_)
+        ));
         let reader = ContentReader::new(&cancelled, None);
-        assert_eq!(reader.file_contains(&path, &phrases).unwrap(), Some(false));
+        assert_eq!(
+            reader.file_contains(&path, &phrases).unwrap(),
+            Answer::Missing
+        );
     }
 
     #[test]
@@ -2658,6 +2804,33 @@ mod tests {
         assert!(!keeps("-image:", "a.png") && keeps("-image:", "a.txt"));
         assert!(!keeps("document: -type:pdf", "a.pdf") && keeps("document: -type:pdf", "a.odt"));
         assert!(!keeps("code:", ".rs") && !keeps("type:code", "rs"));
+    }
+
+    #[test]
+    fn spaces_may_be_around_the_value_of_a_filter() {
+        let same = |spaced: &str, joined: &str| {
+            let now = Zoned::now();
+            let parse = |term| format!("{:?}", SearchQuery::parse_at(term, &now).unwrap());
+            assert_eq!(parse(spaced), parse(joined), "{spaced}");
+        };
+        same("content: destination", "content:destination");
+        same("a  Content:   destination  b", "a Content:destination b");
+        same("content: \"two words\" c", "content:\"two words\" c");
+        same("content: one content: two", "content:one content:two");
+        same("type: pdf in: work name: *.x", "type:pdf in:work name:*.x");
+        same("-in: backup -type: pdf", "-in:backup -type:pdf");
+        same("size > 5MB", "size>5MB");
+        same("size >= 5MB size <9MB", "size>=5MB size<9MB");
+        same("modified < 6h created: today", "modified<6h created:today");
+        // Not values: another filter, an exclusion, and words that only look like filters
+        same("content: type:pdf", "\"content:\" type:pdf");
+        same("content: -draft", "\"content:\" -draft");
+        same(
+            "size matters in name",
+            "\"size\" \"matters\" \"in\" \"name\"",
+        );
+        same("audio: beethoven", "audio:beethoven");
+        same("content:", "\"content:\"");
     }
 
     #[test]
