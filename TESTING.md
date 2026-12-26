@@ -81,6 +81,12 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Double-click a disposable ZIP and TGZ with an archive manager installed: it opens them and nothing
       is extracted. Without one (even with Astrofarer set as the ZIP default in `mimeapps.list`), Open
       With appears, does not list Astrofarer, and no new Astrofarer window opens.
+- [ ] In a disposable folder, make `Invoice.desktop` with `[Desktop Entry]`, `Type=Application`, `Name=Invoice.pdf`,
+      `Icon=application-pdf` and `Exec=sh -c "touch /tmp/launcher-ran"`: it is listed as `Invoice.desktop` without the PDF
+      icon. Double-click it, then press Enter in the question: `/tmp/launcher-ran` is not created. Again with Run: it is.
+      Compress and extract it: the same question. Open it together with a program file that is not executable: each
+      question has its own focused button, and Enter in the launcher's one only closes it. A launcher in
+      `/usr/share/applications` starts with one double-click.
 - [ ] Make a disposable `.7z` with 7-Zip (a folder with a file and an empty file), then Extract it: the folder comes back
       unchanged. Test archive reports Passed, and Failed for a copy cut short. One that holds files compressed
       with Deflate64, which cannot be read, says so by name and creates nothing; an encrypted one asks for its password.

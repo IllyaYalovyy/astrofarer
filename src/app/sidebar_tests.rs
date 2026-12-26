@@ -1169,12 +1169,13 @@ fn other_windows_show_the_new_order_once_and_completely() {
 
     // A rename left open in the second window must still hit the same favorite
     let delta = second.config.favorites[3].clone();
-    second
-        .dialog_pages
-        .push_back(DialogPage::ChangeSidebarLabel {
+    let _ = second.dialog_pages.push_back(
+        DialogPage::ChangeSidebarLabel {
             favorite: delta,
             label: "Archive".into(),
-        });
+        },
+        None,
+    );
 
     let gone = entity(&first, "gone");
     let _ = first.update(Message::NavFavoriteMove(gone, FavoriteMove::ToRow(0)));

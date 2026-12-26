@@ -214,6 +214,10 @@ set-executable-and-launch = Set as executable and launch
 set-executable-and-launch-description = Do you want to set "{$name}" as executable and launch it?
 set-and-launch = Set and launch
 
+## Run launcher Dialog
+run-launcher-title = Run this program?
+run-launcher-file = "{$name}" is a launcher, not a document. It runs the command below, which can change or delete your files. Run it only if you trust where it came from.
+
 ## Metadata Dialog
 open-with = Open with
 owner = Owner

@@ -41,6 +41,8 @@ mod icon_badge;
 pub mod item;
 mod key_bind;
 pub(crate) mod large_image;
+#[cfg(feature = "desktop")]
+mod launcher;
 pub(crate) mod load_image;
 mod localize;
 pub mod location;

@@ -272,7 +272,8 @@ pub fn context_menu(
     };
     #[cfg(feature = "desktop")]
     let selected_desktop_entry = selected_desktop_entry.and_then(|path| {
-        if selected == 1 {
+        // The names and commands of an untrusted launcher's actions come from the file
+        if selected == 1 && crate::launcher::is_trusted(path) {
             let lang_id = crate::localize::LANGUAGE_LOADER.current_language();
             let language = lang_id.language.as_str();
             cosmic::desktop::load_desktop_file(&[language.into()], path.into())

@@ -436,7 +436,7 @@ fn outlined(app: &App) -> Entity {
 fn rename_with_f2(app: &mut App) -> Vec<PathBuf> {
     press(app, Modifiers::empty(), Key::Named(Named::F2), Code::F2);
     let mut renamed = Vec::new();
-    while let Some(page) = app.dialog_pages.pop_front() {
+    while let Some((page, _)) = app.dialog_pages.pop_front() {
         if let DialogPage::RenameItem { from, .. } = page {
             renamed.push(from);
         }

@@ -14,7 +14,7 @@ const ZIP: &[u8] = include_bytes!("../../samples/archive/fixture.zip");
 const TGZ: &[u8] = include_bytes!("../../samples/archive/fixture.tar.gz");
 
 /// Selects only `name` in the active tab.
-fn select(app: &mut App, dir: &Path, name: &str) {
+pub(super) fn select(app: &mut App, dir: &Path, name: &str) {
     let entity = app.tab_model.active();
     let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
     let (_, items) = Location::Path(dir.to_path_buf()).scan(IconSizes::default());
@@ -709,7 +709,7 @@ fn menu_offers_extract(app: &App, render: Option<&str>) -> bool {
 /// Whether the context menu of the selection has an entry for `action`. The tab is
 /// right-clicked below its items. Menu labels cannot be searched for, so each height is
 /// then clicked in turn.
-fn menu_offers(app: &App, action: Action, render: Option<&str>) -> bool {
+pub(super) fn menu_offers(app: &App, action: Action, render: Option<&str>) -> bool {
     let tab = app.tab_model.active_data::<Tab>().unwrap();
     let key_binds = HashMap::new();
     let modifiers = Modifiers::empty();
@@ -1707,7 +1707,7 @@ fn password_prompts_for_same_named_archives_identify_each_location() {
 }
 
 /// Extracts the selection here and runs the queued operation, handing an error to the app.
-fn extract_here(app: &mut App) -> Result<(), u64> {
+pub(super) fn extract_here(app: &mut App) -> Result<(), u64> {
     let id = app.pending_operation_id;
     // The unrun task owns the primary controller: dropping it would cancel the operation
     let _queued = app.update(Message::ExtractHere(None));

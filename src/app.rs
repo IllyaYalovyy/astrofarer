@@ -56,6 +56,8 @@ use crate::git_status::{GitBadges, read_badges};
 use crate::grouping::GroupBy;
 use crate::item::{FsKind, Item, ItemMetadata, folder_icon_symbolic, item_from_path};
 use crate::key_bind::key_binds;
+#[cfg(feature = "desktop")]
+use crate::launcher::{self, Launcher};
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
 use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
@@ -96,6 +98,14 @@ static CONFIRM_OPEN_WITH_BUTTON_ID: LazyLock<widget::Id> =
 
 static CONFIRM_CONTEXT_ACTION_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("confirm-context-action-button"));
+
+#[cfg(feature = "desktop")]
+static CANCEL_LAUNCHER_BUTTON_ID: LazyLock<widget::Id> =
+    LazyLock::new(|| widget::Id::new("cancel-launcher-button"));
+
+#[cfg(feature = "desktop")]
+static RUN_LAUNCHER_BUTTON_ID: LazyLock<widget::Id> =
+    LazyLock::new(|| widget::Id::new("run-launcher-button"));
 
 static EMPTY_TRASH_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("empty-trash-button"));
@@ -719,6 +729,9 @@ pub enum DialogPage {
     SetExecutableAndLaunch {
         path: PathBuf,
     },
+    /// Whether to run the command of a launcher that is not trusted
+    #[cfg(feature = "desktop")]
+    RunLauncher(Launcher),
     FavoritePathError {
         path: PathBuf,
     },
@@ -728,8 +741,14 @@ pub enum DialogPage {
     SyncPreview(compare::SyncPlan),
 }
 
+/// The questions waiting for an answer, of which the first is shown.
+///
+/// Each names the widget that Enter should reach. That widget exists only while its question is
+/// shown, and asking for the focus takes it from every other widget, so the focus is given when
+/// a question becomes the first one. Every method that can change which one that is returns the
+/// task that gives it.
 pub struct DialogPages {
-    pages: VecDeque<DialogPage>,
+    pages: VecDeque<(DialogPage, Option<widget::Id>)>,
 }
 
 impl Default for DialogPages {
@@ -746,34 +765,50 @@ impl DialogPages {
     }
 
     pub fn front(&self) -> Option<&DialogPage> {
-        self.pages.front()
+        self.pages.front().map(|(page, _)| page)
     }
 
     pub fn front_mut(&mut self) -> Option<&mut DialogPage> {
-        self.pages.front_mut()
+        self.pages.front_mut().map(|(page, _)| page)
     }
 
-    pub fn push_back(&mut self, page: DialogPage) {
-        self.pages.push_back(page);
+    /// Adds a question whose default widget is `focus_id`, if it has one.
+    pub fn push_back(&mut self, page: DialogPage, focus_id: Option<widget::Id>) -> Task<Message> {
+        self.pages.push_back((page, focus_id));
+        if self.pages.len() == 1 {
+            self.focus_front()
+        } else {
+            Task::none()
+        }
     }
 
-    pub fn push_front(&mut self, page: DialogPage) {
-        self.pages.push_front(page);
-    }
-
-    pub fn pop_front(&mut self) -> Option<DialogPage> {
-        self.pages.pop_front()
+    pub fn pop_front(&mut self) -> Option<(DialogPage, Task<Message>)> {
+        let (page, _) = self.pages.pop_front()?;
+        Some((page, self.focus_front()))
     }
 
     pub fn update_front(&mut self, page: DialogPage) {
-        if !self.pages.is_empty() {
-            self.pages[0] = page;
+        if let Some(front) = self.front_mut() {
+            *front = page;
         }
     }
 
     /// Removes the pages that `remove` picks.
-    pub fn remove_where(&mut self, remove: impl Fn(&DialogPage) -> bool) {
-        self.pages.retain(|page| !remove(page));
+    pub fn remove_where(&mut self, remove: impl Fn(&DialogPage) -> bool) -> Task<Message> {
+        let front_goes = self.front().is_some_and(&remove);
+        self.pages.retain(|(page, _)| !remove(page));
+        if front_goes {
+            self.focus_front()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn focus_front(&self) -> Task<Message> {
+        match self.pages.front() {
+            Some((_, Some(focus_id))) => focus(focus_id.clone()),
+            _ => Task::none(),
+        }
     }
 }
 
@@ -907,6 +942,13 @@ fn search_memory_label(megabytes: u16) -> String {
     }
 }
 
+#[cfg(feature = "desktop")]
+fn start_launcher(launcher: &Launcher) {
+    if let Err(err) = launcher.start() {
+        log::warn!("failed to execute {}: {err}", launcher.path().display());
+    }
+}
+
 impl App {
     /// Returns true if the clipboard cache contains pasteable content
     fn clipboard_has_content(&self) -> bool {
@@ -914,8 +956,7 @@ impl App {
     }
 
     fn push_dialog(&mut self, page: DialogPage, focus_id: Option<widget::Id>) -> Task<Message> {
-        self.dialog_pages.push_back(page);
-        focus_id.map_or_else(Task::none, focus)
+        self.dialog_pages.push_back(page, focus_id)
     }
 
     fn open_file(&mut self, paths: &[impl AsRef<Path>]) -> Task<Message> {
@@ -940,8 +981,9 @@ impl App {
             if mime == "application/x-desktop" {
                 #[cfg(feature = "desktop")]
                 {
-                    // Try opening desktop application
-                    Self::launch_desktop_entries(&paths);
+                    for path in &paths {
+                        tasks.push(self.open_launcher(path));
+                    }
                     continue;
                 }
             } else if mime == "application/x-executable" || mime == "application/vnd.appimage" {
@@ -991,9 +1033,8 @@ impl App {
             if package || crate::archive::SUPPORTED_ARCHIVE_TYPES.contains(&mime.essence_str()) {
                 for path in paths {
                     let page = self.open_with_page(path, mime.clone());
-                    tasks.push(self.push_dialog(page, Some(CONFIRM_OPEN_WITH_BUTTON_ID.clone())));
+                    tasks.push(self.push_dialog(page, Some(self.dialog_text_input.clone())));
                 }
-                tasks.push(widget::text_input::focus(self.dialog_text_input.clone()));
                 continue;
             }
 
@@ -1020,53 +1061,21 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Starts the launcher at `path`, after a question unless it is trusted.
     #[cfg(feature = "desktop")]
-    fn launch_desktop_entries(paths: &[impl AsRef<Path>]) {
-        use cosmic::desktop::fde::DesktopEntry;
-        let locales = cosmic::desktop::fde::get_languages_from_env();
-
-        for path in paths.iter().map(AsRef::as_ref) {
-            match DesktopEntry::from_path::<&str>(path, None) {
-                Ok(entry) => match entry.exec() {
-                    Some(exec) => {
-                        match mime_app::exec_to_command(
-                            exec,
-                            entry.name(&locales).as_deref().unwrap_or_default(),
-                            Some(path),
-                            &[] as &[&str; 0],
-                            None,
-                        ) {
-                            Some(commands) => {
-                                let cwd_opt = entry.desktop_entry("Path");
-
-                                for mut command in commands {
-                                    if let Some(cwd) = cwd_opt {
-                                        command.current_dir(cwd);
-                                    }
-
-                                    if let Err(err) = spawn_detached(&mut command) {
-                                        log::warn!("failed to execute {}: {}", path.display(), err);
-                                    }
-                                }
-                            }
-                            None => {
-                                log::warn!(
-                                    "failed to parse {}: invalid Desktop Entry/Exec",
-                                    path.display()
-                                );
-                            }
-                        }
-                    }
-                    None => {
-                        log::warn!(
-                            "failed to parse {}: missing Desktop Entry/Exec",
-                            path.display()
-                        );
-                    }
-                },
-                Err(err) => {
-                    log::warn!("failed to parse {}: {}", path.display(), err);
-                }
+    fn open_launcher(&mut self, path: &Path) -> Task<Message> {
+        match Launcher::read(path) {
+            Ok(launcher) if launcher::is_trusted(path) => {
+                start_launcher(&launcher);
+                Task::none()
+            }
+            Ok(launcher) => self.push_dialog(
+                DialogPage::RunLauncher(launcher),
+                Some(CANCEL_LAUNCHER_BUTTON_ID.clone()),
+            ),
+            Err(err) => {
+                log::warn!("failed to parse {}: {err}", path.display());
+                Task::none()
             }
         }
     }
@@ -1444,27 +1453,30 @@ impl App {
             },
         ))
         .map(cosmic::Action::App);
-        self.dialog_pages.push_back(DialogPage::CompareContents);
-        compare
+        Task::batch([
+            self.dialog_pages
+                .push_back(DialogPage::CompareContents, None),
+            compare,
+        ])
     }
 
     /// Cancels the byte comparison, if one runs, and closes its dialog. The
     /// pairs compared so far keep their verdicts; the rest stay unread.
-    fn stop_content_compare(&mut self) {
+    fn stop_content_compare(&mut self) -> Task<Message> {
         if let Some(run) = self.content_run.take() {
             run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.dialog_pages
-            .remove_where(|page| matches!(page, DialogPage::CompareContents));
+            .remove_where(|page| matches!(page, DialogPage::CompareContents))
     }
 
     /// Ends the comparison of a split view that was closed or no longer compares. The
     /// verdicts go with the last split view that shows them.
-    fn stop_split_comparison(&mut self) {
+    fn stop_split_comparison(&mut self) -> Task<Message> {
         if !self.tab_model.comparing() {
             self.content_verdicts.clear();
         }
-        self.stop_content_compare();
+        self.stop_content_compare()
     }
 
     /// Selects in each pane of the split view the entries that differ from the
@@ -1506,10 +1518,9 @@ impl App {
             |source, to| into_itself(&[source.to_path_buf()], to),
         );
         match plan {
-            Some(plan) if !plan.entries.is_empty() => {
-                self.dialog_pages.push_back(DialogPage::SyncPreview(plan));
-                Task::none()
-            }
+            Some(plan) if !plan.entries.is_empty() => self
+                .dialog_pages
+                .push_back(DialogPage::SyncPreview(plan), None),
             _ => self
                 .toasts
                 .push(widget::toaster::Toast::new(fl!("sync-nothing")))
@@ -1589,8 +1600,8 @@ impl App {
         if let Some(split) = self.split_panes() {
             self.tab_model.remove(split.other());
             let active = self.tab_model.active();
-            self.stop_split_comparison();
             return Task::batch([
+                self.stop_split_comparison(),
                 self.update(Message::TabActivate(active)),
                 self.update_watcher(),
             ]);
@@ -1954,10 +1965,13 @@ impl App {
                     {
                         self.waiting_for_password
                             .insert(id, (op, controller.progress()));
-                        self.dialog_pages.push_back(DialogPage::ExtractPassword {
-                            id,
-                            password: Password::default(),
-                        });
+                        tasks.push(self.dialog_pages.push_back(
+                            DialogPage::ExtractPassword {
+                                id,
+                                password: Password::default(),
+                            },
+                            None,
+                        ));
                         continue;
                     }
                     _ if let Some(path) = test => {
@@ -1990,10 +2004,13 @@ impl App {
                         *progress = resume;
                         self.waiting_for_password
                             .insert(id, (op, controller.progress()));
-                        self.dialog_pages.push_back(DialogPage::ExtractPassword {
-                            id,
-                            password: Password::default(),
-                        });
+                        tasks.push(self.dialog_pages.push_back(
+                            DialogPage::ExtractPassword {
+                                id,
+                                password: Password::default(),
+                            },
+                            None,
+                        ));
                         continue;
                     }
                 }
@@ -2003,9 +2020,10 @@ impl App {
             }
         }
         if !failed.is_empty() {
-            self.dialog_pages
-                .push_back(DialogPage::FailedOperations(failed));
-            tasks.push(widget::text_input::focus(self.dialog_text_input.clone()));
+            tasks.push(self.dialog_pages.push_back(
+                DialogPage::FailedOperations(failed),
+                Some(self.dialog_text_input.clone()),
+            ));
         }
 
         Task::batch(tasks)
@@ -2083,15 +2101,13 @@ impl App {
         }
         let ids = std::mem::take(&mut self.unshown_tests);
         self.dialog_pages
-            .push_back(DialogPage::TestResults(ids.into_iter().collect()));
-        Task::none()
+            .push_back(DialogPage::TestResults(ids.into_iter().collect()), None)
     }
 
     /// Handles a dialog closed without being confirmed.
     fn dialog_dismissed(&mut self, page: &DialogPage) -> Task<Message> {
         if matches!(page, DialogPage::CompareContents) {
-            self.stop_content_compare();
-            return Task::none();
+            return self.stop_content_compare();
         }
         if let DialogPage::ExtractPassword { id, .. } = page
             && let Some((operation, progress)) = self.waiting_for_password.remove(id)
@@ -3073,9 +3089,9 @@ impl App {
 
     /// Shows a dialog that asks for a name, with the name selected for typing over.
     fn push_name_dialog(&mut self, page: DialogPage) -> Task<Message> {
-        self.dialog_pages.push_back(page);
         Task::batch([
-            widget::text_input::focus(self.dialog_text_input.clone()),
+            self.dialog_pages
+                .push_back(page, Some(self.dialog_text_input.clone())),
             widget::text_input::select_all(self.dialog_text_input.clone()),
         ])
     }
@@ -3978,8 +3994,8 @@ impl Application for App {
         let entity = self.tab_model.active();
 
         // Close dialog if open
-        if let Some(page) = self.dialog_pages.pop_front() {
-            return self.dialog_dismissed(&page);
+        if let Some((page, focus)) = self.dialog_pages.pop_front() {
+            return Task::batch([focus, self.dialog_dismissed(&page)]);
         }
 
         // Close gallery mode if open
@@ -4256,8 +4272,8 @@ impl Application for App {
                 }
             }
             Message::DialogCancel => {
-                if let Some(page) = self.dialog_pages.pop_front() {
-                    let task = self.dialog_dismissed(&page);
+                if let Some((page, focus)) = self.dialog_pages.pop_front() {
+                    let task = Task::batch([focus, self.dialog_dismissed(&page)]);
                     if matches!(page, DialogPage::OpenWith { .. }) {
                         close_open_with(
                             &mut self.mime_app_cache,
@@ -4281,8 +4297,8 @@ impl Application for App {
                 {
                     return Task::none();
                 }
-                if let Some(dialog_page) = self.dialog_pages.pop_front() {
-                    let mut tasks = Vec::new();
+                if let Some((dialog_page, focus)) = self.dialog_pages.pop_front() {
+                    let mut tasks = vec![focus];
                     match dialog_page {
                         DialogPage::Compress {
                             paths,
@@ -4446,7 +4462,7 @@ impl Application for App {
                             tasks.push(self.operation(Operation::SetExecutableAndLaunch { path }));
                         }
                         DialogPage::CompareContents => {
-                            self.stop_content_compare();
+                            tasks.push(self.stop_content_compare());
                         }
                         DialogPage::SyncPreview(plan) => {
                             // Each copy asks before replacing, as any other copy does
@@ -4458,6 +4474,8 @@ impl Application for App {
                                 }));
                             }
                         }
+                        #[cfg(feature = "desktop")]
+                        DialogPage::RunLauncher(launcher) => start_launcher(&launcher),
                         DialogPage::FavoritePathError { path } => {
                             let mut favorites = self.config.favorites.clone();
                             if let Some(i) = favorites
@@ -4540,6 +4558,16 @@ impl Application for App {
             }
             Message::Key(window_id, modifiers, key, physical_key, text) => {
                 if self.core.main_window_id() == Some(window_id) {
+                    // Enter must cancel this question even after a click beside its buttons took
+                    // the focus from them, and no key may move the focus to the files behind it
+                    #[cfg(feature = "desktop")]
+                    if matches!(self.dialog_pages.front(), Some(DialogPage::RunLauncher(_))) {
+                        return if key == Key::Named(cosmic::iced::keyboard::key::Named::Enter) {
+                            self.update(Message::DialogCancel)
+                        } else {
+                            Task::none()
+                        };
+                    }
                     let entity = self.tab_model.active();
                     for (key_bind, action) in &self.key_binds {
                         if key_bind.matches(modifiers, &key, Some(&physical_key)) {
@@ -4781,11 +4809,14 @@ impl Application for App {
                     }
                     Err(error) => {
                         log::warn!("failed to connect to {uri:?}: {error}");
-                        self.dialog_pages.push_back(DialogPage::NetworkError {
-                            mounter_key,
-                            uri,
-                            error,
-                        });
+                        return self.dialog_pages.push_back(
+                            DialogPage::NetworkError {
+                                mounter_key,
+                                uri,
+                                error,
+                            },
+                            None,
+                        );
                     }
                 }
             }
@@ -4809,12 +4840,14 @@ impl Application for App {
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
                     && let Some(path) = tab.location.path_opt()
                 {
-                    self.dialog_pages.push_back(DialogPage::NewItem {
-                        parent: path.clone(),
-                        name: String::new(),
-                        dir,
-                    });
-                    return widget::text_input::focus(self.dialog_text_input.clone());
+                    return self.dialog_pages.push_back(
+                        DialogPage::NewItem {
+                            parent: path.clone(),
+                            name: String::new(),
+                            dir,
+                        },
+                        Some(self.dialog_text_input.clone()),
+                    );
                 }
             }
             #[cfg(feature = "notify")]
@@ -5004,12 +5037,13 @@ impl Application for App {
                     self.open_tab(Location::Path(folder), true, Some(paths))
                 }));
             }
-            Message::OpenWithBrowse => match self.dialog_pages.pop_front() {
-                Some(DialogPage::OpenWith {
+            Message::OpenWithBrowse => {
+                if let Some(DialogPage::OpenWith {
                     mime,
                     store_opt: Some(app),
                     ..
-                }) => {
+                }) = self.dialog_pages.front()
+                {
                     let url = format!("mime:///{mime}");
                     if let Some(mut command) =
                         app.command(&[&url]).and_then(|v| v.into_iter().next())
@@ -5024,13 +5058,13 @@ impl Application for App {
                             app.id
                         );
                     }
-                }
-                Some(dialog_page) => {
+                    if let Some((_, focus)) = self.dialog_pages.pop_front() {
+                        return focus;
+                    }
+                } else {
                     log::warn!("tried to open with browse from the wrong dialog");
-                    self.dialog_pages.push_front(dialog_page);
                 }
-                None => {}
-            },
+            }
             Message::OpenWithDialog(entity_opt) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 if let Some(tab) = self.tab_model.data::<Tab>(entity)
@@ -5044,10 +5078,7 @@ impl Application for App {
                             continue;
                         };
                         let page = self.open_with_page(path.clone(), item.mime.clone());
-                        return Task::batch([
-                            self.push_dialog(page, Some(CONFIRM_OPEN_WITH_BUTTON_ID.clone())),
-                            widget::text_input::focus(self.dialog_text_input.clone()),
-                        ]);
+                        return self.push_dialog(page, Some(self.dialog_text_input.clone()));
                     }
                 }
             }
@@ -5432,6 +5463,7 @@ impl Application for App {
                         .collect();
                     if !selected.is_empty() {
                         let mut last_name = String::new();
+                        let mut tasks = Vec::with_capacity(selected.len() + 1);
                         for path in selected {
                             let (Some(parent), Some(name)) = (
                                 path.parent(),
@@ -5442,39 +5474,37 @@ impl Application for App {
                             let (parent, name) = (parent.to_path_buf(), name.to_string());
                             let dir = path.is_dir();
                             last_name.clone_from(&name);
-                            self.dialog_pages.push_back(DialogPage::RenameItem {
-                                from: path,
-                                parent,
-                                name,
-                                dir,
-                            });
+                            tasks.push(self.dialog_pages.push_back(
+                                DialogPage::RenameItem {
+                                    from: path,
+                                    parent,
+                                    name,
+                                    dir,
+                                },
+                                Some(self.dialog_text_input.clone()),
+                            ));
                         }
-                        let tasks = [
-                            widget::text_input::focus(self.dialog_text_input.clone()),
-                            widget::text_input::select_until_last(
-                                self.dialog_text_input.clone(),
-                                &last_name,
-                                '.',
-                            ),
-                        ];
+                        tasks.push(widget::text_input::select_until_last(
+                            self.dialog_text_input.clone(),
+                            &last_name,
+                            '.',
+                        ));
                         return Task::batch(tasks);
                     }
                 }
             }
             Message::ReplaceResult(replace_result) => {
-                if let Some(dialog_page) = self.dialog_pages.pop_front() {
-                    match dialog_page {
-                        DialogPage::Replace { tx, .. } => {
-                            return Task::future(async move {
-                                let _ = tx.send(replace_result).await;
-                                cosmic::action::none()
-                            });
-                        }
-                        other => {
-                            log::warn!("tried to send replace result to the wrong dialog");
-                            self.dialog_pages.push_front(other);
-                        }
+                if let Some(DialogPage::Replace { tx, .. }) = self.dialog_pages.front() {
+                    let tx = tx.clone();
+                    let answer = Task::future(async move {
+                        let _ = tx.send(replace_result).await;
+                        cosmic::action::none()
+                    });
+                    if let Some((_, focus)) = self.dialog_pages.pop_front() {
+                        return Task::batch([focus, answer]);
                     }
+                } else {
+                    log::warn!("tried to send replace result to the wrong dialog");
                 }
             }
             Message::RestoreFromTrash(entity_opt) => {
@@ -5582,7 +5612,7 @@ impl Application for App {
                     .tab_model
                     .edit_split(|split| split.compare = !split.compare);
                 if split.is_some_and(|split| !split.compare) {
-                    self.stop_split_comparison();
+                    return self.stop_split_comparison();
                 }
             }
             Message::SplitCompareContents => return self.split_compare_contents(),
@@ -5598,7 +5628,7 @@ impl Application for App {
             }
             Message::SplitContentsDone(id) => {
                 if self.content_run.as_ref().is_some_and(|run| run.id == id) {
-                    self.stop_content_compare();
+                    return self.stop_content_compare();
                 }
             }
             Message::SplitSelectChanged => self.split_select_changed(),
@@ -5679,7 +5709,7 @@ impl Application for App {
 
                 self.tab_model.remove(entity);
                 if split.is_some() {
-                    self.stop_split_comparison();
+                    tasks.push(self.stop_split_comparison());
                 }
                 tasks.push(self.update(Message::TabActivate(self.tab_model.active())));
                 tasks.push(self.update_watcher());
@@ -6476,12 +6506,8 @@ impl Application for App {
                     ) {
                         let favorite = favorite.clone();
                         let label = favorite.display_name().unwrap_or_else(|| fl!("filesystem"));
-                        self.dialog_pages
-                            .push_back(DialogPage::ChangeSidebarLabel { favorite, label });
-                        return Task::batch([
-                            widget::text_input::focus(self.dialog_text_input.clone()),
-                            widget::text_input::select_all(self.dialog_text_input.clone()),
-                        ]);
+                        return self
+                            .push_name_dialog(DialogPage::ChangeSidebarLabel { favorite, label });
                     }
                 }
             },
@@ -7464,6 +7490,40 @@ impl Application for App {
                         name = name
                     )))
             }
+            #[cfg(feature = "desktop")]
+            DialogPage::RunLauncher(launcher) => {
+                let text = |text: String| {
+                    widget::text::body(text)
+                        .wrapping(cosmic::iced::core::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                };
+                widget::dialog()
+                    .title(fl!("run-launcher-title"))
+                    .icon(icon::from_name("dialog-warning").size(64))
+                    .primary_action(
+                        widget::button::standard(fl!("run"))
+                            .on_press(Message::DialogComplete)
+                            // Without an id it takes over the focus of the button that the
+                            // question before had in its place
+                            .id(RUN_LAUNCHER_BUTTON_ID.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::suggested(fl!("cancel"))
+                            .on_press(Message::DialogCancel)
+                            .id(CANCEL_LAUNCHER_BUTTON_ID.clone()),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            text(fl!("run-launcher-file", name = launcher.file_name())).into(),
+                            widget::container(widget::scrollable(
+                                text(launcher.command_line()).font(cosmic::font::mono()),
+                            ))
+                            .max_height(200.0)
+                            .into(),
+                        ])
+                        .spacing(space_xxs),
+                    )
+            }
             DialogPage::CompareContents => {
                 let (done, total) = self
                     .content_run
@@ -8161,6 +8221,11 @@ mod open_archive_tests;
 /// `open_with_scenarios_pass_with_private_xdg_directories`.
 #[cfg(all(test, feature = "desktop"))]
 mod open_package_tests;
+
+/// Opening launchers in and outside a private applications folder. Run through
+/// `open_with_scenarios_pass_with_private_xdg_directories`.
+#[cfg(all(test, feature = "desktop"))]
+mod launcher_tests;
 
 #[cfg(test)]
 mod new_from_template_tests;

@@ -89,7 +89,9 @@ impl Sandbox {
             mime.join("globs2"),
             "50:application/zip:*.zip\n50:application/x-compressed-tar:*.tar.gz\n\
                  50:application/x-rpm:*.rpm\n50:application/x-source-rpm:*.src.rpm\n\
-                 50:application/vnd.debian.binary-package:*.deb\n",
+                 50:application/vnd.debian.binary-package:*.deb\n\
+                 50:application/x-desktop:*.desktop\n\
+                 50:application/vnd.appimage:*.AppImage\n",
         )
         .unwrap();
 

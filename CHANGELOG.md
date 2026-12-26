@@ -48,6 +48,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A drive mounted on a folder that is in the sidebar, such as an rclone mount in the home
   folder, no longer has a second row. The folder's own row has the eject button. File
   dialogs also show such drives and saved network shares once.
+- Opening a launcher (`.desktop` file) that was downloaded, extracted or received no longer
+  runs its command at once. A question first shows the file's real name and the command, and
+  Enter cancels. Such a file is listed under its real name with the launcher icon, not with
+  the name and icon it states, and its own actions are not in the context menu. Launchers in
+  the applications folders of the system and the user start as before.
 
 ## [1.18.3] - 2026-12-25
 

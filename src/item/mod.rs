@@ -156,6 +156,18 @@ fn get_desktop_file_display_name(path: &Path) -> Option<String> {
     None
 }
 
+/// Whether the file at `path` is listed with the name and icon that it states itself.
+#[cfg(not(feature = "desktop"))]
+fn presents_itself(_mime: &Mime, _path: &Path) -> bool {
+    false
+}
+
+/// Whether the file at `path` is listed with the name and icon that it states itself.
+#[cfg(feature = "desktop")]
+fn presents_itself(mime: &Mime, path: &Path) -> bool {
+    mime == &"application/x-desktop" && crate::launcher::is_trusted(path)
+}
+
 #[cfg(not(feature = "desktop"))]
 fn get_desktop_file_icon(path: &Path) -> Option<String> {
     None
@@ -354,7 +366,7 @@ pub fn item_from_gvfs_info(path: PathBuf, info: GvfsInfo, sizes: IconSizes) -> I
         // @todo - expose this as a config option?
         let mime = mime_for_path(&path, None, true);
 
-        let icon_name_opt = if mime == "application/x-desktop" {
+        let icon_name_opt = if presents_itself(&mime, &path) {
             is_desktop = true;
             get_desktop_file_icon(&path)
         } else {
@@ -476,7 +488,7 @@ pub fn item_from_entry(
             )
         } else {
             let mime = mime_for_path(&path, Some(&metadata), remote);
-            let icon_name_opt = if mime == "application/x-desktop" {
+            let icon_name_opt = if presents_itself(&mime, &path) {
                 is_desktop = true;
                 get_desktop_file_icon(&path)
             } else {
