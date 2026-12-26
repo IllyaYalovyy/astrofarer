@@ -8249,6 +8249,9 @@ mod git_badge_tests;
 mod item_location_tests;
 
 #[cfg(test)]
+mod hidden_selection_tests;
+
+#[cfg(test)]
 mod search_activity_tests;
 
 #[cfg(test)]

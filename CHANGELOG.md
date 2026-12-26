@@ -53,6 +53,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Enter cancels. Such a file is listed under its real name with the launcher icon, not with
   the name and icon it states, and its own actions are not in the context menu. Launchers in
   the applications folders of the system and the user start as before.
+- Going Up, Back or Forward out of a hidden folder with hidden files off no longer leaves
+  that folder selected where it is not shown, so Delete, Cut, Copy and dragging cannot take
+  it along. Reload and finished operations likewise select no hidden item while hidden
+  files are off.
 
 ## [1.18.3] - 2026-12-25
 

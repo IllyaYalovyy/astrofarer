@@ -1037,13 +1037,17 @@ impl Tab {
         None
     }
 
+    /// Selects the items at `paths` and deselects the others. An item left out of the
+    /// view as a hidden file is not selected: file actions would reach it unseen.
     pub fn select_paths(&mut self, paths: Vec<PathBuf>) {
         self.select_focus = None;
         self.focused_group = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
                 item.state.selected = false;
-                if let Some(path) = item.path_opt()
+                let shown = self.config.show_hidden || !item.hidden;
+                if shown
+                    && let Some(path) = item.path_opt()
                     && paths.contains(path)
                 {
                     item.state.selected = true;
