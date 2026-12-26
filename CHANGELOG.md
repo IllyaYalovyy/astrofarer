@@ -33,6 +33,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   archive jobs of a window wait for each other, for slow drives and networks. It is off by
   default. Waiting jobs are listed in the operations panel, where each can be cancelled.
   Quick actions such as renaming do not wait, and a paused job keeps its turn.
+- A **Tools** menu runs your own scripts and programs on the selected files or the current
+  folder. Tools are set up in a file, as described in the
+  [README](README.md#add-your-own-tools). They are the entries already offered in the context
+  menu, which can now also use the current folder (`%d`), start in it, name a file more than
+  once, and show a message when they cannot be started.
 
 ### Fixed
 

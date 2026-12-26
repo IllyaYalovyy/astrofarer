@@ -81,7 +81,7 @@ use crate::tabs::Tabs;
 use crate::templates::Templates;
 use crate::trash::{Trash, TrashExt};
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
-use crate::{FxOrderMap, context_action, fl, home_dir, menu, mime_icon};
+use crate::{FxOrderMap, fl, home_dir, menu, mime_icon};
 
 static PERMANENT_DELETE_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("permanent-delete-button"));
@@ -561,6 +561,8 @@ pub enum Message {
     Cosmic(app::Action),
     None,
     Surface(surface::Action<Message>),
+    /// What the menu bar does with its popups
+    MenuBarSurface(surface::Action<Message>),
     CutPaths(Vec<PathBuf>),
 }
 
@@ -673,6 +675,7 @@ pub enum DialogPage {
     RunContextAction {
         action: usize,
         paths: Box<[PathBuf]>,
+        folder: Option<PathBuf>,
     },
     OpenWith {
         path: PathBuf,
@@ -864,6 +867,10 @@ pub struct App {
     content_verdicts: compare::Verdicts,
     /// The scrollable of the second pane; the first uses `scrollable_id`
     split_scrollable_id: widget::Id,
+    /// The id of the menu bar for the current `config.context_actions`
+    menu_bar_id: widget::Id,
+    /// The popup of the menu that was last opened from the menu bar
+    menu_popup: Option<window::Id>,
     search_id: widget::Id,
     size: Option<Size>,
     templates: Templates,
@@ -1027,6 +1034,7 @@ impl App {
                             entry.name(&locales).as_deref().unwrap_or_default(),
                             Some(path),
                             &[] as &[&str; 0],
+                            None,
                         ) {
                             Some(commands) => {
                                 let cwd_opt = entry.desktop_entry("Path");
@@ -1059,6 +1067,53 @@ impl App {
                 Err(err) => {
                     log::warn!("failed to parse {}: {}", path.display(), err);
                 }
+            }
+        }
+    }
+
+    /// Runs a tool from the configuration, after a question if it asks for one.
+    fn run_context_action(
+        &mut self,
+        action: usize,
+        paths: Box<[PathBuf]>,
+        folder: Option<PathBuf>,
+    ) -> Task<Message> {
+        if self
+            .config
+            .context_actions
+            .get(action)
+            .is_some_and(|preset| preset.confirm)
+        {
+            return self.push_dialog(
+                DialogPage::RunContextAction {
+                    action,
+                    paths,
+                    folder,
+                },
+                Some(CONFIRM_CONTEXT_ACTION_BUTTON_ID.clone()),
+            );
+        }
+        self.start_context_action(action, &paths, folder.as_deref())
+    }
+
+    /// Starts a tool from the configuration and tells the user if that is not possible.
+    fn start_context_action(
+        &mut self,
+        action: usize,
+        paths: &[PathBuf],
+        folder: Option<&Path>,
+    ) -> Task<Message> {
+        let Some(preset) = self.config.context_actions.get(action) else {
+            log::warn!("invalid context action index `{action}`");
+            return Task::none();
+        };
+        match preset.run(paths, folder) {
+            Ok(()) => Task::none(),
+            Err(message) => {
+                log::warn!("{message}");
+                self.toasts
+                    .push(widget::toaster::Toast::new(message))
+                    .map(cosmic::Action::App)
             }
         }
     }
@@ -3478,6 +3533,8 @@ impl Application for App {
             content_run_id: 0,
             content_verdicts: compare::Verdicts::default(),
             split_scrollable_id: widget::Id::new("File Scrollable 2"),
+            menu_bar_id: menu::new_menu_bar_id(),
+            menu_popup: None,
             search_id: widget::Id::new("File Search"),
             size: None,
             templates: Templates::default(),
@@ -3704,7 +3761,7 @@ impl Application for App {
                     .context_actions
                     .iter()
                     .enumerate()
-                    .filter(|(_, action)| action.matches_selection(1, selected_dir))
+                    .filter(|(_, action)| action.matches_selection(1, selected_dir, true))
                     .map(|(i, action)| {
                         cosmic::widget::menu::Item::Button(
                             action.name.clone(),
@@ -4100,8 +4157,22 @@ impl Application for App {
                 // would take the keyboard focus off a favorite that was just moved
                 if config != self.config {
                     log::info!("update config");
+                    let mut menu_popup = None;
+                    if config.context_actions != self.config.context_actions {
+                        self.menu_bar_id = menu::new_menu_bar_id();
+                        menu_popup = self.menu_popup.take();
+                    }
                     self.config = config;
-                    return self.update_config();
+                    let update = self.update_config();
+                    // The menu bar starts anew with the changed tools and cannot close a menu
+                    // that was opened before
+                    return match menu_popup {
+                        Some(id) => {
+                            let close = surface::Action::DestroyPopup(id);
+                            Task::batch([update, self.update(Message::Surface(close))])
+                        }
+                        None => update,
+                    };
                 }
             }
             Message::Copy(entity_opt) => {
@@ -4299,8 +4370,16 @@ impl Application for App {
                                 Operation::NewFile { path }
                             }));
                         }
-                        DialogPage::RunContextAction { action, paths } => {
-                            context_action::run(&self.config.context_actions, action, &paths);
+                        DialogPage::RunContextAction {
+                            action,
+                            paths,
+                            folder,
+                        } => {
+                            tasks.push(self.start_context_action(
+                                action,
+                                &paths,
+                                folder.as_deref(),
+                            ));
                         }
                         page @ DialogPage::OpenWith { .. } => {
                             if let Some((path, app, result)) = close_open_with(
@@ -5741,23 +5820,14 @@ impl Application for App {
                             Self::exec_entry_action(&entry, action);
                         }
                         tab::Command::RunContextAction(action) => {
-                            let paths: Box<[_]> = self.selected_paths(Some(entity)).collect();
-                            if let Some(preset) = self.config.context_actions.get(action) {
-                                if preset.confirm {
-                                    commands.push(self.push_dialog(
-                                        DialogPage::RunContextAction { action, paths },
-                                        Some(CONFIRM_CONTEXT_ACTION_BUTTON_ID.clone()),
-                                    ));
-                                } else {
-                                    context_action::run(
-                                        &self.config.context_actions,
-                                        action,
-                                        &paths,
-                                    );
-                                }
-                            } else {
-                                log::warn!("invalid context action index `{action}`");
-                            }
+                            let paths = self.selected_paths(Some(entity)).collect();
+                            let folder = self
+                                .tab_model
+                                .data::<Tab>(entity)
+                                .and_then(|tab| tab.location.path_opt())
+                                // Tab locations end in a slash
+                                .map(|path| path.components().collect());
+                            commands.push(self.run_context_action(action, paths, folder));
                         }
                         tab::Command::Iced(iced_command) => {
                             commands.push(iced_command.0.map(move |x| {
@@ -6277,21 +6347,12 @@ impl Application for App {
                         .and_then(Location::path_opt)
                         .cloned()
                     {
-                        let paths = vec![path];
-                        if let Some(preset) = self.config.context_actions.get(action) {
-                            if preset.confirm {
-                                return self.push_dialog(
-                                    DialogPage::RunContextAction {
-                                        action,
-                                        paths: paths.into_boxed_slice(),
-                                    },
-                                    Some(CONFIRM_CONTEXT_ACTION_BUTTON_ID.clone()),
-                                );
-                            }
-                            context_action::run(&self.config.context_actions, action, &paths);
+                        let folder = if path.is_dir() {
+                            Some(path.clone())
                         } else {
-                            log::warn!("invalid context action index `{action}`");
-                        }
+                            path.parent().map(Path::to_path_buf)
+                        };
+                        return self.run_context_action(action, Box::from([path]), folder);
                     }
                 }
                 NavMenuAction::OpenInNewTab(entity) => {
@@ -6468,6 +6529,13 @@ impl Application for App {
                 // Check clipboard when window gains focus
                 return self.update(Message::CheckClipboard);
                 // HACK: Wait a moment for the data to be available.
+            }
+            Message::MenuBarSurface(action) => {
+                #[cfg(feature = "wayland")]
+                if let Some(id) = menu::opened_popup(&action, self.core.main_window_id()) {
+                    self.menu_popup = Some(id);
+                }
+                return self.update(Message::Surface(action));
             }
             Message::Surface(action) => {
                 return cosmic::task::message(cosmic::Action::Surface(action));
@@ -7055,16 +7123,25 @@ impl Application for App {
                         .spacing(space_xxs),
                     )
             }
-            DialogPage::RunContextAction { action, paths } => {
-                let name = self
-                    .config
-                    .context_actions
-                    .get(*action)
-                    .map_or_else(|| fl!("context-action"), |preset| preset.name.clone());
+            DialogPage::RunContextAction {
+                action,
+                paths,
+                folder,
+            } => {
+                let preset = self.config.context_actions.get(*action);
+                let name =
+                    preset.map_or_else(|| fl!("context-action"), |preset| preset.name.clone());
+                let warning = match folder {
+                    Some(folder) if preset.is_some_and(|preset| !preset.uses_items()) => fl!(
+                        "context-action-confirm-folder",
+                        folder = folder.display().to_string()
+                    ),
+                    _ => fl!("context-action-confirm-warning", items = paths.len()),
+                };
 
                 widget::dialog()
                     .title(fl!("context-action-confirm-title", name = name))
-                    .body(fl!("context-action-confirm-warning", items = paths.len()))
+                    .body(warning)
                     .icon(icon::from_name("dialog-error").size(64))
                     .primary_action(
                         widget::button::suggested(fl!("run"))
@@ -7569,6 +7646,7 @@ impl Application for App {
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
         vec![menu::menu_bar(
             &self.core,
+            self.menu_bar_id.clone(),
             self.tab_model.active_data::<Tab>(),
             &self.config,
             &self.modifiers,
@@ -8113,3 +8191,6 @@ mod split_view_tests;
 
 #[cfg(test)]
 mod header_tests;
+
+#[cfg(test)]
+mod tools_tests;

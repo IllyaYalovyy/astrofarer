@@ -35,6 +35,56 @@ xdg-open "$HOME"
 This setting handles folder links. If COSMIC's dock has the old launcher
 pinned, replace that pin with Astrofarer.
 
+## Add your own tools
+
+The **Tools** menu runs your scripts and command-line programs on the selected files or the
+open folder. It appears once a tool is configured; the context menu lists tools as well.
+Write them to `~/.config/cosmic/io.github.IllyaYalovyy.Astrofarer/v1/context_actions`, in
+the [RON](https://github.com/ron-rs/ron) format of all COSMIC settings. A running window
+takes up changes when the file is saved, and closes a menu of the menu bar that is open then.
+
+```ron
+[
+    (
+        name: "Send by email",
+        selection: Files,
+        steps: ["xdg-email --attach %f"],
+    ),
+    (
+        name: "Encrypt",
+        confirm: true,
+        selection: Files,
+        steps: ["gpg --batch --default-recipient-self --output %f.gpg --encrypt %f"],
+    ),
+    (
+        name: "Disk usage",
+        steps: ["baobab %d"],
+    ),
+]
+```
+
+| Placeholder | Stands for |
+| --- | --- |
+| `%f` | A selected file or folder; the command runs once for each |
+| `%F` | All selected files and folders, as separate arguments; use it on its own, without `%f` |
+| `%d` | The current folder |
+| `%c` | The name of the tool |
+| `%%` | A percent sign |
+
+- `selection` limits a tool to `Files` or `Folders`; the default is `Any`. A tool without `%f`
+  and `%F` also runs with nothing selected. Entries that do not fit the selection are grey.
+- `confirm: true` asks before each run.
+- Commands start in the current folder and are not read by a shell: give scripts with their
+  full path, without `~` or `$HOME`. For pipes, call one:
+  `r#"sh -c 'sort "$1" > "$1.sorted"' sh %f"#`.
+- Several `steps` start one after another without waiting for each other to finish. Put
+  commands that depend on each other in a script.
+- Tools run on their own: they cannot take Astrofarer down and go on after it is closed. A
+  message tells when a tool cannot be started. What it prints is not shown.
+- A file with a mistake is not used: a running window keeps the tools it has, and the next
+  start shows none. `RUST_LOG=astrofarer=info astrofarer --no-daemon` prints the line and
+  column of the mistake.
+
 ## Use the Astrofarer open and save dialog
 
 Native and Flatpak apps that call the XDG FileChooser portal share the session's

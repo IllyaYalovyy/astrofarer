@@ -15,7 +15,6 @@ use mime_guess::Mime;
 use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::Path;
-use std::sync::LazyLock;
 
 use crate::app::{Action, Message};
 use crate::columns::{ColumnConfig, OPTIONAL_COLUMNS};
@@ -28,8 +27,30 @@ use crate::tab::{self, HeadingOptions, LocationMenuAction, Tab};
 use crate::templates::Templates;
 use crate::trash::{Trash, TrashExt};
 
-static MENU_ID: LazyLock<cosmic::widget::Id> =
-    LazyLock::new(|| cosmic::widget::Id::new("responsive-menu"));
+/// A new id for the menu bar, to be taken whenever its tools change and kept in between.
+///
+/// An open menu remembers positions in its bar, and libcosmic panics when they are gone, so a
+/// bar with other entries must not take over the state of the one before. That state follows the
+/// text of an id. The width by which libcosmic folds a bar follows the number that each id gets
+/// when it is made, so an id made for every draw would never fold.
+pub fn new_menu_bar_id() -> widget::Id {
+    widget::Id::new(format!("menu-bar-{:?}", widget::Id::unique()))
+}
+
+/// The popup of a menu that this message of the menu bar opens. Submenus belong to it.
+#[cfg(feature = "wayland")]
+pub fn opened_popup(
+    action: &cosmic::surface::Action<Message>,
+    main_window: Option<window::Id>,
+) -> Option<window::Id> {
+    use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings;
+
+    let cosmic::surface::Action::Popup(settings, ..) = action else {
+        return None;
+    };
+    let settings = settings.downcast_ref::<Box<dyn Fn() -> SctkPopupSettings + Send + Sync>>()?();
+    (Some(settings.parent) == main_window).then_some(settings.id)
+}
 
 const fn menu_button_optional(
     label: String,
@@ -240,11 +261,12 @@ pub fn context_menu(
         }
     }
     selected_trash_only = selected_trash_only && selected == 1;
+    let in_folder = tab.location.path_opt().is_some();
     let context_action_items = |selected: usize, selected_dir: usize| {
         context_actions
             .iter()
             .enumerate()
-            .filter(|(_, action)| action.matches_selection(selected, selected_dir))
+            .filter(|(_, action)| action.matches_selection(selected, selected_dir, in_folder))
             .map(|(i, action)| menu_item(action.name.clone(), Action::RunContextAction(i)))
             .collect::<Vec<_>>()
     };
@@ -777,6 +799,7 @@ fn view_menu_items(
 #[allow(clippy::too_many_arguments)]
 pub fn menu_bar<'a>(
     core: &Core,
+    id: widget::Id,
     tab_opt: Option<&Tab>,
     config: &Config,
     modifiers: &Modifiers,
@@ -821,8 +844,8 @@ pub fn menu_bar<'a>(
         .into_element(
             core,
             key_binds,
-            MENU_ID.clone(),
-            Message::Surface,
+            id,
+            Message::MenuBarSurface,
             vec![
                 (
                     fl!("file"),
@@ -903,8 +926,48 @@ pub fn menu_bar<'a>(
                     ),
                 ),
                 (fl!("sort"), sort_menu_items(tab_opt)),
-            ],
+            ]
+            .into_iter()
+            .chain((!config.context_actions.is_empty()).then(|| {
+                (
+                    fl!("tools"),
+                    tools_menu_items(tab_opt, &config.context_actions),
+                )
+            }))
+            .collect(),
         )
+}
+
+/// Every configured tool in its own slot, also those that cannot run on the selection.
+fn tools_menu_items(
+    tab_opt: Option<&Tab>,
+    tools: &[ContextActionPreset],
+) -> Vec<menu::Item<Action, String>> {
+    let selected: Vec<_> = tab_opt
+        .and_then(Tab::items_opt)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.state.selected)
+        .collect();
+    let selected_dir = selected
+        .iter()
+        .filter(|item| item.metadata.is_dir())
+        .count();
+    let in_folder = tab_opt.is_some_and(|tab| tab.location.path_opt().is_some());
+    // Shares that are not mounted have no path to pass on
+    let runnable = tab_opt.is_some_and(|tab| !tab.location.is_trash())
+        && selected.iter().all(|item| item.path_opt().is_some());
+    tools
+        .iter()
+        .enumerate()
+        .map(|(i, tool)| {
+            menu_button_optional(
+                tool.name.clone(),
+                Action::RunContextAction(i),
+                runnable && tool.matches_selection(selected.len(), selected_dir, in_folder),
+            )
+        })
+        .collect()
 }
 
 /// Each column once, in fixed slots: choosing the one in effect reverses it.
@@ -1213,6 +1276,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tools_stay_in_their_slots_and_are_off_in_the_trash() {
+        let tools = ["true", "true %d", "true %f"].map(|step| ContextActionPreset {
+            steps: vec![step.to_string()],
+            ..Default::default()
+        });
+        let enabled = |tab: Option<&Tab>| -> Vec<bool> {
+            tools_menu_items(tab, &tools)
+                .iter()
+                .map(|item| matches!(item, menu::Item::Button(..)))
+                .collect()
+        };
+        let mut tab = menu_tab(None);
+        assert_eq!(enabled(Some(&tab)), [true, true, false]);
+        tab.location = Location::Recents;
+        assert_eq!(enabled(Some(&tab)), [true, false, false]);
+        tab.location = Location::Trash;
+        assert_eq!(enabled(Some(&tab)), [false; 3]);
+        assert_eq!(enabled(None), [false; 3]);
+    }
+
     // The menu bar's labels cannot be searched for either, so "View", "Columns" and the
     // column entries are reached by position, as shown in the saved render.
     #[test]
@@ -1239,6 +1323,7 @@ mod tests {
                 cosmic::iced::Size::new(900.0, 700.0),
                 menu_bar(
                     &core,
+                    new_menu_bar_id(),
                     Some(&tab),
                     &config,
                     &modifiers,
@@ -1374,6 +1459,7 @@ mod tests {
                 cosmic::iced::Size::new(900.0, 700.0),
                 menu_bar(
                     &core,
+                    new_menu_bar_id(),
                     Some(&tab),
                     &config,
                     &modifiers,
@@ -1448,6 +1534,7 @@ mod tests {
                 cosmic::iced::Size::new(900.0, 800.0),
                 menu_bar(
                     &core,
+                    new_menu_bar_id(),
                     Some(&tab),
                     &config,
                     &modifiers,
@@ -1524,6 +1611,7 @@ mod tests {
                 cosmic::iced::Size::new(900.0, 700.0),
                 menu_bar(
                     &core,
+                    new_menu_bar_id(),
                     Some(&tab),
                     &config,
                     &modifiers,
@@ -1577,6 +1665,7 @@ mod tests {
                 cosmic::iced::Size::new(900.0, 800.0),
                 menu_bar(
                     &core,
+                    new_menu_bar_id(),
                     Some(&tab),
                     &config,
                     &modifiers,

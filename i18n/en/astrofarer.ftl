@@ -176,6 +176,10 @@ context-action-confirm-warning = This will run on {$items} {$items ->
     [one] item
     *[other] items
   }.
+context-action-confirm-folder = This will run in the folder "{$folder}".
+context-action-no-steps = "{$name}" has no steps to run
+context-action-invalid-step = Couldn't run "{$name}": check the quotes in {$step}
+context-action-failed = Couldn't run "{$name}": {$program}: {$error}
 run = Run
 
 ## Permanently delete Dialog
@@ -723,6 +727,9 @@ sort-permissions-ascending = Permissions ascending
 sort-permissions-descending = Permissions descending
 sort-extension-a-z = Extension A-Z
 sort-extension-z-a = Extension Z-A
+
+## Tools
+tools = Tools
 
 ## Group by (list view)
 group-by = Group by

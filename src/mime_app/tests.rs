@@ -4,8 +4,8 @@ use super::exec_to_command;
 fn keys_within_words() {
     let exec = "/usr/bin/foo --option=%f";
     let paths = ["file1"];
-    let commands =
-        exec_to_command(exec, "keys_within_words", None, &paths).expect("Should parse valid exec");
+    let commands = exec_to_command(exec, "keys_within_words", None, &paths, None)
+        .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
     let command = commands.first().unwrap();
@@ -21,7 +21,7 @@ fn keys_within_words() {
 fn no_path_f_field_code() {
     let exec = "/usr/bin/foo %f";
     let paths: [&str; 0] = [];
-    let commands = exec_to_command(exec, "no_path_f_field_code", None, &paths)
+    let commands = exec_to_command(exec, "no_path_f_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -35,7 +35,7 @@ fn no_path_f_field_code() {
 fn one_path_f_field_code() {
     let exec = "/usr/bin/foo %f";
     let paths = ["file1"];
-    let commands = exec_to_command(exec, "one_path_f_field_code", None, &paths)
+    let commands = exec_to_command(exec, "one_path_f_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -53,7 +53,7 @@ fn one_path_f_field_code() {
 fn one_path_F_field_code() {
     let exec = "/usr/bin/cosmic-term -w %F";
     let paths = ["/home/user"];
-    let commands = exec_to_command(exec, "one_path_F_field_code", None, &paths)
+    let commands = exec_to_command(exec, "one_path_F_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -72,7 +72,7 @@ fn one_path_F_field_code() {
 fn one_path_u_field_code() {
     let exec = "/usr/bin/cosmic-term -w %u";
     let paths = ["/home/user"];
-    let commands = exec_to_command(exec, "one_path_u_field_code", None, &paths)
+    let commands = exec_to_command(exec, "one_path_u_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -92,7 +92,7 @@ fn one_path_u_field_code() {
 fn one_path_U_field_code() {
     let exec = "/usr/bin/rmrfbye %U";
     let paths = ["/"];
-    let commands = exec_to_command(exec, "one_path_U_field_code", None, &paths)
+    let commands = exec_to_command(exec, "one_path_U_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -109,7 +109,7 @@ fn mult_path_f_field_code() {
         "/usr/share/games/psp/miku.iso",
         "/usr/share/games/psp/eternia.iso",
     ];
-    let commands = exec_to_command(exec, "mult_path_f_field_code", None, &paths)
+    let commands = exec_to_command(exec, "mult_path_f_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(paths.len(), commands.len());
@@ -130,7 +130,7 @@ fn mult_path_F_field_code() {
         "/usr/share/games/doom2/hr.wad",
         "/usr/share/games/doom2/hrmus.wad",
     ];
-    let commands = exec_to_command(exec, "mult_path_F_field_code", None, &paths)
+    let commands = exec_to_command(exec, "mult_path_F_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -153,7 +153,7 @@ fn mult_path_u_field_code() {
         "https://redox-os.org/",
         "https://system76.com/",
     ];
-    let commands = exec_to_command(exec, "mult_path_u_field_code", None, &paths)
+    let commands = exec_to_command(exec, "mult_path_u_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(paths.len(), commands.len());
@@ -177,7 +177,7 @@ fn mult_path_U_field_code() {
         "frieren01.mkv",
         "rtmp://example.org/this/video/doesnt/exist.avi",
     ];
-    let commands = exec_to_command(exec, "mult_path_U_field_code", None, &paths)
+    let commands = exec_to_command(exec, "mult_path_U_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -206,8 +206,8 @@ fn flatpak_style_exec() {
         "@@u",
     ];
     let paths = ["file1.rs", "file2.rs"];
-    let commands =
-        exec_to_command(exec, "flatpak_style_exec", None, &paths).expect("Should parse valid exec");
+    let commands = exec_to_command(exec, "flatpak_style_exec", None, &paths, None)
+        .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
     let command = commands.first().unwrap();
@@ -230,7 +230,7 @@ fn multiple_field_codes() {
         "file:///usr/share/games/roguelike/mods/mod1",
         "file:///usr/share/games/roguelike/mods/mod2",
     ];
-    let commands = exec_to_command(exec, "multiple_field_codes", None, &paths)
+    let commands = exec_to_command(exec, "multiple_field_codes", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -264,7 +264,7 @@ fn sandwiched_field_code() {
     ];
     let paths = ["rust_game_dev.pdf", "superhero_ferris.epub"];
     let args_trailing = ["@@"];
-    let commands = exec_to_command(exec, "sandwiched_field_code", None, &paths)
+    let commands = exec_to_command(exec, "sandwiched_field_code", None, &paths, None)
         .expect("Should parse valid exec");
 
     assert_eq!(1, commands.len());
@@ -453,4 +453,58 @@ mod open_with {
         assert!(result.is_err());
         assert_eq!(sandbox.list(), SEED);
     }
+}
+
+#[test]
+fn a_repeated_item_and_the_folder_are_filled_in() {
+    let exec =
+        r#"gpg --passphrase "" --output %f.gpg --comment 100%% --homedir %d/.gnupg --encrypt %f"#;
+    let commands = exec_to_command(
+        exec,
+        "Encrypt",
+        None,
+        &["/home/me/a b.txt", "/home/me/c.txt"],
+        Some(std::path::Path::new("/home/me")),
+    )
+    .expect("Should parse valid exec");
+
+    let args: Vec<Vec<_>> = commands
+        .iter()
+        .map(|command| {
+            command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect()
+        })
+        .collect();
+    let expected = |path, output| {
+        vec![
+            "--passphrase",
+            "",
+            "--output",
+            output,
+            "--comment",
+            "100%",
+            "--homedir",
+            "/home/me/.gnupg",
+            "--encrypt",
+            path,
+        ]
+    };
+    assert_eq!(
+        args,
+        [
+            expected("/home/me/a b.txt", "/home/me/a b.txt.gpg"),
+            expected("/home/me/c.txt", "/home/me/c.txt.gpg"),
+        ]
+    );
+}
+
+#[test]
+fn launchers_do_not_get_the_folder() {
+    let commands = exec_to_command("/usr/bin/foo %d %f", "Foo", None, &["file1"], None)
+        .expect("Should parse valid exec");
+
+    assert_eq!(1, commands.len());
+    assert!(commands[0].get_args().eq(["file1"]));
 }

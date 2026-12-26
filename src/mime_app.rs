@@ -65,11 +65,14 @@ pub async fn watch(mut emitter: impl FnMut() + 'static + Send) {
     }
 }
 
+/// The commands that `exec` starts for these paths. `folder` stands for `%d`, which desktop
+/// entries no longer use and custom tools do.
 pub fn exec_to_command(
     exec: &str,
     entry_name: &str,
     entry_path: Option<&Path>,
     path_opt: &[impl AsRef<OsStr>],
+    folder: Option<&Path>,
 ) -> Option<Vec<process::Command>> {
     let arguments = shlex::split(exec)?;
 
@@ -92,7 +95,7 @@ pub fn exec_to_command(
     for path in paths {
         let mut batch_process = false;
         let mut args = Vec::with_capacity(arguments.len());
-        let mut field_code_used = false;
+        let mut all_paths_used = false;
 
         for argument in arguments.iter().skip(1) {
             let mut new_argument = BString::new(Vec::with_capacity(argument.capacity()));
@@ -109,21 +112,28 @@ pub fn exec_to_command(
                             }
                         }
 
+                        Some('d') => {
+                            if let Some(folder) = folder {
+                                new_argument.push_str(folder.as_os_str().as_bytes());
+                            }
+                        }
+
                         // %f and %u behave the same in a file manager.
                         Some('f' | 'u') => {
                             if let Some(path) = path
-                                && !field_code_used
+                                && !all_paths_used
                             {
                                 // TODO: files on remote file systems should be copied to a temporary local file.
                                 batch_process = true;
-                                field_code_used = true;
                                 new_argument.push_str(path.as_bytes());
                             }
                         }
 
                         // %F and %U behave the same in a file manager.
-                        Some('F') | Some('U') if !field_code_used && new_argument.is_empty() => {
-                            field_code_used = true;
+                        Some('F') | Some('U')
+                            if !batch_process && !all_paths_used && new_argument.is_empty() =>
+                        {
+                            all_paths_used = true;
                             for path in path_opt.iter().map(AsRef::as_ref) {
                                 args.push(BString::new(path.as_bytes().to_owned()));
                             }
@@ -136,7 +146,7 @@ pub fn exec_to_command(
                 }
             }
 
-            if !new_argument.is_empty() {
+            if !new_argument.is_empty() || argument.is_empty() {
                 args.push(new_argument);
             }
         }
@@ -266,6 +276,7 @@ impl MimeApp {
             &self.name,
             self.path.as_deref(),
             path_opt,
+            None,
         )
     }
 
