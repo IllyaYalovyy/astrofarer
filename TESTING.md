@@ -47,8 +47,9 @@ This document provides a regression testing checklist for Astrofarer.
       both directions, and is left out of the count; with only such entries selected, Copy is disabled.
 - [ ] In split view, drag a file from one pane onto a folder in the other pane, then onto that pane's empty area:
       the target is highlighted and the file is moved. Repeat holding Ctrl (copied) and Shift (moved), and press
-      Ctrl only once over the target. Drop a folder onto a folder inside it or onto a link to one: a message says it
-      can't be copied or moved into itself and nothing changes.
+      Ctrl only once over the target. Drop a folder onto a folder inside it: a message says it can't be
+      copied or moved into itself and nothing changes. Drop it with a file onto a link to a folder inside it: the
+      file is moved, and the operation reports that the folder could not be.
 - [ ] In split view with the left pane focused, drag files from another app onto a folder and onto the empty area of
       the right pane, onto the split tab (the outlined pane's folder), onto another tab and onto a favorite: each goes
       there and the outline stays. Pass over another tab on the way: it is not shown. Rest near the bottom, then the

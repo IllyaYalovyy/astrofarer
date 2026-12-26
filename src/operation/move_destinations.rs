@@ -1,18 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+use super::own_files::entry_id;
 use super::{Controller, OperationError, unique_paths, wrap_compio_spawn_error};
 
-type EntryId = (u64, u64);
+/// The device and inode of a file or folder.
+pub(super) type EntryId = (u64, u64);
 
 /// Names promised to items, and entries that this move has already put in place.
 #[derive(Default)]
 pub(super) struct MoveDestinations {
     reserved: HashSet<PathBuf>,
-    delivered: HashSet<PathBuf>,
-    delivered_entries: HashSet<EntryId>,
+    delivered: HashMap<PathBuf, Option<EntryId>>,
     last_completed: Option<(PathBuf, PathBuf)>,
+    /// What to tell about the first folder that the system refused to move into itself.
+    pub(super) refused: Option<String>,
 }
 
 impl MoveDestinations {
@@ -42,7 +45,7 @@ impl MoveDestinations {
             };
             let plain = directory.join(name);
             let to = if from.parent() != Some(directory)
-                && (!claimed.insert(plain.clone()) || self.delivered.contains(&plain))
+                && (!claimed.insert(plain.clone()) || self.delivered.contains_key(&plain))
             {
                 self.keep_both(&from, directory, controller).await?
             } else {
@@ -67,46 +70,20 @@ impl MoveDestinations {
             .map(|(from, to)| (from.as_path(), to.as_path()))
     }
 
-    fn record_delivered(&mut self, path: &Path, id: Option<EntryId>) {
-        self.delivered.insert(path.to_path_buf());
-        self.delivered_entries.extend(id);
-    }
-
     pub(super) async fn delivered(
         &mut self,
         path: &Path,
         controller: &Controller,
     ) -> Result<(), OperationError> {
         let id = read_entry_id(path, controller).await?;
-        self.record_delivered(path, id);
+        self.delivered.insert(path.to_path_buf(), id);
         Ok(())
     }
 
-    fn contains_delivered(&self, key: &Path, id: Option<EntryId>) -> bool {
-        self.delivered.contains(key) || id.is_some_and(|id| self.delivered_entries.contains(&id))
-    }
-
-    /// A reserved name can acquire a filesystem alias after planning, when another item
-    /// arrives. Treat it like a duplicate rather than offering to replace our own output.
-    pub(super) async fn redirect(
-        &mut self,
-        from: &Path,
-        to: &Path,
-        controller: &Controller,
-    ) -> Result<Option<PathBuf>, OperationError> {
-        let Some(parent) = to.parent() else {
-            return Ok(None);
-        };
-        let id = if self.delivered.contains(to) || self.delivered_entries.is_empty() {
-            None
-        } else {
-            read_entry_id(to, controller).await?
-        };
-        if self.contains_delivered(to, id) {
-            self.keep_both(from, parent, controller).await.map(Some)
-        } else {
-            Ok(None)
-        }
+    pub(super) fn delivered_items(&self) -> impl Iterator<Item = (&Path, Option<EntryId>)> {
+        self.delivered
+            .iter()
+            .map(|(path, id)| (path.as_path(), *id))
     }
 
     pub(super) async fn keep_both(
@@ -149,13 +126,6 @@ impl MoveDestinations {
     }
 }
 
-/// Inode identity can recognize an existing short name on VFAT without relying on the
-/// spelling reported by a lookup. Distinct hard links can have their own destinations.
-fn entry_id(metadata: fs::Metadata) -> Option<EntryId> {
-    use std::os::unix::fs::MetadataExt;
-    (metadata.is_dir() || metadata.nlink() == 1).then(|| (metadata.dev(), metadata.ino()))
-}
-
 async fn read_entry_id(
     path: &Path,
     controller: &Controller,
@@ -163,7 +133,7 @@ async fn read_entry_id(
     Ok(checked_probe(path, controller)
         .await?
         .ok()
-        .and_then(entry_id))
+        .map(|metadata| entry_id(&metadata)))
 }
 
 /// Pausing waits on the runtime. Each blocking worker returns after its one lookup.
@@ -735,23 +705,6 @@ mod tests {
         assert_eq!(pairs[0].1, directory.join("a"));
         assert_eq!(pairs[1].1, directory.join(format!("a ({copy} 2)")));
         assert_eq!(pairs[2].1, directory.join(plain.file_name().unwrap()));
-    }
-
-    #[test]
-    fn alias_of_a_delivered_entry_is_protected_without_its_original_spelling() {
-        let temp = tempfile::tempdir().unwrap();
-        let original = temp.path().join("a");
-        let alias = temp.path().join("alias");
-        fs::write(&original, "delivered").unwrap();
-        std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
-        let mut destinations = MoveDestinations::default();
-        destinations.record_delivered(&original, probe(&original).ok().and_then(entry_id));
-        let alias = alias.join("a");
-        assert!(destinations.contains_delivered(&alias, probe(&alias).ok().and_then(entry_id)));
-
-        let other = temp.path().join("other");
-        fs::hard_link(&original, &other).unwrap();
-        assert!(!destinations.contains_delivered(&other, probe(&other).ok().and_then(entry_id)));
     }
 
     #[test(compio::test)]

@@ -624,19 +624,10 @@ fn passwords_differ(archive_type: ArchiveType, password: &Password, confirm: &Pa
 }
 
 /// Whether `to` is one of the folders `paths` or inside one, where a copy or move would
-/// put a folder into itself. Symbolic links to `to` and on the way to it are followed;
-/// a path that is itself a link stays the link, which can go into its own target.
+/// put a folder into itself. The paths are compared as they are written: a folder that
+/// only a link leads into is left to the operation, which carries on with the other items.
 fn into_itself(paths: &[PathBuf], to: &Path) -> bool {
-    let to = fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf());
-    paths.iter().any(|path| {
-        let path = match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => {
-                fs::canonicalize(parent).map_or_else(|_| path.clone(), |parent| parent.join(name))
-            }
-            _ => path.clone(),
-        };
-        to.starts_with(path)
-    })
+    paths.iter().any(|path| to.starts_with(path))
 }
 
 #[derive(Clone, Debug)]

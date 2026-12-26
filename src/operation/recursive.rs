@@ -5,7 +5,8 @@
 use super::ControllerState;
 use super::active_copy::{ActiveCopy, large_copy};
 use super::destination::{self, Stage};
-use super::move_destinations::{self, MoveDestinations};
+use super::move_destinations::{self, EntryId, MoveDestinations};
+use super::own_files::{Evidence, Found, OwnFiles, entry_id, is_one_entry};
 use super::source_removal::{Commit, SourceStamp, may_remove_source};
 use super::verify::{self, Interrupted};
 use super::{Controller, OperationSelection, ReplaceResult, file_name, unique_path};
@@ -22,7 +23,7 @@ use cosmic::iced::futures;
 use futures::FutureExt;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::future::Future;
@@ -31,7 +32,6 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -438,23 +438,17 @@ async fn throttle_copy(count: u64) {
 /// Why a move kept the original instead of removing it.
 #[derive(Clone, Copy, Debug)]
 enum SourceKept {
-    /// Something else replaced the entry that was listed
-    EntryChanged,
-    /// What the move was to replace is not what it was planned against
+    /// What the move was to replace, or the link it left, is not there any more
     DestinationChanged,
     /// The original or its verified copy changed, or the move was stopped
     CopyChanged,
-    /// A link at the destination leads through the original
-    LinkDepends,
 }
 
 impl std::fmt::Display for SourceKept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&match self {
-            Self::EntryChanged => fl!("source-kept-entry-changed"),
             Self::DestinationChanged => fl!("source-kept-destination-changed"),
             Self::CopyChanged => fl!("source-kept-copy-changed"),
-            Self::LinkDepends => fl!("source-kept-link-depends"),
         })
     }
 }
@@ -475,15 +469,6 @@ impl From<io::Error> for Planned {
     }
 }
 
-impl From<Planned> for io::Error {
-    fn from(planned: Planned) -> Self {
-        match planned {
-            Planned::Kept(kept) => io::Error::other(kept),
-            Planned::Io(error) => error,
-        }
-    }
-}
-
 impl From<Planned> for Failure {
     fn from(planned: Planned) -> Self {
         match planned {
@@ -494,7 +479,7 @@ impl From<Planned> for Failure {
 }
 
 /// What the system says about `error`, or what was said with it.
-fn io_text(error: &io::Error) -> String {
+pub(super) fn io_text(error: &io::Error) -> String {
     if let Some(own) = error.get_ref() {
         return own.to_string();
     }
@@ -543,13 +528,6 @@ fn temp_path_beside(final_path: &Path) -> PathBuf {
         Some(parent) => parent.join(name),
         None => PathBuf::from(name),
     }
-}
-
-/// Whether both paths (following symlinks) are the same file on disk.
-fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
 /// The Linux mount ID of a path, without following a final symlink.
@@ -632,391 +610,27 @@ fn same_mount(from: &Path, directory: &Path) -> Option<bool> {
     None
 }
 
-type EntryId = (u64, u64);
-
-fn entry_id(metadata: &fs::Metadata) -> Option<EntryId> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino()))
-}
-
-fn regular_entry_id(metadata: &fs::Metadata) -> Option<EntryId> {
-    metadata.is_file().then(|| entry_id(metadata)).flatten()
-}
-
-/// If the destination is already another hard link to the source, stamp the inode we compared.
-fn existing_move_link(
+/// How far a move of `from` has come if `to` already holds what the move would put there: a
+/// separate hard link to the file, or a link with the same target. An interrupted move leaves
+/// both. Renaming one hard link over another does nothing, so the first cannot be replaced.
+///
+/// `expected` is the file both were when the move was planned, if they were one.
+fn already_delivered(
     from: &Path,
     to: &Path,
-    cleanup: &CleanupEntries,
     expected: Option<EntryId>,
-    keep_source: bool,
-) -> Result<Option<SourceStamp>, Planned> {
-    #[cfg(target_os = "linux")]
-    {
-        let (source, destination) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
-        let same_link = source.is_file()
-            && destination.is_file()
-            && entry_id(&source) == entry_id(&destination);
-        if expected.is_some() && (!same_link || entry_id(&source) != expected) {
-            return Err(Planned::Kept(SourceKept::DestinationChanged));
-        }
-        if !same_link {
-            return Ok(None);
-        }
-
-        // Appending `.` by replacing the name also works for paths in the working directory.
-        let (from_dir, to_dir) = (from.with_file_name("."), to.with_file_name("."));
-        let (from_mount, to_mount) = (mount_id(from)?, mount_id(to)?);
-        // A file bind mount can expose the same inode without adding a directory entry.
-        if from_mount != mount_id(&from_dir)? || to_mount != mount_id(&to_dir)? {
-            return Ok(None);
-        }
-        if cleanup.affects_path(to, false)?
-            || if keep_source {
-                destination_depends_on_source(from, to, false)?
-            } else {
-                !cleanup.parent_matches(from)?
-            }
-        {
-            return Ok(None);
-        }
-        Ok(Some(SourceStamp::from_metadata(&source)))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (from, to, cleanup, expected, keep_source);
-        Ok(None)
-    }
-}
-
-fn symlink_has_target(path: &Path, target: &Path) -> bool {
-    fs::read_link(path).is_ok_and(|existing| existing.as_os_str() == target.as_os_str())
-}
-
-enum Replacement {
-    Publish,
-    Reuse(Commit, ReusedDestination),
-    Refuse,
-}
-
-#[derive(Debug)]
-enum ReusedDestination {
-    HardLink,
-    Symlink { target: PathBuf, stamp: SourceStamp },
-}
-
-impl ReusedDestination {
-    fn still_valid(
-        &self,
-        from: &Path,
-        to: &Path,
-        cleanup: &CleanupEntries,
-        commit: Commit,
-    ) -> io::Result<bool> {
-        match self {
-            Self::HardLink => Ok(existing_move_link(from, to, cleanup, None, false)?
-                .is_some_and(|source| may_remove_source(false, commit, source, None))),
-            Self::Symlink { target, stamp } => Ok(SourceStamp::of(to)? == *stamp
-                && symlink_has_target(from, target)
-                && symlink_has_target(to, target)
-                && symlink_survives_cleanup(to, cleanup)?),
-        }
-    }
-}
-
-/// An interrupted move can leave two separate symlinks with the same target text.
-fn move_symlink_replacement(
-    from: &Path,
-    to: &Path,
-    target: &Path,
-    same_file: bool,
-    cleanup: &CleanupEntries,
-    keep_source: bool,
-) -> Result<Replacement, Planned> {
-    let ordinary = if same_file {
-        Replacement::Refuse
-    } else {
-        Replacement::Publish
-    };
-    if !symlink_has_target(to, target) {
-        if fs::symlink_metadata(to)?.is_symlink() && destination_depends_on_source(from, to, true)?
-        {
-            return Err(Planned::Kept(SourceKept::LinkDepends));
-        }
-        return Ok(ordinary);
-    }
-    use std::os::unix::fs::MetadataExt;
-
+) -> Result<Option<Commit>, Planned> {
     let (source, destination) = (fs::symlink_metadata(from)?, fs::symlink_metadata(to)?);
-    if !source.is_symlink() || !destination.is_symlink() {
-        return Ok(Replacement::Refuse);
+    let same_file = entry_id(&source) == entry_id(&destination);
+    if expected.is_some_and(|id| !same_file || entry_id(&source) != id) {
+        return Err(Planned::Kept(SourceKept::DestinationChanged));
     }
-    if source.dev() != destination.dev() {
-        return Ok(ordinary);
-    }
-    if !symlink_has_target(from, target)
-        || !symlink_survives_cleanup(to, cleanup)?
-        || if keep_source {
-            destination_depends_on_source(from, to, true)?
-        } else {
-            !cleanup.parent_matches(from)?
-        }
+    let stamp = SourceStamp::from_metadata(&source);
+    if source.is_symlink() && destination.is_symlink() && fs::read_link(from)? == fs::read_link(to)?
     {
-        return Ok(Replacement::Refuse);
+        return Ok(Some(Commit::Copied(stamp)));
     }
-    Ok(Replacement::Reuse(
-        Commit::Copied(SourceStamp::from_metadata(&source)),
-        ReusedDestination::Symlink {
-            target: target.to_path_buf(),
-            stamp: SourceStamp::from_metadata(&destination),
-        },
-    ))
-}
-
-fn symlink_survives_cleanup(path: &Path, cleanup: &CleanupEntries) -> io::Result<bool> {
-    Ok(!cleanup.affects_path(path, true)?)
-}
-
-fn destination_depends_on_source(from: &Path, to: &Path, follow_leaf: bool) -> io::Result<bool> {
-    // Following both links may have failed because the source symlink itself is dangling.
-    let mut source_entry = CleanupEntries::default();
-    source_entry.insert(from, entry_id(&fs::symlink_metadata(from)?));
-    source_entry.affects_path(to, follow_leaf)
-}
-
-#[derive(Default)]
-struct PlannedNames {
-    by_name: BTreeMap<std::ffi::OsString, EntryId>,
-    by_inode: std::sync::OnceLock<BTreeMap<EntryId, BTreeSet<std::ffi::OsString>>>,
-}
-
-/// The directory entries the planner may remove, keyed by physical parent directory.
-#[derive(Default)]
-struct CleanupEntries {
-    names: BTreeMap<EntryId, PlannedNames>,
-    parents: BTreeMap<PathBuf, Option<EntryId>>,
-    unidentified: bool,
-    #[cfg(all(unix, test))]
-    sibling_probes: std::sync::atomic::AtomicUsize,
-}
-
-fn entry_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
-impl CleanupEntries {
-    fn insert(&mut self, path: &Path, inode: Option<EntryId>) {
-        let parent = self
-            .parents
-            .entry(entry_parent(path).to_path_buf())
-            .or_insert_with_key(|path| fs::metadata(path).ok().as_ref().and_then(entry_id));
-        if let (Some(parent), Some(name), Some(inode)) = (*parent, path.file_name(), inode) {
-            let names = self.names.entry(parent).or_default();
-            names.by_name.insert(name.to_owned(), inode);
-        } else {
-            self.unidentified = true;
-        }
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some(parent) = self.parents.get(entry_parent(path)).copied().flatten()
-            && let Some(names) = self.names.get_mut(&parent)
-            && let Some(name) = path.file_name()
-            && let Some(inode) = names.by_name.remove(name)
-            && let Some(index) = names.by_inode.get_mut()
-            && let Some(siblings) = index.get_mut(&inode)
-        {
-            siblings.remove(name);
-        }
-    }
-
-    fn entry_matches(&self, path: &Path) -> io::Result<bool> {
-        let parent = self.parents.get(entry_parent(path)).copied().flatten();
-        let expected = parent
-            .and_then(|id| self.names.get(&id))
-            .and_then(|names| names.by_name.get(path.file_name()?));
-        Ok(expected.is_some()
-            && self.parent_matches(path)?
-            && entry_id(&fs::symlink_metadata(path)?).as_ref() == expected)
-    }
-
-    fn parent_matches(&self, path: &Path) -> io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-
-        let parent = entry_parent(path);
-        let live = fs::metadata(parent)?;
-        Ok(self.parents.get(parent).copied().flatten() == Some((live.dev(), live.ino())))
-    }
-
-    fn contains(&self, path: &Path, entry: &fs::Metadata) -> io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-
-        let Some(name) = path.file_name() else {
-            return Ok(false);
-        };
-        let parent = entry_parent(path);
-        let metadata = fs::metadata(parent)?;
-        let Some(names) = self.names.get(&(metadata.dev(), metadata.ino())) else {
-            return Ok(false);
-        };
-        let inode = (entry.dev(), entry.ino());
-        if names.by_name.get(name) == Some(&inode) {
-            return Ok(true);
-        }
-
-        // Two spellings in the same directory may refer to one entry. Check that the
-        // candidate and the planned names appear as distinct entries in the listing.
-        let by_inode = names.by_inode.get_or_init(|| {
-            let mut index = BTreeMap::<_, BTreeSet<_>>::new();
-            for (name, &id) in &names.by_name {
-                index.entry(id).or_default().insert(name.clone());
-            }
-            index
-        });
-        let Some(candidates) = by_inode.get(&inode) else {
-            return Ok(false);
-        };
-        let mut remaining = BTreeSet::new();
-        for planned in candidates {
-            #[cfg(test)]
-            self.sibling_probes.fetch_add(1, Ordering::Relaxed);
-            match fs::symlink_metadata(parent.join(planned)) {
-                Ok(meta) if (meta.dev(), meta.ino()) == inode => {
-                    remaining.insert(planned);
-                }
-                Ok(_) => (),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-                Err(err) => return Err(err),
-            }
-        }
-        if remaining.is_empty() {
-            return Ok(false);
-        }
-        let mut found = false;
-        for entry in fs::read_dir(parent)? {
-            let entry = entry?.file_name();
-            found |= entry == name;
-            remaining.remove(&entry);
-            if found && remaining.is_empty() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn affects_path(&self, path: &Path, follow_leaf: bool) -> io::Result<bool> {
-        if self.unidentified {
-            return Ok(true);
-        }
-        let path = std::path::absolute(path)?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("destination has no file name"))?;
-        let mut resolved = PathBuf::new();
-        // Linux name lookup permits at most 40 symlink expansions across the entire path.
-        let mut links_left = 40;
-        match path_uses_cleanup(entry_parent(&path), &mut resolved, self, &mut links_left)? {
-            PathCheck::Cleanup => return Ok(true),
-            PathCheck::Unavailable(err) => return Err(err),
-            PathCheck::Resolved => (),
-        }
-        let leaf = resolved.join(name);
-        let metadata = fs::symlink_metadata(&leaf)?;
-        if self.contains(&leaf, &metadata)? {
-            return Ok(true);
-        }
-        if !follow_leaf || !metadata.is_symlink() {
-            return Ok(false);
-        }
-
-        // The leaf itself is safe. Check the reachable target prefix even if a later
-        // component cannot be resolved, since the prefix may name a cleanup entry.
-        let target = fs::read_link(&leaf)?;
-        let Some(mut links_left) = links_left.checked_sub(1) else {
-            return Ok(false);
-        };
-        Ok(matches!(
-            path_uses_cleanup(&target, &mut resolved, self, &mut links_left)?,
-            PathCheck::Cleanup
-        ))
-    }
-}
-
-enum PathCheck {
-    Resolved,
-    Cleanup,
-    Unavailable(io::Error),
-}
-
-/// Follow each path component in order, including links used as directories.
-fn path_uses_cleanup(
-    path: &Path,
-    resolved: &mut PathBuf,
-    cleanup: &CleanupEntries,
-    links_left: &mut u8,
-) -> io::Result<PathCheck> {
-    use std::path::Component;
-
-    let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
-        match component {
-            Component::RootDir | Component::Prefix(_) => resolved.push(component.as_os_str()),
-            Component::CurDir => (),
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                resolved.push(name);
-                let metadata = match fs::symlink_metadata(resolved.as_path()) {
-                    Ok(metadata) => metadata,
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::NotFound
-                                | io::ErrorKind::NotADirectory
-                                | io::ErrorKind::PermissionDenied
-                        ) || matches!(
-                            err.raw_os_error(),
-                            Some(libc::ELOOP | libc::ENAMETOOLONG)
-                        ) =>
-                    {
-                        return Ok(PathCheck::Unavailable(err));
-                    }
-                    Err(err) => return Err(err),
-                };
-                if cleanup.contains(resolved, &metadata)? {
-                    return Ok(PathCheck::Cleanup);
-                }
-                let is_dir = if metadata.is_symlink() {
-                    let Some(left) = links_left.checked_sub(1) else {
-                        return Ok(PathCheck::Unavailable(io::Error::from_raw_os_error(
-                            libc::ELOOP,
-                        )));
-                    };
-                    *links_left = left;
-                    let target = fs::read_link(resolved.as_path())?;
-                    resolved.pop();
-                    match path_uses_cleanup(&target, resolved, cleanup, links_left)? {
-                        PathCheck::Resolved => {
-                            components.peek().is_none()
-                                || fs::symlink_metadata(resolved.as_path())?.is_dir()
-                        }
-                        stop => return Ok(stop),
-                    }
-                } else {
-                    metadata.is_dir()
-                };
-                if !is_dir && components.peek().is_some() {
-                    return Ok(PathCheck::Unavailable(io::Error::from(
-                        io::ErrorKind::NotADirectory,
-                    )));
-                }
-            }
-        }
-    }
-    Ok(PathCheck::Resolved)
+    Ok((same_file && source.is_file()).then_some(Commit::Linked(stamp)))
 }
 
 /// Identifier of the device holding `meta`, where the platform exposes one.
@@ -1111,8 +725,15 @@ pub struct Context {
     /// Whether this is a move, which has to tell when it cannot know about the destination.
     moving: bool,
     copy_across_mounts: bool,
-    cleanup_entries: Arc<CleanupEntries>,
-    has_reused_destination: bool,
+    /// The files this operation reads or has written, each with the step that did. An item that
+    /// was renamed as a whole has none.
+    own_files: OwnFiles<Option<Owner>>,
+    /// The source folders of a move.
+    source_folders: HashMap<EntryId, PathBuf>,
+    /// Source folders that the current step gave a reason to keep, with all folders above them.
+    staying: Vec<PathBuf>,
+    /// The file of this operation that the current step replaces.
+    replacing: Option<Owner>,
     /// Planned targets of a copy. "Keep both" reserves these
     /// names for their original items.
     reserved: HashSet<PathBuf>,
@@ -1137,6 +758,9 @@ pub struct Context {
     keeping_both: bool,
     #[cfg(test)]
     reverse_walk: Option<bool>,
+    /// Act as if the storage gave each written file a new inode number afterwards.
+    #[cfg(test)]
+    pub(super) renumbered: bool,
     /// Fail copies with an I/O error once this many bytes were written.
     #[cfg(test)]
     fail_copy_after: Option<u64>,
@@ -1172,6 +796,20 @@ pub struct Context {
     /// Fail GIO copies with this error once they are done.
     #[cfg(all(test, feature = "gvfs"))]
     pub(crate) gio_error: Option<gio::IOErrorEnum>,
+}
+
+/// The source and the state of the step that reads or has written a file.
+#[derive(Clone)]
+struct Owner {
+    from: PathBuf,
+    skipped: Rc<Skip>,
+}
+
+/// What has the name of an item at its destination.
+struct Occupant {
+    metadata: fs::Metadata,
+    /// Whether it is the source itself.
+    is_source: bool,
 }
 
 #[cfg(test)]
@@ -1219,8 +857,10 @@ impl Context {
             renamed: 0,
             moving: false,
             copy_across_mounts: false,
-            cleanup_entries: Arc::default(),
-            has_reused_destination: false,
+            own_files: OwnFiles::default(),
+            source_folders: HashMap::new(),
+            staying: Vec::new(),
+            replacing: None,
             reserved: HashSet::new(),
             move_destinations: None,
             verify: false,
@@ -1234,6 +874,8 @@ impl Context {
             keeping_both: false,
             #[cfg(test)]
             reverse_walk: None,
+            #[cfg(test)]
+            renumbered: false,
             #[cfg(test)]
             fail_copy_after: None,
             #[cfg(test)]
@@ -1272,6 +914,15 @@ impl Context {
             .collect();
         self.destinations = items.iter().map(|(_, to)| to.clone()).collect();
         self.moving = matches!(method, Method::Move { .. });
+        self.own_files = OwnFiles::default();
+        for (path, id) in self
+            .move_destinations
+            .iter()
+            .flat_map(MoveDestinations::delivered_items)
+        {
+            self.own_files.add_delivered(path, id, None);
+        }
+        self.source_folders.clear();
         self.copy_across_mounts = matches!(
             method,
             Method::Move {
@@ -1300,7 +951,6 @@ impl Context {
         method: Method,
     ) -> Result<OpFlow, OperationError> {
         let mut ops = Vec::new();
-        let mut cleanup_entries = CleanupEntries::default();
         let mut dirty_fds = Vec::new();
         let mut dirty_dirs = HashSet::new();
         let mut total_bytes = Some(0u64);
@@ -1398,7 +1048,7 @@ impl Context {
                     entry.into_path(),
                     to,
                     bytes,
-                    metadata.as_ref().and_then(entry_id),
+                    metadata.as_ref().map(entry_id),
                 ));
             }
 
@@ -1408,7 +1058,6 @@ impl Context {
                 from: from_parent.clone(),
                 to: to_parent.clone(),
             });
-            let move_conflicts = self.moving && !spans_devices;
             for (file_type, from, to, bytes, inode) in entries {
                 let kind = if file_type.is_dir() {
                     OpKind::Mkdir
@@ -1422,10 +1071,7 @@ impl Context {
                     let target = fs::read_link(&from).map_err(|err| {
                         self.reading_failed("read the link", &from_parent, &from, &from, &to, err)
                     })?;
-                    OpKind::Symlink {
-                        target,
-                        move_conflicts,
-                    }
+                    OpKind::Symlink { target }
                 } else {
                     //TODO: present dialog and allow continue
                     self.log_failure(format_args!(
@@ -1449,7 +1095,7 @@ impl Context {
                         keep_source: keep_source.clone(),
                         commit: Cell::default(),
                         source_id: inode,
-                        reused: OnceCell::new(),
+                        linked_apart: Cell::new(false),
                         verified_at: OnceCell::new(),
                         relocated_to: OnceCell::new(),
                         counted: Cell::new(false),
@@ -1463,13 +1109,19 @@ impl Context {
                 {
                     dirty_dirs.insert(parent.to_path_buf());
                 }
+                if let Some(id) = inode {
+                    if op.counts_as_file() {
+                        self.own_files.add_source(&op.from, id, Some(op.owner()));
+                    } else if self.moving {
+                        self.source_folders.insert(id, op.from.clone());
+                    }
+                }
                 ops.push((item, op));
             }
 
             self.op_sel.ignored.push(from_parent);
         }
 
-        self.has_reused_destination = false;
         // Cleanup normally follows all destination writes. Reusing a source path
         // requires publishing, saving and removing that source first.
         let mut pending_sources = HashMap::new();
@@ -1493,11 +1145,7 @@ impl Context {
                 .iter()
                 .rev()
                 .filter(|(_, op)| !op.skipped.keep_source.get())
-                .filter_map(|(item, op)| {
-                    let cleanup = op.move_cleanup_op()?;
-                    cleanup_entries.insert(&cleanup.from, cleanup.skipped.source_id);
-                    Some((*item, cleanup))
-                })
+                .filter_map(|(item, op)| Some((*item, op.move_cleanup_op()?)))
                 .collect();
             ops.extend(cleanup);
             order_move_dependencies(&mut ops, &pending_sources)
@@ -1505,7 +1153,6 @@ impl Context {
         } else {
             HashSet::new()
         };
-        self.cleanup_entries = Arc::new(cleanup_entries);
 
         // Count potential conflicts (files that would need replacement)
         self.remaining_conflicts = 0;
@@ -1516,20 +1163,17 @@ impl Context {
             ) {
                 continue;
             }
-            let occupied = if self.moving {
-                self.check_move().await?;
-                let metadata = op.conflict().await?;
-                if matches!(op.kind, OpKind::Move { .. })
-                    && let Some(id) = metadata.as_ref().and_then(regular_entry_id)
-                    && Some(id) == op.skipped.source_id
-                {
-                    op.planned_link = Some((op.to.clone(), id));
-                }
-                metadata.is_some()
-            } else {
-                op.conflict().await?.is_some()
-            };
-            if occupied {
+            self.check_move().await?;
+            let occupant = op.occupant().await?.filter(|occupant| !occupant.is_source);
+            if matches!(op.kind, OpKind::Move { .. })
+                && let Some(Occupant { metadata, .. }) = &occupant
+                && metadata.is_file()
+                && let id = entry_id(metadata)
+                && Some(id) == op.skipped.source_id
+            {
+                op.planned_link = Some((op.to.clone(), id));
+            }
+            if occupant.is_some() {
                 self.remaining_conflicts += 1;
                 op.skipped.counted.set(true);
             }
@@ -1543,9 +1187,6 @@ impl Context {
         };
 
         let total_ops = ops.len();
-        let mut redirected = BTreeMap::new();
-        let mut directory_cleanups = HashMap::new();
-        let mut merged_dirs = HashMap::<usize, Vec<PathBuf>>::new();
         // Dependencies can reorder the cleanup, so an item's last scheduled step
         // need not remove its root. The root's flags still tell whether it was kept on purpose.
         let mut move_items = Vec::new();
@@ -1559,30 +1200,16 @@ impl Context {
                 }
             }
         }
-        // A mkdir before a matching rmdir keeps that directory. Once the item's
-        // destination is settled, even a sibling visited before the mkdir can rely on it.
-        if self.moving {
-            for (item, op) in ops.iter().rev() {
-                match op.kind {
-                    OpKind::Rmdir => {
-                        directory_cleanups.insert(op.from.clone(), Rc::clone(&op.skipped));
-                    }
-                    OpKind::Mkdir if directory_cleanups.contains_key(&op.to) => {
-                        merged_dirs.entry(*item).or_default().push(op.to.clone());
-                    }
-                    _ => (),
-                }
-            }
-        }
-        let mut retain_directory = |dir: &Path, entries: &mut Arc<CleanupEntries>| {
+        let mut directory_cleanups: HashMap<_, _> = ops
+            .iter()
+            .filter(|(_, op)| matches!(op.kind, OpKind::Rmdir))
+            .map(|(_, op)| (op.from.clone(), Rc::clone(&op.skipped)))
+            .collect();
+        let mut retain_directory = |dir: &Path| {
             if let Some(skipped) = directory_cleanups.remove(dir) {
                 skipped.cleanup.set(true);
-                Arc::get_mut(entries)
-                    .expect("the filesystem checks have completed")
-                    .remove(dir);
             }
         };
-        let mut remaining_items = items.len();
         let mut changed_paths: HashSet<_> = self.op_sel.changed.iter().cloned().collect();
         for (current_ops, (item, mut op)) in ops.into_iter().enumerate() {
             self.controller
@@ -1592,42 +1219,11 @@ impl Context {
 
             let (from_root, to_root) = &items[item];
             let is_root = op.from == *from_root;
-            if let Some(destinations) = &mut self.move_destinations {
-                if is_root && !op.is_cleanup {
-                    if let Some(to) = destinations
-                        .redirect(from_root, to_root, &self.controller)
-                        .await?
-                    {
-                        redirected.insert(item, to);
-                    } else if let Some(dirs) = merged_dirs.remove(&item) {
-                        for dir in dirs {
-                            retain_directory(&dir, &mut self.cleanup_entries);
-                        }
-                    }
-                }
-                if let Some(to) = redirected.get(&item) {
-                    if matches!(op.kind, OpKind::PublishStaged) {
-                        op.from = to.join(
-                            op.from
-                                .strip_prefix(to_root)
-                                .expect("staged under item root"),
-                        );
-                    }
-                    let relative = op
-                        .to
-                        .strip_prefix(to_root)
-                        .expect("destination under item root");
-                    op.to = if relative.as_os_str().is_empty() {
-                        to.clone()
-                    } else {
-                        to.join(relative)
-                    };
-                }
-                if !op.is_cleanup
-                    && let Some(parent) = op.to.parent()
-                {
-                    dirty_dirs.insert(parent.to_owned());
-                }
+            if self.moving
+                && !op.is_cleanup
+                && let Some(parent) = op.to.parent()
+            {
+                dirty_dirs.insert(parent.to_owned());
             }
             let protected = if op.is_cleanup || pending_sources.is_empty() {
                 None
@@ -1665,11 +1261,7 @@ impl Context {
                 self.op_sel.changed.push(from_root.clone());
             }
             if self.destination_touched {
-                let destination = if is_root {
-                    &op.to
-                } else {
-                    redirected.get(&item).unwrap_or(to_root)
-                };
+                let destination = if is_root { &op.to } else { to_root };
                 if changed_paths.insert(destination.clone()) {
                     self.op_sel.changed.push(destination.clone());
                 }
@@ -1681,18 +1273,10 @@ impl Context {
                 && flow != OpFlow::Cancelled
                 && !root.normal.get()
                 && !root.keep_source.get()
+                && !matches!(root.commit.get(), Commit::Kept)
             {
-                let to = root
-                    .relocated_to
-                    .get()
-                    .or_else(|| redirected.get(&item))
-                    .unwrap_or(to_root);
+                let to = root.relocated_to.get().unwrap_or(to_root);
                 self.op_sel.moved.push((from_root.clone(), to.clone()));
-            }
-            if self.moving && (op.is_cleanup || flow == OpFlow::Skip) {
-                Arc::get_mut(&mut self.cleanup_entries)
-                    .expect("the filesystem checks have completed")
-                    .remove(&op.from);
             }
             if flow == OpFlow::Skip
                 && !op.is_cleanup
@@ -1700,19 +1284,15 @@ impl Context {
                     || op.from.ancestors().any(|path| early_cleanup.contains(path)))
             {
                 // A skipped entry stays pending, so later writes cannot overwrite it.
-                for dir in op
-                    .from
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|dir| dir.starts_with(from_root))
-                {
-                    retain_directory(dir, &mut self.cleanup_entries);
-                }
+                self.staying.extend(op.from.parent().map(Path::to_path_buf));
+            }
+            for folder in std::mem::take(&mut self.staying) {
+                folder.ancestors().for_each(&mut retain_directory);
             }
             if self.moving && flow == OpFlow::Continue {
                 match op.kind {
                     OpKind::Mkdir => {
-                        retain_directory(&op.to, &mut self.cleanup_entries);
+                        retain_directory(&op.to);
                     }
                     OpKind::Remove | OpKind::Rmdir => {
                         pending_sources.remove(&op.from);
@@ -1728,16 +1308,6 @@ impl Context {
                 destinations.record_completed(&op.from, to);
             }
             self.check_move().await?;
-
-            if is_root && !op.is_cleanup {
-                remaining_items -= 1;
-                if remaining_items > 0
-                    && flow == OpFlow::Continue
-                    && let Some(destinations) = &mut self.move_destinations
-                {
-                    destinations.delivered(&op.to, &self.controller).await?;
-                }
-            }
 
             if let Some(file) = sync_file {
                 dirty_fds.push((file, op.to.clone()));
@@ -2124,16 +1694,61 @@ impl Context {
         Ok(fat)
     }
 
+    /// Take the conflict of `op`, which needs no answer, from those not yet answered.
+    fn settle_conflict(&mut self, op: &Op) {
+        if op.skipped.counted.replace(false) {
+            self.remaining_conflicts -= 1;
+        }
+    }
+
+    /// Whether this operation reads or has written the file `occupant` at the destination of
+    /// `op`, and if so, the step that did.
+    async fn own_file(&self, op: &Op, occupant: EntryId) -> Result<Option<Option<Owner>>, Failure> {
+        let itself = |owner: &Option<Owner>| {
+            owner
+                .as_ref()
+                .is_some_and(|owner| Rc::ptr_eq(&owner.skipped, &op.skipped))
+        };
+        let Some(search) = self
+            .own_files
+            .search(&op.to, &op.selected.to, occupant, itself)
+        else {
+            return Ok(None);
+        };
+        let (look, mut owners) = search.split();
+        let found = compio::runtime::spawn_blocking(look)
+            .await
+            .map_err(super::wrap_compio_spawn_error)?;
+        Ok(match found {
+            Found::Nothing => None,
+            Found::File(index) => Some(owners.swap_remove(index)),
+            Found::InDeliveredFolder => Some(None),
+        })
+    }
+
     /// Resolve a conflict with an existing destination file. On `Continue`, the path to write
     /// and whether it is an existing file that must only be replaced once the new one is
     /// complete (the existing file is never removed here).
     async fn replace(
         &mut self,
         op: &Op,
+        occupant: EntryId,
         metadata: Option<fs::Metadata>,
     ) -> Result<ControlFlow<OpResult, (PathBuf, bool)>, Failure> {
-        let replace_result = match self.replace_result_opt {
-            Some(result) => result,
+        let own_file = self.own_file(op, occupant).await?;
+        self.check_move().await?;
+        let answered = match self.replace_result_opt {
+            // The answer was given for what was there before this operation, not for its own files
+            Some(ReplaceResult::Replace(_)) if !op.skipped.counted.get() || own_file.is_some() => {
+                None
+            }
+            answered => answered,
+        };
+        let replace_result = match answered {
+            Some(result) => {
+                self.settle_conflict(op);
+                result
+            }
             None if self.keeping_both => ReplaceResult::KeepBoth(false),
             None => {
                 // A name that a Keep both answer or another program took after the first count is asked about like the counted ones.
@@ -2150,66 +1765,24 @@ impl Context {
 
         match replace_result {
             ReplaceResult::Replace(apply_to_all) => {
-                let (replacement, preserve_source) = if self.moving {
-                    let (from, to) = (op.from.clone(), op.to.clone());
-                    let cleanup = self.cleanup_entries.clone();
-                    let regular_move = matches!(op.kind, OpKind::Move { .. });
-                    let expected_link = op.planned_link();
-                    let symlink_target = match &op.kind {
-                        OpKind::Symlink {
-                            target,
-                            move_conflicts: true,
-                        } => Some(target.clone()),
-                        _ => None,
-                    };
-                    let copy_across_mounts = self.copy_across_mounts;
-                    let kept_by_plan = op.skipped.keep_source.get();
-                    compio::runtime::spawn_blocking(move || {
-                        let same_file = is_same_file(&from, &to).unwrap_or(false);
-                        let preserve_source = kept_by_plan
-                            || (copy_across_mounts
-                                && same_mount(&from, write_directory(&to, false)) != Some(true));
-                        let replacement = if regular_move && (same_file || expected_link.is_some())
-                        {
-                            match existing_move_link(
-                                &from,
-                                &to,
-                                &cleanup,
-                                expected_link,
-                                preserve_source,
-                            )? {
-                                Some(stamp) => Replacement::Reuse(
-                                    Commit::Linked(stamp),
-                                    ReusedDestination::HardLink,
-                                ),
-                                None => Replacement::Refuse,
-                            }
-                        } else if let Some(target) = symlink_target {
-                            move_symlink_replacement(
-                                &from,
-                                &to,
-                                &target,
-                                same_file,
-                                &cleanup,
-                                preserve_source,
-                            )?
-                        } else if same_file {
-                            Replacement::Refuse
-                        } else {
-                            Replacement::Publish
-                        };
-                        Ok::<_, Planned>((replacement, preserve_source))
-                    })
-                    .await
-                    .map_err(super::wrap_compio_spawn_error)?
-                    .map_err(Failure::from)?
-                } else if is_same_file(&op.from, &op.to).unwrap_or(false) {
-                    (Replacement::Refuse, false)
-                } else {
-                    (Replacement::Publish, false)
-                };
+                let (from, to) = (op.from.clone(), op.to.clone());
+                let (moving, expected) = (self.moving, op.planned_link());
+                let is_link = matches!(op.kind, OpKind::Symlink { .. });
+                let (leads_there, delivered) = compio::runtime::spawn_blocking(move || {
+                    // In place of the file it leads to, a link would lead to itself
+                    if is_link && fs::metadata(&from).is_ok_and(|file| entry_id(&file) == occupant)
+                    {
+                        return Ok((true, None));
+                    }
+                    if !moving {
+                        return Ok((false, None));
+                    }
+                    already_delivered(&from, &to, expected).map(|delivered| (false, delivered))
+                })
+                .await
+                .map_err(super::wrap_compio_spawn_error)??;
                 self.check_move().await?;
-                if matches!(replacement, Replacement::Refuse) {
+                if leads_there {
                     return Err(Failure::Refused(fl!(
                         "step-same-file",
                         name = op.source_place(&op.from)
@@ -2218,20 +1791,16 @@ impl Context {
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
                 }
-                if let Replacement::Reuse(commit, destination) = replacement {
-                    if preserve_source {
-                        op.skipped.keep_source.set(true);
-                    }
-                    if !op.skipped.keep_source.get() {
-                        self.has_reused_destination = true;
+                match delivered {
+                    // An item that is copied must not share its contents with the original
+                    Some(Commit::Linked(_)) if op.skipped.keep_source.get() => {}
+                    Some(commit) => {
                         op.skipped.commit.set(commit);
-                        _ = op.skipped.reused.set(destination);
-                    } else if matches!(destination, ReusedDestination::HardLink) {
-                        // A cross-mount copy must have independent file contents.
-                        return Ok(ControlFlow::Continue((op.to.clone(), true)));
+                        return Ok(ControlFlow::Break(OpResult::unchanged()));
                     }
-                    return Ok(ControlFlow::Break(OpResult::unchanged()));
+                    None => {}
                 }
+                self.replacing = own_file.flatten();
                 Ok(ControlFlow::Continue((op.to.clone(), true)))
             }
             ReplaceResult::KeepBoth(apply_to_all) => match op.to.parent() {
@@ -2320,17 +1889,12 @@ struct Totals {
 #[derive(Debug)]
 pub enum OpKind {
     Copy,
-    Move {
-        cross_device_copy: bool,
-    },
+    Move { cross_device_copy: bool },
     PublishStaged,
     Mkdir,
     Remove,
     Rmdir,
-    Symlink {
-        target: PathBuf,
-        move_conflicts: bool,
-    },
+    Symlink { target: PathBuf },
 }
 
 #[derive(Debug)]
@@ -2346,7 +1910,9 @@ pub struct Skip {
     commit: Cell<Commit>,
     /// Identity observed when the source was listed.
     source_id: Option<EntryId>,
-    reused: OnceCell<ReusedDestination>,
+    /// Whether the hard link at the destination showed another identity than the source as soon as
+    /// it was made, as on sshfs. It cannot be told from another file later.
+    linked_apart: Cell<bool>,
     /// Where the verified copy is, which can differ from the name first planned for it.
     verified_at: OnceCell<PathBuf>,
     /// Keep Both can change the destination of the write after cleanup was planned.
@@ -2395,6 +1961,13 @@ impl Op {
     /// Where `path`, in the destination, lies in the place the selected item goes to.
     fn destination_place<'a>(&self, path: &'a Path) -> Cow<'a, str> {
         place(&self.selected.to, path)
+    }
+
+    fn owner(&self) -> Owner {
+        Owner {
+            from: self.from.clone(),
+            skipped: Rc::clone(&self.skipped),
+        }
     }
 
     fn planned_link(&self) -> Option<EntryId> {
@@ -2446,20 +2019,18 @@ impl Op {
         if self.is_cleanup && matches!(self.skipped.commit.get(), Commit::Renamed) {
             return Ok(OpResult::unchanged());
         }
-        if self.is_cleanup
-            && ctx.has_reused_destination
-            && !ctx
-                .cleanup_entries
-                .entry_matches(&self.from)
-                .map_err(|err| Failure::at(Step::RemoveOriginal, err))?
-        {
-            return Err(Failure::Kept(SourceKept::EntryChanged));
+        // Also a source not reached yet, if an earlier item replaced it: its content is gone, and
+        // what has its name now belongs there
+        if matches!(self.skipped.commit.get(), Commit::Kept) {
+            ctx.settle_conflict(self);
+            return Ok(OpResult::skip());
         }
 
         ctx.name_taken = false;
         ctx.keeping_both = false;
         ctx.note = None;
         ctx.working = None;
+        ctx.replacing = None;
         let first_to = self.to.clone();
         if let Some(protected) = protected {
             // Let Skip or Cancel resolve the conflict, and let Keep Both choose a free path.
@@ -2486,10 +2057,50 @@ impl Op {
         if result.is_err() {
             self.skipped.cleanup.set(true);
         }
+        if result
+            .as_ref()
+            .is_ok_and(|result| result.flow == OpFlow::Continue)
+            && self.counts_as_file()
+        {
+            self.record_written(ctx).await;
+        }
         if ctx.moving && self.to != first_to {
             _ = self.skipped.relocated_to.set(self.to.clone());
         }
         result
+    }
+
+    /// Remember the file now at the destination as one of this operation. If it replaced another
+    /// one of them, the source of that one stays, as nothing else holds its content any more.
+    async fn record_written(&self, ctx: &mut Context) {
+        if let Some(owner) = ctx.replacing.take()
+            && !matches!(owner.skipped.commit.get(), Commit::Renamed)
+        {
+            owner.skipped.commit.set(Commit::Kept);
+            ctx.staying
+                .extend(owner.from.parent().map(Path::to_path_buf));
+        }
+        let id = match self.skipped.commit.get() {
+            // The file that was listed
+            Commit::Linked(_) => self.skipped.source_id,
+            _ => {
+                use std::os::unix::fs::MetadataExt;
+                let written = compio::fs::symlink_metadata(&self.to).await;
+                written.ok().map(|written| (written.dev(), written.ino()))
+            }
+        };
+        #[cfg(test)]
+        let id = id.filter(|_| !ctx.renumbered);
+        ctx.own_files.add_written(&self.to, id, Some(self.owner()));
+    }
+
+    /// Leave the source where it is, because the destination is that same entry.
+    fn stay(&self, ctx: &mut Context) -> OpResult {
+        ctx.settle_conflict(self);
+        self.skipped.commit.set(Commit::Kept);
+        ctx.staying
+            .extend(self.from.parent().map(Path::to_path_buf));
+        OpResult::skip()
     }
 
     async fn run_inner(
@@ -2548,6 +2159,9 @@ impl Op {
                         if let Some(after_link) = &ctx.after_link {
                             after_link();
                         }
+                        let shown = SourceStamp::of(&self.to);
+                        let apart = shown.is_ok_and(|link| !link.is_same_file(&source));
+                        self.skipped.linked_apart.set(apart);
                         self.skipped.commit.set(Commit::Linked(source));
                     }
                     Err(err) => {
@@ -2618,10 +2232,23 @@ impl Op {
             }
             OpKind::Mkdir => {
                 ctx.check_move().await?;
-                let existed = compio::fs::metadata(&self.to)
+                let existing = compio::fs::metadata(&self.to)
                     .await
-                    .is_ok_and(|metadata| metadata.is_dir());
+                    .ok()
+                    .filter(|metadata| metadata.is_dir());
                 ctx.check_move().await?;
+                if ctx.moving
+                    && let Some(existing) = &existing
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let id = (existing.dev(), existing.ino());
+                    if self.skipped.source_id == Some(id) {
+                        return Ok(self.stay(ctx));
+                    }
+                    // The folder of another item, which now gets files of this one
+                    ctx.staying.extend(ctx.source_folders.get(&id).cloned());
+                }
+                let existed = existing.is_some();
                 let created = compio::fs::create_dir_all(&self.to).await;
                 ctx.destination_touched |= !existed
                     && (created.is_ok() || created.as_ref().is_err_and(destination::unanswered));
@@ -2631,22 +2258,25 @@ impl Op {
                 }
             }
             OpKind::Remove => {
-                if let Some(reused) = self.skipped.reused.get()
-                    && ((ctx.copy_across_mounts
-                        && same_mount(&self.from, write_directory(&self.to, false)) != Some(true))
-                        || !reused
-                            .still_valid(
-                                &self.from,
-                                &self.to,
-                                &ctx.cleanup_entries,
-                                self.skipped.commit.get(),
-                            )
-                            .map_err(|err| Failure::at(Step::RemoveOriginal, err))?)
-                {
-                    return Err(Failure::Kept(SourceKept::DestinationChanged));
+                let to = self.skipped.relocated_to.get().unwrap_or(&self.to);
+                let destination = match fs::symlink_metadata(to) {
+                    Ok(destination) => destination,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Err(Failure::Kept(SourceKept::DestinationChanged));
+                    }
+                    Err(err) => return Err(Failure::at(Step::Check, err)),
+                };
+                if is_one_entry(&self.from, to, Evidence::Identity) {
+                    return Ok(self.stay(ctx));
                 }
                 let source = SourceStamp::of(&self.from)
                     .map_err(|err| Failure::at(Step::RemoveOriginal, err))?;
+                if !self.skipped.linked_apart.get()
+                    && let Commit::Linked(linked) = self.skipped.commit.get()
+                    && !linked.is_same_file(&SourceStamp::from_metadata(&destination))
+                {
+                    return Err(Failure::Kept(SourceKept::DestinationChanged));
+                }
                 let stopped = ctx.controller.is_cancelled() || ctx.controller.is_failed();
                 let copy = self
                     .skipped
@@ -2667,7 +2297,7 @@ impl Op {
                     removed.is_ok() || removed.as_ref().is_err_and(destination::unanswered);
                 removed.map_err(|err| Failure::at(Step::RemoveFolder, err))?;
             }
-            OpKind::Symlink { ref target, .. } => {
+            OpKind::Symlink { ref target } => {
                 let target = target.clone();
                 let overwrite = match self.resolve_conflict(ctx).await? {
                     ControlFlow::Continue(overwrite) => overwrite,
@@ -2715,9 +2345,13 @@ impl Op {
         &mut self,
         ctx: &mut Context,
     ) -> Result<ControlFlow<OpResult, bool>, Failure> {
-        let entry = self.conflict().await?;
+        let occupant = self.occupant().await?;
         ctx.check_move().await?;
-        let Some(entry) = entry else {
+        let Some(Occupant {
+            metadata: entry,
+            is_source,
+        }) = occupant
+        else {
             // A folder, or something that is gone again
             if ctx.name_taken {
                 return Err(Failure::Refused(fl!(
@@ -2730,9 +2364,13 @@ impl Op {
             }
             return Ok(ControlFlow::Continue(false));
         };
+        if is_source {
+            return Ok(ControlFlow::Break(self.stay(ctx)));
+        }
+        let id = entry_id(&entry);
         // The question of a copy shows the file that a link leads to, if there is one
         let metadata = (ctx.moving || !self.to.is_file()).then_some(entry);
-        match ctx.replace(self, metadata).await? {
+        match ctx.replace(self, id, metadata).await? {
             ControlFlow::Continue((to, overwrite)) => {
                 self.to = to;
                 Ok(ControlFlow::Continue(overwrite))
@@ -2743,12 +2381,16 @@ impl Op {
 
     /// The file or link at the destination. A link is replaced itself, also one that leads
     /// nowhere. The conflict dialog can use the same metadata.
-    async fn conflict(&self) -> Result<Option<fs::Metadata>, OperationError> {
-        let to = self.to.clone();
+    async fn occupant(&self) -> Result<Option<Occupant>, OperationError> {
+        let (from, to) = (self.from.clone(), self.to.clone());
         compio::runtime::spawn_blocking(move || {
             move_destinations::probe(&to)
                 .ok()
                 .filter(|entry| entry.is_file() || entry.is_symlink())
+                .map(|metadata| Occupant {
+                    is_source: is_one_entry(&from, &to, Evidence::Identity),
+                    metadata,
+                })
         })
         .await
         .map_err(super::wrap_compio_spawn_error)
@@ -2982,7 +2624,7 @@ impl Op {
             Written::Nothing => Ok(()),
             // Only this job uses that name, so there is no other file to tell it from
             Written::Temporary(id) => match fs::symlink_metadata(&path) {
-                Ok(there) if id.is_some_and(|id| entry_id(&there) != Some(id)) => Err(path),
+                Ok(there) if id.is_some_and(|id| entry_id(&there) != id) => Err(path),
                 Ok(_) => match fs::remove_file(&path) {
                     Err(err) if err.kind() != io::ErrorKind::NotFound => Err(path),
                     _ => Ok(()),
@@ -2990,9 +2632,7 @@ impl Op {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(_) => Err(path),
             },
-            Written::Created(id) => {
-                destination::remove_own(&path, |there| entry_id(there) == Some(id))
-            }
+            Written::Created(id) => destination::remove_own(&path, |there| entry_id(there) == id),
             Written::Unknown => Err(path),
         })
         .await

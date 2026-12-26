@@ -21,6 +21,8 @@ use walkdir::WalkDir;
 
 use super::destination::{Stage, fault::Disconnect};
 use super::reader::throttle::Throttle;
+#[cfg(target_os = "linux")]
+use super::test_support::case_insensitive_drive;
 use super::test_support::dir_on_another_device;
 use super::{
     Controller, ExtractionProgress, Operation, OperationError, OperationErrorType,
@@ -1103,7 +1105,7 @@ async fn move_retry_shows_replace_for_a_symlink_to_an_unopened_fifo() {
 }
 
 #[test(compio::test)]
-async fn move_refuses_a_top_level_symlink_alias_to_a_dangling_source() {
+async fn move_replaces_a_link_to_its_dangling_source() {
     let (_tmp, src, dst) = src_dst();
     let from = src.join("item");
     let to = dst.join("item");
@@ -1113,14 +1115,208 @@ async fn move_refuses_a_top_level_symlink_alias_to_a_dangling_source() {
     let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Replace(false)).await;
 
     assert_eq!(out.replace_requests, 1);
-    let expected = fl!(
-        "step-source-kept",
-        name = "item",
-        reason = fl!("source-kept-link-depends")
-    );
+    out.ok();
+    assert!(snapshot(&src).is_empty());
+    assert_eq!(fs::read_link(&to).unwrap(), Path::new("missing"));
+}
+
+/// The first folder is renamed as a whole, and a link makes the second one meet it there.
+#[test(compio::test)]
+async fn files_of_a_renamed_folder_are_each_asked_about_after_replace_all() {
+    let (_tmp, src, dst) = src_dst();
+    for folder in ["a", "b"] {
+        fs::create_dir(src.join(folder)).unwrap();
+        for name in ["f", "g"] {
+            write(&src.join(folder).join(name), folder, 0o644);
+        }
+    }
+    symlink("a", dst.join("b")).unwrap();
+
+    let op = move_op(&[&src.join("a"), &src.join("b")], &dst);
+    let out = perform_with(op, ReplaceResult::Replace(true)).await;
+
+    assert_eq!(out.replace_requests, 2);
+    out.ok();
+    assert!(snapshot(&src).is_empty());
+    for name in ["f", "g"] {
+        assert_eq!(fs::read(dst.join("a").join(name)).unwrap(), b"b");
+    }
+}
+
+#[test(compio::test)]
+async fn a_folder_moved_into_itself_through_a_link_stays_whole_and_the_others_go_on() {
+    let (tmp, src, dst) = src_dst();
+    let tree = src.join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    write(&tree.join("f"), "f", 0o644);
+    write(&dst.join("other"), "other", 0o644);
+    let alias = tmp.path().join("alias");
+    symlink(tree.join("sub"), &alias).unwrap();
+
+    let out = perform(move_op(&[&tree, &dst.join("other")], &alias)).await;
+
+    let selection = out
+        .result
+        .as_ref()
+        .err()
+        .unwrap()
+        .selection
+        .clone()
+        .unwrap();
+    let other = (dst.join("other"), alias.join("other"));
+    assert_eq!(selection.moved, [other]);
+    let expected = fl!("step-rename", name = "tree", cause = "Invalid argument");
     assert_eq!(out.err(), expected);
-    assert_eq!(fs::read_link(&from).unwrap(), Path::new("missing"));
-    assert_eq!(fs::read_link(&to).unwrap(), from);
+    assert_eq!(
+        snapshot(&src),
+        BTreeMap::from([
+            (PathBuf::from("tree"), Entry::Dir),
+            (PathBuf::from("tree/f"), file("f", 0o644)),
+            (PathBuf::from("tree/sub"), Entry::Dir),
+            (PathBuf::from("tree/sub/other"), file("other", 0o644)),
+        ])
+    );
+}
+
+/// The system lets a folder be copied into itself. What it held before arrives there.
+#[test(compio::test)]
+async fn a_folder_copied_into_itself_through_a_link_gets_a_copy_of_what_it_held() {
+    let (tmp, src, dst) = src_dst();
+    let tree = src.join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    write(&tree.join("f"), "f", 0o644);
+    write(&tree.join("sub/g"), "g", 0o644);
+    write(&dst.join("other"), "other", 0o644);
+    let alias = tmp.path().join("alias");
+    symlink(tree.join("sub"), &alias).unwrap();
+
+    let op = copy_op(&[&tree, &dst.join("other")], &alias);
+    perform(op).await.ok();
+
+    let entry = |path: &str, content: Option<&str>| {
+        let entry = content.map_or(Entry::Dir, |content| file(content, 0o644));
+        (PathBuf::from(path), entry)
+    };
+    assert_eq!(
+        snapshot(&src),
+        BTreeMap::from([
+            entry("tree", None),
+            entry("tree/f", Some("f")),
+            entry("tree/sub", None),
+            entry("tree/sub/g", Some("g")),
+            entry("tree/sub/other", Some("other")),
+            entry("tree/sub/tree", None),
+            entry("tree/sub/tree/f", Some("f")),
+            entry("tree/sub/tree/sub", None),
+            entry("tree/sub/tree/sub/g", Some("g")),
+        ])
+    );
+}
+
+/// The contents of the files below `root`, sorted.
+#[cfg(target_os = "linux")]
+fn contents(root: &Path) -> Vec<String> {
+    let mut contents: Vec<_> = snapshot(root)
+        .into_values()
+        .filter_map(|entry| match entry {
+            Entry::File { data, .. } => Some(String::from_utf8(data).unwrap()),
+            _ => None,
+        })
+        .collect();
+    contents.sort();
+    contents
+}
+
+/// Names that differ only by case, selected themselves or in a folder, meet at a drive that
+/// ignores case. `old` is there before and gets the first question, answered with "Apply to all".
+#[cfg(target_os = "linux")]
+#[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored case_insensitive"]
+#[test(compio::test)]
+async fn names_that_meet_on_a_case_insensitive_drive_are_a_conflict_like_any_other() {
+    use ReplaceResult::{KeepBoth, Replace, Skip};
+
+    for (moving, in_folder, verify) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        for answer in [Replace(true), Skip(true), KeepBoth(true)] {
+            let case = format!("moving {moving}, folder {in_folder}, verify {verify}, {answer:?}");
+            let (_tmp, src, dst) = src_dst();
+            let dst = case_insensitive_drive(&dst);
+            let folder = if in_folder { "d" } else { "" };
+            for (root, name, content) in [
+                (&src, "a.txt", "one"),
+                (&src, "A.txt", "two"),
+                (&src, "old", "new"),
+                (&dst, "old", "old"),
+            ] {
+                fs::create_dir_all(root.join(folder)).unwrap();
+                write(&root.join(folder).join(name), content, 0o644);
+            }
+            let paths = if in_folder {
+                vec![src.join("d")]
+            } else {
+                ["old", "a.txt", "A.txt"]
+                    .map(|name| src.join(name))
+                    .to_vec()
+            };
+            let to = dst.clone();
+            let op = if moving {
+                Operation::Move {
+                    paths,
+                    to,
+                    cross_device_copy: false,
+                    verify,
+                }
+            } else {
+                Operation::Copy { paths, to, verify }
+            };
+            let out = perform_with(op, answer).await;
+
+            let (requests, failed) = (out.replace_requests, out.result.is_err());
+            let (left, arrived) = (contents(&src), contents(&dst));
+            let status = std::process::Command::new("umount").arg(&dst).status();
+            assert!(status.unwrap().success());
+            for content in ["one", "two"] {
+                assert!(
+                    left.iter().chain(&arrived).any(|found| found == content),
+                    "{content} is lost: {case}"
+                );
+            }
+            // The order in a folder is up to the drive, and "old" can come last there
+            match answer {
+                Replace(_) if in_folder => assert!((1..=2).contains(&requests), "{case}"),
+                Replace(_) => assert_eq!(requests, 2, "{case}"),
+                _ => assert_eq!(requests, 1, "{case}"),
+            }
+            assert_eq!(
+                arrived.len(),
+                match answer {
+                    KeepBoth(_) => 4,
+                    _ => 2,
+                },
+                "{case}"
+            );
+            assert_eq!(
+                failed,
+                moving && in_folder && matches!(answer, Skip(_)),
+                "{case}"
+            );
+            if moving {
+                let expected = match answer {
+                    Replace(_) => 1,
+                    Skip(_) => 2,
+                    _ => 0,
+                };
+                assert_eq!(left.len(), expected, "{case}: {left:?}");
+            } else {
+                assert_eq!(left.len(), 3, "{case}");
+            }
+        }
+    }
 }
 
 #[test(compio::test)]

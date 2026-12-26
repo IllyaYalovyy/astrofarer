@@ -18,3 +18,18 @@ pub(crate) fn dir_on_another_device(beside: &Path) -> TempDir {
     );
     dir
 }
+
+/// A folder on a drive of its own that ignores case, for a private mount namespace.
+#[cfg(target_os = "linux")]
+pub(crate) fn case_insensitive_drive(at: &Path) -> std::path::PathBuf {
+    let run = |program: &str, args: &[&str]| {
+        let status = std::process::Command::new(program)
+            .args(args)
+            .arg(at)
+            .status();
+        assert!(status.unwrap().success(), "{program}");
+    };
+    run("mount", &["-t", "tmpfs", "-o", "size=1m,casefold", "tmpfs"]);
+    run("chattr", &["+F"]);
+    at.to_path_buf()
+}

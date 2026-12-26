@@ -36,6 +36,10 @@ impl SourceStamp {
             modified: metadata.modified().ok(),
         }
     }
+
+    pub(crate) fn is_same_file(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
 }
 
 /// How far the destination of a source has come. The stamp is of the source from before.
@@ -48,6 +52,9 @@ pub(crate) enum Commit {
     Linked(SourceStamp),
     /// The source itself was renamed to the destination, which leaves nothing to remove.
     Renamed,
+    /// The source stays: it is the destination itself, or a later item of the same move replaced
+    /// what was put there.
+    Kept,
     /// The destination holds its own copy of the source.
     Copied(SourceStamp),
     /// As `Copied`, and the copy was read back with the same content as the source.
@@ -69,8 +76,8 @@ pub(crate) fn may_remove_source(
 ) -> bool {
     !stopped
         && match commit {
-            Commit::Incomplete | Commit::Renamed => false,
-            Commit::Linked(linked) => source.identity == linked.identity,
+            Commit::Incomplete | Commit::Renamed | Commit::Kept => false,
+            Commit::Linked(linked) => source.is_same_file(&linked),
             Commit::Copied(copied) => source == copied,
             Commit::Verified {
                 source: copied,

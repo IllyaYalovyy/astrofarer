@@ -1,10 +1,13 @@
 use super::*;
 use crate::operation::OperationErrorType;
 use crate::operation::destination::fault::{Disconnect, LostAck};
+#[cfg(target_os = "linux")]
+use crate::operation::test_support::case_insensitive_drive;
 use crate::operation::test_support::dir_on_another_device;
 use crate::operation::verify::tamper::{Tamper, flip_a_byte};
 use std::cell::RefCell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::sync::Arc;
 use std::time::SystemTime;
 use tempfile::tempdir;
 use test_log::test;
@@ -13,6 +16,11 @@ const BIG: usize = 1024 * 1024;
 
 fn replacing_context(controller: Controller) -> Context {
     Context::new(controller).on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(false) }))
+}
+
+/// Whether both paths, following links, are the same file.
+fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    Ok(entry_id(&fs::metadata(a)?) == entry_id(&fs::metadata(b)?))
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -199,7 +207,7 @@ fn lone_move(from: &Path, to: &Path) -> (Op, Progress) {
             keep_source: Rc::new(Cell::new(false)),
             commit: Cell::default(),
             source_id: None,
-            reused: OnceCell::new(),
+            linked_apart: Cell::new(false),
             verified_at: OnceCell::new(),
             relocated_to: OnceCell::new(),
             counted: Cell::new(false),
@@ -1138,33 +1146,51 @@ async fn replace_cross_device_move_fallback_failing_keeps_both_files() {
 }
 
 #[test(compio::test)]
-async fn replace_with_same_file_through_symlinked_directory_is_refused() {
-    for method in [
-        Method::Copy,
-        Method::Move {
-            cross_device_copy: false,
-        },
-    ] {
+async fn an_item_that_is_already_at_its_destination_stays_and_the_others_go_on() {
+    for (moving, linked) in [(false, false), (true, false), (true, true)] {
         let tmp = tempdir().unwrap();
         let dir = tmp.path().join("dir");
-        fs::create_dir(&dir).unwrap();
+        let tree = dir.join("tree");
+        fs::create_dir_all(tree.join("empty")).unwrap();
         fs::write(dir.join("a.txt"), "precious").unwrap();
+        fs::write(tree.join("leaf"), "leaf").unwrap();
+        symlink("leaf", tree.join("link")).unwrap();
+        if linked {
+            // Another name elsewhere must not make the file look like two entries here
+            fs::hard_link(dir.join("a.txt"), tmp.path().join("other name")).unwrap();
+        }
+        let other = tmp.path().join("other");
+        fs::write(&other, "other").unwrap();
         let alias = tmp.path().join("alias");
         symlink(&dir, &alias).unwrap();
 
-        let mut ctx = replacing_context(Controller::default());
-        let result = ctx
-            .recursive_copy_or_move([(dir.join("a.txt"), alias.join("a.txt"))], method)
-            .await;
+        let mut ctx = Context::new(Controller::default())
+            .on_replace(|op, _| panic!("asked about {}", op.from.display()));
+        ctx.recursive_copy_or_move(
+            [
+                (dir.join("a.txt"), alias.join("a.txt")),
+                (tree.clone(), alias.join("tree")),
+                (other.clone(), alias.join("other")),
+            ],
+            if moving { MOVE } else { Method::Copy },
+        )
+        .await
+        .unwrap();
 
-        assert!(result.is_err());
-        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "precious");
-        assert_eq!(names(&dir), ["a.txt"]);
+        assert_eq!(names(&dir), ["a.txt", "other", "tree"]);
+        assert_eq!(names(&tree), ["empty", "leaf", "link"]);
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"precious");
+        assert_eq!(fs::read(tree.join("link")).unwrap(), b"leaf");
+        assert_eq!(fs::read(dir.join("other")).unwrap(), b"other");
+        assert_eq!(other.exists(), !moving);
+        if moving {
+            assert_eq!(ctx.op_sel.moved, [(other, alias.join("other"))]);
+        }
     }
 }
 
 #[test(compio::test)]
-async fn replace_move_with_symlink_to_source_is_refused() {
+async fn a_move_replaces_a_link_to_its_source() {
     let tmp = tempdir().unwrap();
     let (from, to) = (tmp.path().join("source"), tmp.path().join("destination"));
     fs::write(&from, "precious").unwrap();
@@ -1172,42 +1198,35 @@ async fn replace_move_with_symlink_to_source_is_refused() {
 
     let result = move_interrupted(&from, &to, Controller::default(), || {}).await;
 
-    assert_eq!(
-        result.err().unwrap().to_string(),
-        fl!("step-same-file", name = "source")
-    );
-    assert_eq!(fs::read_to_string(&from).unwrap(), "precious");
-    assert_eq!(fs::read_link(&to).unwrap(), from);
+    assert!(result.unwrap() == OpFlow::Continue);
+    assert_eq!(names(tmp.path()), ["destination"]);
+    assert!(fs::symlink_metadata(&to).unwrap().is_file());
+    assert_eq!(fs::read_to_string(&to).unwrap(), "precious");
 }
 
 #[test(compio::test)]
-async fn move_refuses_matching_symlinks_when_destination_points_through_source() {
-    let tmp = tempdir().unwrap();
-    let from = tmp.path().join("a/report");
-    let inner = tmp.path().join("a/b/report");
-    let outer = tmp.path().join("a/b/c/report");
-    fs::create_dir_all(outer.parent().unwrap()).unwrap();
-    fs::write(tmp.path().join("report"), "original").unwrap();
-    for link in [&from, &inner, &outer] {
-        symlink("../report", link).unwrap();
-    }
+async fn a_moved_link_meets_a_matching_link_that_leads_through_it() {
+    for destination in ["a/b/report", "a/b/c/report"] {
+        let tmp = tempdir().unwrap();
+        let from = tmp.path().join("a/report");
+        let to = tmp.path().join(destination);
+        fs::create_dir_all(tmp.path().join("a/b/c")).unwrap();
+        fs::write(tmp.path().join("report"), "original").unwrap();
+        for link in ["a/report", "a/b/report", "a/b/c/report"] {
+            symlink("../report", tmp.path().join(link)).unwrap();
+        }
 
-    for to in [&inner, &outer] {
-        let moved = move_interrupted(&from, to, Controller::default(), || {}).await;
-        assert!(
-            moved
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("the destination is the same file")
-        );
-        assert_eq!(fs::read_to_string(to).unwrap(), "original");
-        assert_eq!(fs::read_link(&from).unwrap(), Path::new("../report"));
+        let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
+
+        assert!(moved.unwrap() == OpFlow::Continue);
+        assert!(fs::symlink_metadata(&from).is_err());
+        assert_eq!(fs::read_link(&to).unwrap(), Path::new("../report"));
+        assert_eq!(fs::read(tmp.path().join("report")).unwrap(), b"original");
     }
 }
 
 #[test(compio::test)]
-async fn move_retry_refuses_a_symlink_alias_with_an_unavailable_referent() {
+async fn move_retry_finishes_a_symlink_alias_with_an_unavailable_referent() {
     for inaccessible in [false, true] {
         let tmp = tempdir().unwrap();
         let from = tmp.path().join("in/tree");
@@ -1242,20 +1261,14 @@ async fn move_retry_refuses_a_symlink_alias_with_an_unavailable_referent() {
         if inaccessible {
             fs::set_permissions(&external, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        assert!(
-            retry
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("the destination is the same file")
-        );
-        assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
+        assert!(retry.unwrap() == OpFlow::Continue);
+        assert!(!from.exists());
         assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
     }
 }
 
 #[test(compio::test)]
-async fn move_refuses_matching_symlinks_when_parent_component_uses_source() {
+async fn a_moved_link_meets_a_matching_link_whose_target_leads_through_it() {
     for is_dir in [true, false] {
         let tmp = tempdir().unwrap();
         let from = tmp.path().join("src/item");
@@ -1277,47 +1290,42 @@ async fn move_refuses_matching_symlinks_when_parent_component_uses_source() {
 
         let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
 
-        assert!(
-            moved
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("the destination is the same file")
-        );
-        assert_eq!(fs::read_link(&from).unwrap(), target);
+        assert!(moved.unwrap() == OpFlow::Continue);
+        assert!(fs::symlink_metadata(&from).is_err());
         assert_eq!(fs::read_link(&to).unwrap(), target);
-        assert!(is_same_file(&to, &referent).unwrap());
+        assert!(referent.exists());
     }
 }
 
 #[test(compio::test)]
-async fn replace_with_same_inode_under_another_name_only_completes_a_move() {
-    let tmp = tempdir().unwrap();
-    let (from, to) = (tmp.path().join("source"), tmp.path().join("destination"));
-    fs::write(&from, "contents").unwrap();
-    fs::hard_link(&from, &to).unwrap();
-    let inode = fs::metadata(&to).unwrap().ino();
+async fn replacing_a_hard_link_to_the_source_completes_a_move_and_separates_a_copy() {
+    for moving in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("in/file"), tmp.path().join("out/file"));
+        for path in [&from, &to] {
+            fs::create_dir(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&from, "contents").unwrap();
+        fs::hard_link(&from, &to).unwrap();
+        let inode = fs::metadata(&to).unwrap().ino();
 
-    let copy = replacing_context(Controller::default())
-        .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
-        .await;
-    assert!(
-        copy.err()
-            .unwrap()
-            .to_string()
-            .contains("the destination is the same file")
-    );
-    assert_eq!(fs::read_to_string(&from).unwrap(), "contents");
+        let result = replacing_context(Controller::default())
+            .recursive_copy_or_move(
+                [(from.clone(), to.clone())],
+                if moving { MOVE } else { Method::Copy },
+            )
+            .await;
 
-    let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
-    assert!(moved.is_ok_and(|flow| flow == OpFlow::Continue));
-    assert_eq!(fs::metadata(&to).unwrap().ino(), inode);
-    assert_eq!(fs::read_to_string(&to).unwrap(), "contents");
-    assert_eq!(names(tmp.path()), ["destination"]);
+        assert!(result.unwrap() == OpFlow::Continue);
+        assert_eq!(fs::metadata(&to).unwrap().ino() == inode, moving);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "contents");
+        assert_eq!(names(to.parent().unwrap()), ["file"]);
+        assert_eq!(from.exists(), !moving);
+    }
 }
 
 #[test(compio::test)]
-async fn move_refuses_reusing_hard_links_scheduled_for_cleanup() {
+async fn hard_links_whose_destinations_are_each_other_do_not_all_go() {
     let tmp = tempdir().unwrap();
     let (from, to) = (tmp.path().join("src"), tmp.path().join("dst"));
     fs::create_dir_all(from.join("a")).unwrap();
@@ -1344,54 +1352,55 @@ async fn move_refuses_reusing_hard_links_scheduled_for_cleanup() {
                 },
             )
             .await;
-        assert!(moved.is_err());
-        for tree in [&from, &to] {
-            for dir in ["a", "b"] {
-                assert_eq!(
-                    fs::read_to_string(tree.join(dir).join("file")).unwrap(),
-                    "original"
-                );
-                assert_eq!(names(&tree.join(dir)), ["file"]);
-            }
+        // Removing the first takes away what the second was to become
+        assert!(moved.err().unwrap().to_string().contains("was kept"));
+        let left: Vec<_> = ["a/file", "b/file"]
+            .iter()
+            .filter_map(|file| fs::read_to_string(from.join(file)).ok())
+            .collect();
+        assert_eq!(left, ["original"]);
+        for file in ["a/file", "b/file"] {
+            _ = fs::remove_file(from.join(file));
         }
+        fs::write(from.join("a/file"), "original").unwrap();
+        fs::hard_link(from.join("a/file"), from.join("b/file")).unwrap();
     }
 }
 
 #[cfg(target_os = "linux")]
 #[ignore = "needs a case-insensitive TMPDIR"]
 #[test(compio::test)]
-async fn replace_move_refuses_case_alias() {
-    let tmp = tempdir().unwrap();
-    let (from, to) = (tmp.path().join("File"), tmp.path().join("file"));
-    fs::write(&from, "precious").unwrap();
-    assert!(
-        to.try_exists().unwrap(),
-        "the alias fixture requires a case-insensitive TMPDIR"
-    );
-    fs::hard_link(&from, tmp.path().join("other")).unwrap();
-    assert!(is_same_file(&from, &to).unwrap());
+async fn a_file_moved_to_another_spelling_of_its_name_stays() {
+    for linked in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("File"), tmp.path().join("file"));
+        fs::write(&from, "precious").unwrap();
+        assert!(
+            to.try_exists().unwrap(),
+            "the alias fixture requires a case-insensitive TMPDIR"
+        );
+        if linked {
+            fs::hard_link(&from, tmp.path().join("other")).unwrap();
+        }
 
-    let moved = move_interrupted(&from, &to, Controller::default(), || {}).await;
+        let moved = Context::new(Controller::default())
+            .on_replace(|_, _| panic!("there is nothing to replace"))
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
 
-    assert!(
-        moved
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("the destination is the same file")
-    );
-    assert_eq!(fs::read_to_string(&from).unwrap(), "precious");
-    assert_eq!(names(tmp.path()), ["File", "other"]);
+        assert!(moved.unwrap() == OpFlow::Continue);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "precious");
+        assert_eq!(names(tmp.path())[0], "File");
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored bind_mount"]
 #[test(compio::test)]
-async fn replace_move_refuses_file_bind_mount() {
+async fn a_file_moved_onto_a_bind_mount_of_itself_stays() {
     use std::process::Command;
 
-    let (tmp, from, to) = fixture();
-    fs::hard_link(&from, tmp.path().join("other")).unwrap();
+    let (_tmp, from, to) = fixture();
     assert!(
         Command::new("mount")
             .arg("--bind")
@@ -1405,19 +1414,13 @@ async fn replace_move_refuses_file_bind_mount() {
     assert!(Command::new("umount").arg(&to).status().unwrap().success());
 
     assert!(same);
-    assert!(
-        moved
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("the destination is the same file")
-    );
+    assert!(moved.unwrap() == OpFlow::Continue);
     assert_eq!(fs::read(&from).unwrap(), vec![b'n'; BIG]);
     assert_untouched(&to);
 }
 
 #[test(compio::test)]
-async fn replace_same_target_symlink_is_refused_when_move_is_planned_as_copy() {
+async fn a_link_already_at_the_destination_stays_when_a_move_is_planned_as_copy() {
     let src = tempdir().unwrap();
     let dst = dir_on_another_device(src.path());
     let target = src.path().join("file");
@@ -1439,13 +1442,7 @@ async fn replace_same_target_symlink_is_refused_when_move_is_planned_as_copy() {
         )
         .await;
 
-    assert!(
-        moved
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("the destination is the same file")
-    );
+    assert!(moved.unwrap() == OpFlow::Continue);
     assert_eq!(fs::symlink_metadata(&dest_link).unwrap().ino(), inode);
     assert_eq!(fs::read_link(&dest_link).unwrap(), target);
     assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
@@ -1680,38 +1677,121 @@ async fn same_named_folder_merge_into_ancestor_preserves_unread_sources() {
     }
 }
 
+/// Two folders of one item that a linked folder makes one at the destination, as a drive that
+/// ignores case does with two spellings of a name.
 #[test(compio::test)]
-async fn move_of_same_named_trees_retargets_a_recursive_collision() {
-    let tmp = tempdir().unwrap();
-    let [x, y, to] = ["x", "y", "to"].map(|dir| tmp.path().join(dir).join("d"));
-    for (directory, content) in [(&x, "from x"), (&y, "from y"), (&to, "old")] {
-        fs::create_dir_all(directory.join("sub")).unwrap();
-        fs::write(directory.join("sub/f"), content).unwrap();
+async fn a_file_that_meets_one_of_the_same_operation_is_asked_about_after_replace_all() {
+    use ReplaceResult::{KeepBoth, Replace, Skip};
+
+    let numbered = format!("f ({} 1)", fl!("copy_noun"));
+    for (moving, another_device, verify) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        for answer in [Replace(true), Replace(false), Skip(false), KeepBoth(false)] {
+            let tmp = tempdir().unwrap();
+            let other = dir_on_another_device(tmp.path());
+            let from = tmp.path().join("tree");
+            let to = if another_device { &other } else { &tmp }
+                .path()
+                .join("out");
+            for (file, content) in [("0/old", "new"), ("a/f", "first"), ("b/f", "second")] {
+                fs::create_dir_all(from.join(file).parent().unwrap()).unwrap();
+                fs::write(from.join(file), content).unwrap();
+            }
+            fs::create_dir_all(to.join("0")).unwrap();
+            fs::write(to.join("0/old"), "old").unwrap();
+            fs::create_dir(to.join("a")).unwrap();
+            symlink("a", to.join("b")).unwrap();
+
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let mut ctx = Context::new(Controller::default())
+                .with_verify(verify)
+                .on_replace({
+                    let asked = asked.clone();
+                    move |op, count| {
+                        asked.borrow_mut().push((op.from.clone(), count));
+                        let first = asked.borrow().len() == 1;
+                        Box::pin(async move { if first { Replace(true) } else { answer } })
+                    }
+                });
+            ctx.reverse_walk = Some(false);
+            let result = ctx
+                .recursive_copy_or_move(
+                    [(from.clone(), to.clone())],
+                    if moving { MOVE } else { Method::Copy },
+                )
+                .await;
+
+            let case = format!("{moving} {another_device} {verify} {answer:?}");
+            assert_eq!(
+                *asked.borrow(),
+                [(from.join("0/old"), 1), (from.join("b/f"), 1)],
+                "{case}"
+            );
+            assert_eq!(fs::read(to.join("0/old")).unwrap(), b"new", "{case}");
+            let read = |path: PathBuf| fs::read_to_string(path).ok();
+            let (first, second) = (Some("first".to_owned()), Some("second".to_owned()));
+            let sources = (read(from.join("a/f")), read(from.join("b/f")));
+            match answer {
+                // Its copy is gone, so the original stays
+                Replace(_) => {
+                    result.unwrap();
+                    assert_eq!(read(to.join("a/f")), second, "{case}");
+                    assert_eq!(sources, (first, second.filter(|_| !moving)), "{case}");
+                    assert_eq!(from.join("b").exists(), !moving, "{case}");
+                }
+                Skip(_) => {
+                    // As for any skipped file in a moved folder, the folder cannot be removed
+                    assert_eq!(result.is_err(), moving, "{case}");
+                    assert_eq!(read(to.join("a/f")), first, "{case}");
+                    assert_eq!(sources.1, second, "{case}");
+                }
+                _ => {
+                    result.unwrap();
+                    assert_eq!(read(to.join("a/f")), first, "{case}");
+                    assert_eq!(read(to.join("a").join(&numbered)), second, "{case}");
+                    assert_eq!(from.exists(), !moving, "{case}");
+                }
+            }
+        }
     }
-    let asked = Cell::new(0);
-    let mut ctx = Context::new(Controller::default()).on_replace(move |op, _| {
-        assert_eq!(op.from, x.join("sub/f"));
-        asked.set(asked.get() + 1);
+}
+
+/// The destination of one file is another source of the same move.
+#[test(compio::test)]
+async fn a_file_that_would_replace_a_source_of_the_same_move_is_asked_about() {
+    for reverse in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        for (file, content) in [("a/f", "first"), ("b/f", "second"), ("a/only", "only")] {
+            fs::create_dir_all(from.join(file).parent().unwrap()).unwrap();
+            fs::write(from.join(file), content).unwrap();
+        }
+        fs::create_dir(&to).unwrap();
+        symlink(from.join("b"), to.join("a")).unwrap();
+        let asked = Rc::new(Cell::new(0));
+        let count = asked.clone();
+        let mut ctx = Context::new(Controller::default()).on_replace(move |_, _| {
+            count.set(count.get() + 1);
+            Box::pin(async { ReplaceResult::KeepBoth(true) })
+        });
+        ctx.reverse_walk = Some(reverse);
+
+        ctx.recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .unwrap();
+
         assert_eq!(asked.get(), 1);
-        Box::pin(async { ReplaceResult::Replace(true) })
-    });
-    // Give both items the same resolved target, as with a name alias that appears
-    // only after the first item in the recursive phase has written its output.
-    let x = tmp.path().join("x/d");
-    let flow = ctx
-        .recursive_copy_or_move(
-            [(x.clone(), to.clone()), (y.clone(), to.clone())],
-            Method::Move {
-                cross_device_copy: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(flow == OpFlow::Continue);
-    assert_eq!(fs::read(to.join("sub/f")).unwrap(), b"from x");
-    let sibling = to.with_file_name(format!("d ({} 1)", fl!("copy_noun")));
-    assert_eq!(fs::read(sibling.join("sub/f")).unwrap(), b"from y");
-    assert!(!x.exists() && !y.exists());
+        assert!(!from.join("a").exists());
+        assert_eq!(fs::read(to.join("b/f")).unwrap(), b"second");
+        assert_eq!(fs::read(to.join("a/only")).unwrap(), b"only");
+        let numbered = format!("f ({} 1)", fl!("copy_noun"));
+        assert_eq!(fs::read(to.join("a").join(numbered)).unwrap(), b"first");
+    }
 }
 
 /// `<root>/tree` with nested folders, an empty folder, a relative symlink and a file.
@@ -2159,7 +2239,7 @@ async fn move_cancelled_before_removal_keeps_source_and_can_be_retried() {
 }
 
 #[test(compio::test)]
-async fn move_retry_checks_whether_the_ancestor_merge_keeps_the_link_target_directory() {
+async fn move_retry_finishes_an_ancestor_merge_with_a_link_into_the_source() {
     for reverse in [false, true] {
         for keep_dir in [false, true] {
             let tmp = tempdir().unwrap();
@@ -2185,23 +2265,14 @@ async fn move_retry_checks_whether_the_ancestor_merge_keeps_the_link_target_dire
             let result = retry
                 .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
                 .await;
+            assert!(result.unwrap() == OpFlow::Continue);
+            assert_eq!(retry.op_sel.moved, [(from.clone(), to.clone())]);
             if keep_dir {
-                assert!(result.unwrap() == OpFlow::Continue);
                 assert!(names(&from).is_empty());
-                assert_eq!(retry.op_sel.moved, [(from.clone(), to.clone())]);
+                assert_eq!(names(&to), ["d", "link"]);
             } else {
-                assert!(
-                    result
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains("the destination is the same file")
-                );
-                assert_eq!(names(&from), ["link"]);
-                assert_eq!(fs::read_link(from.join("link")).unwrap(), target);
-                assert!(retry.op_sel.moved.is_empty());
+                assert_eq!(names(&to), ["link"]);
             }
-            assert_eq!(names(&to), ["d", "link"]);
             assert_eq!(fs::read_link(to.join("link")).unwrap(), target);
             assert_eq!(
                 fs::symlink_metadata(to.join("link")).unwrap().ino(),
@@ -2302,13 +2373,15 @@ async fn move_retry_keeps_source_and_destination_after_a_swap_during_replace() {
     for apply_to_all in [false, true] {
         let tmp = tempdir().unwrap();
         let from = tmp.path().join("source");
-        let to = tmp.path().join("destination");
+        let out = tmp.path().join("out");
+        let to = out.join("destination");
+        fs::create_dir(&out).unwrap();
         fs::write(&from, "original").unwrap();
         fs::hard_link(&from, &to).unwrap();
         let mut pairs = Vec::new();
         if apply_to_all {
             let first = tmp.path().join("first");
-            let first_to = tmp.path().join("first-destination");
+            let first_to = out.join("first-destination");
             fs::write(&first, "first").unwrap();
             fs::hard_link(&first, &first_to).unwrap();
             pairs.push((first, first_to));
@@ -2360,10 +2433,6 @@ async fn move_retries_many_hard_links_through_a_shared_parent() {
 
     assert!(retry.is_ok_and(|flow| flow == OpFlow::Continue));
     assert_eq!(prompts.get(), 1);
-    assert_eq!(
-        ctx.cleanup_entries.sibling_probes.load(Ordering::Relaxed),
-        0
-    );
     assert_eq!(names(tmp.path()), ["archive"]);
     let entries = names(&archive);
     assert_eq!(entries.len(), 1000);
@@ -2373,7 +2442,7 @@ async fn move_retries_many_hard_links_through_a_shared_parent() {
 }
 
 #[test(compio::test)]
-async fn move_retry_refuses_parent_retargeting_during_replace_or_cleanup() {
+async fn move_retry_keeps_a_source_whose_folder_became_the_destination() {
     for during_replace in [true, false] {
         let tmp = tempdir().unwrap();
         let inbox = tmp.path().join("inbox");
@@ -2406,7 +2475,7 @@ async fn move_retry_refuses_parent_retargeting_during_replace_or_cleanup() {
         }
         let retry = ctx.recursive_copy_or_move([(from, to.clone())], MOVE).await;
 
-        assert!(retry.is_err());
+        assert!(retry.unwrap() == OpFlow::Continue);
         assert_eq!(fs::read_to_string(inbox.join("file")).unwrap(), "original");
         assert_eq!(fs::read_to_string(to).unwrap(), "original");
     }
@@ -3585,4 +3654,327 @@ async fn a_folder_in_the_name_of_a_copied_file_is_told_by_its_place() {
         message,
         fl!("destination-name-taken", name = "album/b/report.pdf")
     );
+}
+
+/// In place of the file it leads to, a link would lead to itself and the file would be gone.
+#[test(compio::test)]
+async fn a_link_never_replaces_the_file_it_leads_to() {
+    use ReplaceResult::{KeepBoth, Replace, Skip};
+
+    for (moving, in_folder) in [(false, false), (false, true), (true, false), (true, true)] {
+        // With "Apply to all" given for the file before it
+        for answer in [Replace(true), Skip(false), KeepBoth(false)] {
+            let tmp = tempdir().unwrap();
+            let (desktop, documents) = (tmp.path().join("desktop"), tmp.path().join("documents"));
+            for folder in [&desktop, &documents] {
+                fs::create_dir(folder).unwrap();
+            }
+            fs::write(desktop.join("a"), "new").unwrap();
+            fs::write(documents.join("a"), "old").unwrap();
+            let (link, report) = (desktop.join("report.pdf"), documents.join("report.pdf"));
+            fs::write(&report, "precious").unwrap();
+            symlink("../documents/report.pdf", &link).unwrap();
+            let mut ctx = Context::new(Controller::default())
+                .on_replace(move |_, _| Box::pin(async move { answer }));
+            ctx.reverse_walk = Some(false);
+            let items = if in_folder {
+                vec![(desktop.clone(), documents.clone())]
+            } else {
+                vec![
+                    (desktop.join("a"), documents.join("a")),
+                    (link.clone(), report.clone()),
+                ]
+            };
+
+            let result = ctx
+                .recursive_copy_or_move(items, if moving { MOVE } else { Method::Copy })
+                .await;
+
+            let case = format!("moving {moving}, in folder {in_folder}, {answer:?}");
+            assert!(fs::symlink_metadata(&report).unwrap().is_file(), "{case}");
+            assert_eq!(fs::read(&report).unwrap(), b"precious", "{case}");
+            let kept_both = answer == KeepBoth(false);
+            assert_eq!(
+                fs::read_link(&link).is_ok(),
+                !(moving && kept_both),
+                "{case}"
+            );
+            if let Replace(_) = answer {
+                let place = if in_folder {
+                    "desktop/report.pdf"
+                } else {
+                    "report.pdf"
+                };
+                let expected = fl!("step-same-file", name = place);
+                assert_eq!(result.err().unwrap().to_string(), expected, "{case}");
+            }
+        }
+    }
+}
+
+/// An older hard-linked copy of a folder holds a file that the folder has under another name now.
+#[test(compio::test)]
+async fn replacing_a_hard_link_to_another_source_leaves_nothing_out() {
+    for moving in [false, true] {
+        for reverse in [false, true] {
+            // What the backup holds: links to `log.1` or `same`
+            for backup in [
+                &["log"][..],
+                &["log", "log.1"],
+                &["twin"],
+                &["same", "twin"],
+            ] {
+                let tmp = tempdir().unwrap();
+                let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+                fs::create_dir(&from).unwrap();
+                fs::create_dir(&to).unwrap();
+                fs::write(from.join("log"), "today").unwrap();
+                fs::write(from.join("log.1"), "yesterday").unwrap();
+                fs::write(from.join("same"), "same").unwrap();
+                fs::hard_link(from.join("same"), from.join("twin")).unwrap();
+                for name in backup {
+                    let linked = if name.starts_with("log") {
+                        "log.1"
+                    } else {
+                        "same"
+                    };
+                    fs::hard_link(from.join(linked), to.join(name)).unwrap();
+                }
+                let mut ctx = Context::new(Controller::default())
+                    .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(true) }));
+                ctx.reverse_walk = Some(reverse);
+
+                ctx.recursive_copy_or_move(
+                    [(from.clone(), to.clone())],
+                    if moving { MOVE } else { Method::Copy },
+                )
+                .await
+                .unwrap();
+
+                let case = format!("moving {moving}, reverse {reverse}, {backup:?}");
+                assert_eq!(from.exists(), !moving, "{case}");
+                for (name, content) in [
+                    ("log", "today"),
+                    ("log.1", "yesterday"),
+                    ("same", "same"),
+                    ("twin", "same"),
+                ] {
+                    let found = fs::read_to_string(to.join(name)).ok();
+                    assert_eq!(found.as_deref(), Some(content), "{name}: {case}");
+                }
+                assert_eq!(names(&to), ["log", "log.1", "same", "twin"], "{case}");
+            }
+        }
+    }
+}
+
+/// As above, with names that only a drive that ignores case takes for one.
+#[test(compio::test)]
+async fn hard_links_whose_names_differ_only_in_case_are_moved_without_a_question() {
+    for reverse in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("report.txt"), "renamed").unwrap();
+        fs::hard_link(from.join("report.txt"), to.join("Report.txt")).unwrap();
+        fs::write(from.join("Report.txt"), "new").unwrap();
+        let mut ctx = Context::new(Controller::default())
+            .on_replace(|op, _| panic!("asked about {:?}", op.from));
+        ctx.replace_result_opt = Some(ReplaceResult::Replace(true));
+        ctx.reverse_walk = Some(reverse);
+
+        ctx.recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .unwrap();
+
+        assert!(!from.exists(), "{reverse}");
+        assert_eq!(names(&to), ["Report.txt", "report.txt"], "{reverse}");
+        for (name, content) in [("report.txt", "renamed"), ("Report.txt", "new")] {
+            let found = fs::read_to_string(to.join(name)).unwrap();
+            assert_eq!(found, content, "{reverse}");
+        }
+    }
+}
+
+/// Two items meet through a linked folder at the destination, and the second is not recognised.
+#[test(compio::test)]
+async fn an_original_stays_when_an_unnoticed_item_replaced_its_link() {
+    for reverse in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        for folder in ["from/one", "from/two", "to/one"] {
+            fs::create_dir_all(tmp.path().join(folder)).unwrap();
+        }
+        symlink("one", to.join("two")).unwrap();
+        fs::write(from.join("one/file"), "one").unwrap();
+        fs::write(from.join("two/file"), "two").unwrap();
+        fs::write(to.join("one/file"), "old").unwrap();
+        let mut ctx = Context::new(Controller::default())
+            .on_replace(|op, _| panic!("asked about {:?}", op.from));
+        ctx.replace_result_opt = Some(ReplaceResult::Replace(true));
+        ctx.reverse_walk = Some(reverse);
+        ctx.renumbered = true;
+
+        let error = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await
+            .err()
+            .expect("a move that kept an original must say so");
+
+        let (first, second) = if reverse {
+            ("two", "one")
+        } else {
+            ("one", "two")
+        };
+        let kept = fs::read_to_string(from.join(first).join("file")).unwrap();
+        assert_eq!(kept, first);
+        assert_eq!(fs::read_to_string(to.join("one/file")).unwrap(), second);
+        let reason = fl!("source-kept-destination-changed");
+        assert!(error.to_string().contains(&reason), "{error}");
+    }
+}
+
+/// As on sshfs, which numbers each path on its own.
+#[test(compio::test)]
+async fn a_move_succeeds_where_a_new_link_shows_another_identity() {
+    let tmp = tempdir().unwrap();
+    let (from, to) = (tmp.path().join("in/file"), tmp.path().join("out/file"));
+    for path in [&from, &to] {
+        fs::create_dir(path.parent().unwrap()).unwrap();
+    }
+    fs::write(&from, "content").unwrap();
+    let mut ctx = replacing_context(Controller::default());
+    let linked = to.clone();
+    ctx.after_link = Some(Box::new(move || {
+        let other = linked.with_file_name("other");
+        fs::copy(&linked, &other).unwrap();
+        fs::rename(other, &linked).unwrap();
+    }));
+
+    ctx.recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+        .await
+        .unwrap();
+
+    assert!(!from.exists());
+    assert_eq!(fs::read(&to).unwrap(), b"content");
+}
+
+/// FAT numbers a file anew once it left the cache, and the names were on the drive before.
+#[cfg(target_os = "linux")]
+#[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored case_insensitive"]
+#[test(compio::test)]
+async fn a_case_insensitive_drive_that_renumbers_files_still_gets_the_question() {
+    for moving in [false, true] {
+        for renumbered in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (from, mount) = (tmp.path().join("from"), tmp.path().join("mount"));
+            fs::create_dir(&mount).unwrap();
+            let to = case_insensitive_drive(&mount).join("to");
+            for (root, name, content) in [
+                (&from, "0", "new"),
+                (&from, "A.txt", "first"),
+                (&from, "Sub/x", "third"),
+                (&from, "a.txt", "second"),
+                (&from, "sub/x", "fourth"),
+                (&to, "0", "old"),
+                (&to, "a.txt", "old"),
+                (&to, "Sub/x", "old"),
+            ] {
+                fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+                fs::write(root.join(name), content).unwrap();
+            }
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let seen = asked.clone();
+            let root = from.clone();
+            let mut ctx = Context::new(Controller::default()).on_replace(move |op, _| {
+                let name = op.from.strip_prefix(&root).unwrap().to_path_buf();
+                seen.borrow_mut().push(name);
+                Box::pin(async { ReplaceResult::Replace(true) })
+            });
+            ctx.reverse_walk = Some(false);
+            ctx.renumbered = renumbered;
+            let result = ctx
+                .recursive_copy_or_move(
+                    [(from.clone(), to.clone())],
+                    if moving { MOVE } else { Method::Copy },
+                )
+                .await;
+            let arrived = ["0", "a.txt", "Sub/x"].map(|name| fs::read_to_string(to.join(name)));
+            let status = std::process::Command::new("umount").arg(&mount).status();
+            assert!(status.unwrap().success());
+
+            result.unwrap();
+            let case = format!("moving {moving}, renumbered {renumbered}");
+            assert_eq!(
+                *asked.borrow(),
+                ["0", "a.txt", "sub/x"].map(PathBuf::from),
+                "{case}"
+            );
+            assert_eq!(
+                arrived.map(Result::unwrap),
+                ["new", "second", "fourth"],
+                "{case}"
+            );
+            for (name, content) in [("A.txt", "first"), ("Sub/x", "third")] {
+                assert_eq!(
+                    fs::read_to_string(from.join(name)).unwrap(),
+                    content,
+                    "{case}"
+                );
+            }
+            assert_eq!(from.join("a.txt").exists(), !moving, "{case}");
+        }
+    }
+}
+
+/// macOS stores the accent of `é` as a character of its own. A folder that ignores case takes both
+/// forms for one name. On one drive the files are hard-linked.
+#[cfg(target_os = "linux")]
+#[ignore = "needs a private mount namespace: unshare -rm cargo test -- --ignored case_insensitive"]
+#[test(compio::test)]
+async fn two_forms_of_an_accent_meet_in_a_case_insensitive_folder_of_the_same_drive() {
+    for reverse in [false, true] {
+        let tmp = tempdir().unwrap();
+        let drive = case_insensitive_drive(tmp.path());
+        let (from, to) = (drive.join("from"), drive.join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let keep_spellings = std::process::Command::new("chattr")
+            .arg("-F")
+            .arg(&from)
+            .status();
+        assert!(keep_spellings.unwrap().success());
+        let forms = ["e\u{301}.txt", "\u{e9}.txt"];
+        for form in forms {
+            fs::write(from.join(form), form).unwrap();
+        }
+        fs::write(to.join(forms[0]), "old").unwrap();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        let mut ctx = Context::new(Controller::default()).on_replace(move |op, _| {
+            seen.borrow_mut().push(file_name(&op.from).into_owned());
+            Box::pin(async { ReplaceResult::Replace(true) })
+        });
+        ctx.replace_result_opt = Some(ReplaceResult::Replace(true));
+        ctx.reverse_walk = Some(reverse);
+
+        let result = ctx
+            .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
+            .await;
+        let (left, arrived) = (names(&from), names(&to));
+        let contents: Vec<_> = [from.join(&left[0]), to.join(&arrived[0])]
+            .map(|path| fs::read_to_string(path).unwrap())
+            .into();
+        let status = std::process::Command::new("umount").arg(&drive).status();
+        assert!(status.unwrap().success());
+
+        result.unwrap();
+        assert_eq!((left.len(), arrived.len()), (1, 1));
+        let second = asked.borrow().clone();
+        assert_eq!(second.len(), 1, "{second:?}");
+        let first = forms.into_iter().find(|form| *form != second[0]).unwrap();
+        assert_eq!(left, [first]);
+        assert_eq!(contents, [first, &second[0]]);
+    }
 }

@@ -40,6 +40,7 @@ use self::destination::{FirstError, Recorded, Stage, StagedFile};
 pub(crate) mod extraction;
 
 mod move_destinations;
+mod own_files;
 use self::move_destinations::MoveDestinations;
 
 pub mod queue;
@@ -199,6 +200,7 @@ async fn copy_or_move(
             to.display()
         );
 
+        let mut refused = None;
         let mut context = Context::new(controller.clone()).with_verify(verify);
         let (context, from_to_pairs) = match method {
             Method::Move { cross_device_copy } => {
@@ -243,6 +245,7 @@ async fn copy_or_move(
                         return Err(error);
                     }
                 };
+                refused = destinations.refused.take();
                 (
                     context
                         .with_renamed(renamed)
@@ -260,7 +263,13 @@ async fn copy_or_move(
                 selection: Some(Box::new(context.op_sel)),
                 ..OperationError::from_state(ControllerState::Cancelled, &controller)
             }),
-            Ok(_) => Ok(context.op_sel),
+            Ok(_) => match refused {
+                None => Ok(context.op_sel),
+                Some(message) => Err(OperationError {
+                    selection: Some(Box::new(context.op_sel)),
+                    ..OperationError::from_err(message, &controller)
+                }),
+            },
             Err(mut error) => {
                 error.selection = Some(Box::new(context.op_sel));
                 Err(error)
@@ -341,7 +350,7 @@ async fn rename_move_items(
     let mut renamed = 0;
     let mut pending = Vec::new();
     let mut pairs = pairs.into_iter();
-    while let Some((from, mut to)) = pairs.next() {
+    while let Some((from, to)) = pairs.next() {
         controller
             .check()
             .await
@@ -349,11 +358,8 @@ async fn rename_move_items(
         if from == to {
             continue;
         }
-        // Wait for the previous rename before checking this name. Some aliases (such as
-        // VFAT short names) only become resolvable once the previous item is in place.
-        if let Some(free) = destinations.redirect(&from, &to, controller).await? {
-            to = free;
-        }
+        // Wait for the previous rename before checking this name, which can lead to what that
+        // one put in place, as on a drive that ignores case.
         if !matches!(compio::fs::symlink_metadata(&to).await, Err(err) if err.kind() == io::ErrorKind::NotFound)
         {
             pending.push((from, to));
@@ -391,6 +397,25 @@ async fn rename_move_items(
                     destinations.last_completed(),
                     controller,
                 ));
+            }
+            // A folder can get this answer only for a place inside itself. Moving its contents one by
+            // one would take the folder apart, so it stays, and the other items go on.
+            Err(err)
+                if err.kind() == io::ErrorKind::InvalidInput
+                    && fs::symlink_metadata(&from).is_ok_and(|item| item.is_dir()) =>
+            {
+                log::error!(
+                    "failed to rename {} to {}: {err}",
+                    from.display(),
+                    to.display()
+                );
+                destinations.refused.get_or_insert_with(|| {
+                    fl!(
+                        "step-rename",
+                        name = file_name(&from),
+                        cause = recursive::io_text(&err)
+                    )
+                });
             }
             Err(err) => {
                 log::info!(

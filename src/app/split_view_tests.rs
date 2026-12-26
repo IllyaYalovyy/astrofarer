@@ -918,15 +918,18 @@ fn a_folder_dropped_into_itself_is_rejected() {
         assert_eq!(deliver_drop(&mut app, messages, right, &a, None), (None, 0));
     }
 
-    // Into a folder inside it reached through a link
+    // Into a folder inside it that a link leads to: the operation decides about each item
     hold(&mut app, Modifiers::empty());
     navigate(&mut app, right, tmp.path());
     let on_link = center_of(&app, "link");
-    let (messages, _, _) = drop_at(&app, &[&a], on_link);
-    assert_eq!(
-        deliver_drop(&mut app, messages, right, &link, None),
-        (None, 1)
-    );
+    let banana = b.join("banana.txt");
+    let (messages, _, _) = drop_at(&app, &[&a, &banana], on_link);
+    match deliver_drop(&mut app, messages, right, &link, None).0 {
+        Some(Operation::Move { paths, to, .. }) => {
+            assert_eq!((paths, to), (vec![a.clone(), banana], link.clone()));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 
     // A file of the folder, or the link itself, can still go into the folder inside
     navigate(&mut app, right, &a);
@@ -942,7 +945,7 @@ fn a_folder_dropped_into_itself_is_rejected() {
 }
 
 #[test]
-fn into_itself_compares_whole_names_and_resolves_links() {
+fn into_itself_compares_whole_names_and_leaves_links_to_the_operation() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, ab) = (tmp.path().join("a"), tmp.path().join("ab"));
     fs::create_dir_all(a.join("sub")).unwrap();
@@ -952,7 +955,7 @@ fn into_itself_compares_whole_names_and_resolves_links() {
     let cases = [
         (&a, a.join("sub"), true),
         (&a, a.clone(), true),
-        (&a, link.clone(), true),
+        (&a, link.clone(), false),
         (&a, ab.clone(), false),
         (&a, tmp.path().to_path_buf(), false),
         // The link itself, not the folder it leads to, would go into that folder

@@ -57,6 +57,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that folder selected where it is not shown, so Delete, Cut, Copy and dragging cannot take
   it along. Reload and finished operations likewise select no hidden item while hidden
   files are off.
+- Moving or copying files whose names differ only in case, or in dots and spaces at the end,
+  no longer loses one of them where these are one name, as on a FAT stick. The Replace
+  question is shown for the second one, also after an earlier Replace with "Apply to all". If
+  it replaces the first one, the original of the first stays where it was.
+- A copy or move no longer fails with "the destination is the same file" when the destination
+  leads back to the source, as through a linked folder. What is already in its place stays, and
+  the other items go on.
+- Dropping a selection onto a link that leads into one of the selected folders is no longer
+  refused as a whole. The other items are copied or moved. A move leaves that folder as it was
+  and says why, and a copy puts a copy of the folder there.
 
 ## [1.18.3] - 2026-12-25
 
