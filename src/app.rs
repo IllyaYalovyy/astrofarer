@@ -66,7 +66,8 @@ use crate::name_check::NameCheck;
 use crate::operation::progress_text::{
     ProgressTracker, Rates, combined_rate_text, combined_status,
 };
-use crate::operation::progress_view::{footer_body, pending_row, search_row};
+use crate::operation::progress_view::{footer_body, pending_row, search_row, waiting_row};
+use crate::operation::queue::OperationQueue;
 use crate::operation::{
     Controller, ControllerStatus, Operation, OperationError, OperationErrorType,
     OperationSelection, Password, ReplaceResult, copy_unique_path, overlapping_move,
@@ -487,6 +488,7 @@ pub enum Message {
     SetSearchContents(bool),
     SetUseDesktopIndex(bool),
     SetVerifyCopies(bool),
+    SetQueueOperations(bool),
     SystemThemeModeChange,
     Size(window::Id, Size),
     /// Turns marking the differences between the panes of a split view on or off
@@ -844,6 +846,7 @@ pub struct App {
     pending_operation_id: u64,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
     progress_operations: BTreeSet<u64>,
+    operation_queue: OperationQueue,
     progress_trackers: BTreeMap<u64, ProgressTracker>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, (f32, ControllerStatus), String)>,
@@ -1666,6 +1669,9 @@ impl App {
         self.progress_trackers
             .retain(|id, _| self.pending_operations.contains_key(id));
         for (id, (_, controller)) in &self.pending_operations {
+            if self.operation_queue.is_waiting(*id) {
+                continue;
+            }
             self.progress_trackers
                 .entry(*id)
                 .or_default()
@@ -1677,11 +1683,12 @@ impl App {
     /// settles only once the worker waits and its estimator has seen that.
     fn progress_is_changing(&self) -> bool {
         self.pending_operations.iter().any(|(id, (_, controller))| {
-            !(controller.is_paused()
-                && self
-                    .progress_trackers
-                    .get(id)
-                    .is_some_and(ProgressTracker::is_paused))
+            !(self.operation_queue.is_waiting(*id)
+                || controller.is_paused()
+                    && self
+                        .progress_trackers
+                        .get(id)
+                        .is_some_and(ProgressTracker::is_paused))
         })
     }
 
@@ -1691,9 +1698,10 @@ impl App {
         let compio_tx = self.compio_tx.clone();
 
         self.pending_operation_id += 1;
-        if operation.show_progress_notification() {
+        let turn = operation.show_progress_notification().then(|| {
             self.progress_operations.insert(id);
-        }
+            self.operation_queue.join(id, &controller)
+        });
         self.pending_operations
             .insert(id, (operation.clone(), controller.clone()));
 
@@ -1701,9 +1709,21 @@ impl App {
         cosmic::Task::stream(cosmic::iced::stream::channel(4, move |msg_tx| async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
 
-            let msg_tx = Arc::new(tokio::sync::Mutex::new(msg_tx));
+            let msg_tx: Arc<tokio::sync::Mutex<futures::channel::mpsc::Sender<Message>>> =
+                Arc::new(tokio::sync::Mutex::new(msg_tx));
 
             let msg_tx_clone = msg_tx.clone();
+
+            let mut turn = turn;
+            if let Some(waiting) = &mut turn
+                && let Err(state) = waiting.wait().await
+            {
+                drop(turn);
+                let err = OperationError::from_state(state, &controller);
+                let message = Message::PendingError(id, err);
+                let _ = msg_tx.lock().await.send(message).await;
+                return;
+            }
 
             _ = compio_tx
                 .send(Box::pin(async move {
@@ -1711,6 +1731,9 @@ impl App {
                         Ok(result_paths) => Message::PendingComplete(id, result_paths),
                         Err(err) => Message::PendingError(id, err),
                     };
+                    // Not left to the handling of `msg`: joined operations hold theirs back
+                    // until all of them have ended
+                    drop(turn);
 
                     _ = tx.send(msg);
                 }))
@@ -2403,6 +2426,8 @@ impl App {
         crate::scan::set_index_memory(self.config.search_memory_mb);
         crate::scan::set_use_desktop_index(self.config.use_desktop_index);
         crate::tab::set_search_contents(self.config.search_contents);
+        self.operation_queue
+            .set_enabled(self.config.queue_operations);
         self.update_nav_model();
         // Tabs are collected first to placate the borrowck
         let tabs: Box<[_]> = self.tab_model.iter().collect();
@@ -2742,6 +2767,10 @@ impl App {
         {
             let mut section = widget::settings::section().title(fl!("pending"));
             for (id, (op, controller)) in self.pending_operations.iter().rev() {
+                if self.operation_queue.is_waiting(*id) {
+                    section = section.add(waiting_row(*id, op));
+                    continue;
+                }
                 section = section.add(pending_row(
                     *id,
                     op,
@@ -2941,6 +2970,11 @@ impl App {
                     settings::item::builder(fl!("verify-copies"))
                         .description(fl!("verify-copies-description"))
                         .toggler(self.config.verify_copies, Message::SetVerifyCopies)
+                })
+                .add({
+                    settings::item::builder(fl!("queue-operations"))
+                        .description(fl!("queue-operations-description"))
+                        .toggler(self.config.queue_operations, Message::SetQueueOperations)
                 })
                 .add({
                     settings::item::builder(fl!("search-contents"))
@@ -3432,6 +3466,7 @@ impl Application for App {
             pending_operation_id: 0,
             pending_operations: BTreeMap::new(),
             progress_operations: BTreeSet::new(),
+            operation_queue: OperationQueue::default(),
             progress_trackers: BTreeMap::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
@@ -5243,7 +5278,10 @@ impl Application for App {
                 self.update_progress_trackers();
             }
             Message::PendingPauseAll(pause) => {
-                for (_, controller) in self.pending_operations.values() {
+                for (id, (_, controller)) in &self.pending_operations {
+                    if self.operation_queue.is_waiting(*id) {
+                        continue;
+                    }
                     if pause {
                         controller.pause();
                     } else {
@@ -5451,6 +5489,10 @@ impl Application for App {
             }
             Message::SetVerifyCopies(verify_copies) => {
                 config_set!(verify_copies, verify_copies);
+                return self.update_config();
+            }
+            Message::SetQueueOperations(queue_operations) => {
+                config_set!(queue_operations, queue_operations);
                 return self.update_config();
             }
             Message::SystemThemeModeChange => {
@@ -7452,9 +7494,14 @@ impl Application for App {
         let mut title = String::new();
         let mut total_progress = 0.0;
         let mut count = 0;
+        let mut waiting = 0;
         let mut all_paused = true;
         let mut rates = Vec::new();
         for (id, (op, controller)) in &self.pending_operations {
+            if self.operation_queue.is_waiting(*id) {
+                waiting += 1;
+                continue;
+            }
             if !controller.is_paused() {
                 all_paused = false;
             }
@@ -7479,7 +7526,8 @@ impl Application for App {
             }
         }
         let finished = count - running;
-        total_progress /= count as f32;
+        // The bar covers the whole queue, so that it does not fall back when the next one starts
+        total_progress /= (count + waiting) as f32;
         if running >= 1 && (running > 1 || finished > 0) {
             if finished > 0 {
                 title = fl!(
@@ -7497,10 +7545,15 @@ impl Application for App {
             }
         }
 
+        if waiting > 0 {
+            title = fl!("operations-waiting", title = title, waiting = waiting);
+        }
+
         let status = combined_status(
             self.pending_operations
-                .values()
-                .map(|(_, controller)| controller.status()),
+                .iter()
+                .filter(|(id, _)| !self.operation_queue.is_waiting(**id))
+                .map(|(_, (_, controller))| controller.status()),
         );
         let footer_rates = combined_rate_text(rates, status);
 
@@ -8033,6 +8086,9 @@ mod open_package_tests;
 
 #[cfg(test)]
 mod new_from_template_tests;
+
+#[cfg(test)]
+mod operation_queue_tests;
 
 #[cfg(test)]
 mod extract_tests;

@@ -29,6 +29,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     files, and title, authors and publisher of EPUB books.
 
   Files are read in the background, and only while the pane shows them.
+- **Settings -> Run file operations one at a time** makes copies, moves, deletions and
+  archive jobs of a window wait for each other, for slow drives and networks. It is off by
+  default. Waiting jobs are listed in the operations panel, where each can be cancelled.
+  Quick actions such as renaming do not wait, and a paused job keeps its turn.
 
 ### Fixed
 

@@ -122,6 +122,10 @@ take a screenshot or recording of the panel and the footer for each case.
       speed.
 - [ ] With two copies running, the footer shows the combined speed and time left; with one
       paused, only the running one counts; with both paused it shows `Paused`.
+- [ ] Settings -> turn on Run file operations one at a time, then start three copies of large disposable
+      files: one runs, the others say `Waiting`, and the footer ends with `2 waiting`. A rename still
+      happens at once. Pause: no other copy starts. Cancel a waiting copy: it never creates a file.
+      Turn the setting off: the copies left all run.
 - [ ] A very long file name is cut in the middle with its extension still visible, and the
       panel does not resize while the numbers change width.
 - [ ] Test a large archive while a large copy runs: the panel shows `Test archive "…"` and

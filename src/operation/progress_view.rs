@@ -72,7 +72,7 @@ fn wrapped<'a>(text: widget::Text<'a, cosmic::Theme, cosmic::Renderer>) -> Eleme
 }
 
 /// Operation `id` as a row of the operations panel: what it is, its phase, bar and controls, and
-/// details. The controls act on this operation only.
+/// details. The controls act on this operation only. See [`waiting_row`] for one in the queue.
 pub fn pending_row<'a>(
     id: u64,
     op: &Operation,
@@ -125,13 +125,7 @@ pub fn pending_row<'a>(
                 widget::text::body(pause_label),
                 widget::tooltip::Position::Top,
             ))
-            .push(widget::tooltip(
-                widget::button::icon(icon::from_name("window-close-symbolic"))
-                    .on_press(Message::PendingCancel(id))
-                    .padding(8),
-                widget::text::body(fl!("cancel")),
-                widget::tooltip::Position::Top,
-            ));
+            .push(cancel_button(id));
     } else {
         // Two buttons of a 16 px icon with 8 px of padding
         controls = controls.push(
@@ -142,6 +136,34 @@ pub fn pending_row<'a>(
     }
 
     column.push(controls).push(progress_detail(detail)).into()
+}
+
+fn cancel_button<'a>(id: u64) -> Element<'a, Message> {
+    widget::tooltip(
+        widget::button::icon(icon::from_name("window-close-symbolic"))
+            .on_press(Message::PendingCancel(id))
+            .padding(8),
+        widget::text::body(fl!("cancel")),
+        widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
+/// Operation `id`, which waits in the queue for its turn, as a row of the operations panel.
+pub fn waiting_row<'a>(id: u64, op: &Operation) -> Element<'a, Message> {
+    let title = op
+        .job()
+        .map_or_else(|| op.cancelled_text(), |(title, _)| title);
+    widget::row::with_capacity(2)
+        .push(
+            widget::column::with_capacity(2)
+                .push(wrapped(widget::text::body(title)))
+                .push(widget::text::caption(fl!("job-waiting")))
+                .width(Length::Fill),
+        )
+        .push(cancel_button(id))
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// A running content search of the tab `entity` as a row of the operations panel: what and

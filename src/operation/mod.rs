@@ -42,6 +42,7 @@ pub(crate) mod extraction;
 mod move_destinations;
 use self::move_destinations::MoveDestinations;
 
+pub mod queue;
 mod template;
 
 pub mod progress_text;

@@ -300,6 +300,8 @@ pub struct Config {
     pub use_desktop_index: bool,
     /// Compare copied files with their sources, before a move removes them
     pub verify_copies: bool,
+    /// Run long operations of a window one after another
+    pub queue_operations: bool,
 }
 
 impl Config {
@@ -389,6 +391,7 @@ impl Default for Config {
             type_to_search: TypeToSearch::Recursive,
             use_desktop_index: false,
             verify_copies: false,
+            queue_operations: false,
         }
     }
 }

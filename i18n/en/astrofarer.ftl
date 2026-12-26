@@ -52,6 +52,7 @@ operations-running-finished = {$running} {$running ->
     [one] operation
     *[other] operations
   } running ({$percent}%), {$finished} finished...
+operations-waiting = {$title} {$waiting} waiting
 pause = Pause
 resume = Resume
 job-compress = Compress {$name} into "{$to}"
@@ -60,6 +61,7 @@ into-itself = A folder can't be copied or moved into itself
 job-extract = Extract {$name} to "{$to}"
 job-move = Move {$name} to "{$to}"
 job-test = Test archive {$name}
+job-waiting = Waiting
 job-preparing = Preparing…
 job-compressing = Compressing
 job-copying = Copying
@@ -583,6 +585,8 @@ search-memory-size = {$megabytes} MB
 search-memory-off = Off
 verify-copies = Verify copied files
 verify-copies-description = Read each copy back and compare it with the original before a move deletes it. Takes longer.
+queue-operations = Run file operations one at a time
+queue-operations-description = In each window, a copy, move, deletion or archive job waits until the one before it ends. Good for slow drives and networks.
 
 ### Appearance
 appearance = Appearance
