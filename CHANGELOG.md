@@ -72,6 +72,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the files behind it are stored. A link that leads nowhere, or to a folder that contains the
   selection, stops the job with a message naming it, and no archive is created. So does an
   item that cannot be read, also one behind a link.
+- Compressing to `.tgz` or `.tar.zst` while another program writes to one of the files no longer
+  leaves an archive that cannot be extracted. A file that grows is stored with the length it had
+  when its turn came. If a file becomes shorter while it is read, the job stops with a message
+  naming it, and no archive is created. Files on drives that report no used space for them are
+  stored with their content instead of zeros.
 
 ## [1.18.3] - 2026-12-25
 

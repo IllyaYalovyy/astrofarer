@@ -151,6 +151,11 @@ pub(super) fn read_failure(path: &Path, base: &Path, error: &io::Error) -> Strin
     )
 }
 
+/// Names the item at `path`, which ended before the length it had when it was opened.
+pub(super) fn cut_short(path: &Path, base: &Path) -> String {
+    fl!("archive-file-cut-short", name = name_in(path, base))
+}
+
 /// What the link at `path` finally leads to, or a refusal that names the link.
 fn resolve(path: &Path, base: &Path, controller: &Controller) -> Result<PathBuf, OperationError> {
     path.canonicalize().map_err(|error: io::Error| {

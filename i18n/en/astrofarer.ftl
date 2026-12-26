@@ -330,6 +330,7 @@ archive-zip-special = "{$name}" is a socket or device, or a link to one, which c
 archive-link-above = "{$name}" is a link to "{$target}", a folder that contains the link itself or the items you are compressing, so it cannot be put into the archive. Compress the items beside the link instead, and leave the link where it is.
 archive-link-broken = "{$name}" is a link to "{$target}", which is missing or cannot be opened, so it cannot be put into the archive. Compress the other items instead, or put back what the link leads to.
 archive-read-failed = "{$name}" could not be read, so no archive was created: {$error}. Check that you are allowed to open it, or compress the other items without it.
+archive-file-cut-short = "{$name}" ended before its full size was read, so no archive was created. Another program probably made it shorter meanwhile. Try again once that program is done, or compress the other items without it.
 destination-create-failed = Couldn't create temporary data for "{$path}": {$error}
 destination-write-failed = Writing to "{$path}" failed: {$error}
 destination-save-failed = Saving "{$path}" to storage failed: {$error}

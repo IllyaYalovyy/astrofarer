@@ -11,6 +11,7 @@ use tempfile::tempdir;
 use test_log::test;
 use tokio::sync;
 
+use super::reader::throttle::Throttle;
 use super::{Controller, Operation, OperationError, OperationSelection, ReplaceResult};
 use crate::app::test_utils::{
     NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
@@ -894,6 +895,217 @@ async fn compressing_names_what_cannot_be_read_behind_a_link()
             );
             assert_eq!(fs::read_dir(&out)?.count(), 0, "{archive_type:?} {name}");
         }
+    }
+    Ok(())
+}
+
+/// Compresses `folder`, and runs `change` once the entry of `file` in it is about to be written:
+/// its length is settled then, and nothing of it was read.
+async fn compress_while_changing(
+    folder: &Path,
+    file: &Path,
+    to: &Path,
+    archive_type: ArchiveType,
+    change: impl FnOnce() + Send,
+) -> Result<OperationSelection, OperationError> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let held = Throttle::holding(file, 0);
+    let reached = held.checkpoints();
+    let (compressed, ()) = std::thread::scope(|scope| {
+        let changer = scope.spawn(move || {
+            let started = Instant::now();
+            while reached.load(Ordering::SeqCst) == 0 {
+                assert!(started.elapsed() < Duration::from_secs(30), "stuck");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            change();
+            drop(held);
+        });
+        let compressed = compio::runtime::Runtime::new().unwrap().block_on(compress(
+            vec![folder.to_path_buf()],
+            to,
+            archive_type,
+            None,
+        ));
+        (compressed, changer.join().unwrap())
+    });
+    compressed
+}
+
+/// Tests and extracts `archive`, and returns the folder with its contents.
+async fn test_and_extract(archive: &Path) -> Result<PathBuf, OperationError> {
+    crate::archive::verify(archive, &None, &Controller::default())?;
+    let out = archive.with_file_name("out");
+    fs::create_dir(&out).unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    let extracted = Operation::Extract {
+        paths: Box::new([archive.to_path_buf()]),
+        to: out,
+        password: None,
+        progress: Default::default(),
+    }
+    .perform(&sync::Mutex::new(tx).into(), Controller::default())
+    .await?;
+    Ok(extracted.selected[0].clone())
+}
+
+/// Data that is no zeros and has no period of a block.
+fn content(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 + 1).collect()
+}
+
+/// Writes 4096 bytes at each of `offsets` of a new file of `len` bytes, leaving holes between.
+fn write_with_holes(path: &Path, offsets: impl IntoIterator<Item = u64>, len: u64) {
+    use std::os::unix::fs::FileExt;
+
+    let file = File::create(path).unwrap();
+    file.set_len(len).unwrap();
+    for offset in offsets {
+        file.write_all_at(&content(4096), offset).unwrap();
+    }
+}
+
+#[test(compio::test)]
+async fn compressing_a_growing_file_keeps_the_archive_intact()
+-> Result<(), Box<dyn std::error::Error>> {
+    for archive_type in [ArchiveType::Tgz, ArchiveType::TarZst] {
+        for holes in [false, true] {
+            let tmp = tempdir()?;
+            let folder = tmp.path().join("project");
+            fs::create_dir(&folder)?;
+            for i in 0..10 {
+                fs::write(folder.join(format!("other-{i}")), content(1000 * i))?;
+            }
+            let growing = folder.join("growing.log");
+            if holes {
+                write_with_holes(&growing, [0, 1 << 18], (1 << 19) + 100);
+            } else {
+                fs::write(&growing, content(100_100))?;
+            }
+            let before = fs::read(&growing)?;
+
+            let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+            compress_while_changing(&folder, &growing, &archive, archive_type, || {
+                let mut log = File::options().append(true).open(&growing).unwrap();
+                log.write_all(&content(50_000)).unwrap();
+            })
+            .await?;
+            assert_eq!(fs::read(&growing)?.len(), before.len() + 50_000);
+
+            let extracted = test_and_extract(&archive).await?.join("project");
+            assert_eq!(fs::read_dir(&extracted)?.count(), 11);
+            for i in 0..10 {
+                let other = fs::read(extracted.join(format!("other-{i}")))?;
+                assert!(other == content(1000 * i), "{archive_type:?} {i}");
+            }
+            let stored = fs::read(extracted.join("growing.log"))?;
+            assert!(stored == before, "{archive_type:?} holes: {holes}");
+        }
+    }
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn compressing_names_a_file_that_becomes_shorter() -> Result<(), Box<dyn std::error::Error>> {
+    for archive_type in [ArchiveType::Tgz, ArchiveType::TarZst] {
+        // Cut off in its data, to nothing, and in the hole at its end
+        for (holes, left) in [(false, 60_000), (false, 0), (true, 1 << 18)] {
+            let tmp = tempdir()?;
+            let folder = tmp.path().join("project");
+            fs::create_dir(&folder)?;
+            fs::write(folder.join("other"), "other")?;
+            let shrinking = folder.join("state.db");
+            if holes {
+                write_with_holes(&shrinking, [0], 1 << 19);
+            } else {
+                fs::write(&shrinking, content(100_100))?;
+            }
+
+            let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+            let error =
+                compress_while_changing(&folder, &shrinking, &archive, archive_type, || {
+                    let file = File::options().write(true).open(&shrinking).unwrap();
+                    file.set_len(left).unwrap();
+                })
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                fl!("archive-file-cut-short", name = "project/state.db"),
+                "{archive_type:?} {left}"
+            );
+            // Neither the archive nor its staging file
+            assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn compressing_keeps_files_with_holes() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+
+    const STEP: u64 = 1 << 17;
+    for archive_type in [ArchiveType::Tgz, ArchiveType::TarZst] {
+        let tmp = tempdir()?;
+        let folder = tmp.path().join("project");
+        fs::create_dir(&folder)?;
+        // The TAR header lists 4 pieces of data and each block after it 21 more
+        for (name, pieces, len) in [
+            ("only-a-hole", 0, STEP),
+            ("hole-at-the-end", 2, 9 * STEP + 7),
+            ("data-at-the-end", 3, 5 * STEP + 4096),
+            ("many-pieces", 60, 200 * STEP),
+        ] {
+            let offsets = (0..pieces).map(|i| (2 * i + 1) * STEP);
+            write_with_holes(&folder.join(name), offsets, len);
+        }
+
+        let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+        compress(vec![folder.clone()], &archive, archive_type, None).await?;
+
+        let extracted = test_and_extract(&archive).await?.join("project");
+        for entry in fs::read_dir(&folder)? {
+            let (source, name) = (entry.as_ref().unwrap().path(), entry?.file_name());
+            let copy = extracted.join(&name);
+            assert!(fs::read(&copy)? == fs::read(&source)?, "{name:?}");
+            let holes = |path: &Path| fs::metadata(path).map(|m| m.blocks() * 512 < m.len());
+            assert_eq!(holes(&copy)?, holes(&source)?, "{name:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The kernel offers its build notes as a file with a size and contents but no allocated blocks,
+/// as some drives do for ordinary files.
+#[test(compio::test)]
+async fn compressing_keeps_the_data_of_a_file_without_blocks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let notes = Path::new("/sys/kernel/notes");
+    let Ok(data) = fs::read(notes) else {
+        eprintln!("not tested: {} cannot be read here", notes.display());
+        return Ok(());
+    };
+    let stat = fs::metadata(notes)?;
+    assert_eq!((stat.blocks(), stat.len()), (0, data.len() as u64));
+    assert!(data.iter().any(|&byte| byte != 0));
+
+    for archive_type in [ArchiveType::Tgz, ArchiveType::TarZst] {
+        let tmp = tempdir()?;
+        let folder = tmp.path().join("project");
+        fs::create_dir(&folder)?;
+        std::os::unix::fs::symlink(notes, folder.join("notes"))?;
+
+        let archive = tmp.path().join(format!("a{}", archive_type.extension()));
+        compress(vec![folder], &archive, archive_type, None).await?;
+
+        let extracted = test_and_extract(&archive).await?;
+        assert_eq!(fs::read(extracted.join("project/notes"))?, data);
     }
     Ok(())
 }

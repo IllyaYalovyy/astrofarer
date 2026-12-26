@@ -45,6 +45,7 @@ mod own_files;
 use self::move_destinations::MoveDestinations;
 
 pub mod queue;
+mod tar_file;
 mod template;
 
 pub mod progress_text;
@@ -853,6 +854,9 @@ fn append_entry<W: io::Write>(
         header.set_size(0);
         return archive.append_data(&mut header, name, io::empty());
     }
+    if stat.is_file() {
+        return tar_file::append(archive, &fs::File::open(path)?, name);
+    }
     archive.append_path_with_name(path, name)
 }
 
@@ -879,8 +883,10 @@ fn append_items<W: io::Write>(
             .strip_prefix(base)
             .map_err(|e| OperationError::from_err(e, controller))?;
         append_item(archive, item, relative_path).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                failed(&archive_items::cut_short(path, base))
             // The system does not say which item its error is about; `tar` does in its own
-            if e.raw_os_error().is_some() {
+            } else if e.raw_os_error().is_some() {
                 failed(&archive_items::read_failure(path, base, &e))
             } else {
                 failed(&e)
