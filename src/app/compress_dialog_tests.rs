@@ -719,3 +719,78 @@ fn a_special_file_is_named_in_the_failure_dialog() {
         assert_eq!(left, ["settings"]);
     }
 }
+
+#[test]
+fn a_link_that_cannot_be_stored_is_named_in_the_failure_dialog() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    for (target, render) in [
+        ("..", "compress-link-above.png"),
+        ("gone", "compress-link-broken.png"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let project = dir.join("project");
+        fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(target, project.join("link")).unwrap();
+        let mut app = app_in(&dir);
+
+        let body = fail_to_compress(&mut app, &dir, &[project], render);
+
+        let expected = if target == "gone" {
+            fl!(
+                "archive-link-broken",
+                name = "project/link",
+                target = "gone"
+            )
+        } else {
+            let above = dir.to_string_lossy();
+            fl!(
+                "archive-link-above",
+                name = "project/link",
+                target = above.as_ref()
+            )
+        };
+        let expected = format!("Couldn't compress \"project\"\n{expected}");
+        assert_eq!(body, expected.replace(['\u{2068}', '\u{2069}'], ""));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn an_unreadable_file_behind_a_link_is_named_in_the_failure_dialog() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let project = dir.join("project");
+    let private = dir.join("team/private.txt");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(dir.join("team")).unwrap();
+    fs::write(&private, "private").unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    std::os::unix::fs::symlink("../team", project.join("shared")).unwrap();
+    let mut app = app_in(dir);
+
+    let body = fail_to_compress(&mut app, dir, &[project], "compress-link-unreadable.png");
+
+    assert_eq!(
+        body,
+        "Couldn't compress \"project\"\n\
+         \"project/shared/private.txt\" could not be read, so no archive was created: \
+         Permission denied (os error 13). Check that you are allowed to open it, or compress \
+         the other items without it."
+    );
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+}

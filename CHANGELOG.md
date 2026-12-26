@@ -67,6 +67,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Dropping a selection onto a link that leads into one of the selected folders is no longer
   refused as a whole. The other items are copied or moved. A move leaves that folder as it was
   and says why, and a copy puts a copy of the folder there.
+- Compressing a folder that contains a link to another folder no longer leaves an empty folder
+  in its place. The link is kept if it leads to a folder that is in the archive too; otherwise
+  the files behind it are stored. A link that leads nowhere, or to a folder that contains the
+  selection, stops the job with a message naming it, and no archive is created. So does an
+  item that cannot be read, also one behind a link.
 
 ## [1.18.3] - 2026-12-25
 

@@ -655,3 +655,245 @@ async fn tar_keeps_a_named_pipe() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+async fn compress(
+    paths: Vec<PathBuf>,
+    to: &Path,
+    archive_type: ArchiveType,
+    password: Option<&str>,
+) -> Result<OperationSelection, OperationError> {
+    let (tx, _rx) = mpsc::channel(1);
+    let msg_tx = std::sync::Arc::new(sync::Mutex::new(tx));
+    let work = Operation::Compress {
+        paths,
+        to: to.to_path_buf(),
+        archive_type,
+        level: CompressionLevel::default(),
+        threads: CompressionThreads::default(),
+        password: password.map(|text| super::Password(text.into())),
+    }
+    .perform(&msg_tx, Controller::default());
+    comes_to_an_end(work).await
+}
+
+/// Where the links to folders below `root` lead, as written in them.
+fn links(root: &Path) -> std::collections::BTreeMap<String, String> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.path_is_symlink())
+        .map(|entry| {
+            let name = entry.path().strip_prefix(root).unwrap();
+            let target = fs::read_link(entry.path()).unwrap();
+            (name.display().to_string(), target.display().to_string())
+        })
+        .collect()
+}
+
+#[test(compio::test)]
+async fn compressing_keeps_linked_folders() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    for (archive_type, password) in [
+        (ArchiveType::Zip, None),
+        (ArchiveType::Zip, Some("secret")),
+        (ArchiveType::Tgz, None),
+        (ArchiveType::TarZst, None),
+    ] {
+        let fs = tempdir()?;
+        let root = fs.path();
+        let long = "long-".repeat(30);
+        for folder in [
+            "project/lib/deep",
+            &format!("project/{long}"),
+            "project/sub",
+            "second",
+            "outside/inner",
+        ] {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        fs::write(root.join("project/lib/deep/code"), "code")?;
+        fs::write(root.join("second/other"), "other")?;
+        fs::write(root.join("outside/inner/shared"), "shared")?;
+
+        symlink("../lib", root.join("project/sub/sibling"))?;
+        symlink(
+            root.join("project/lib/deep"),
+            root.join("project/sub/absolute"),
+        )?;
+        symlink(".", root.join("project/sub/own-parent"))?;
+        symlink("../..", root.join("project/lib/deep/above"))?;
+        symlink(&long, root.join("project/long-link"))?;
+        symlink("../second", root.join("project/other-root"))?;
+        symlink("lib/deep/code", root.join("project/file-link"))?;
+        symlink("../../outside", root.join("project/sub/outside"))?;
+        symlink("../../outside", root.join("outside/inner/itself"))?;
+
+        let archive = root.join(format!("backup{}", archive_type.extension()));
+        let selected = vec![root.join("project"), root.join("second")];
+        compress(selected, &archive, archive_type, password).await?;
+
+        // What is extracted must not lean on the originals
+        for folder in ["project", "second", "outside"] {
+            fs::remove_dir_all(root.join(folder))?;
+        }
+        let (tx, _rx) = mpsc::channel(1);
+        Operation::Extract {
+            paths: Box::new([archive]),
+            to: root.to_path_buf(),
+            password: password.map(|text| super::Password(text.into())),
+            progress: Default::default(),
+        }
+        .perform(&sync::Mutex::new(tx).into(), Controller::default())
+        .await?;
+
+        let out = root.join("backup");
+        let expected = [
+            ("project/lib/deep/above", "../.."),
+            ("project/long-link", long.as_str()),
+            ("project/other-root", "../second"),
+            ("project/sub/absolute", "../lib/deep"),
+            ("project/sub/outside/inner/itself", ".."),
+            ("project/sub/own-parent", "."),
+            ("project/sub/sibling", "../lib"),
+        ];
+        assert_eq!(
+            links(&out),
+            expected
+                .map(|(name, target)| (name.to_string(), target.to_string()))
+                .into(),
+            "{archive_type:?}"
+        );
+        for (name, contents) in [
+            ("project/sub/sibling/deep/code", "code"),
+            ("project/sub/absolute/code", "code"),
+            ("project/file-link", "code"),
+            ("project/other-root/other", "other"),
+            ("project/sub/outside/inner/shared", "shared"),
+        ] {
+            assert_eq!(fs::read_to_string(out.join(name))?, contents, "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn compressing_refuses_a_link_it_cannot_store() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    for archive_type in [ArchiveType::Zip, ArchiveType::Tgz, ArchiveType::TarZst] {
+        // The last one is met in a folder outside the selection
+        for (link, target, name) in [
+            ("home/project/sub/up", "../..", "project/sub/up"),
+            ("home/project/sub/gone", "missing", "project/sub/gone"),
+            ("shared/lib/up", "..", "project/lib/up"),
+        ] {
+            let fs = tempdir()?;
+            let root = fs.path().canonicalize()?;
+            fs::create_dir_all(root.join("home/project/sub"))?;
+            fs::create_dir_all(root.join("shared/lib"))?;
+            symlink("../../shared/lib", root.join("home/project/lib"))?;
+            symlink(target, root.join(link))?;
+            let out = root.join("out");
+            fs::create_dir(&out)?;
+
+            let to = out.join(format!("project{}", archive_type.extension()));
+            let error = compress(vec![root.join("home/project")], &to, archive_type, None)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            let expected = if target == "missing" {
+                fl!("archive-link-broken", name = name, target = target)
+            } else {
+                let above = root.join(link.split('/').next().unwrap());
+                let above = above.to_string_lossy();
+                fl!("archive-link-above", name = name, target = above.as_ref())
+            };
+            assert_eq!(error, expected, "{archive_type:?}");
+            assert_eq!(fs::read_dir(&out)?.count(), 0, "{archive_type:?} {link}");
+        }
+    }
+    Ok(())
+}
+
+/// Two links to outside folders, one inside the other, are stored in whatever order they are met.
+#[test(compio::test)]
+async fn compressing_stores_overlapping_outside_folders() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fs = tempdir()?;
+    let root = fs.path();
+    fs::create_dir_all(root.join("shared/lib"))?;
+    fs::write(root.join("shared/lib/code"), "code")?;
+    let (first, second) = (root.join("first"), root.join("second"));
+    for (folder, target) in [(&first, "../shared/lib"), (&second, "../shared")] {
+        fs::create_dir(folder)?;
+        std::os::unix::fs::symlink(target, folder.join("link"))?;
+    }
+    for (name, selected) in [
+        ("inner-first", vec![first.clone(), second.clone()]),
+        ("outer-first", vec![second, first]),
+    ] {
+        let archive = root.join(format!("{name}.tgz"));
+        compress(selected, &archive, ArchiveType::Tgz, None).await?;
+        let (tx, _rx) = mpsc::channel(1);
+        Operation::Extract {
+            paths: Box::new([archive]),
+            to: root.to_path_buf(),
+            password: None,
+            progress: Default::default(),
+        }
+        .perform(&sync::Mutex::new(tx).into(), Controller::default())
+        .await?;
+        for file in ["first/link/code", "second/link/lib/code"] {
+            let file = root.join(name).join(file);
+            assert_eq!(fs::read_to_string(&file)?, "code", "{}", file.display());
+        }
+    }
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn compressing_names_what_cannot_be_read_behind_a_link()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    for archive_type in [ArchiveType::Zip, ArchiveType::Tgz, ArchiveType::TarZst] {
+        // A file in the linked folder, a folder in it that cannot be listed, one whose items
+        // cannot be examined, and a link straight to a file
+        for (locked, mode, link_to, name) in [
+            ("team/item", 0o000, "../team", "project/link/item"),
+            ("team/folder", 0o000, "../team", "project/link/folder"),
+            ("team/folder", 0o400, "../team", "project/link/folder/file"),
+            ("team/item", 0o000, "../team/item", "project/link"),
+        ] {
+            let fs = tempdir()?;
+            let root = fs.path();
+            fs::create_dir_all(root.join("team/folder"))?;
+            fs::write(root.join("team/folder/file"), "file")?;
+            fs::write(root.join("team/item"), "item")?;
+            fs::create_dir(root.join("project"))?;
+            symlink(link_to, root.join("project/link"))?;
+            let out = root.join("out");
+            fs::create_dir(&out)?;
+            let locked = root.join(locked);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode))?;
+
+            let to = out.join(format!("project{}", archive_type.extension()));
+            let result = compress(vec![root.join("project")], &to, archive_type, None).await;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+
+            let denied = io::Error::from_raw_os_error(libc::EACCES).to_string();
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                fl!("archive-read-failed", name = name, error = denied),
+                "{archive_type:?}"
+            );
+            assert_eq!(fs::read_dir(&out)?.count(), 0, "{archive_type:?} {name}");
+        }
+    }
+    Ok(())
+}

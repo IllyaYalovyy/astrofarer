@@ -11,7 +11,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
-use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
 use crate::app::{DialogPage, Message, REPLACE_BUTTON_ID};
@@ -33,6 +32,8 @@ pub(crate) use self::reader::{Controlled, checkpoint};
 pub mod reader;
 
 pub(crate) mod active_copy;
+mod archive_items;
+use self::archive_items::ArchiveItem;
 
 pub(crate) mod destination;
 use self::destination::{FirstError, Recorded, Stage, StagedFile};
@@ -479,16 +480,16 @@ fn report_progress(controller: Controller) -> impl recursive::OnProgress {
 /// Bytes of an archive entry read at a time, between checks for pause and cancellation.
 pub(crate) const ARCHIVE_CHUNK: usize = 128 * 1024;
 
-/// Size of every path in `paths` that is a file, and zero for the others. Empty when the size of
+/// Size of every one of `items` that is a file, and zero for the others. Empty when the size of
 /// any file cannot be read, as then no total is known.
 fn file_sizes(
-    paths: &[PathBuf],
+    items: &[ArchiveItem],
     controller: &Controller,
 ) -> Result<Option<Vec<u64>>, OperationError> {
-    let mut sizes = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut sizes = Vec::with_capacity(items.len());
+    for item in items {
         checkpoint(controller)?;
-        let Ok(meta) = fs::metadata(path) else {
+        let Ok(meta) = fs::metadata(&item.path) else {
             return Ok(None);
         };
         sizes.push(if meta.is_file() { meta.len() } else { 0 });
@@ -800,16 +801,16 @@ fn finish_tar_zst<W: io::Write>(archive: TarZstBuilder<W>) -> io::Result<W> {
         .map_err(io::IntoInnerError::into_error)
 }
 
-/// Adds `path` to the TAR `archive` as `name`, whatever bytes that is made of.
-fn append_path<W: io::Write>(
+/// Adds `item` to the TAR `archive` as `name`, whatever bytes that is made of.
+fn append_item<W: io::Write>(
     archive: &mut tar::Builder<W>,
-    path: &Path,
+    item: &ArchiveItem,
     name: &Path,
 ) -> io::Result<()> {
     let bytes = name.as_os_str().as_encoded_bytes();
     let mut header = tar::Header::new_gnu();
     if name.to_str().is_some() || bytes.len() <= header.as_old().name.len() {
-        return append_entry(archive, path, name);
+        return append_entry(archive, item, name);
     }
     // A longer name goes into an entry of its own, ahead of the one it names. `tar` writes that
     // itself only if the name starts as Unicode text, which it also wants in the second header.
@@ -824,52 +825,67 @@ fn append_path<W: io::Write>(
     header.set_cksum();
     archive.append(&header, bytes.chain(&[0][..]))?;
     // Readers take the name from the entry above, not this one
-    append_entry(archive, path, Path::new("long-name"))
+    append_entry(archive, item, Path::new("long-name"))
 }
 
-/// Adds `path` to the TAR `archive` under the entry name `name`. A named pipe is written here
+/// Adds `item` to the TAR `archive` under the entry name `name`. A named pipe is written here
 /// because `tar` names its entry after `path`, which it then refuses as absolute.
 fn append_entry<W: io::Write>(
     archive: &mut tar::Builder<W>,
-    path: &Path,
+    item: &ArchiveItem,
     name: &Path,
 ) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
 
-    match fs::metadata(path) {
-        Ok(stat) if stat.file_type().is_fifo() => {
-            let mut header = tar::Header::new_gnu();
-            header.set_metadata_in_mode(&stat, tar::HeaderMode::Complete);
-            header.set_entry_type(tar::EntryType::Fifo);
-            header.set_size(0);
-            archive.append_data(&mut header, name, io::empty())
-        }
-        _ => archive.append_path_with_name(path, name),
+    let path = &item.path;
+    if let Some(target) = &item.link {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata_in_mode(&fs::symlink_metadata(path)?, tar::HeaderMode::Complete);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        return archive.append_link(&mut header, name, target);
     }
+    let stat = fs::metadata(path)?;
+    if stat.file_type().is_fifo() {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata_in_mode(&stat, tar::HeaderMode::Complete);
+        header.set_entry_type(tar::EntryType::Fifo);
+        header.set_size(0);
+        return archive.append_data(&mut header, name, io::empty());
+    }
+    archive.append_path_with_name(path, name)
 }
 
-/// Adds each of `paths`, named relative to `base`, to the TAR `archive`.
-fn append_paths<W: io::Write>(
+/// Adds each of `items`, named relative to `base`, to the TAR `archive`.
+fn append_items<W: io::Write>(
     archive: &mut tar::Builder<W>,
-    paths: &[PathBuf],
+    items: &[ArchiveItem],
     base: &Path,
     controller: &Controller,
     failed: &dyn Fn(&dyn Display) -> OperationError,
 ) -> Result<(), OperationError> {
-    let total_paths = paths.len();
-    let sizes = file_sizes(paths, controller)?;
+    let total_paths = items.len();
+    let sizes = file_sizes(items, controller)?;
     let mut bytes_done = 0u64;
     let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
-    for (i, path) in paths.iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         checkpoint(controller)?;
 
+        let path = &item.path;
         controller.set_progress((i as f32) / total_paths as f32);
         report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
 
         let relative_path = path
             .strip_prefix(base)
             .map_err(|e| OperationError::from_err(e, controller))?;
-        append_path(archive, path, relative_path).map_err(|e| failed(&e))?;
+        append_item(archive, item, relative_path).map_err(|e| {
+            // The system does not say which item its error is about; `tar` does in its own
+            if e.raw_os_error().is_some() {
+                failed(&archive_items::read_failure(path, base, &e))
+            } else {
+                failed(&e)
+            }
+        })?;
         bytes_done += sizes.as_ref().map_or(0, |sizes| sizes[i]);
     }
     report_all_done(controller);
@@ -931,13 +947,13 @@ fn publish_staging_file(
     Err(discard_staging_file(staging, error))
 }
 
-/// Writes the archive of `paths` into `file`, its staging file, and saves it to storage. A failure
+/// Writes the archive of `items` into `file`, its staging file, and saves it to storage. A failure
 /// of that file is reported as one of the destination `to`; the sources are only read.
 #[allow(clippy::too_many_arguments)]
 fn write_archive(
     file: StagedFile,
     to: &Path,
-    paths: &[PathBuf],
+    items: &[ArchiveItem],
     base: &Path,
     archive_type: ArchiveType,
     level: CompressionLevel,
@@ -956,7 +972,7 @@ fn write_archive(
     match archive_type {
         ArchiveType::Tgz => {
             let mut archive = tgz_builder(output, level, controller.clone());
-            append_paths(&mut archive, paths, base, controller, &failed)?;
+            append_items(&mut archive, items, base, controller, &failed)?;
             let file = finish_tgz(archive).map_err(|e| failed(&e))?;
             file.get_ref()
                 .sync()
@@ -965,7 +981,7 @@ fn write_archive(
         ArchiveType::TarZst => {
             let mut archive =
                 tar_zst_builder(output, threads, controller.clone()).map_err(|e| failed(&e))?;
-            append_paths(&mut archive, paths, base, controller, &failed)?;
+            append_items(&mut archive, items, base, controller, &failed)?;
             let file = finish_tar_zst(archive).map_err(|e| failed(&e))?;
             file.get_ref()
                 .sync()
@@ -975,19 +991,22 @@ fn write_archive(
             // Refuse the first item a ZIP cannot hold before compressing anything: opening a
             // named pipe to read it waits for a writer that never comes.
             use std::os::unix::fs::FileTypeExt;
-            let names = paths
+            let as_text = |name: &Path| match name.to_str() {
+                Some(text) => Ok(text.to_string()),
+                None => {
+                    let name = name.to_string_lossy();
+                    let message = fl!("archive-zip-name", name = name.as_ref());
+                    Err(OperationError::from_err(message, controller))
+                }
+            };
+            let names = items
                 .iter()
-                .map(|path| {
+                .map(|item| {
+                    let path = &item.path;
                     let name = path
                         .strip_prefix(base)
                         .map_err(|e| OperationError::from_err(e, controller))?;
-                    let text = name.to_str().ok_or_else(|| {
-                        let name = name.to_string_lossy();
-                        OperationError::from_err(
-                            fl!("archive-zip-name", name = name.as_ref()),
-                            controller,
-                        )
-                    })?;
+                    let text = as_text(name)?;
                     checkpoint(controller)?;
                     // A link is judged by what it leads to, as it is read through. What cannot
                     // be examined is left to the open below.
@@ -997,9 +1016,9 @@ fn write_archive(
                     {
                         // Only a pipe can be written to a TAR archive
                         let message = if meta.file_type().is_fifo() {
-                            fl!("archive-zip-pipe", name = text)
+                            fl!("archive-zip-pipe", name = text.as_str())
                         } else {
-                            fl!("archive-zip-special", name = text)
+                            fl!("archive-zip-special", name = text.as_str())
                         };
                         return Err(OperationError::from_err(message, controller));
                     }
@@ -1008,14 +1027,15 @@ fn write_archive(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut archive = zip::ZipWriter::new(io::BufWriter::new(output));
 
-            let total_paths = paths.len();
-            let sizes = file_sizes(paths, controller)?;
+            let total_paths = items.len();
+            let sizes = file_sizes(items, controller)?;
             let mut bytes_done = 0u64;
             let total_bytes = sizes.as_ref().map(|sizes| sizes.iter().sum());
             let mut buffer = vec![0; ARCHIVE_CHUNK];
-            for (i, (path, relative_path)) in paths.iter().zip(names).enumerate() {
+            for (i, (item, relative_path)) in items.iter().zip(names).enumerate() {
                 checkpoint(controller)?;
 
+                let path = &item.path;
                 controller.set_progress((i as f32) / total_paths as f32);
                 report_archive_progress(controller, i, total_paths, bytes_done, total_bytes, path);
 
@@ -1023,11 +1043,23 @@ fn write_archive(
                 if let Some(Password(password)) = password {
                     zip_options = zip_options.with_aes_encryption(Aes256, password);
                 }
-                let mut file =
-                    fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
-                let metadata = file
-                    .metadata()
-                    .map_err(|e| OperationError::from_err(e, controller))?;
+                if let Some(target) = &item.link {
+                    if let Ok(modified) = fs::symlink_metadata(path).and_then(|m| m.modified())
+                        && let Some(last_modified) = archive::system_time_to_zip_date_time(modified)
+                    {
+                        zip_options = zip_options.last_modified_time(last_modified);
+                    }
+                    archive
+                        .add_symlink(relative_path, as_text(target)?, zip_options)
+                        .map_err(|e| failed(&e))?;
+                    continue;
+                }
+                let unreadable = |e: io::Error| {
+                    let message = archive_items::read_failure(path, base, &e);
+                    OperationError::from_err(message, controller)
+                };
+                let mut file = fs::File::open(path).map_err(unreadable)?;
+                let metadata = file.metadata().map_err(unreadable)?;
 
                 if let Ok(modified) = metadata.modified()
                     && let Some(last_modified) = archive::system_time_to_zip_date_time(modified)
@@ -1056,9 +1088,7 @@ fn write_archive(
                     loop {
                         checkpoint(controller)?;
 
-                        let count = file
-                            .read(&mut buffer)
-                            .map_err(|e| OperationError::from_err(e, controller))?;
+                        let count = file.read(&mut buffer).map_err(unreadable)?;
                         if count == 0 {
                             break;
                         }
@@ -1111,15 +1141,6 @@ fn archive_base(roots: &[PathBuf]) -> PathBuf {
         while !parent.starts_with(&base) && base.pop() {}
     }
     base
-}
-
-/// An entry name, relative to `base`, that `paths` would add to an archive more than once.
-fn duplicate_entry<'a>(paths: &'a [PathBuf], base: &Path) -> Option<&'a Path> {
-    let mut names = HashSet::new();
-    paths
-        .iter()
-        .filter_map(|path| path.strip_prefix(base).ok())
-        .find(|name| !names.insert(*name))
 }
 
 fn file_name(path: &Path) -> Cow<'_, str> {
@@ -1783,21 +1804,10 @@ impl Operation {
                         let ignored = paths.clone();
                         let base = archive_base(&paths);
 
-                        let mut paths = paths;
-                        for path in &paths.clone() {
-                            if path.is_dir() {
-                                let new_paths_it = WalkDir::new(path).into_iter();
-                                for entry in new_paths_it.skip(1) {
-                                    checkpoint(&controller)?;
-                                    let entry = entry
-                                        .map_err(|e| OperationError::from_err(e, &controller))?;
-                                    paths.push(entry.into_path());
-                                }
-                            }
-                        }
+                        let items = archive_items::collect(paths, &base, &controller)?;
 
                         // A selected folder and an item inside it, or one item listed twice
-                        if let Some(name) = duplicate_entry(&paths, &base) {
+                        if let Some(name) = archive_items::duplicate_entry(&items, &base) {
                             return Err(OperationError::from_err(
                                 fl!("archive-duplicate-entry", name = name.to_string_lossy()),
                                 &controller,
@@ -1815,7 +1825,7 @@ impl Operation {
                                 write_archive(
                                     file,
                                     &to,
-                                    &paths,
+                                    &items,
                                     &base,
                                     archive_type,
                                     level,
