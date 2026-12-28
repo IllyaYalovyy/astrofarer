@@ -144,6 +144,9 @@ take a screenshot or recording of the panel and the footer for each case.
 ### Advanced navigation & view settings
 
 - [ ] Image and video thumbnails generate & display in local folders.
+- [ ] In a disposable folder, make `picture.svg` a link to `/dev/zero`, `x.png` a named pipe (`mkfifo`), `.hidden` a link
+      to `/proc/self/pagemap`, and an SVG with `<image xlink:href="/dev/ptmx"/>` beside a shape, all next to a photo and an
+      ordinary SVG: the folder opens at once, the window responds, the last three show previews, and memory stays low.
 - [ ] With poppler-utils installed, a text PDF shows its first page in icon view and in Details. Without
       `pdftocairo` on `PATH` (and no PDF thumbnailer registered) it keeps the PDF icon and no fail marker is cached.
 - [ ] Gallery preview shows with Spacebar.

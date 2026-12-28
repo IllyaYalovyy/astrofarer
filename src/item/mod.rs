@@ -1,5 +1,5 @@
 #[cfg(feature = "desktop")]
-use cosmic::desktop::fde::{DesktopEntry, get_languages_from_env};
+use cosmic::desktop::fde::get_languages_from_env;
 use cosmic::iced::advanced::text;
 use cosmic::iced::{Alignment, ContentFit, Length};
 use cosmic::{Element, cosmic_theme, theme, widget};
@@ -16,6 +16,9 @@ use std::time::SystemTime;
 use crate::config::IconSizes;
 use crate::file_details::FileDetails;
 use crate::format_time::{date_time_formatter, format_time, time_formatter};
+use crate::large_image::get_image_dimensions;
+#[cfg(feature = "desktop")]
+use crate::launcher;
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
 use crate::scan::MatchingLine;
@@ -29,6 +32,7 @@ use crate::{fl, format_size, mime_app};
 mod fs_kind;
 mod metadata;
 mod state;
+mod svg;
 mod thumbnail;
 
 pub use self::fs_kind::FsKind;
@@ -72,7 +76,7 @@ static SPECIAL_DIRS: LazyLock<FxHashMap<PathBuf, &'static str>> = LazyLock::new(
 /// Supports both icon names (looked up in theme) and absolute paths (used directly).
 fn desktop_icon_handle(icon: &str, size: u16) -> widget::icon::Handle {
     let icon_path = Path::new(icon);
-    if icon_path.is_absolute() && icon_path.exists() {
+    if icon_path.is_absolute() && icon_path.is_file() {
         widget::icon::from_path(icon_path.to_path_buf())
     } else {
         widget::icon::from_name(icon)
@@ -165,7 +169,7 @@ fn presents_itself(_mime: &Mime, _path: &Path) -> bool {
 /// Whether the file at `path` is listed with the name and icon that it states itself.
 #[cfg(feature = "desktop")]
 fn presents_itself(mime: &Mime, path: &Path) -> bool {
-    mime == &"application/x-desktop" && crate::launcher::is_trusted(path)
+    mime == &"application/x-desktop" && launcher::is_trusted(path)
 }
 
 #[cfg(not(feature = "desktop"))]
@@ -175,7 +179,7 @@ fn get_desktop_file_icon(path: &Path) -> Option<String> {
 
 #[cfg(feature = "desktop")]
 fn get_desktop_file_icon(path: &Path) -> Option<String> {
-    let entry = match DesktopEntry::from_path::<&str>(path, None) {
+    let entry = match launcher::read_entry::<&str>(path, None) {
         Ok(ok) => ok,
         Err(err) => {
             log::warn!("failed to parse {}: {}", path.display(), err);
@@ -189,7 +193,7 @@ fn get_desktop_file_icon(path: &Path) -> Option<String> {
 #[cfg(feature = "desktop")]
 fn get_desktop_file_display_name(path: &Path) -> Option<String> {
     let locales = get_languages_from_env();
-    let entry = match DesktopEntry::from_path(path, Some(&locales)) {
+    let entry = match launcher::read_entry(path, Some(&locales)) {
         Ok(ok) => ok,
         Err(err) => {
             log::warn!("failed to parse {}: {}", path.display(), err);
@@ -422,7 +426,7 @@ pub fn item_from_gvfs_info(path: PathBuf, info: GvfsInfo, sizes: IconSizes) -> I
         },
         hidden,
         image_dimensions: (!remote && mime.type_() == mime::IMAGE)
-            .then(|| image::image_dimensions(&path).ok())
+            .then(|| get_image_dimensions(&path))
             .flatten(),
         location_opt: Some(Location::Path(path)),
         mime,

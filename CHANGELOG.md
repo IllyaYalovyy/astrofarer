@@ -41,6 +41,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A folder with a crafted picture, `.hidden` file or launcher no longer freezes the app or uses
+  up the memory. Previews and launcher names are read only from regular files, not from pipes or
+  devices. An SVG is shown without the other files it refers to; one that unpacks to more than
+  16 MB, or holds a picture too large to preview, gets the normal icon. A `.hidden` file or
+  launcher over 1 MB is ignored; such a launcher is listed under its file name.
 - Closing the window with a paused job, or with a job waiting at the Replace question, now
   cancels that job and removes its partial data, so the app no longer stays running in the
   background. Jobs queued behind such a job are cancelled too. Running jobs still finish.

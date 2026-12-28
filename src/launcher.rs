@@ -3,10 +3,24 @@
 //! Launcher files (`.desktop`), which run a command when they are opened.
 
 use crate::mime_app;
+use crate::regular_file;
 use crate::spawn_detached::spawn_detached;
 use cosmic::desktop::fde::{DesktopEntry, get_languages_from_env};
 use std::path::{Path, PathBuf};
 use std::{fs, io, process};
+
+/// Larger files are not read as launchers. Those with many translations have about 100 KB.
+const MAX_BYTES: u64 = 1000 * 1000;
+
+/// Reads the launcher at `path`, if it is a regular file of at most [`MAX_BYTES`].
+pub fn read_entry<L: AsRef<str>>(
+    path: &Path,
+    locales: Option<&[L]>,
+) -> Result<DesktopEntry, String> {
+    let data = regular_file::read(path, MAX_BYTES).map_err(|err| err.to_string())?;
+    let text = str::from_utf8(&data).map_err(|err| err.to_string())?;
+    DesktopEntry::from_str(path, text, locales).map_err(|err| err.to_string())
+}
 
 /// Whether the launcher at `path` lies in an applications folder of the system or the user, or
 /// below one. Any other may come from a download or an archive: it must not choose how it is
@@ -36,7 +50,7 @@ pub struct Launcher {
 impl Launcher {
     /// Reads the launcher at `path`. The error says why it has no command to run.
     pub fn read(path: &Path) -> Result<Self, String> {
-        let entry = DesktopEntry::from_path::<&str>(path, None).map_err(|err| err.to_string())?;
+        let entry = read_entry::<&str>(path, None)?;
         let exec = entry.exec().ok_or("missing Desktop Entry/Exec")?;
         let name = entry.name(&get_languages_from_env());
         let command = mime_app::exec_to_command(

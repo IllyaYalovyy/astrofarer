@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use crate::config::IconSizes;
 use crate::err_str;
 use crate::item::{Item, ItemMetadata, ItemState, ItemThumbnail, SearchItem, folder_icon};
+use crate::large_image::get_image_dimensions;
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
 use crate::scan::{EntryFacts, SearchQuery};
@@ -136,7 +137,7 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
         && matches!(size, TrashItemSize::Bytes(_))
         && matches!(mime.type_(), mime::IMAGE | mime::VIDEO);
     let image_dimensions = (mime.type_() == mime::IMAGE)
-        .then(|| path_opt.and_then(|path| image::image_dimensions(path).ok()))
+        .then(|| path_opt.and_then(|path| get_image_dimensions(path)))
         .flatten();
 
     Item {

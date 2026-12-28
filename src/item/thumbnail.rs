@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 use crate::format_size;
-use crate::item::ItemMetadata;
-use crate::large_image::{exceeds_memory_limit, should_use_tiling};
+use crate::item::{ItemMetadata, svg};
+use crate::large_image::{
+    decode_image, exceeds_memory_limit, get_image_dimensions, should_use_tiling,
+};
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
 
@@ -61,6 +63,11 @@ impl ItemThumbnail {
         jobs: usize,
         max_size_mb: u64,
     ) -> Self {
+        // A pipe or a device can block or never end, here as well as in a thumbnail helper
+        if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
+            return Self::NotImage;
+        }
+
         let is_pdf = mime.essence_str() == "application/pdf";
         let thumbnail_cacher =
             ThumbnailCacher::new(path, ThumbnailSize::from_pixel_size(thumbnail_size));
@@ -69,10 +76,8 @@ impl ItemThumbnail {
                 CachedThumbnail::Valid((thumbnail_path, size)) => {
                     // Check original image dimensions even when loading cached thumbnail
                     // This prevents trying to load huge images in preview mode
-                    let original_dims = match image::image_dimensions(path) {
-                        Ok((width, height)) => Some((width, height)),
-                        Err(_) => size.map(|s| (s.pixel_size(), s.pixel_size())),
-                    };
+                    let original_dims = get_image_dimensions(path)
+                        .or_else(|| size.map(|s| (s.pixel_size(), s.pixel_size())));
 
                     return Self::Image(
                         widget::image::Handle::from_path(thumbnail_path),
@@ -115,11 +120,12 @@ impl ItemThumbnail {
 
         let mut tried_supported_file = false;
         // First try built-in image thumbnailer
-        if mime.type_() == mime::IMAGE && check_size("image", max_size_mb * 1000 * 1000) {
+        let max_bytes = max_size_mb * 1000 * 1000;
+        if mime.type_() == mime::IMAGE && check_size("image", max_bytes) {
             // Check if image dimensions would exceed available memory budget
             // The GPU tiling system can handle large images, but we still need to decode them first
-            let dimensions_ok = match image::image_dimensions(path) {
-                Ok((width, height)) => {
+            let dimensions_ok = match get_image_dimensions(path) {
+                Some((width, height)) => {
                     if exceeds_memory_limit(width, height, max_mem) {
                         log::warn!(
                             "skipping thumbnail generation for {}: {}x{} image would exceed {}MB memory budget",
@@ -140,14 +146,7 @@ impl ItemThumbnail {
                         true
                     }
                 }
-                Err(err) => {
-                    log::debug!(
-                        "failed to read dimensions for {}: {}, will try decoding",
-                        path.display(),
-                        err
-                    );
-                    true // If we can't read dimensions, try anyway
-                }
+                None => true, // If we can't read dimensions, try anyway
             };
 
             if !dimensions_ok {
@@ -155,24 +154,12 @@ impl ItemThumbnail {
             }
 
             tried_supported_file = true;
-            let dyn_img = match image::ImageReader::open(path)
-                .and_then(image::ImageReader::with_guessed_format)
-            {
-                Ok(mut reader) => {
-                    let mut limits = image::Limits::default();
-                    let max_ram = max_mem * 1000 * 1000 / jobs as u64;
-                    limits.max_alloc = Some(max_ram);
-                    reader.limits(limits);
-                    match reader.decode() {
-                        Ok(reader) => Some(reader),
-                        Err(err) => {
-                            log::warn!("failed to decode {}: {}", path.display(), err);
-                            None
-                        }
-                    }
-                }
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(max_mem * 1000 * 1000 / jobs as u64);
+            let dyn_img = match decode_image(path, max_bytes, limits) {
+                Ok(dyn_img) => Some(dyn_img),
                 Err(err) => {
-                    log::warn!("failed to read {}: {}", path.display(), err);
+                    log::warn!("failed to decode {}: {}", path.display(), err);
                     None
                 }
             };
@@ -249,18 +236,13 @@ impl ItemThumbnail {
         //TODO: adjust limits for internal thumbnailers as desired
         if mime.type_() == mime::IMAGE
             && mime.subtype() == mime::SVG
-            && check_size("svg", 8 * 1000 * 1000)
+            && check_size("svg", svg::MAX_FILE_BYTES)
         {
             tried_supported_file = true;
             // Try built-in svg thumbnailer
-            match fs::read(path) {
-                Ok(data) => {
-                    //TODO: validate SVG data
-                    return Self::Svg(widget::svg::Handle::from_memory(data));
-                }
-                Err(err) => {
-                    log::warn!("failed to read {}: {}", path.display(), err);
-                }
+            match svg::load(path, max_mem / jobs as u64) {
+                Ok(data) => return Self::Svg(widget::svg::Handle::from_memory(data)),
+                Err(err) => log::warn!("no preview for {}: {}", path.display(), err),
             }
         } else if mime.type_() == mime::TEXT && check_size("text", TEXT_PREVIEW_MAX_FILE_BYTES) {
             tried_supported_file = true;

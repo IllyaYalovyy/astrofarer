@@ -391,7 +391,7 @@ checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
 name = "astrofarer"
-version = "1.24.11"
+version = "1.24.12"
 dependencies = [
  "anyhow",
  "astrofarer-core",
@@ -414,6 +414,7 @@ dependencies = [
  "iced_test",
  "icu",
  "image",
+ "image-extras",
  "jiff 0.2.39",
  "jiff-icu",
  "jxl-image-rs-integration",
@@ -456,6 +457,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "usvg",
  "uzers",
  "walkdir",
  "xdg",

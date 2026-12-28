@@ -1,5 +1,5 @@
 #[cfg(feature = "desktop")]
-use cosmic::desktop::fde::{DesktopEntry, get_languages_from_env};
+use cosmic::desktop::fde::get_languages_from_env;
 use cosmic::iced::advanced::graphics;
 use cosmic::iced::advanced::text::{self, Paragraph};
 use cosmic::iced::alignment::Vertical;
@@ -315,7 +315,7 @@ fn tab_complete(path: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
 #[cfg(feature = "desktop")]
 pub fn parse_desktop_file(path: &Path) -> (Option<String>, Option<String>) {
     let locales = get_languages_from_env();
-    let entry = match DesktopEntry::from_path(path, Some(&locales)) {
+    let entry = match crate::launcher::read_entry(path, Some(&locales)) {
         Ok(ok) => ok,
         Err(err) => {
             log::warn!("failed to parse {}: {}", path.display(), err);

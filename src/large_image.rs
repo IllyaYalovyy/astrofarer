@@ -1,7 +1,12 @@
 use cosmic::widget;
-use image::ImageReader;
+use image::hooks::decoding_hook_registered;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits};
+use image_extras::{xbm::XbmDecoder, xpm::XpmDecoder};
 use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
+
+use crate::regular_file::{self, LimitedFile};
 
 /// Bytes per pixel in RGBA format (Red, Green, Blue, Alpha = 4 bytes)
 pub const RGBA_BYTES_PER_PIXEL: u64 = 4;
@@ -15,6 +20,17 @@ const SYSTEM_MEMORY_RESERVE_MB: u64 = 500;
 /// Gallery mode uses the full memory budget since only one image decodes at a time.
 /// This matches the ThumbCfg max_mem_mb budget for consistency.
 const GALLERY_MEMORY_LIMIT_MB: u64 = 2000;
+
+/// How much of an image is read for its dimensions.
+const MAX_DIMENSIONS_READ: u64 = 64 * DECIMAL_MB_TO_BYTES;
+
+/// A decoder that jumps to each part of an image reads one buffer for it, however small the part.
+/// This lets it reach some 60,000 parts, such as the frames of an animation.
+const DIMENSIONS_BUFFER_BYTES: usize = 1024;
+
+/// How much may be read to decode an image beyond the largest size allowed for it. A decoder
+/// reads again what it had buffered whenever it jumps, for some images 40 times their size.
+const MAX_REREAD: u64 = 1000 * DECIMAL_MB_TO_BYTES;
 
 /// Threshold for considering an image "large" requiring GPU tiling
 /// Atlas fragment/tile size in pixels. Large images are split into fragments of this size.
@@ -154,10 +170,64 @@ pub fn should_use_dedicated_worker(
     }
 }
 
+/// Decodes the image at `path`, which may have at most `max_bytes`, within the memory `limits`.
+pub fn decode_image(path: &Path, max_bytes: u64, mut limits: Limits) -> ImageResult<DynamicImage> {
+    let max_read = max_bytes.saturating_add(MAX_REREAD);
+    let file = regular_file::open(path, max_bytes, max_read)?;
+    let mut decoder = image_decoder(path, BufReader::new(file), limits.clone())?;
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    DynamicImage::from_decoder(decoder)
+}
+
+/// The decoder for the format that the content of `file` tells, or else the ending of `path`, as
+/// [`ImageReader::open`] chooses it. That one also knows the formats added to the library when
+/// the app starts, but reads only from a path, and the library has no other way to ask for them.
+fn image_decoder<'a>(
+    path: &Path,
+    file: impl BufRead + Seek + 'a,
+    limits: Limits,
+) -> ImageResult<Box<dyn ImageDecoder + 'a>> {
+    // No content tells this format, so it stays only if the content tells none
+    const UNTOLD: ImageFormat = ImageFormat::Tga;
+    let mut reader = ImageReader::with_format(file, UNTOLD).with_guessed_format()?;
+    if reader.format() == Some(UNTOLD) {
+        let ending = path.extension().unwrap_or_default().to_ascii_lowercase();
+        let added = ending
+            .to_str()
+            .filter(|ending| decoding_hook_registered(ending.as_ref()));
+        let mut decoder: Box<dyn ImageDecoder + 'a> = match added {
+            Some("xbm" | "bm") => Box::new(XbmDecoder::new(reader.into_inner())?),
+            Some("xpm") => Box::new(XpmDecoder::new(reader.into_inner())?),
+            _ => {
+                reader.clear_format();
+                if let Some(format) = ImageFormat::from_extension(&ending) {
+                    reader.set_format(format);
+                }
+                reader.limits(limits);
+                return Ok(Box::new(reader.into_decoder()?));
+            }
+        };
+        decoder.set_limits(limits)?;
+        return Ok(decoder);
+    }
+    reader.limits(limits);
+    Ok(Box::new(reader.into_decoder()?))
+}
+
+fn open_for_dimensions(path: &Path) -> io::Result<LimitedFile> {
+    regular_file::open(path, u64::MAX, MAX_DIMENSIONS_READ)
+}
+
+fn read_dimensions(path: &Path, file: &mut LimitedFile) -> ImageResult<(u32, u32)> {
+    let file = BufReader::with_capacity(DIMENSIONS_BUFFER_BYTES, file);
+    Ok(image_decoder(path, file, Limits::default())?.dimensions())
+}
+
 /// Get the dimensions of an image without fully decoding it
 pub fn get_image_dimensions(path: &Path) -> Option<(u32, u32)> {
-    match ImageReader::open(path) {
-        Ok(reader) => match reader.into_dimensions() {
+    match open_for_dimensions(path) {
+        Ok(mut file) => match read_dimensions(path, &mut file) {
             Ok((width, height)) => {
                 log::debug!(
                     "Image dimensions: {}x{} for {}",
@@ -168,12 +238,12 @@ pub fn get_image_dimensions(path: &Path) -> Option<(u32, u32)> {
                 Some((width, height))
             }
             Err(e) => {
-                log::warn!("Failed to get dimensions for {}: {}", path.display(), e);
+                log::debug!("Failed to get dimensions for {}: {}", path.display(), e);
                 None
             }
         },
         Err(e) => {
-            log::warn!("Failed to open image reader for {}: {}", path.display(), e);
+            log::debug!("Failed to open image reader for {}: {}", path.display(), e);
             None
         }
     }
@@ -583,5 +653,304 @@ impl LargeImageManager {
             );
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::os::unix::fs::FileExt;
+
+    /// A chunk of a WebP file that states `size` bytes and starts with `data`.
+    fn chunk(name: &[u8; 4], size: usize, data: &[u8]) -> Vec<u8> {
+        [name, &(size as u32).to_le_bytes(), data].concat()
+    }
+
+    /// The first bytes of an extended WebP file of `size` bytes that shows 30x20 pixels.
+    fn webp_start(size: usize, flags: u8) -> Vec<u8> {
+        let canvas = [flags, 0, 0, 0, 29, 0, 0, 19, 0, 0];
+        let header = chunk(b"RIFF", size - 8, b"WEBP");
+        [header, chunk(b"VP8X", canvas.len(), &canvas)].concat()
+    }
+
+    /// The chunk that holds the pixels of a WebP picture.
+    fn webp_pixels() -> Vec<u8> {
+        let mut file = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(30, 20)
+            .write_to(&mut file, ImageFormat::WebP)
+            .unwrap();
+        file.into_inner().split_off(12)
+    }
+
+    #[test]
+    fn a_webp_without_its_last_padding_byte_has_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.webp");
+        let rest = [webp_pixels(), chunk(b"EXIF", 5, b"photo")].concat();
+        let start = webp_start(30 + rest.len(), 0x08);
+        std::fs::write(&path, [start, rest].concat()).unwrap();
+        assert_eq!(image::image_dimensions(&path).unwrap(), (30, 20));
+        assert_eq!(get_image_dimensions(&path), Some((30, 20)));
+    }
+
+    /// A picture of 30x20 pixels in `format`.
+    fn picture(format: ImageFormat) -> Vec<u8> {
+        if format == ImageFormat::Dds {
+            // No encoder: a header for DXT1, and its blocks of 4x4 pixels in 8 bytes
+            let mut data = vec![0; 128 + 8 * 5 * 8];
+            data[..4].copy_from_slice(b"DDS ");
+            for (at, value) in [
+                (4, 124),
+                (8, 0x81007),
+                (12, 20),
+                (16, 30),
+                (76, 32),
+                (80, 4),
+            ] {
+                data[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            }
+            data[84..88].copy_from_slice(b"DXT1");
+            data[109] = 0x10;
+            return data;
+        }
+        // Each encoder takes some of these
+        [
+            DynamicImage::new_rgba8(30, 20),
+            DynamicImage::new_rgb8(30, 20),
+            DynamicImage::new_rgba16(30, 20),
+            DynamicImage::new_rgb32f(30, 20),
+        ]
+        .iter()
+        .find_map(|image| {
+            let mut file = Cursor::new(Vec::new());
+            image.write_to(&mut file, format).ok()?;
+            Some(file.into_inner())
+        })
+        .unwrap_or_else(|| panic!("no picture for {format:?}"))
+    }
+
+    /// An XBM or XPM picture in which each of its 20 rows of pixels is `line`.
+    fn text_picture(start: &str, line: &str, end: &str) -> Vec<u8> {
+        format!("{start}{}{end}", line.repeat(20)).into_bytes()
+    }
+
+    /// The name of a file that the image library refuses.
+    const REFUSED: &str = "spaceless.xpm";
+
+    /// A name and a picture for each format that the image library can read in the running app,
+    /// and for each way that it tells the format.
+    fn pictures() -> Vec<(String, Vec<u8>)> {
+        // As the toolkit and the app do when it starts
+        image_extras::register();
+        jxl_image_rs_integration::register_image_decoding_hook();
+        // Written by ImageMagick, as there is no encoder
+        let jxl = [
+            0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a, 0x00, 0x00,
+            0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6a, 0x78, 0x6c, 0x20, 0x00, 0x00, 0x00, 0x00,
+            0x6a, 0x78, 0x6c, 0x20, 0x00, 0x00, 0x00, 0x09, 0x6a, 0x78, 0x6c, 0x6c, 0x0a, 0x00,
+            0x00, 0x00, 0x36, 0x6a, 0x78, 0x6c, 0x63, 0xff, 0x0a, 0x98, 0x40, 0xfc, 0x40, 0x02,
+            0x08, 0x04, 0x01, 0x00, 0x84, 0x00, 0x4b, 0x18, 0x8b, 0x15, 0x00, 0xdc, 0x27, 0xc6,
+            0x60, 0xf9, 0xf3, 0xf1, 0x0f, 0xb0, 0x17, 0x70, 0x71, 0x0f, 0x8c, 0x82, 0x02, 0x4d,
+            0xc7, 0x48, 0x83, 0x2e, 0xd8, 0x71, 0x09, 0xf8, 0x2a, 0x68, 0x69,
+        ];
+        let xbm = text_picture(
+            "#define a_width 30\n#define a_height 20\nstatic unsigned char a_bits[] = {\n",
+            "0x01, 0x80, 0xf0, 0x0f,\n",
+            "};\n",
+        );
+        let xpm = |mark: &str| {
+            text_picture(
+                &format!(
+                    "{mark}\nstatic char *a[] = {{\n\"30 20 2 1\",\n\"x c #ff0000\",\n\". c #0000ff\""
+                ),
+                &format!(",\n\"{}\"", "x.".repeat(15)),
+                "};\n",
+            )
+        };
+        let added = [
+            ("a.jxl", jxl.to_vec()),
+            ("a.xbm", xbm.clone()),
+            ("a.bm", xbm.clone()),
+            ("capital.XBM", xbm),
+            ("a.xpm", xpm("/* XPM */")),
+            ("xpm.png", xpm("/* XPM */")),
+            (REFUSED, xpm("/*XPM*/")),
+            ("png.xbm", picture(ImageFormat::Png)),
+        ];
+        let added = added.map(|(name, data)| (name.to_string(), data));
+        ImageFormat::all()
+            // This build can only write AVIF, although the library lists it as readable
+            .filter(|format| format.reading_enabled() && *format != ImageFormat::Avif)
+            .map(|format| {
+                let name = format!("a.{}", format.extensions_str()[0]);
+                (name, picture(format))
+            })
+            .chain(added)
+            .collect()
+    }
+
+    /// The image library's own reader for the file at `path`.
+    fn library(path: &Path) -> ImageReader<BufReader<std::fs::File>> {
+        let reader = ImageReader::open(path).unwrap();
+        reader.with_guessed_format().unwrap()
+    }
+
+    #[test]
+    fn each_format_added_to_the_library_is_among_the_pictures() {
+        let pictures = pictures();
+        for ending in [
+            "dds", "icns", "ora", "otb", "pcx", "bw", "rgb", "rgba", "iris", "sgi", "wbmp", "xbm",
+            "bm", "xpm", "jxl",
+        ] {
+            let name = format!("a.{ending}");
+            assert!(
+                !decoding_hook_registered(ending.as_ref())
+                    || pictures.iter().any(|(picture, _)| *picture == name),
+                "{ending}"
+            );
+        }
+    }
+
+    /// Writes `parts` at their offsets to a file of `size` bytes, with holes between them that
+    /// take up no space.
+    fn write_sparse(path: &Path, size: usize, parts: &[(usize, &[u8])]) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_len(size as u64).unwrap();
+        for (offset, data) in parts {
+            file.write_all_at(data, *offset as u64).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_picture_of_any_size_has_the_dimensions_that_the_library_reads() {
+        const HOLE: usize = MAX_DIMENSIONS_READ as usize + 10_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let check = |name: &str, size: usize, parts: &[(usize, &[u8])]| {
+            let path = dir.path().join(name);
+            write_sparse(&path, size, parts);
+            let expected = library(&path).into_dimensions().ok();
+            assert_eq!(expected, (name != REFUSED).then_some((30, 20)), "{name}");
+            assert_eq!(get_image_dimensions(&path), expected, "{name}");
+        };
+
+        for (name, data) in pictures() {
+            check(&name, HOLE + data.len(), &[(0, &data)]);
+        }
+
+        let mut tiff = picture(ImageFormat::Tiff);
+        let directory = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+        tiff[4..8].copy_from_slice(&(HOLE as u32).to_le_bytes());
+        let at_end = tiff.split_off(directory);
+        let size = HOLE + at_end.len();
+        check("end.tiff", size, &[(0, &tiff), (HOLE, &at_end)]);
+
+        let pixels = webp_pixels();
+        let after_hole = 30 + 8 + HOLE;
+        let size = after_hole + pixels.len();
+        for (name, flags, large) in [
+            ("profile.webp", 0x20, chunk(b"ICCP", HOLE, b"")),
+            ("photo.webp", 0x08, chunk(b"EXIF", HOLE, b"")),
+        ] {
+            let start = [webp_start(size, flags), large].concat();
+            check(name, size, &[(0, &start), (after_hole, &pixels)]);
+        }
+
+        let frame = [&[0; 16], &pixels[..]].concat();
+        let start = [
+            webp_start(size + frame.len(), 0x02),
+            chunk(b"ANIM", 6, &[0; 6]),
+            chunk(b"ANMF", HOLE, &frame),
+        ]
+        .concat();
+        let second = 30 + 14 + 8 + HOLE;
+        let end = chunk(b"ANMF", frame.len(), &frame);
+        let size = second + end.len();
+        check("animated.webp", size, &[(0, &start), (second, &end)]);
+    }
+
+    #[test]
+    fn a_tiff_that_claims_an_endless_directory_is_not_read_beyond_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tiff");
+        // The variant with 64-bit numbers: its directory follows, with that many entries
+        let mut header = b"II\x2b\0\x08\0\0\0".to_vec();
+        header.extend(16_u64.to_le_bytes());
+        header.extend(u64::MAX.to_le_bytes());
+        write_sparse(&path, 8 << 40, &[(0, &header)]);
+        let mut file = open_for_dimensions(&path).unwrap();
+        assert!(read_dimensions(&path, &mut file).is_err());
+        // It is the limit that ended it
+        assert_eq!(file.left(), 0);
+    }
+
+    #[test]
+    fn each_frame_of_an_animation_takes_little_reading_for_the_dimensions() {
+        const FRAMES: usize = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.webp");
+        let mut frame = [&[0; 16], &webp_pixels()[..]].concat();
+        frame.resize(10_000, 0);
+        let rest = [
+            chunk(b"ANIM", 6, &[0; 6]),
+            chunk(b"ANMF", frame.len(), &frame).repeat(FRAMES),
+        ]
+        .concat();
+        let start = webp_start(30 + rest.len(), 0x02);
+        std::fs::write(&path, [start, rest].concat()).unwrap();
+        let mut file = open_for_dimensions(&path).unwrap();
+        assert_eq!(read_dimensions(&path, &mut file).unwrap(), (30, 20));
+        let read = MAX_DIMENSIONS_READ - file.left();
+        assert!(read <= (FRAMES as u64 + 5) * 1024, "{read}");
+    }
+
+    /// A TIFF of 200 x `height` grey pixels that stores each row on its own.
+    fn tiff_of_rows(height: u32) -> Vec<u8> {
+        let pixels = 200 * height;
+        let offsets = 8 + pixels;
+        let directory = offsets + 8 * height;
+        let mut data = b"II\x2a\0".to_vec();
+        data.extend(directory.to_le_bytes());
+        data.extend((0..pixels).map(|pixel| pixel as u8));
+        data.extend((0..height).flat_map(|row| (8 + 200 * row).to_le_bytes()));
+        data.extend((0..height).flat_map(|_| 200_u32.to_le_bytes()));
+        let entries = [
+            (256_u16, 1, 200),
+            (257, 1, height),
+            (258, 1, 8),
+            (259, 1, 1),
+            (262, 1, 1),
+            (273, height, offsets),
+            (277, 1, 1),
+            (278, 1, 1),
+            (279, height, offsets + 4 * height),
+        ];
+        data.extend((entries.len() as u16).to_le_bytes());
+        for (tag, count, value) in entries {
+            data.extend(tag.to_le_bytes());
+            data.extend(4_u16.to_le_bytes());
+            data.extend(count.to_le_bytes());
+            data.extend(value.to_le_bytes());
+        }
+        data.extend([0; 4]);
+        data
+    }
+
+    #[test]
+    fn a_picture_is_decoded_as_the_library_decodes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = ("rows.tiff".to_string(), tiff_of_rows(5000));
+        for (name, data) in pictures().into_iter().chain([rows]) {
+            let path = dir.path().join(&name);
+            std::fs::write(&path, &data).unwrap();
+            let decode = |limits| decode_image(&path, data.len() as u64, limits);
+            let expected = library(&path).decode().ok();
+            assert_eq!(expected.is_none(), name == REFUSED, "{name}");
+            assert_eq!(decode(Limits::default()).ok(), expected, "{name}");
+
+            let mut limits = Limits::default();
+            limits.max_alloc = Some(500);
+            assert!(decode(limits).is_err(), "{name} takes more memory");
+        }
     }
 }

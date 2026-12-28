@@ -1,24 +1,32 @@
 use std::cmp::Ordering;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::fs;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "gvfs")]
-use std::{path::Path, sync::LazyLock};
+use std::sync::LazyLock;
 
 use crate::config::IconSizes;
 #[cfg(feature = "gvfs")]
 use crate::item::GvfsInfo;
 use crate::item::{self, FsKind, Item};
 use crate::localize::LANGUAGE_SORTER;
+use crate::regular_file;
 use crate::trash::item_from_trash_child;
 
-pub fn parse_hidden_file(path: &PathBuf) -> Box<[String]> {
-    let Ok(file) = File::open(path) else {
-        return Default::default();
+/// Larger `.hidden` files are ignored.
+const HIDDEN_FILE_MAX_BYTES: u64 = 1000 * 1000;
+
+/// The names listed in the `.hidden` file at `path`.
+pub fn parse_hidden_file(path: &Path) -> Box<[String]> {
+    let data = match regular_file::read(path, HIDDEN_FILE_MAX_BYTES) {
+        Ok(data) => data,
+        Err(err) => {
+            log::warn!("ignoring {}: {}", path.display(), err);
+            return Default::default();
+        }
     };
 
-    BufReader::new(file)
-        .lines()
+    data.lines()
         .map_while(Result::ok)
         .filter_map(|line| {
             let line = line.trim();
@@ -138,7 +146,7 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
                             })
                             .ok()?;
 
-                        if name == ".hidden" && path.is_file() {
+                        if name == ".hidden" {
                             hidden_files = parse_hidden_file(&path);
                         }
 

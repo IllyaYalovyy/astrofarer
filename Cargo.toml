@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.24.11"
+version = "1.24.12"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -26,6 +26,8 @@ glib = { version = "0.22", optional = true }
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 glob = "0.3"
 image.workspace = true
+# Reads the formats that libcosmic adds to the image library: keep its version and features
+image-extras = { version = "0.1.1", default-features = false, features = ["xbm", "xpm"] }
 libc = "0.2"
 log.workspace = true
 mime_guess = "2"
@@ -42,6 +44,8 @@ tempfile = "3"
 tikv-jemallocator = { version = "0.7", optional = true }
 tokio = { version = "1", features = ["process", "sync", "time"] }
 url = "2.5"
+# Checks an SVG before libcosmic parses it: keep the version that libcosmic uses
+usvg = "0.45"
 percent-encoding = "2.3"
 rustix = { version = "1.1", features = ["fs", "process"] }
 walkdir = "2.5.0"

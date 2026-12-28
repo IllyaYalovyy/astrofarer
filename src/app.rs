@@ -8316,6 +8316,9 @@ mod gallery_rescan_tests;
 mod hidden_selection_tests;
 
 #[cfg(test)]
+mod hostile_files_tests;
+
+#[cfg(test)]
 mod search_activity_tests;
 
 #[cfg(test)]
