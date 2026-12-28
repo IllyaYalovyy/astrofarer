@@ -299,7 +299,10 @@ impl Tab {
                 }
             }
         }
-        self.select_focus = self.select_focus.filter(|i| !collapsed.contains(i));
+        if self.select_focus.is_some_and(|i| collapsed.contains(&i)) {
+            self.select_focus = None;
+            self.gallery = false;
+        }
         self.clicked = self.clicked.filter(|i| !collapsed.contains(i));
         self.select_range = self
             .select_range

@@ -823,7 +823,7 @@ impl Tab {
                 item.state.selected = true;
             }
         }
-        self.items_opt = Some(items);
+        self.change_items(|listed| *listed = items);
         self.relist_folder_sizes();
         self.deselect_collapsed();
         self.check_focused_group();
@@ -833,6 +833,81 @@ impl Tab {
         {
             i.state.highlighted = true;
         }
+    }
+
+    /// Changes the listed items, keeping what points at one of them by position (the
+    /// focus, a begun click and the ends of a Shift range) on the same item. If the
+    /// focused item is no longer listed, the gallery closes, so that no other one takes
+    /// its place, and the focus moves to the nearest item that followed it, else preceded
+    /// it, for the arrow keys to go on from there. That item is not selected.
+    fn change_items(&mut self, change: impl FnOnce(&mut Vec<Item>)) {
+        let items = self.items_opt.get_or_insert_default();
+        let location_at = |index: usize| items.get(index)?.location_opt.clone();
+        let clicked = self.clicked.and_then(location_at);
+        let range = self
+            .select_range
+            .map(|(start, end)| [(start, location_at(start)), (end, location_at(end))]);
+        let focus = self.select_focus.filter(|&index| index < items.len());
+        let listed: Vec<_> = focus
+            .map(|_| items.iter().map(|item| item.location_opt.clone()).collect())
+            .unwrap_or_default();
+        change(items);
+        let index_of = |location: &Location| {
+            items
+                .iter()
+                .position(|item| item.location_opt.as_ref() == Some(location))
+        };
+        self.clicked = clicked.as_ref().and_then(index_of);
+        // An end that is no longer listed, as after Reload or a rename, keeps its position
+        let end_of = |(index, location): &(usize, Option<Location>)| {
+            let found = location.as_ref().and_then(index_of);
+            found.or_else(|| (*index < items.len()).then_some(*index))
+        };
+        self.select_range = range.and_then(|[start, end]| end_of(&start).zip(end_of(&end)));
+        self.select_focus = focus.and_then(|focus| {
+            listed[focus].as_ref().and_then(index_of).or_else(|| {
+                self.gallery = false;
+                let after = listed[focus + 1..].iter();
+                let before = listed[..focus].iter().rev();
+                after.chain(before).flatten().find_map(index_of)
+            })
+        });
+    }
+
+    fn focus_is_selected(&self) -> bool {
+        self.select_focus
+            .and_then(|index| self.items_opt.as_ref()?.get(index))
+            .is_some_and(|item| item.state.selected)
+    }
+
+    /// The first selected item, in the order shown, that the gallery can show.
+    fn selected_for_gallery(&self) -> Option<usize> {
+        let indices = self.column_sort()?;
+        indices
+            .into_iter()
+            .find(|(_, item)| item.state.selected && item.can_gallery())
+            .map(|(index, _)| index)
+    }
+
+    /// Opens the gallery. It shows the focused item while keys act on the selection, so a
+    /// focus left on an item that is not selected moves to a selected one.
+    fn open_gallery(&mut self) -> Vec<Command> {
+        if !self.focus_is_selected()
+            && let Some(index) = self.selected_for_gallery()
+        {
+            self.select_focus = Some(index);
+        }
+        self.gallery = true;
+        self.trigger_async_decode()
+    }
+
+    /// Whether the gallery is open on the item at `path`.
+    pub(crate) fn shows_in_gallery(&self, path: &Path) -> bool {
+        self.gallery
+            && self
+                .select_focus
+                .and_then(|index| self.items_opt.as_ref()?.get(index))
+                .is_some_and(|item| item.path_opt().is_some_and(|shown| shown == path))
     }
 
     pub fn cut_selected(&mut self) {
@@ -1039,7 +1114,13 @@ impl Tab {
 
     /// Selects the items at `paths` and deselects the others. An item left out of the
     /// view as a hidden file is not selected: file actions would reach it unseen.
+    ///
+    /// Nothing changes while the gallery shows a selected item: these requests come from
+    /// finished work, and keys must stay with the picture the user is looking at.
     pub fn select_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.gallery && self.focus_is_selected() {
+            return;
+        }
         self.select_focus = None;
         self.focused_group = None;
         if let Some(ref mut items) = self.items_opt {
@@ -1055,6 +1136,7 @@ impl Tab {
                 }
             }
         }
+        self.gallery &= self.select_focus.is_some();
         self.reveal_selected();
     }
 
@@ -1851,10 +1933,10 @@ impl Tab {
                 }
             }
             Message::Gallery(gallery) => {
-                self.gallery = gallery;
-
                 if gallery {
-                    commands.extend(self.trigger_async_decode());
+                    commands.extend(self.open_gallery());
+                } else {
+                    self.gallery = false;
                 }
             }
             Message::GalleryPrevious | Message::GalleryNext => {
@@ -1902,16 +1984,11 @@ impl Tab {
                 }
             }
             Message::GalleryToggle => {
-                if let Some(indices) = self.column_sort() {
-                    for (_, item) in &indices {
-                        if item.state.selected && item.can_gallery() {
-                            self.gallery = !self.gallery;
-
-                            if self.gallery {
-                                commands.extend(self.trigger_async_decode());
-                            }
-                            break;
-                        }
+                if self.selected_for_gallery().is_some() {
+                    if self.gallery {
+                        self.gallery = false;
+                    } else {
+                        commands.extend(self.open_gallery());
                     }
                 }
             }
@@ -3118,9 +3195,8 @@ impl Tab {
         }
     }
 
-    /// The badge of the file in this folder that `item` lists. Only its name counts: its
-    /// path is the one the folder was opened with, which may lead through a link, while
-    /// the location and the badges have the resolved one.
+    /// The badge of the file in this folder that `item` lists. Only its name counts: the
+    /// location and the badges have the resolved path, which a listing need not have.
     pub(crate) fn git_badge(&self, item: &Item) -> Option<GitBadge> {
         let name = item.path_opt()?.file_name()?;
         self.git_badges.get(&self.git_folder()?.join(name)).copied()
@@ -5445,13 +5521,16 @@ impl Tab {
                 ));
             }
 
-            for item in items {
+            for (index, item) in items.iter().enumerate() {
                 if item.thumbnail_opt.is_some() {
                     // Skip items that already have a mime type and thumbnail
                     continue;
                 }
 
+                // The gallery draws its item's thumbnail wherever the list behind it is
+                let in_gallery = self.gallery && self.select_focus == Some(index);
                 match item.state.rect_opt.get() {
+                    _ if in_gallery => {}
                     Some(rect) => {
                         if !rect.intersects(&visible_rect) {
                             // Skip items that are not visible

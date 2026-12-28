@@ -1295,6 +1295,7 @@ impl App {
         selection_paths: Option<Vec<PathBuf>>,
         scrollable_id: widget::Id,
     ) -> (Entity, Task<Message>) {
+        let mut selection_paths = selection_paths;
         let mut tab = Tab::new(
             location.clone(),
             self.config.tab,
@@ -1304,6 +1305,15 @@ impl App {
             None,
         );
         tab.set_places(&self.places);
+        // Listed as every rescan will list it, so that its files keep their paths
+        let listed = tab.location.clone();
+        if let (Location::Path(asked), Location::Path(folder)) = (&location, &listed) {
+            for path in selection_paths.iter_mut().flatten() {
+                if let Ok(name) = path.strip_prefix(asked) {
+                    *path = folder.join(name);
+                }
+            }
+        }
 
         let entity = self.tab_model.insert(tab.title(), tab);
 
@@ -1315,7 +1325,7 @@ impl App {
         }
         tasks.push(self.update_title());
         tasks.push(self.update_watcher());
-        tasks.push(self.update_tab(entity, location, selection_paths));
+        tasks.push(self.update_tab(entity, listed, selection_paths));
         (entity, Task::batch(tasks))
     }
 
@@ -1683,6 +1693,22 @@ impl App {
             Some(target),
             tab::Message::Location(location),
         ))
+    }
+
+    /// Moves the gallery from the picture at `path`, which is being deleted, to the next
+    /// one, else to the previous one, and selects it.
+    fn step_gallery_from(&mut self, entity: Entity, path: &Path) -> Task<Message> {
+        let mut tasks = Vec::with_capacity(2);
+        for step in [tab::Message::GalleryNext, tab::Message::GalleryPrevious] {
+            if self
+                .tab_model
+                .data::<Tab>(entity)
+                .is_some_and(|tab| tab.shows_in_gallery(path))
+            {
+                tasks.push(self.update(Message::TabMessage(Some(entity), step)));
+            }
+        }
+        Task::batch(tasks)
     }
 
     // This wrapper ensures that local folders use trash and remote folders permanently delete with a dialog
@@ -2154,6 +2180,10 @@ impl App {
         let Some(tab) = self.tab_model.data::<Tab>(entity) else {
             return Task::none();
         };
+        // Searching again for the results would take the picture from the open gallery
+        if tab.gallery && matches!(tab.location, Location::Search(..)) {
+            return Task::none();
+        }
         let Some(items) = tab.items_opt() else {
             return Task::none();
         };
@@ -4264,7 +4294,20 @@ impl Application for App {
                     } else {
                         let paths: Box<[_]> = self.selected_paths(entity_opt).collect();
                         if !paths.is_empty() {
-                            return self.delete(paths);
+                            // Read before the gallery may move on from it
+                            let shown = match &*paths {
+                                [path] if tab.shows_in_gallery(path) => Some(path.clone()),
+                                _ => None,
+                            };
+                            let queued = self.pending_operation_id;
+                            let task = self.delete(paths);
+                            // Not when a permanent deletion was asked about instead
+                            return match shown {
+                                Some(path) if self.pending_operation_id != queued => {
+                                    Task::batch([task, self.step_gallery_from(entity, &path)])
+                                }
+                                _ => task,
+                            };
                         }
                     }
                 }
@@ -8235,6 +8278,9 @@ mod git_badge_tests;
 
 #[cfg(test)]
 mod item_location_tests;
+
+#[cfg(test)]
+mod gallery_rescan_tests;
 
 #[cfg(test)]
 mod hidden_selection_tests;

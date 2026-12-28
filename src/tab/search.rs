@@ -390,29 +390,14 @@ impl Tab {
         }
     }
 
-    /// Changes the listed results, keeping the focus and a begun click on their items.
+    /// Changes the listed results, see [`Tab::change_items`].
     fn change_search_items(
         &mut self,
         change: impl FnOnce(&mut Vec<Item>, &mut FxHashSet<PathBuf>),
     ) {
-        let items = self.items_opt.get_or_insert_default();
-        let path_at = |index: usize| items.get(index)?.path_opt().cloned();
-        let focus = self.select_focus.and_then(path_at);
-        let clicked = self.clicked.and_then(path_at);
-        let range = self
-            .select_range
-            .and_then(|(start, end)| path_at(start).zip(path_at(end)));
-        change(items, &mut self.search.unconfirmed);
-        let index_of = |path: PathBuf| items.iter().position(|item| item.path_opt() == Some(&path));
-        if focus.is_some() {
-            self.select_focus = focus.and_then(index_of);
-        }
-        if clicked.is_some() {
-            self.clicked = clicked.and_then(index_of);
-        }
-        if range.is_some() {
-            self.select_range = range.and_then(|(start, end)| index_of(start).zip(index_of(end)));
-        }
+        let mut unconfirmed = std::mem::take(&mut self.search.unconfirmed);
+        self.change_items(|items| change(items, &mut unconfirmed));
+        self.search.unconfirmed = unconfirmed;
     }
 
     /// Whether `item` was found by its contents and not by its name.

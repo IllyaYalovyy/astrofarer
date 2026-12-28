@@ -41,6 +41,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A change in the folder, or a copy finishing, no longer shifts the gallery to another
+  picture, so Delete moves the picture shown to Trash and no other. Arrow and Shift-arrow
+  keys in the list also go on from the same file. The gallery closes if its picture is
+  removed or renamed, and Delete in the gallery now shows and selects the next picture.
 - Skipping a file while moving a folder onto one of the same name no longer ends the move
   with "Directory not empty" and files left in both places. Everything else is moved, the
   skipped file stays in its folder, and a message and the history say so.
