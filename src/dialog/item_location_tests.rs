@@ -24,13 +24,13 @@ async fn scan_message(task: Task<Message>) -> Message {
 }
 
 /// Apply the chooser's folder scan.
-async fn deliver_scan(app: &mut App, task: Task<Message>) {
+pub(super) async fn deliver_scan(app: &mut App, task: Task<Message>) {
     let message = scan_message(task).await;
     let _ = app.update(message);
 }
 
 /// Run the incremental search subscription until it has delivered all results.
-async fn search_results(app: &mut App) {
+pub(super) async fn search_results(app: &mut App) {
     let streams = into_recipes(app.tab.subscription())
         .into_iter()
         .map(|recipe| recipe.stream(futures::stream::empty().boxed()));
@@ -49,7 +49,7 @@ async fn search_results(app: &mut App) {
     .unwrap();
 }
 
-fn chooser(root: &Path, kind: DialogKind) -> App {
+pub(super) fn chooser(root: &Path, kind: DialogKind) -> App {
     let config = Config {
         show_recents: false,
         ..Config::default()
@@ -69,7 +69,7 @@ fn chooser(root: &Path, kind: DialogKind) -> App {
     .0
 }
 
-fn selected(app: &App) -> Vec<PathBuf> {
+pub(super) fn selected(app: &App) -> Vec<PathBuf> {
     app.tab
         .selected_locations()
         .into_iter()
@@ -171,7 +171,7 @@ fn item_location_search_menu_and_shortcut_return_full_paths() {
         runtime.block_on(deliver_scan(&mut app, task));
         assert_eq!(selected(&app), std::slice::from_ref(&second));
         if kind.save() {
-            let _ = app.update(Message::Save(false));
+            let _ = app.update(Message::Save);
             assert!(matches!(
                 app.dialog_pages.front(),
                 Some(DialogPage::Replace { .. })

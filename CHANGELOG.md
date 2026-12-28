@@ -77,6 +77,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   when its turn came. If a file becomes shorter while it is read, the job stops with a message
   naming it, and no archive is created. Files on drives that report no used space for them are
   stored with their content instead of zeros.
+- Open and Save dialogs return the file that was clicked. A file pinned to the sidebar is
+  opened itself, not what is selected in the list. In a Save dialog it shows its folder and
+  fills in its name. Saving over a search result asks about that file and no longer writes one
+  of the same name in the searched folder. The Replace question shows the folder of the file.
+- Where a folder is chosen, as in "Move to...", clicking a pinned file or double-clicking a
+  file in the list no longer starts the action.
 
 ## [1.18.3] - 2026-12-25
 

@@ -5,6 +5,7 @@ use cosmic::app::cosmic::Cosmic;
 use cosmic::app::{Core, Task, context_drawer};
 use cosmic::cosmic_config::ConfigSet;
 use cosmic::iced::core::SmolStr;
+use cosmic::iced::core::text;
 use cosmic::iced::core::widget::operation;
 use cosmic::iced::futures::{self, SinkExt};
 use cosmic::iced::keyboard::key::{Named, Physical};
@@ -27,7 +28,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::fs::Access;
 use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
@@ -441,7 +442,7 @@ impl<M: Send + 'static> Dialog<M> {
 #[derive(Clone, Debug)]
 enum DialogPage {
     NewFolder { parent: PathBuf, name: String },
-    Replace { filename: String },
+    Replace { path: PathBuf },
 }
 
 #[derive(Clone, Debug)]
@@ -479,7 +480,7 @@ enum Message {
     Open,
     OpenItemLocation,
     Preview,
-    Save(bool),
+    Save,
     ScrollTab(i16),
     SearchActivate,
     SearchClear,
@@ -562,6 +563,9 @@ struct App {
     modifiers: Modifiers,
     mounter_items: FxHashMap<MounterKey, MounterItems>,
     nav_model: segmented_button::SingleSelectModel,
+    /// The file whose name is in the name field, and where it was clicked. Unset once the
+    /// name is typed.
+    picked: Option<(Location, PathBuf)>,
     result_opt: Option<DialogResult>,
     search_id: widget::Id,
     tab: Tab,
@@ -576,7 +580,7 @@ struct App {
 }
 
 /// Whether the current user may create entries in the folder `path`.
-fn is_writable_dir(path: &std::path::Path) -> bool {
+fn is_writable_dir(path: &Path) -> bool {
     path.is_dir() && crate::can_access(path, Access::WRITE_OK | Access::EXEC_OK)
 }
 
@@ -587,6 +591,92 @@ impl App {
             .location
             .path_opt()
             .filter(|path| is_writable_dir(path))
+    }
+
+    /// Puts the name of the file at `path` into the name field and saves there from now on.
+    fn pick(&mut self, path: PathBuf) {
+        if let DialogKind::SaveFile { filename } = &mut self.flags.kind
+            && let Some(name) = path.file_name()
+        {
+            *filename = name.to_string_lossy().into_owned();
+            self.picked = Some((self.tab.location.clone(), path));
+        }
+    }
+
+    /// Where Save saves to: the file picked in the list shown, or else the name in the name
+    /// field in the folder shown or searched.
+    fn save_path(&self) -> Option<PathBuf> {
+        let DialogKind::SaveFile { filename } = &self.flags.kind else {
+            return None;
+        };
+        if filename.is_empty() {
+            return None;
+        }
+        if let Some((location, path)) = &self.picked
+            && (*location == self.tab.location || location.is_same_search_scope(&self.tab.location))
+        {
+            return Some(path.clone());
+        }
+        Some(self.tab.location.path_opt()?.join(filename))
+    }
+
+    /// Shows the folder of the first of `paths` with those of them selected that are in it.
+    /// In a Save dialog the first one is also picked.
+    fn show_in_folder(&mut self, paths: &[PathBuf], compact_history: bool) -> Task<Message> {
+        let Some(parent) = paths.first().and_then(|path| path.parent()) else {
+            return Task::none();
+        };
+        if !parent.is_dir() {
+            return Task::none();
+        }
+        let location = Location::Path(parent.to_path_buf()).normalize();
+        let folder = location.path_opt().unwrap();
+        let selection_paths: Vec<_> = paths
+            .iter()
+            .filter(|path| path.parent() == Some(parent))
+            .filter_map(|path| path.file_name().map(|name| folder.join(name)))
+            .collect();
+        self.tab
+            .change_location_with_history(&location, None, compact_history);
+        if let Some(first) = selection_paths.first()
+            && !first.is_dir()
+        {
+            self.pick(first.clone());
+        }
+        Task::batch([
+            self.update_watcher(),
+            self.rescan_tab(Some(selection_paths)),
+        ])
+    }
+
+    /// Answers a click on a sidebar entry that is not a folder: a pinned file, or nothing any
+    /// more.
+    fn choose_pinned(&mut self, path: PathBuf) -> Task<Message> {
+        if self.flags.kind.is_dir() || !path.exists() {
+            return Task::none();
+        }
+        if self.flags.kind.save() {
+            return self.show_in_folder(&[path], true);
+        }
+        self.remember_recent(&path);
+        self.finish(vec![path])
+    }
+
+    fn remember_recent(&self, path: &PathBuf) {
+        if self.flags.config.show_recents {
+            let _ = update_recently_used(
+                path,
+                Self::APP_ID.to_string(),
+                "astrofarer".to_string(),
+                None,
+            );
+        }
+    }
+
+    /// Hands `paths` to the application and closes the dialog.
+    fn finish(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        self.result_opt = Some(DialogResult::Open(paths));
+        window::close(self.flags.window_id)
     }
 
     fn button_view(&self) -> Element<'_, Message> {
@@ -607,7 +697,7 @@ impl App {
                     .id(self.filename_id.clone())
                     .double_click_select_delimiter('.')
                     .on_input(Message::Filename)
-                    .on_submit(|_| Message::Save(false)),
+                    .on_submit(|_| Message::Save),
             );
         }
 
@@ -680,7 +770,7 @@ impl App {
             .padding(0)
             .on_press_maybe(if self.flags.kind.save() {
                 if let DialogKind::SaveFile { filename } = &self.flags.kind {
-                    (!filename.is_empty()).then_some(Message::Save(false))
+                    (!filename.is_empty()).then_some(Message::Save)
                 } else {
                     None
                 }
@@ -1053,6 +1143,7 @@ impl Application for App {
             modifiers: Modifiers::empty(),
             mounter_items,
             nav_model: segmented_button::ModelBuilder::default().build(),
+            picked: None,
             result_opt: None,
             search_id: widget::Id::new("Dialog File Search"),
             tab,
@@ -1159,18 +1250,26 @@ impl Application for App {
                         .spacing(space_xxs),
                     )
             }
-            DialogPage::Replace { filename } => widget::dialog()
-                .title(fl!("replace-title", filename = filename.as_str()))
-                .icon(widget::icon::from_name("dialog-question").size(64))
-                .body(fl!("replace-warning"))
-                .primary_action(
-                    widget::button::suggested(fl!("replace"))
-                        .on_press(Message::DialogComplete)
-                        .id(REPLACE_BUTTON_ID.clone()),
-                )
-                .secondary_action(
-                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                ),
+            DialogPage::Replace { path } => {
+                let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                let folder = path.parent().unwrap_or(path).display().to_string();
+                widget::dialog()
+                    .title(fl!("replace-title", filename = filename.as_ref()))
+                    .icon(widget::icon::from_name("dialog-question").size(64))
+                    .body(fl!("replace-warning"))
+                    .control(
+                        widget::text::body(fl!("item-folder", path = folder))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("replace"))
+                            .on_press(Message::DialogComplete)
+                            .id(REPLACE_BUTTON_ID.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
         };
 
         Some(dialog.into())
@@ -1269,6 +1368,11 @@ impl Application for App {
     fn on_nav_select(&mut self, entity: segmented_button::Entity) -> Task<Message> {
         self.nav_model.activate(entity);
         if let Some(location) = self.nav_model.data::<Location>(entity) {
+            if let Location::Path(path) = location
+                && !path.is_dir()
+            {
+                return self.choose_pinned(path.clone());
+            }
             let message = Message::TabMessage(tab::Message::Location(location.clone()));
             return self.update(message);
         }
@@ -1375,9 +1479,7 @@ impl Application for App {
                                 }
                             }
                         }
-                        DialogPage::Replace { .. } => {
-                            return self.update(Message::Save(true));
-                        }
+                        DialogPage::Replace { path } => return self.finish(vec![path]),
                     }
                 }
             }
@@ -1388,12 +1490,13 @@ impl Application for App {
             }
             Message::Escape => return self.on_escape(),
             Message::Filename(new_filename) => {
-                // Select based on filename
-                self.tab.select_name(&new_filename);
-
+                self.picked = None;
                 if let DialogKind::SaveFile { filename } = &mut self.flags.kind {
                     *filename = new_filename;
                 }
+                // Search results elsewhere can have the same name
+                self.tab
+                    .select_paths(self.save_path().into_iter().collect());
             }
             Message::Filter(filter_i) => {
                 if filter_i < self.filters.len() {
@@ -1415,7 +1518,7 @@ impl Application for App {
                     && key_bind.matches(modifiers, &key, Some(&physical_key))
                 {
                     return self.update(if self.flags.kind.save() {
-                        Message::Save(false)
+                        Message::Save
                     } else {
                         Message::Open
                     });
@@ -1588,14 +1691,7 @@ impl Application for App {
                             && let Some(path) = item.path_opt()
                         {
                             paths.push(path.clone());
-                            if self.flags.config.show_recents {
-                                let _ = update_recently_used(
-                                    path,
-                                    Self::APP_ID.to_string(),
-                                    "astrofarer".to_string(),
-                                    None,
-                                );
-                            }
+                            self.remember_recent(path);
                         }
                     }
                 }
@@ -1620,16 +1716,14 @@ impl Application for App {
 
                 // If there are proper matching items, return them
                 if !paths.is_empty() {
-                    self.result_opt = Some(DialogResult::Open(paths));
-                    return window::close(self.flags.window_id);
+                    return self.finish(paths);
                 }
 
                 // If we are in directory mode, return the current directory
                 if self.flags.kind.is_dir()
                     && let Location::Path(tab_path) = &self.tab.location
                 {
-                    self.result_opt = Some(DialogResult::Open(vec![tab_path.clone()]));
-                    return window::close(self.flags.window_id);
+                    return self.finish(vec![tab_path.clone()]);
                 }
             }
             Message::OpenItemLocation => {
@@ -1644,31 +1738,7 @@ impl Application for App {
                     .filter(|(_, item)| item.state.selected)
                     .filter_map(|(_, item)| item.path_opt().cloned())
                     .collect();
-                let Some(parent) = paths.first().and_then(|path| path.parent()) else {
-                    return Task::none();
-                };
-                if !parent.is_dir() {
-                    return Task::none();
-                }
-                let location = Location::Path(parent.to_path_buf()).normalize();
-                let folder = location.path_opt().unwrap();
-                let selection_paths = paths
-                    .iter()
-                    .filter(|path| path.parent() == Some(parent))
-                    .filter_map(|path| path.file_name().map(|name| folder.join(name)))
-                    .collect();
-                if let DialogKind::SaveFile { filename } = &mut self.flags.kind
-                    && !paths[0].is_dir()
-                    && let Some(name) = paths[0].file_name()
-                {
-                    *filename = name.to_string_lossy().into_owned();
-                }
-                self.tab
-                    .change_location_with_history(&location, None, false);
-                return Task::batch([
-                    self.update_watcher(),
-                    self.rescan_tab(Some(selection_paths)),
-                ]);
+                return self.show_in_folder(&paths, false);
             }
             Message::Preview => {
                 self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
@@ -1676,24 +1746,17 @@ impl Application for App {
                     config.show_details = !config.show_details;
                 });
             }
-            Message::Save(replace) => {
-                if let DialogKind::SaveFile { filename } = &self.flags.kind
-                    && !filename.is_empty()
-                    && let Some(tab_path) = self.tab.location.path_opt()
-                {
-                    let path = tab_path.join(filename);
+            Message::Save => {
+                if let Some(path) = self.save_path() {
                     if path.is_dir() {
                         let message =
                             Message::TabMessage(tab::Message::Location(Location::Path(path)));
                         return self.update(message);
-                    } else if !replace && path.exists() {
-                        self.dialog_pages.push_back(DialogPage::Replace {
-                            filename: filename.clone(),
-                        });
+                    } else if path.exists() {
+                        self.dialog_pages.push_back(DialogPage::Replace { path });
                         return widget::button::focus(REPLACE_BUTTON_ID.clone());
                     }
-                    self.result_opt = Some(DialogResult::Open(vec![path]));
-                    return window::close(self.flags.window_id);
+                    return self.finish(vec![path]);
                 }
             }
             Message::ScrollTab(scroll_speed) => {
@@ -1728,14 +1791,14 @@ impl Application for App {
                 let tab_commands = self.tab.update(tab_message, self.modifiers);
 
                 // Update filename box when anything is selected
-                if let DialogKind::SaveFile { filename } = &mut self.flags.kind
-                    && let Some(click_i) = click_i_opt
+                if let Some(click_i) = click_i_opt
                     && let Some(items) = self.tab.items_opt()
                     && let Some(item) = items.get(click_i)
                     && item.state.selected
                     && !item.metadata.is_dir()
+                    && let Some(path) = item.path_opt().cloned()
                 {
-                    filename.clone_from(&item.name);
+                    self.pick(path);
                 }
 
                 let mut commands = Vec::new();
@@ -1762,10 +1825,13 @@ impl Application for App {
                                 cosmic::action::app(Message::TabMessage(tab_message))
                             }));
                         }
-                        tab::Command::OpenFile(_item_path) => {
+                        tab::Command::OpenFile(paths) => {
                             if self.flags.kind.save() {
-                                commands.push(self.update(Message::Save(false)));
-                            } else {
+                                if let Some(path) = paths.into_iter().next() {
+                                    self.pick(path);
+                                }
+                                commands.push(self.update(Message::Save));
+                            } else if !self.flags.kind.is_dir() {
                                 commands.push(self.update(Message::Open));
                             }
                         }
@@ -2147,6 +2213,9 @@ mod sidebar_tests;
 
 #[cfg(test)]
 mod new_folder_tests;
+
+#[cfg(test)]
+mod chosen_file_tests;
 
 #[cfg(test)]
 mod item_location_tests;
