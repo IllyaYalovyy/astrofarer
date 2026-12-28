@@ -25,7 +25,7 @@ fn save(element: Element<'_, Message>, name: &str) {
 }
 
 /// Runs `task` in the background, as the application would, and passes on its messages.
-fn run(task: Task<Message>, messages: &UnboundedSender<Message>) {
+pub(super) fn run(task: Task<Message>, messages: &UnboundedSender<Message>) {
     let mut actions = cosmic::iced::runtime::task::into_stream(task).expect("a task with work");
     let messages = messages.clone();
     tokio::spawn(async move {
@@ -37,14 +37,14 @@ fn run(task: Task<Message>, messages: &UnboundedSender<Message>) {
     });
 }
 
-async fn next(messages: &mut UnboundedReceiver<Message>) -> Message {
+pub(super) async fn next(messages: &mut UnboundedReceiver<Message>) -> Message {
     tokio::time::timeout(TIMEOUT, messages.recv())
         .await
         .expect("an operation reports in time")
         .expect("the operations still run")
 }
 
-async fn until(what: &str, condition: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, condition: impl Fn() -> bool) {
     tokio::time::timeout(TIMEOUT, async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(5)).await;

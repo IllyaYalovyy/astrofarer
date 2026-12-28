@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
+#[cfg(feature = "notify")]
+use std::sync::{Mutex, PoisonError};
 use std::time::{self, Duration, Instant, SystemTime};
 use std::{env, fmt, fs, io, process};
 use tokio::sync::{mpsc, watch};
@@ -83,6 +85,26 @@ use crate::tabs::Tabs;
 use crate::templates::Templates;
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
 use crate::{FxOrderMap, fl, home_dir, menu, mime_icon};
+
+/// The notification shown while jobs go on after the window has closed. Locked while it is being
+/// shown, so that the process cannot end in between and leave it on the desktop.
+#[cfg(feature = "notify")]
+static BACKGROUND_NOTIFICATION: Mutex<Option<notify_rust::NotificationHandle>> = Mutex::new(None);
+
+#[cfg(feature = "notify")]
+fn show_background_notification() {
+    let mut shown = BACKGROUND_NOTIFICATION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match notify_rust::Notification::new()
+        .summary(&fl!("notification-in-progress"))
+        .timeout(notify_rust::Timeout::Never)
+        .show()
+    {
+        Ok(notification) => *shown = Some(notification),
+        Err(err) => log::warn!("failed to create notification: {err}"),
+    }
+}
 
 static PERMANENT_DELETE_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("permanent-delete-button"));
@@ -431,8 +453,6 @@ pub enum Message {
     NetworkResult(MounterKey, String, Result<bool, String>),
     NewItem(Option<Entity>, bool),
     NewFromTemplate(Option<Entity>, u32, usize),
-    #[cfg(feature = "notify")]
-    Notification(Arc<std::sync::Mutex<notify_rust::NotificationHandle>>),
     NotifyEvents(Vec<DebouncedEvent>),
     NotifyWatcher(WatcherWrapper),
     OpenTerminal(Option<Entity>),
@@ -715,6 +735,8 @@ pub enum DialogPage {
         apply_to_all: bool,
         conflict_count: usize,
         tx: mpsc::Sender<ReplaceResult>,
+        /// Of the job that waits for the answer.
+        controller: Controller,
     },
     SetExecutableAndLaunch {
         path: PathBuf,
@@ -869,8 +891,6 @@ pub struct App {
     must_save_sort_names: bool,
     network_drive_connecting: Option<(MounterKey, String)>,
     network_drive_input: String,
-    #[cfg(feature = "notify")]
-    notification_opt: Option<Arc<std::sync::Mutex<notify_rust::NotificationHandle>>>,
     pending_operation_id: u64,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
     progress_operations: BTreeSet<u64>,
@@ -2070,9 +2090,8 @@ impl App {
             self.progress_operations.clear();
         }
         self.restart_folder_sizes();
-        if completed_any {
-            tasks.push(self.update_notification());
-        }
+        // The last job may have ended after the window closed
+        tasks.push(Task::done(cosmic::action::app(Message::MaybeExit)));
         if completed_any || !selection.selected.is_empty() {
             tasks.push(self.rescan_operation_selection(selection));
         }
@@ -2106,6 +2125,36 @@ impl App {
                 reason: Some(fl!("test-cancelled")),
             });
         }
+    }
+
+    /// Cancels, for a window that closes, the jobs that cannot go on without the user (paused,
+    /// or waiting at the Replace question) and the jobs queued behind them.
+    fn cancel_stalled_operations(&mut self) -> Task<Message> {
+        let asking: Vec<Controller> = self
+            .dialog_pages
+            .pages
+            .iter()
+            .filter_map(|(page, _)| match page {
+                DialogPage::Replace { controller, .. } => Some(controller.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut stalled = Vec::new();
+        for (id, (_, controller)) in &self.pending_operations {
+            if controller.is_paused()
+                || asking.iter().any(|asking| asking.is_same_job(controller))
+                || !stalled.is_empty() && self.operation_queue.is_waiting(*id)
+            {
+                stalled.push(*id);
+            }
+        }
+        // Last in the queue first, so that no job gets the turn of one cancelled before it
+        for id in stalled.into_iter().rev() {
+            self.cancel_operation(id);
+        }
+        // Dropping a question releases the job that waits for its answer
+        self.dialog_pages
+            .remove_where(|page| matches!(page, DialogPage::Replace { .. }))
     }
 
     /// Shows the new verdicts together, once no test is running or waiting for its password.
@@ -2712,28 +2761,6 @@ impl App {
         if let Some(tab) = self.tab_model.data::<Tab>(tab_entity) {
             self.activate_nav_model_location(&tab.location.clone());
         }
-    }
-
-    fn update_notification(&mut self) -> Task<Message> {
-        // Handle closing notification if there are no operations
-        if self.pending_operations.is_empty() {
-            #[cfg(feature = "notify")]
-            if let Some(notification_arc) = self.notification_opt.take() {
-                return Task::future(async move {
-                    tokio::task::spawn_blocking(move || {
-                        //TODO: this is nasty
-                        let notification_mutex = Arc::try_unwrap(notification_arc).unwrap();
-                        let notification = notification_mutex.into_inner().unwrap();
-                        notification.close();
-                    })
-                    .await
-                    .unwrap();
-                    cosmic::action::app(Message::MaybeExit)
-                });
-            }
-        }
-
-        Task::none()
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -3560,8 +3587,6 @@ impl Application for App {
             must_save_sort_names: false,
             network_drive_connecting: None,
             network_drive_input: String::new(),
-            #[cfg(feature = "notify")]
-            notification_opt: None,
             pending_operation_id: 0,
             pending_operations: BTreeMap::new(),
             progress_operations: BTreeSet::new(),
@@ -4533,6 +4558,13 @@ impl Application for App {
                 }
             }
             Message::DialogPush(dialog_page, focused_id) => {
+                // A job that goes on without the window can still come to a question
+                if self.core.main_window_id().is_none()
+                    && let DialogPage::Replace { controller, .. } = &dialog_page
+                {
+                    controller.cancel();
+                    return Task::none();
+                }
                 return self.push_dialog(dialog_page, focused_id);
             }
             Message::DialogUpdate(dialog_page) => {
@@ -4680,6 +4712,17 @@ impl Application for App {
             }
             Message::MaybeExit => {
                 if self.core.main_window_id().is_none() && self.pending_operations.is_empty() {
+                    // Waits for one that is being shown. Held until the process ends, so that
+                    // none is shown after this.
+                    #[cfg(feature = "notify")]
+                    let mut notification = BACKGROUND_NOTIFICATION
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    #[cfg(feature = "notify")]
+                    if let Some(notification) = notification.take() {
+                        // Closing blocks, which the async runtime does not allow on this thread
+                        let _ = std::thread::spawn(move || notification.close()).join();
+                    }
                     process::exit(0);
                 }
             }
@@ -4890,10 +4933,6 @@ impl Application for App {
                         Some(self.dialog_text_input.clone()),
                     );
                 }
-            }
-            #[cfg(feature = "notify")]
-            Message::Notification(notification) => {
-                self.notification_opt = Some(notification);
             }
             Message::NotifyEvents(events) => {
                 log::debug!("{events:?}");
@@ -6134,7 +6173,9 @@ impl Application for App {
             Message::WindowClose => {
                 if let Some(window_id) = self.core.main_window_id() {
                     self.core.set_main_window_id(None);
+                    let focus = self.cancel_stalled_operations();
                     return Task::batch([
+                        focus,
                         window::close(window_id),
                         Task::future(async move { cosmic::action::app(Message::MaybeExit) }),
                     ]);
@@ -7422,6 +7463,7 @@ impl Application for App {
                 apply_to_all,
                 conflict_count,
                 tx,
+                controller,
             } => {
                 let military_time = self.config.tab.military_time;
                 let dialog = widget::dialog()
@@ -7465,6 +7507,7 @@ impl Application for App {
                                         apply_to_all,
                                         conflict_count: *conflict_count,
                                         tx: tx.clone(),
+                                        controller: controller.clone(),
                                     })
                                 }),
                         )
@@ -8172,29 +8215,10 @@ impl Application for App {
                         |_| {
                             stream::channel(
                                 1,
-                                move |mut msg_tx: futures::channel::mpsc::Sender<_>| async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        match notify_rust::Notification::new()
-                                            .summary(&fl!("notification-in-progress"))
-                                            .timeout(notify_rust::Timeout::Never)
-                                            .show()
-                                        {
-                                            Ok(notification) => {
-                                                let _ = futures::executor::block_on(async {
-                                                    msg_tx
-                                                        .send(Message::Notification(Arc::new(
-                                                            std::sync::Mutex::new(notification),
-                                                        )))
-                                                        .await
-                                                });
-                                            }
-                                            Err(err) => {
-                                                log::warn!("failed to create notification: {err}");
-                                            }
-                                        }
-                                    })
-                                    .await
-                                    .unwrap();
+                                move |_: futures::channel::mpsc::Sender<Message>| async move {
+                                    tokio::task::spawn_blocking(show_background_notification)
+                                        .await
+                                        .unwrap();
 
                                     std::future::pending().await
                                 },
@@ -8263,6 +8287,9 @@ mod new_from_template_tests;
 
 #[cfg(test)]
 mod operation_queue_tests;
+
+#[cfg(test)]
+mod quit_tests;
 
 #[cfg(test)]
 mod extract_tests;

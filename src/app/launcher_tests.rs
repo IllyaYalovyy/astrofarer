@@ -327,6 +327,7 @@ fn sandboxed_child_a_launcher_keeps_cancel_as_the_default_after_any_question() {
             apply_to_all: false,
             conflict_count: 2,
             tx: mpsc::channel(1).0,
+            controller: Controller::default(),
         };
         Message::DialogPush(page, Some(REPLACE_BUTTON_ID.clone()))
     };

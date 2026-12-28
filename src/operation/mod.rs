@@ -127,6 +127,7 @@ async fn handle_replace(
                 apply_to_all: false,
                 conflict_count,
                 tx,
+                controller,
             },
             Some(REPLACE_BUTTON_ID.clone()),
         ))

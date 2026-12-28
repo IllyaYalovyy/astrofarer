@@ -155,6 +155,11 @@ impl Controller {
         });
     }
 
+    /// Whether both control the same operation.
+    pub fn is_same_job(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn state(&self) -> ControllerState {
         ControllerState::try_from(self.inner.state.load(atomic::Ordering::Relaxed))
             .unwrap_or(ControllerState::Failed)

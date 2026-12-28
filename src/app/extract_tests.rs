@@ -651,6 +651,8 @@ fn render_move_conflict_and_answer(
     };
     assert_eq!(*conflict_count, 1);
     let mut app = app_in(to);
+    // Without a window, a question cancels its job instead of being shown
+    app.core.set_main_window_id(Some(window::Id::unique()));
     let _ = app.update(message);
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),

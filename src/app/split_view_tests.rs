@@ -2120,6 +2120,7 @@ fn move_retry_replace_dialog_shows_targets_and_completes_with_enter() {
         *from_link_target = None;
         *to_link_target = None;
         let mut baseline = app_in(&dst);
+        baseline.core.set_main_window_id(Some(window::Id::unique()));
         let _ = baseline.update(before);
         iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
@@ -2133,6 +2134,7 @@ fn move_retry_replace_dialog_shows_targets_and_completes_with_enter() {
     }
 
     let mut app = app_in(&dst);
+    app.core.set_main_window_id(Some(window::Id::unique()));
     let focused = app.update(question);
     let mut preview = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),

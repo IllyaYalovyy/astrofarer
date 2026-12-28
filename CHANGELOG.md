@@ -41,6 +41,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Closing the window with a paused job, or with a job waiting at the Replace question, now
+  cancels that job and removes its partial data, so the app no longer stays running in the
+  background. Jobs queued behind such a job are cancelled too. Running jobs still finish.
 - A change in the folder, or a copy finishing, no longer shifts the gallery to another
   picture, so Delete moves the picture shown to Trash and no other. Arrow and Shift-arrow
   keys in the list also go on from the same file. The gallery closes if its picture is
