@@ -1220,6 +1220,10 @@ pub struct OperationSelection {
     pub changed: Vec<PathBuf>,
     /// Confirmed moves of selected roots, including their actual destination names.
     pub moved: Vec<(PathBuf, PathBuf)>,
+    /// Set if the user skipped something in an item whose originals the move removes, so that
+    /// it stays in the source: the number of selected items of which nothing was moved because
+    /// of it.
+    pub skipped: Option<usize>,
     /// When a move to Trash began, so that undoing it can tell its entries from older ones.
     pub trashed_since: Option<SystemTime>,
 }
@@ -1646,8 +1650,11 @@ impl Operation {
         format!("{}\n{cause}", self.failed_text())
     }
 
-    pub fn completed_text(&self) -> String {
-        match self {
+    /// What was done. `skipped` is the one of the [`OperationSelection`] that the operation
+    /// returned.
+    pub fn completed_text(&self, skipped: Option<usize>) -> String {
+        let moved = |paths: &[PathBuf]| paths.len() - skipped.unwrap_or(0);
+        let text = match self {
             Self::Compress { paths, to, .. } => fl!(
                 "compressed",
                 items = paths.len(),
@@ -1691,13 +1698,13 @@ impl Operation {
                 ..
             } => fl!(
                 "moved-verified",
-                items = paths.len(),
+                items = moved(paths),
                 from = paths_parent_name(paths),
                 to = file_name(to)
             ),
             Self::Move { paths, to, .. } => fl!(
                 "moved",
-                items = paths.len(),
+                items = moved(paths),
                 from = paths_parent_name(paths),
                 to = file_name(to)
             ),
@@ -1731,6 +1738,11 @@ impl Operation {
                 )
             }
             Self::Verify { path, .. } => fl!("test-passed", name = file_name(path)),
+        };
+        if skipped.is_some() {
+            fl!("completed-with-skipped", completed = text)
+        } else {
+            text
         }
     }
 
@@ -1756,14 +1768,16 @@ impl Operation {
         }
     }
 
-    pub fn toast(&self) -> Option<String> {
+    pub fn toast(&self, skipped: Option<usize>) -> Option<String> {
         match self {
-            Self::Compress { .. } => Some(self.completed_text()),
-            Self::Delete { .. } => Some(self.completed_text()),
-            Self::Extract { .. } => Some(self.completed_text()),
+            Self::Compress { .. } | Self::Delete { .. } | Self::Extract { .. } => {
+                Some(self.completed_text(skipped))
+            }
+            // The folder shown afterwards does not tell that something stayed in the other one
+            Self::Move { .. } if skipped.is_some() => Some(self.completed_text(skipped)),
             // Whoever asked for verification is told how it went
             Self::Copy { verify: true, .. } | Self::Move { verify: true, .. } => {
-                Some(self.completed_text())
+                Some(self.completed_text(skipped))
             }
             //TODO: more toasts
             _ => None,

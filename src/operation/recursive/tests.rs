@@ -1745,10 +1745,9 @@ async fn a_file_that_meets_one_of_the_same_operation_is_asked_about_after_replac
                     assert_eq!(from.join("b").exists(), !moving, "{case}");
                 }
                 Skip(_) => {
-                    // As for any skipped file in a moved folder, the folder cannot be removed
-                    assert_eq!(result.is_err(), moving, "{case}");
+                    result.unwrap();
                     assert_eq!(read(to.join("a/f")), first, "{case}");
-                    assert_eq!(sources.1, second, "{case}");
+                    assert_eq!(sources, (first.filter(|_| !moving), second), "{case}");
                 }
                 _ => {
                     result.unwrap();

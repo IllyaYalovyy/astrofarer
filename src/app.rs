@@ -876,7 +876,8 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     operation_queue: OperationQueue,
     progress_trackers: BTreeMap<u64, ProgressTracker>,
-    complete_operations: BTreeMap<u64, Operation>,
+    /// Each with [`OperationSelection::skipped`]
+    complete_operations: BTreeMap<u64, (Operation, Option<usize>)>,
     failed_operations: BTreeMap<u64, (Operation, (f32, ControllerStatus), String)>,
     /// Jobs suspended at a password prompt, with their progress at that point.
     waiting_for_password: BTreeMap<u64, (Operation, f32)>,
@@ -1850,7 +1851,7 @@ impl App {
                     self.invalidate_folder_sizes(&op_sel_pending.selected);
                 }
                 // Show toast for some operations
-                if let Some(description) = op.toast() {
+                if let Some(description) = op.toast(op_sel_pending.skipped) {
                     if let Operation::Delete { ref paths } = op
                         && let Some(since) = op_sel_pending.trashed_since
                     {
@@ -1896,7 +1897,8 @@ impl App {
                 {
                     op = Operation::NewFile { path: path.clone() };
                 }
-                self.complete_operations.insert(id, op);
+                self.complete_operations
+                    .insert(id, (op, op_sel_pending.skipped));
             } else {
                 self.invalidate_folder_sizes(&op_sel_pending.selected);
             }
@@ -2900,15 +2902,19 @@ impl App {
             children.push(section.into());
         }
 
-        if self.complete_operations.values().any(|op| !is_test(op)) {
+        if self
+            .complete_operations
+            .values()
+            .any(|(op, _)| !is_test(op))
+        {
             let mut section = widget::settings::section().title(fl!("complete"));
-            for op in self
+            for (op, skipped) in self
                 .complete_operations
                 .values()
                 .rev()
-                .filter(|op| !is_test(op))
+                .filter(|(op, _)| !is_test(op))
             {
-                section = section.add(widget::text::body(op.completed_text()));
+                section = section.add(widget::text::body(op.completed_text(*skipped)));
             }
             children.push(section.into());
         }

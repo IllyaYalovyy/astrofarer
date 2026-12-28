@@ -41,6 +41,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Skipping a file while moving a folder onto one of the same name no longer ends the move
+  with "Directory not empty" and files left in both places. Everything else is moved, the
+  skipped file stays in its folder, and a message and the history say so.
 - Undo after moving files to Trash brings back exactly those files, not an older one of
   the same name deleted earlier, also for names with letters outside ASCII. Restoring
   now carries on past a file that cannot come back and names it.

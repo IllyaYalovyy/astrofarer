@@ -1300,11 +1300,7 @@ async fn names_that_meet_on_a_case_insensitive_drive_are_a_conflict_like_any_oth
                 },
                 "{case}"
             );
-            assert_eq!(
-                failed,
-                moving && in_folder && matches!(answer, Skip(_)),
-                "{case}"
-            );
+            assert!(!failed, "{case}");
             if moving {
                 let expected = match answer {
                     Replace(_) => 1,
@@ -1367,34 +1363,151 @@ async fn copy_dangling_symlink_keeps_the_existing_destination() {
     );
 }
 
+/// The skipped file stays with the folders that hold it, and nothing else is left behind.
 #[test(compio::test)]
-async fn move_directory_onto_existing_directory_skip_fails_at_source_cleanup() {
+async fn a_file_skipped_in_a_folder_merge_stays_and_the_rest_is_moved() {
     let (_tmp, src, dst) = src_dst();
-    let from = src.join("d");
-    let to = dst.join("d");
-    fs::create_dir_all(&from).unwrap();
-    fs::create_dir_all(&to).unwrap();
-    write(&from.join("clash.txt"), "from", 0o644);
-    write(&from.join("other.txt"), "other", 0o644);
-    write(&to.join("clash.txt"), "to", 0o644);
+    for root in [&src, &dst] {
+        fs::create_dir_all(root.join("d/sub")).unwrap();
+        write(&root.join("d/sub/clash"), root.to_str().unwrap(), 0o644);
+    }
+    fs::create_dir_all(src.join("d/new/deep")).unwrap();
+    for name in ["d/first", "d/sub/other", "d/new/deep/file", "d/zlast"] {
+        write(&src.join(name), name, 0o644);
+    }
 
-    let out = perform_with(move_op(&[&from], &dst), ReplaceResult::Skip(false)).await;
+    let out = perform_with(move_op(&[&src.join("d")], &dst), ReplaceResult::Skip(false)).await;
+
     assert_eq!(out.replace_requests, 1);
-    let msg = out.err();
+    assert_eq!(out.ok().skipped, Some(0));
+    let entry = |path: &str, content: Option<&str>| {
+        let entry = content.map_or(Entry::Dir, |content| file(content, 0o644));
+        (PathBuf::from(path), entry)
+    };
+    assert_eq!(
+        snapshot(&src),
+        BTreeMap::from([
+            entry("d", None),
+            entry("d/sub", None),
+            entry("d/sub/clash", src.to_str()),
+        ])
+    );
+    assert_eq!(
+        snapshot(&dst),
+        BTreeMap::from([
+            entry("d", None),
+            entry("d/first", Some("d/first")),
+            entry("d/new", None),
+            entry("d/new/deep", None),
+            entry("d/new/deep/file", Some("d/new/deep/file")),
+            entry("d/sub", None),
+            entry("d/sub/clash", dst.to_str()),
+            entry("d/sub/other", Some("d/sub/other")),
+            entry("d/zlast", Some("d/zlast")),
+        ])
+    );
+}
 
-    // KNOWN DEFECT: skipping a conflicting file inside a moved directory leaves that file in
-    // the source, so removing the source directory afterwards fails and the whole move is
-    // reported as failed even though the rest of the directory was moved.
+/// The sources are removed in reverse order, so the skipped file in the last item comes first.
+/// With `/dev/shm` on another device this also covers a move that copies.
+#[test(compio::test)]
+async fn a_skip_in_the_last_item_leaves_nothing_of_the_others_in_both_places() {
+    let (_tmp, src, dst) = src_dst();
+    let mut targets = vec![dst.clone()];
+    let shm = tempfile::tempdir_in("/dev/shm").ok();
+    targets.extend(shm.as_ref().map(|shm| shm.path().to_path_buf()));
+    for dst in targets {
+        for (path, content) in [
+            (src.join("a/one"), "one"),
+            (src.join("a/sub/two"), "two"),
+            (src.join("b/clash"), "new"),
+            (src.join("b/three"), "three"),
+            (dst.join("a/old"), "old"),
+            (dst.join("b/clash"), "old"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write(&path, content, 0o644);
+        }
+        let op = move_op(&[&src.join("a"), &src.join("b")], &dst);
+
+        let out = perform_with(op.clone(), ReplaceResult::Skip(false)).await;
+
+        assert_eq!(out.replace_requests, 1);
+        let selection = out.ok();
+        assert_eq!(
+            snapshot(&src),
+            BTreeMap::from([
+                (PathBuf::from("b"), Entry::Dir),
+                (PathBuf::from("b/clash"), file("new", 0o644)),
+            ])
+        );
+        assert_eq!(
+            snapshot(&dst),
+            BTreeMap::from([
+                (PathBuf::from("a"), Entry::Dir),
+                (PathBuf::from("a/old"), file("old", 0o644)),
+                (PathBuf::from("a/one"), file("one", 0o644)),
+                (PathBuf::from("a/sub"), Entry::Dir),
+                (PathBuf::from("a/sub/two"), file("two", 0o644)),
+                (PathBuf::from("b"), Entry::Dir),
+                (PathBuf::from("b/clash"), file("old", 0o644)),
+                (PathBuf::from("b/three"), file("three", 0o644)),
+            ])
+        );
+        let text = op.completed_text(selection.skipped);
+        let plain = text.replace(['\u{2068}', '\u{2069}'], "");
+        assert_eq!(
+            plain,
+            format!(
+                "Moved 2 items from \"src\" to \"{}\". Skipped items were kept in the source.",
+                dst.file_name().unwrap().to_str().unwrap()
+            )
+        );
+        assert_eq!(op.toast(selection.skipped), Some(text));
+        assert_eq!(op.toast(None), None);
+    }
+}
+
+/// An item of which nothing was moved is not counted as moved.
+#[test(compio::test)]
+async fn items_skipped_as_a_whole_are_not_counted_as_moved() {
+    let (_tmp, src, dst) = src_dst();
+    for root in [&src, &dst] {
+        fs::create_dir(root.join("d")).unwrap();
+        write(&root.join("d/clash"), "clash", 0o644);
+        write(&root.join("f"), "f", 0o644);
+    }
+    write(&src.join("new"), "new", 0o644);
+    let op = move_op(&[&src.join("d"), &src.join("f"), &src.join("new")], &dst);
+
+    let out = perform_with(op.clone(), ReplaceResult::Skip(true)).await;
+
+    let skipped = out.ok().skipped;
+    assert_eq!(skipped, Some(2));
+    assert!(!src.join("new").exists());
+    let text = op.completed_text(skipped);
+    let plain = text.replace(['\u{2068}', '\u{2069}'], "");
+    assert!(plain.starts_with("Moved 1 item from"), "{plain}");
+}
+
+/// A folder that something else keeps in place is still a failure, also beside a skipped file.
+#[test(compio::test)]
+async fn a_source_folder_that_cannot_be_removed_is_still_reported_after_a_skip() {
+    let (_tmp, src, dst) = src_dst();
+    for root in [&src, &dst] {
+        fs::create_dir_all(root.join("d/locked/inner")).unwrap();
+        write(&root.join("d/clash"), "clash", 0o644);
+    }
+    read_only!(&src.join("d/locked"));
+
+    let out = perform_with(move_op(&[&src.join("d")], &dst), ReplaceResult::Skip(false)).await;
+
     let expected = fl!(
         "step-remove-folder",
-        name = "d",
-        cause = "Directory not empty"
+        name = "d/locked/inner",
+        cause = "Permission denied"
     );
-    assert_eq!(msg, expected);
-    assert_eq!(fs::read_to_string(from.join("clash.txt")).unwrap(), "from");
-    assert!(!from.join("other.txt").exists());
-    assert_eq!(fs::read_to_string(to.join("clash.txt")).unwrap(), "to");
-    assert_eq!(fs::read_to_string(to.join("other.txt")).unwrap(), "other");
+    assert_eq!(out.err(), expected);
 }
 
 // ---------------------------------------------------------------------------------------------

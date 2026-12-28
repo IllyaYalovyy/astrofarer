@@ -467,6 +467,7 @@ moved-verified = Moved and verified {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+completed-with-skipped = {$completed}. Skipped items were kept in the source.
 verification-failed = Verification failed: the copy of "{$name}" does not match the original. The original was kept.
 permanently-deleting = Permanently deleting {$items} {$items ->
         [one] item

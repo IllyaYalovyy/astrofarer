@@ -68,7 +68,10 @@ fn history_names_the_document_actually_created_from_the_template() {
         assert_eq!(fs::read(path).unwrap(), b"notes");
         let _ = app.update(Message::PendingComplete(id, result));
         let expected = fl!("created", name = name, parent = "shown");
-        assert_eq!(app.complete_operations[&id].completed_text(), expected);
+        assert_eq!(
+            app.complete_operations[&id].0.completed_text(None),
+            expected
+        );
         iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
             cosmic::iced::Size::new(480.0, 640.0),

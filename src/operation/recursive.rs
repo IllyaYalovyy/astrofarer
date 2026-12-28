@@ -1211,6 +1211,9 @@ impl Context {
             }
         };
         let mut changed_paths: HashSet<_> = self.op_sel.changed.iter().cloned().collect();
+        // The items of a move in which the user skipped something, and those of which something
+        // was moved.
+        let (mut skipped_items, mut moved_items) = (HashSet::new(), HashSet::new());
         for (current_ops, (item, mut op)) in ops.into_iter().enumerate() {
             self.controller
                 .check()
@@ -1268,23 +1271,28 @@ impl Context {
             }
             let result = result.map_err(|failure| self.failed(&op, failure))?;
             let OpResult { flow, sync_file } = result;
+            if self.moving && op.skipped.normal.get() {
+                skipped_items.insert(item);
+                // A skipped entry stays pending, so later writes cannot overwrite it.
+                self.staying.extend(op.from.parent().map(Path::to_path_buf));
+            } else if flow == OpFlow::Continue && !matches!(op.kind, OpKind::Mkdir) {
+                moved_items.insert(item);
+            }
             if let Some((last, Some(root))) = move_items.get(item)
                 && current_ops == *last
                 && flow != OpFlow::Cancelled
-                && !root.normal.get()
+                // A drag to another drive leaves every original, not only the skipped ones
                 && !root.keep_source.get()
-                && !matches!(root.commit.get(), Commit::Kept)
             {
-                let to = root.relocated_to.get().unwrap_or(to_root);
-                self.op_sel.moved.push((from_root.clone(), to.clone()));
-            }
-            if flow == OpFlow::Skip
-                && !op.is_cleanup
-                && (protected.is_some()
-                    || op.from.ancestors().any(|path| early_cleanup.contains(path)))
-            {
-                // A skipped entry stays pending, so later writes cannot overwrite it.
-                self.staying.extend(op.from.parent().map(Path::to_path_buf));
+                let skipped = skipped_items.contains(&item);
+                let stayed = skipped && !moved_items.contains(&item);
+                if skipped {
+                    *self.op_sel.skipped.get_or_insert(0) += usize::from(stayed);
+                }
+                if !stayed && !matches!(root.commit.get(), Commit::Kept) {
+                    let to = root.relocated_to.get().unwrap_or(to_root);
+                    self.op_sel.moved.push((from_root.clone(), to.clone()));
+                }
             }
             for folder in std::mem::take(&mut self.staying) {
                 folder.ancestors().for_each(&mut retain_directory);

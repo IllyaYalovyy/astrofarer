@@ -142,7 +142,7 @@ fn history_reports_real_job_outcomes() {
     assert_eq!(fs::read(target.join("report.txt")).unwrap(), b"report");
     assert!(panel_shows(
         &app,
-        &app.complete_operations[&id].completed_text()
+        &app.complete_operations[&id].0.completed_text(None)
     ));
     render_panel(&app, "history-failed-and-complete.png");
 
@@ -1619,14 +1619,14 @@ fn extraction_password_resumes_only_the_unfinished_archives() {
             };
             assert_eq!(selected, expected);
 
-            let operation = &app.complete_operations[&id];
-            let text = operation.completed_text();
+            let (operation, _) = &app.complete_operations[&id];
+            let text = operation.completed_text(None);
             let plain_text = text.replace(['\u{2068}', '\u{2069}'], "");
             assert!(
                 plain_text.starts_with(&format!("Extracted {} items", expected.len())),
                 "{plain_text}"
             );
-            assert_eq!(operation.toast().as_deref(), Some(text.as_str()));
+            assert_eq!(operation.toast(None).as_deref(), Some(text.as_str()));
             assert!(panel_shows(&app, &text), "{text}");
             assert!(app.failed_operations.is_empty());
             assert!(!panel_shows(&app, &fl!("failed")));
@@ -2420,6 +2420,150 @@ fn history_completed_moves_keep_favorites_of_delivered_items() {
     assert!(!panel_shows(&app, &fl!("cancelled")));
 }
 
+/// Skip one file while two folders are merged by cut and paste.
+#[test]
+fn history_tells_that_skipped_items_stayed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, target) = (tmp.path().join("Camera"), tmp.path().join("Pictures"));
+    for (path, content) in [
+        (source.join("May/a.jpg"), "a"),
+        (source.join("June/b.jpg"), "new"),
+        (source.join("June/c.jpg"), "c"),
+        (target.join("May/old.jpg"), "old"),
+        (target.join("June/b.jpg"), "old"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let mut app = app_in(&target);
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Cut { is_dnd: false },
+            paths: vec![source.join("May"), source.join("June")],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (performed, mut asked) = start(operation, controller);
+    let Message::DialogPush(DialogPage::Replace { tx, .. }, _) = next_question(&mut asked) else {
+        panic!("expected Replace question");
+    };
+    tx.try_send(ReplaceResult::Skip(false)).unwrap();
+    let selection = performed.join().unwrap().expect("the merge finished");
+    let _ = app.update(Message::PendingComplete(id, selection));
+
+    assert_eq!(
+        contents(&source),
+        [(source.join("June/b.jpg"), b"new".to_vec())]
+    );
+    assert!(app.dialog_pages.front().is_none());
+    assert!(!panel_shows(&app, &fl!("failed")));
+    let moved = fl!("moved", items = 2, from = "Camera", to = "Pictures");
+    let text = fl!("completed-with-skipped", completed = moved);
+    assert!(panel_shows(&app, &text));
+    render_panel(&app, "history-merge-with-skip.png");
+}
+
+/// A pin follows a folder that was moved in part, and stays on one that was skipped as a whole.
+#[test]
+fn history_and_favorites_agree_on_a_folder_skipped_as_a_whole() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, target) = (tmp.path().join("Camera"), tmp.path().join("Pictures"));
+    for file in ["June/a.jpg", "June/trip/b.jpg", "May/c.jpg"] {
+        for root in [&source, &target] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), root.to_str().unwrap()).unwrap();
+        }
+    }
+    fs::write(source.join("May/new.jpg"), "new").unwrap();
+    let june = contents(&source.join("June"));
+    let mut app = app_in(&target);
+    let pins = |may: &Path| {
+        [
+            source.join("June"),
+            source.join("June/trip"),
+            may.join("May"),
+        ]
+        .map(Favorite::Path)
+    };
+    app.config.favorites = pins(&source).to_vec();
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Cut { is_dnd: false },
+            paths: vec![source.join("June"), source.join("May")],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (performed, mut asked) = start(operation, controller);
+    let Message::DialogPush(DialogPage::Replace { tx, .. }, _) = next_question(&mut asked) else {
+        panic!("expected Replace question");
+    };
+    tx.try_send(ReplaceResult::Skip(true)).unwrap();
+    let selection = performed.join().unwrap().expect("the merge finished");
+    let _ = app.update(Message::PendingComplete(id, selection));
+
+    assert_eq!(contents(&source.join("June")), june);
+    assert!(!source.join("May/new.jpg").exists());
+    assert_eq!(app.config.favorites, pins(&target));
+    let moved = fl!("moved", items = 1, from = "Camera", to = "Pictures");
+    let text = fl!("completed-with-skipped", completed = moved);
+    assert!(panel_shows(&app, &text));
+}
+
+/// A drag to another drive copies and leaves every original, so nothing may say that only the
+/// skipped file stayed.
+#[test]
+fn history_of_a_drag_to_another_drive_does_not_single_out_the_skipped_file() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let drive = crate::operation::test_support::dir_on_another_device(tmp.path());
+    let (source, target) = (tmp.path().join("Camera"), drive.path().join("USB"));
+    for (path, content) in [
+        (source.join("June/a.jpg"), "a"),
+        (source.join("June/b.jpg"), "new"),
+        (target.join("June/b.jpg"), "old"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let originals = contents(&source);
+    let mut app = app_in(&source);
+    app.config.favorites = vec![Favorite::Path(source.join("June"))];
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Cut { is_dnd: true },
+            paths: vec![source.join("June")],
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (performed, mut asked) = start(operation.clone(), controller);
+    let Message::DialogPush(DialogPage::Replace { tx, .. }, _) = next_question(&mut asked) else {
+        panic!("expected Replace question");
+    };
+    tx.try_send(ReplaceResult::Skip(false)).unwrap();
+    let selection = performed.join().unwrap().expect("the drag finished");
+    assert_eq!(operation.toast(selection.skipped), None);
+    let _ = app.update(Message::PendingComplete(id, selection));
+
+    assert_eq!(contents(&source), originals);
+    assert_eq!(fs::read(target.join("June/a.jpg")).unwrap(), b"a");
+    assert_eq!(fs::read(target.join("June/b.jpg")).unwrap(), b"old");
+    assert_eq!(app.config.favorites, [Favorite::Path(source.join("June"))]);
+    let text = fl!("moved", items = 1, from = "Camera", to = "USB");
+    assert!(panel_shows(&app, &text));
+    render_panel(&app, "history-drag-with-skip.png");
+}
+
 /// A cancelled batch must still select the files that were copied before the question.
 #[test]
 fn history_cancelled_copy_selects_delivered_files() {
@@ -2607,7 +2751,7 @@ fn verification_chosen_in_settings_keeps_the_source_of_a_changed_move() {
         let (id, _task) = paste(&mut app, kind, &source, &to);
         let done = perform(&app, id).unwrap();
         let _ = app.update(Message::PendingComplete(id, done));
-        let text = app.complete_operations[&id].completed_text();
+        let text = app.complete_operations[&id].0.completed_text(None);
         assert!(text.starts_with(&format!("{word} and verified ")), "{text}");
     }
     assert!(!source.exists());
@@ -2619,7 +2763,7 @@ fn verification_chosen_in_settings_keeps_the_source_of_a_changed_move() {
     let (id, _task) = paste(&mut app, cut, &near, &folder);
     let done = perform(&app, id).unwrap();
     let _ = app.update(Message::PendingComplete(id, done));
-    let text = app.complete_operations[&id].completed_text();
+    let text = app.complete_operations[&id].0.completed_text(None);
     assert!(!text.contains("verified"), "{text}");
     render(app.edit_history(), PANEL, "verify-history.png");
 }

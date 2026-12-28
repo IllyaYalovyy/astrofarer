@@ -237,7 +237,8 @@ Tests are in `source_removal.rs` (U), `recursive.rs` (R) and
 | A source whose copy a later item replaced stays | R `a_file_that_meets_one_of_the_same_operation_is_asked_about_after_replace_all`; C `names_that_meet_on_a_case_insensitive_drive_are_a_conflict_like_any_other` and R `a_case_insensitive_drive_that_renumbers_files_still_gets_the_question`, `two_forms_of_an_accent_meet_in_a_case_insensitive_folder_of_the_same_drive` (all ignored: they need a mount namespace) |
 | A source is not kept for a separate hard link | R `replacing_a_hard_link_to_another_source_leaves_nothing_out`, `hard_links_whose_names_differ_only_in_case_are_moved_without_a_question` |
 | A symlink does not replace the file it leads to | R `a_link_never_replaces_the_file_it_leads_to` |
-| A skipped file is not removed | C `move_onto_existing_file_skip_keeps_both` |
+| A skipped file is not removed | C `move_onto_existing_file_skip_keeps_both`, `a_file_skipped_in_a_folder_merge_stays_and_the_rest_is_moved` |
+| A skipped file does not keep other sources | C `a_skip_in_the_last_item_leaves_nothing_of_the_others_in_both_places` |
 | Nothing is removed unless saving succeeded | R `move_keeps_the_source_when_the_destination_is_not_saved` |
 | A GIO fallback copy is saved before removing the source | R `move_saves_the_gio_copy_before_removing_the_source` (local files) |
 | A lost answer during a recursive write keeps the affected source | R `lost_ack_*`; `app.rs` `lost_ack_of_a_pasted_move_keeps_the_source_and_asks_to_check` |
