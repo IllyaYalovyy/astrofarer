@@ -1186,6 +1186,11 @@ impl Context {
             files: self.renamed + ops.iter().filter(|(_, op)| op.counts_as_file()).count() as u64,
         };
 
+        let files: Vec<_> = ops
+            .iter()
+            .filter(|(_, op)| op.counts_as_file())
+            .map(|(_, op)| Rc::clone(&op.skipped))
+            .collect();
         let total_ops = ops.len();
         // Dependencies can reorder the cleanup, so an item's last scheduled step
         // need not remove its root. The root's flags still tell whether it was kept on purpose.
@@ -1358,6 +1363,16 @@ impl Context {
         }
 
         self.sync(&mut dirty_fds, &mut dirty_dirs).await?;
+
+        // Only now, because a later item can replace what an earlier one put in place
+        for file in files {
+            match file.commit.get() {
+                Commit::Verified { .. } => self.op_sel.verified += 1,
+                Commit::Linked(_) | Commit::Renamed => self.op_sel.moved_in_place = true,
+                Commit::Kept | Commit::Incomplete => self.op_sel.left_out += 1,
+                Commit::Copied(_) => {}
+            }
+        }
 
         Ok(OpFlow::Continue)
     }
@@ -2611,7 +2626,6 @@ impl Op {
                             .map_err(|err| ctx.commit_error(Step::Check, err))?;
                     }
                     _ = self.skipped.verified_at.set(self.to.clone());
-                    ctx.op_sel.verified += 1;
                     Commit::Verified {
                         source,
                         destination,

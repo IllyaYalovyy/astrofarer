@@ -432,6 +432,13 @@ copied-verified = Copied and verified {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+copied-verified-left-out = Finished copying from "{$from}" to "{$to}": {$verified} {$verified ->
+        [one] file
+        *[other] files
+    } verified, {$left} {$left ->
+        [one] file
+        *[other] files
+    } not copied
 deleting = Deleting {$items} {$items ->
         [one] item
         *[other] items
@@ -467,6 +474,20 @@ moved-verified = Moved and verified {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+moved-partly-verified = Moved {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}": {$verified} {$verified ->
+        [one] file
+        *[other] files
+    } verified, the rest moved without copying
+moved-verified-left-out = Finished moving from "{$from}" to "{$to}": {$verified} {$verified ->
+        [one] file
+        *[other] files
+    } verified, {$left} {$left ->
+        [one] file
+        *[other] files
+    } not moved
 completed-with-skipped = {$completed}. Skipped items were kept in the source.
 verification-failed = Verification failed: the copy of "{$name}" does not match the original. The original was kept.
 permanently-deleting = Permanently deleting {$items} {$items ->

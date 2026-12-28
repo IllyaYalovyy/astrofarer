@@ -360,6 +360,7 @@ async fn rename_move_items(
             .await
             .map_err(|state| OperationError::from_state(state, controller))?;
         if from == to {
+            selection.left_out += 1;
             continue;
         }
         // Wait for the previous rename before checking this name, which can lead to what that
@@ -380,6 +381,7 @@ async fn rename_move_items(
                 destinations.record_completed(&from, &to);
                 selection.changed.extend([from.clone(), to.clone()]);
                 selection.moved.push((from.clone(), to.clone()));
+                selection.moved_in_place = true;
                 renamed += 1;
                 // A rename moves the whole item, without walking it to count bytes.
                 controller.set_files(renamed, total, Some(from));
@@ -1209,14 +1211,30 @@ fn paths_parent_name(paths: &[PathBuf]) -> Cow<'_, str> {
     file_name(parent)
 }
 
+/// Add to `text`, which tells what a move did, that the items the user skipped were kept.
+fn with_skipped(text: String, skipped: Option<usize>) -> String {
+    if skipped.is_some() {
+        fl!("completed-with-skipped", completed = text)
+    } else {
+        text
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct OperationSelection {
     // Paths to ignore if they are already selected
     pub ignored: Vec<PathBuf>,
     // Paths to select
     pub selected: Vec<PathBuf>,
-    /// Copied files that were read back with the same content as their source
+    /// Copied files that were read back with the same content as their source. This and the next
+    /// two are set when a copy or move has finished.
     pub verified: u64,
+    /// Files and links that were not copied or moved: skipped by the user, already in place, or
+    /// replaced by a later item of the same operation.
+    pub left_out: u64,
+    /// Whether a move renamed or hard-linked something, which copies nothing that could be
+    /// compared.
+    pub moved_in_place: bool,
     /// Top-level source and destination paths actually changed by a copy or move.
     pub changed: Vec<PathBuf>,
     /// Confirmed moves of selected roots, including their actual destination names.
@@ -1651,23 +1669,13 @@ impl Operation {
         format!("{}\n{cause}", self.failed_text())
     }
 
-    /// What was done. `skipped` is the one of the [`OperationSelection`] that the operation
-    /// returned.
+    /// What was done, without a claim of verification, which [`Self::verified_text`] makes.
+    /// `skipped` is the one of the [`OperationSelection`] that the operation returned.
     pub fn completed_text(&self, skipped: Option<usize>) -> String {
         let moved = |paths: &[PathBuf]| paths.len() - skipped.unwrap_or(0);
         let text = match self {
             Self::Compress { paths, to, .. } => fl!(
                 "compressed",
-                items = paths.len(),
-                from = paths_parent_name(paths),
-                to = file_name(to)
-            ),
-            Self::Copy {
-                paths,
-                to,
-                verify: true,
-            } => fl!(
-                "copied-verified",
                 items = paths.len(),
                 from = paths_parent_name(paths),
                 to = file_name(to)
@@ -1689,17 +1697,6 @@ impl Operation {
             Self::Extract { paths, to, .. } => fl!(
                 "extracted",
                 items = paths.len(),
-                from = paths_parent_name(paths),
-                to = file_name(to)
-            ),
-            Self::Move {
-                paths,
-                to,
-                verify: true,
-                ..
-            } => fl!(
-                "moved-verified",
-                items = moved(paths),
                 from = paths_parent_name(paths),
                 to = file_name(to)
             ),
@@ -1740,11 +1737,55 @@ impl Operation {
             }
             Self::Verify { path, .. } => fl!("test-passed", name = file_name(path)),
         };
-        if skipped.is_some() {
-            fl!("completed-with-skipped", completed = text)
-        } else {
-            text
-        }
+        with_skipped(text, skipped)
+    }
+
+    /// What a copy or move with verification did, if there is something to tell about the
+    /// comparison. A move that renamed or linked all it moved has compared nothing.
+    pub fn verified_text(&self, done: &OperationSelection) -> Option<String> {
+        let (paths, to, moving) = match self {
+            Self::Copy {
+                paths,
+                to,
+                verify: true,
+            } => (paths, to, false),
+            Self::Move {
+                paths,
+                to,
+                verify: true,
+                ..
+            } => (paths, to, true),
+            _ => return None,
+        };
+        let (items, from, to) = (paths.len(), paths_parent_name(paths), file_name(to));
+        let (verified, left) = (done.verified, done.left_out);
+        let text = match (verified, left, done.moved_in_place) {
+            (0, 0, _) | (0, _, true) => return None,
+            (_, 0, true) => fl!(
+                "moved-partly-verified",
+                items = items,
+                from = from,
+                to = to,
+                verified = verified
+            ),
+            (_, 0, false) if moving => fl!("moved-verified", items = items, from = from, to = to),
+            (_, 0, false) => fl!("copied-verified", items = items, from = from, to = to),
+            _ if moving => fl!(
+                "moved-verified-left-out",
+                from = from,
+                to = to,
+                verified = verified,
+                left = left
+            ),
+            _ => fl!(
+                "copied-verified-left-out",
+                from = from,
+                to = to,
+                verified = verified,
+                left = left
+            ),
+        };
+        Some(with_skipped(text, done.skipped))
     }
 
     pub const fn show_progress_notification(&self) -> bool {
@@ -1776,20 +1817,8 @@ impl Operation {
             }
             // The folder shown afterwards does not tell that something stayed in the other one
             Self::Move { .. } if skipped.is_some() => Some(self.completed_text(skipped)),
-            // Whoever asked for verification is told how it went
-            Self::Copy { verify: true, .. } | Self::Move { verify: true, .. } => {
-                Some(self.completed_text(skipped))
-            }
             //TODO: more toasts
             _ => None,
-        }
-    }
-
-    /// Keep the claim of verification only if some file was compared: a move that renamed or
-    /// linked everything has copied nothing.
-    pub fn report_verified(&mut self, files: u64) {
-        if let Self::Copy { verify, .. } | Self::Move { verify, .. } = self {
-            *verify &= files > 0;
         }
     }
 

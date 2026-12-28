@@ -2519,6 +2519,141 @@ fn history_and_favorites_agree_on_a_folder_skipped_as_a_whole() {
     assert!(panel_shows(&app, &text));
 }
 
+/// With verification on, History counts the files that were compared and those left out, for
+/// each way a copy or move can go.
+#[test]
+fn history_counts_verified_files_and_those_left_out() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let other = crate::operation::test_support::dir_on_another_device(tmp.path());
+    let (near, far) = (tmp.path().join("near"), other.path().join("far"));
+    for dir in [&near, &far] {
+        fs::create_dir(dir).unwrap();
+    }
+    let mut app = app_in(tmp.path());
+    app.config.verify_copies = true;
+    let copy = ClipboardKind::Copy;
+    let cut = ClipboardKind::Cut { is_dnd: false };
+    let drag = ClipboardKind::Cut { is_dnd: true };
+    let kept = "Skipped items were kept in the source.";
+
+    // Each selection is pasted into a folder that has `clash.jpg` already
+    let cases = [
+        (
+            "photos-copied",
+            copy,
+            &far,
+            vec!["a.jpg", "b.jpg", "clash.jpg"],
+            "Finished copying from \"photos-copied\" to \"Backup\": 2 files verified, 1 file not copied"
+                .to_owned(),
+        ),
+        (
+            "photos-all-skipped",
+            copy,
+            &far,
+            vec!["clash.jpg"],
+            "Finished copying from \"photos-all-skipped\" to \"Backup\": 0 files verified, 1 file not copied"
+                .to_owned(),
+        ),
+        (
+            "photos-moved",
+            cut,
+            &far,
+            vec!["a.jpg", "clash.jpg"],
+            format!(
+                "Finished moving from \"photos-moved\" to \"Backup\": 1 file verified, 1 file not moved. {kept}"
+            ),
+        ),
+        (
+            "photos-dragged",
+            drag,
+            &far,
+            vec!["a.jpg", "clash.jpg"],
+            "Finished moving from \"photos-dragged\" to \"Backup\": 1 file verified, 1 file not moved"
+                .to_owned(),
+        ),
+        (
+            "photos-renamed",
+            cut,
+            &near,
+            vec!["a.jpg", "clash.jpg"],
+            format!("Moved 1 item from \"photos-renamed\" to \"Backup\". {kept}"),
+        ),
+        (
+            "photos-complete",
+            copy,
+            &far,
+            vec!["a.jpg", "b.jpg"],
+            "Copied and verified 2 items from \"photos-complete\" to \"Backup\"".to_owned(),
+        ),
+    ];
+    for (from, kind, drive, files, expected) in cases {
+        let (source, target) = (tmp.path().join(from), drive.join(from).join("Backup"));
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("clash.jpg"), "old").unwrap();
+        for file in &files {
+            fs::write(source.join(file), "new").unwrap();
+        }
+        let id = app.pending_operation_id;
+        let _queued = app.update(Message::PasteContents(
+            target.clone(),
+            ClipboardPaste {
+                kind,
+                paths: files.iter().map(|file| source.join(file)).collect(),
+            },
+        ));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let (performed, mut asked) = start(operation, controller);
+        if files.contains(&"clash.jpg") {
+            let Message::DialogPush(DialogPage::Replace { tx, .. }, _) = next_question(&mut asked)
+            else {
+                panic!("expected Replace question");
+            };
+            tx.try_send(ReplaceResult::Skip(false)).unwrap();
+        }
+        let selection = performed.join().unwrap().expect("the job finished");
+        let _ = app.update(Message::PendingComplete(id, selection));
+
+        let text = app.complete_operations[&id].1.clone();
+        assert_eq!(text.replace(['\u{2068}', '\u{2069}'], ""), expected);
+        assert!(panel_shows(&app, &text));
+        assert_eq!(fs::read(target.join("clash.jpg")).unwrap(), b"old");
+        if files.contains(&"clash.jpg") {
+            assert_eq!(fs::read(source.join("clash.jpg")).unwrap(), b"new");
+        }
+    }
+
+    // Selected on two drives, as in search results: one file is copied, the other only renamed
+    let target = near.join("Together");
+    fs::create_dir(&target).unwrap();
+    let paths = [near.join("one.jpg"), far.join("two.jpg")];
+    for path in &paths {
+        fs::write(path, "new").unwrap();
+    }
+    let id = app.pending_operation_id;
+    let _queued = app.update(Message::PasteContents(
+        target,
+        ClipboardPaste {
+            kind: cut,
+            paths: paths.to_vec(),
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let selection = start(operation, controller).0.join().unwrap().unwrap();
+    let _ = app.update(Message::PendingComplete(id, selection));
+    let text = fl!(
+        "moved-partly-verified",
+        items = 2,
+        from = fl!("unknown-folder"),
+        to = "Together",
+        verified = 1
+    );
+    assert!(panel_shows(&app, &text));
+    render_panel(&app, "history-verified-and-left-out.png");
+}
+
 /// A drag to another drive copies and leaves every original, so nothing may say that only the
 /// skipped file stayed.
 #[test]
@@ -2753,7 +2888,7 @@ fn verification_chosen_in_settings_keeps_the_source_of_a_changed_move() {
         let (id, _task) = paste(&mut app, kind, &source, &to);
         let done = perform(&app, id).unwrap();
         let _ = app.update(Message::PendingComplete(id, done));
-        let text = app.complete_operations[&id].0.completed_text(None);
+        let text = &app.complete_operations[&id].1;
         assert!(text.starts_with(&format!("{word} and verified ")), "{text}");
     }
     assert!(!source.exists());
@@ -2765,7 +2900,7 @@ fn verification_chosen_in_settings_keeps_the_source_of_a_changed_move() {
     let (id, _task) = paste(&mut app, cut, &near, &folder);
     let done = perform(&app, id).unwrap();
     let _ = app.update(Message::PendingComplete(id, done));
-    let text = app.complete_operations[&id].0.completed_text(None);
+    let text = &app.complete_operations[&id].1;
     assert!(!text.contains("verified"), "{text}");
     render(app.edit_history(), PANEL, "verify-history.png");
 }

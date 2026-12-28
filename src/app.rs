@@ -896,8 +896,8 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     operation_queue: OperationQueue,
     progress_trackers: BTreeMap<u64, ProgressTracker>,
-    /// Each with [`OperationSelection::skipped`]
-    complete_operations: BTreeMap<u64, (Operation, Option<usize>)>,
+    /// Each with the text that tells what was done
+    complete_operations: BTreeMap<u64, (Operation, String)>,
     failed_operations: BTreeMap<u64, (Operation, (f32, ControllerStatus), String)>,
     /// Jobs suspended at a password prompt, with their progress at that point.
     waiting_for_password: BTreeMap<u64, (Operation, f32)>,
@@ -1887,9 +1887,8 @@ impl App {
     ) -> Task<Message> {
         let mut commands = Vec::with_capacity(4 * completed.len());
         for (id, op_sel_pending) in completed {
-            op_sel.ignored.extend(op_sel_pending.ignored);
             if let Some((mut op, _)) = self.pending_operations.remove(&id) {
-                op.report_verified(op_sel_pending.verified);
+                let verified = op.verified_text(&op_sel_pending);
                 if matches!(op, Operation::Copy { .. } | Operation::Move { .. }) {
                     self.invalidate_folder_sizes(&op_sel_pending.changed);
                 } else {
@@ -1897,7 +1896,10 @@ impl App {
                     self.invalidate_folder_sizes(&op_sel_pending.selected);
                 }
                 // Show toast for some operations
-                if let Some(description) = op.toast(op_sel_pending.skipped) {
+                if let Some(description) = verified
+                    .clone()
+                    .or_else(|| op.toast(op_sel_pending.skipped))
+                {
                     if let Operation::Delete { ref paths } = op
                         && let Some(since) = op_sel_pending.trashed_since
                     {
@@ -1943,11 +1945,12 @@ impl App {
                 {
                     op = Operation::NewFile { path: path.clone() };
                 }
-                self.complete_operations
-                    .insert(id, (op, op_sel_pending.skipped));
+                let text = verified.unwrap_or_else(|| op.completed_text(op_sel_pending.skipped));
+                self.complete_operations.insert(id, (op, text));
             } else {
                 self.invalidate_folder_sizes(&op_sel_pending.selected);
             }
+            op_sel.ignored.extend(op_sel_pending.ignored);
             op_sel.selected.extend(op_sel_pending.selected);
         }
         Task::batch(commands)
@@ -2965,13 +2968,13 @@ impl App {
             .any(|(op, _)| !is_test(op))
         {
             let mut section = widget::settings::section().title(fl!("complete"));
-            for (op, skipped) in self
+            for (_, text) in self
                 .complete_operations
                 .values()
                 .rev()
                 .filter(|(op, _)| !is_test(op))
             {
-                section = section.add(widget::text::body(op.completed_text(*skipped)));
+                section = section.add(widget::text::body(text.clone()));
             }
             children.push(section.into());
         }

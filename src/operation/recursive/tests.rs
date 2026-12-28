@@ -3013,6 +3013,28 @@ async fn only_copied_files_count_as_verified() {
         .unwrap();
     assert!(!from.exists());
     assert_eq!(ctx.op_sel.verified, 0);
+    assert!(ctx.op_sel.moved_in_place);
+}
+
+/// The copy of the first item was compared, but the second one has its place now.
+#[test(compio::test)]
+async fn a_verified_copy_that_a_later_item_replaced_counts_as_left_out() {
+    let (tmp, dst) = (tempdir().unwrap(), tempdir().unwrap());
+    let to = dst.path().join("photo.jpg");
+    let pairs = ["June", "May"].map(|folder| {
+        let from = tmp.path().join(folder);
+        fs::write(&from, folder).unwrap();
+        (from, to.clone())
+    });
+
+    let mut ctx = verifying_context(Controller::default());
+    ctx.recursive_copy_or_move(pairs, Method::Copy)
+        .await
+        .ok()
+        .unwrap();
+
+    assert_eq!(fs::read(&to).unwrap(), b"May");
+    assert_eq!((ctx.op_sel.verified, ctx.op_sel.left_out), (1, 1));
 }
 
 #[test(compio::test)]

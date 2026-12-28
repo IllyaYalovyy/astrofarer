@@ -96,6 +96,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   of the same name in the searched folder. The Replace question shows the folder of the file.
 - Where a folder is chosen, as in "Move to...", clicking a pinned file or double-clicking a
   file in the list no longer starts the action.
+- With **Verify copied files** on, a copy or move in which files were skipped no longer says that
+  everything was verified. The message and the history give the number of files verified and the
+  number not copied or moved. If part of a move was only renamed, they say so.
 
 ## [1.18.3] - 2026-12-25
 

@@ -103,6 +103,8 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Settings -> turn on Verify copied files. Copy a disposable folder: the job says `Copying and
       verifying` and ends as `Copied and verified`. Move it to another device: the sources go only after
       their copies were compared. Cancel one while a large file is copied: its source stays.
+      Copy several files and Skip one at the Replace question: the message and History say how
+      many files were verified and how many were not copied.
 - [ ] Paste a disposable large file into its own folder. Open a second window while the copy runs:
       the copy is listed only in the first window. Paste the file into its own folder a second time
       while the first copy runs: the two copies have their own names and finish byte for byte.

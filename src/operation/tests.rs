@@ -1109,3 +1109,60 @@ async fn compressing_keeps_the_data_of_a_file_without_blocks()
     }
     Ok(())
 }
+
+/// The claim of verification for each outcome: files verified, files left out, and whether a move
+/// renamed something.
+#[test]
+fn verification_is_claimed_only_for_compared_files() {
+    let operation = |moving, verify| {
+        let paths = ["a", "b", "c"].map(|name| Path::new("/Camera").join(name));
+        let (paths, to) = (paths.to_vec(), PathBuf::from("/Backup"));
+        if moving {
+            Operation::Move {
+                paths,
+                to,
+                cross_device_copy: false,
+                verify,
+            }
+        } else {
+            Operation::Copy { paths, to, verify }
+        }
+    };
+    let (copy, cut) = (false, true);
+    for (moving, verified, left_out, moved_in_place, expected) in [
+        (copy, 3, 0, false, Some("Copied and verified 3 items from")),
+        (cut, 3, 0, false, Some("Moved and verified 3 items from")),
+        (copy, 0, 0, false, None),
+        (cut, 0, 0, true, None),
+        (cut, 0, 1, true, None),
+        (cut, 2, 0, true, Some("Moved 3 items from")),
+        (copy, 2, 1, false, Some("Finished copying from")),
+        (cut, 2, 1, false, Some("Finished moving from")),
+        (cut, 2, 1, true, Some("Finished moving from")),
+        (copy, 0, 3, false, Some("Finished copying from")),
+        (cut, 0, 3, false, Some("Finished moving from")),
+    ] {
+        let done = OperationSelection {
+            verified,
+            left_out,
+            moved_in_place,
+            ..Default::default()
+        };
+        let rest = match (moved_in_place, left_out, moving) {
+            (true, 0, _) => format!(": {verified} files verified, the rest moved without copying"),
+            (_, 0, _) => String::new(),
+            (.., left) => {
+                let (files, verb) = (
+                    if left_out == 1 { "file" } else { "files" },
+                    if left { "moved" } else { "copied" },
+                );
+                format!(": {verified} files verified, {left_out} {files} not {verb}")
+            }
+        };
+        let expected = expected.map(|start| format!("{start} \"Camera\" to \"Backup\"{rest}"));
+        let text = operation(moving, true).verified_text(&done);
+        let text = text.map(|text| text.replace(['\u{2068}', '\u{2069}'], ""));
+        assert_eq!(text, expected, "{done:?}");
+        assert_eq!(operation(moving, false).verified_text(&done), None);
+    }
+}
