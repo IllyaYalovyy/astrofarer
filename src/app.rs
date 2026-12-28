@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::scan::has_recents;
-use crate::trash::TrashItem;
+use crate::trash::{self, Trash, TrashExt, TrashItem};
 use cosmic::app::{self, Core, Task, context_drawer};
 use cosmic::cosmic_config::{self, ConfigSet};
 use cosmic::iced::clipboard::dnd::DndAction;
@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
-use std::time::{self, Duration, Instant};
+use std::time::{self, Duration, Instant, SystemTime};
 use std::{env, fmt, fs, io, process};
 use tokio::sync::{mpsc, watch};
 
@@ -81,7 +81,6 @@ use crate::split::{PaneFocus, Split};
 use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, Tab};
 use crate::tabs::Tabs;
 use crate::templates::Templates;
-use crate::trash::{Trash, TrashExt};
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
 use crate::{FxOrderMap, fl, home_dir, menu, mime_icon};
 
@@ -550,8 +549,8 @@ pub enum Message {
     ToggleFoldersFirst,
     ToggleShowHidden,
     Undo(usize),
-    UndoTrash(widget::ToastId, Arc<[PathBuf]>),
-    UndoTrashStart(Vec<TrashItem>),
+    UndoTrash(widget::ToastId, Arc<[PathBuf]>, SystemTime),
+    UndoTrashStart(Vec<TrashItem>, Vec<PathBuf>),
     WindowClose,
     WindowCloseRequested(window::Id),
     WindowMaximize(window::Id, bool),
@@ -1852,14 +1851,16 @@ impl App {
                 }
                 // Show toast for some operations
                 if let Some(description) = op.toast() {
-                    if let Operation::Delete { ref paths } = op {
+                    if let Operation::Delete { ref paths } = op
+                        && let Some(since) = op_sel_pending.trashed_since
+                    {
                         let paths: Arc<[PathBuf]> = Arc::from(paths.as_slice());
                         commands.push(
                             self.toasts
                                 .push(
                                     widget::toaster::Toast::new(description)
                                         .action(fl!("undo"), move |tid| {
-                                            Message::UndoTrash(tid, paths.clone())
+                                            Message::UndoTrash(tid, paths.clone(), since)
                                         }),
                                 )
                                 .map(cosmic::Action::App),
@@ -1992,7 +1993,7 @@ impl App {
                         let Operation::Extract { progress, .. } = &mut op else {
                             unreachable!();
                         };
-                        *progress = resume;
+                        *progress = *resume;
                         self.waiting_for_password
                             .insert(id, (op, controller.progress()));
                         tasks.push(self.dialog_pages.push_back(
@@ -5515,7 +5516,10 @@ impl Application for App {
                     }
                 }
                 if !trash_items.is_empty() {
-                    return self.operation(Operation::Restore { items: trash_items });
+                    return self.operation(Operation::Restore {
+                        items: trash_items,
+                        missing: Vec::new(),
+                    });
                 }
             }
             Message::ScrollTab(entity, scroll_speed) => {
@@ -6059,37 +6063,24 @@ impl Application for App {
                 }
             }
             Message::Undo(_id) => {}
-            Message::UndoTrash(id, recently_trashed) => {
+            Message::UndoTrash(id, recently_trashed, since) => {
                 self.toasts.remove(id);
 
-                let mut paths = Vec::with_capacity(recently_trashed.len());
-                let icon_sizes = self.config.tab.icon_sizes;
-
                 return cosmic::task::future(async move {
-                    match tokio::task::spawn_blocking(move || Location::Trash.scan(icon_sizes))
+                    let entries = tokio::task::spawn_blocking(Trash::list)
                         .await
-                    {
-                        Ok((_parent_item_opt, items)) => {
-                            for path in &*recently_trashed {
-                                for item in &items {
-                                    if let ItemMetadata::Trash { ref entry, .. } = item.metadata
-                                        && &entry.original_path == path
-                                    {
-                                        paths.push(entry.clone());
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            log::warn!("failed to rescan: {err}");
-                        }
-                    }
-
-                    Message::UndoTrashStart(paths)
+                        .map_err(crate::err_str)
+                        .flatten()
+                        .unwrap_or_else(|err| {
+                            log::warn!("failed to list trash: {err}");
+                            Vec::new()
+                        });
+                    let (items, missing) = trash::just_trashed(entries, &recently_trashed, since);
+                    Message::UndoTrashStart(items, missing)
                 });
             }
-            Message::UndoTrashStart(items) => {
-                return self.operation(Operation::Restore { items });
+            Message::UndoTrashStart(items, missing) => {
+                return self.operation(Operation::Restore { items, missing });
             }
             Message::WindowClose => {
                 if let Some(window_id) = self.core.main_window_id() {

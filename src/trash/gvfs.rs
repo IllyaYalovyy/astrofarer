@@ -1,10 +1,11 @@
+use gio::glib::translate::ToGlibPtr;
 use gio::prelude::*;
 use mime_guess::mime;
-use std::ffi::OsString;
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::config::IconSizes;
 use crate::err_str;
@@ -60,6 +61,27 @@ pub fn original_path_for_trash_child(p: &Path) -> Option<PathBuf> {
         result.push(rel);
     }
     Some(result)
+}
+
+/// The bytes of a byte string attribute. GIO's string form of it escapes every byte outside
+/// printable ASCII, and the binding's byte string getter assumes UTF-8, which a path need not be.
+fn byte_string(info: &gio::FileInfo, attribute: &CStr) -> Option<OsString> {
+    // SAFETY: GIO returns null or a string owned by `info`, which is copied while `info` lives.
+    unsafe {
+        let value = gio::ffi::g_file_info_get_attribute_byte_string(
+            info.to_glib_none().0,
+            attribute.as_ptr(),
+        );
+        (!value.is_null()).then(|| OsStr::from_bytes(CStr::from_ptr(value).to_bytes()).to_owned())
+    }
+}
+
+/// The instant of a deletion date, which Trash stores as local clock time. A time that the clock
+/// showed twice is taken as its second occurrence, so that no entry seems older than it is and
+/// Undo does not pass over a file deleted in the repeated hour.
+fn deletion_time(date: &str, zone: jiff::tz::TimeZone) -> Result<SystemTime, jiff::Error> {
+    let local = jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", date)?;
+    Ok(zone.to_ambiguous_zoned(local).later()?.timestamp().into())
 }
 
 pub fn trash_file() -> gio::File {
@@ -212,9 +234,7 @@ impl TrashExt for Trash {
                 }
             };
 
-            let Some(original_path) = info
-                .attribute_as_string(gio::FILE_ATTRIBUTE_TRASH_ORIG_PATH)
-                .map(PathBuf::from)
+            let Some(original_path) = byte_string(&info, c"trash::orig-path").map(PathBuf::from)
             else {
                 log::error!(
                     "trash item {} does not have {} attribute",
@@ -231,26 +251,10 @@ impl TrashExt for Trash {
             let mut time_deleted = None;
             match info.attribute_as_string(gio::FILE_ATTRIBUTE_TRASH_DELETION_DATE) {
                 Some(deletion_date) => {
-                    match jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", &deletion_date) {
-                        Ok(dt) => {
-                            match dt.to_zoned(jiff::tz::TimeZone::system()).and_then(|zoned| {
-                                (zoned - jiff::Zoned::UNIX_EPOCH).total(jiff::Unit::Second)
-                            }) {
-                                Ok(ok) => {
-                                    time_deleted =
-                                        Some(SystemTime::UNIX_EPOCH + Duration::from_secs_f64(ok));
-                                }
-                                Err(err) => {
-                                    log::error!(
-                                        "failed to convert deletion date {}: {}",
-                                        deletion_date,
-                                        err
-                                    );
-                                }
-                            }
-                        }
+                    match deletion_time(&deletion_date, jiff::tz::TimeZone::system()) {
+                        Ok(time) => time_deleted = Some(time),
                         Err(err) => {
-                            log::error!("failed to parse deletion date {}: {}", deletion_date, err);
+                            log::error!("failed to read deletion date {}: {}", deletion_date, err);
                         }
                     }
                 }
@@ -374,6 +378,65 @@ impl TrashExt for Trash {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operation::{Controller, Operation};
+    use crate::trash::just_trashed;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    fn entry(original_path: &str, stored_as: &str, deleted: u64) -> TrashItem {
+        TrashItem {
+            file: gio::File::for_path(stored_as),
+            name: OsString::from("a.txt"),
+            original_path: PathBuf::from(original_path),
+            size: TrashItemSize::Bytes(0),
+            time_deleted: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(deleted)),
+        }
+    }
+
+    #[test]
+    fn undo_takes_the_entry_just_deleted_in_either_listing_order() {
+        let old = entry("/home/u/a.txt", "/trash/a.txt", 100);
+        let new = entry("/home/u/a.txt", "/trash/a.2.txt", 200);
+        let other = entry("/home/u/b.txt", "/trash/b.txt", 200);
+        let paths = [PathBuf::from("/home/u/a.txt"), "/home/u/b.txt".into()];
+        // The delete began within the second the entries are dated
+        let since = SystemTime::UNIX_EPOCH + Duration::from_millis(200_900);
+
+        for entries in [
+            vec![old.clone(), new.clone(), other.clone()],
+            vec![other.clone(), new.clone(), old.clone()],
+        ] {
+            assert_eq!(
+                just_trashed(entries, &paths, since),
+                (vec![new.clone(), other.clone()], Vec::new())
+            );
+        }
+
+        // Both are recent enough: the newer one wins
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs(50);
+        for entries in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+            assert_eq!(
+                just_trashed(entries.into(), &paths[..1], since).0,
+                std::slice::from_ref(&new)
+            );
+        }
+    }
+
+    #[test]
+    fn undo_does_not_take_an_entry_older_than_the_delete() {
+        let old = entry("/home/u/a.txt", "/trash/a.txt", 100);
+        let path = PathBuf::from("/home/u/a.txt");
+
+        assert_eq!(
+            just_trashed(
+                vec![old],
+                std::slice::from_ref(&path),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(200),
+            ),
+            (Vec::new(), vec![path])
+        );
+    }
 
     #[test]
     fn a_trashed_folder_with_a_non_ascii_name_gives_the_original_path_of_its_child() {
@@ -392,5 +455,63 @@ mod tests {
             original_path_for_trash_child(&child),
             Some(PathBuf::from("/home/u/нота #1/sub/a.txt"))
         );
+    }
+
+    #[test]
+    fn undo_finds_a_file_deleted_in_the_hour_the_clock_repeats() {
+        let zone = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        // 02:30 for the second time, after summer time has ended
+        let since: jiff::Timestamp = "2026-10-25T01:30:00Z".parse().unwrap();
+        let path = PathBuf::from("/home/u/a.txt");
+        let mut deleted = entry("/home/u/a.txt", "/trash/a.txt", 0);
+        deleted.time_deleted = Some(deletion_time("2026-10-25T02:30:00", zone).unwrap());
+
+        assert_eq!(
+            just_trashed(vec![deleted.clone()], &[path], since.into()),
+            (vec![deleted], Vec::new())
+        );
+    }
+
+    #[test_log::test(compio::test)]
+    async fn restoring_brings_back_what_it_can_and_names_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries: Vec<TrashItem> = ["taken.txt", "free.txt"]
+            .into_iter()
+            .map(|name| {
+                let stored = dir.path().join(format!("stored-{name}"));
+                fs::write(&stored, "deleted").unwrap();
+                let original = dir.path().join(name);
+                entry(original.to_str().unwrap(), stored.to_str().unwrap(), 0)
+            })
+            .collect();
+        fs::write(dir.path().join("taken.txt"), "appeared since").unwrap();
+        let (tx, _rx) = cosmic::iced::futures::channel::mpsc::channel(1);
+
+        let controller = Controller::default();
+
+        let error = Operation::Restore {
+            items: entries,
+            missing: vec![dir.path().join("gone.txt")],
+        }
+        .perform(&Arc::new(Mutex::new(tx)), controller.clone())
+        .await
+        .unwrap_err();
+
+        // Otherwise the window takes the job for cancelled and shows no error
+        assert!(controller.is_failed());
+        let text = error.to_string();
+        assert!(
+            text.contains("gone.txt") && text.contains("taken.txt"),
+            "{text}"
+        );
+        assert!(!text.contains("free.txt"), "{text}");
+        assert_eq!(
+            error.selection.unwrap().selected,
+            [dir.path().join("free.txt")]
+        );
+        let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("taken.txt"), "appeared since");
+        assert_eq!(read("stored-taken.txt"), "deleted");
+        assert_eq!(read("free.txt"), "deleted");
     }
 }

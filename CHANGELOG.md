@@ -41,6 +41,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Undo after moving files to Trash brings back exactly those files, not an older one of
+  the same name deleted earlier, also for names with letters outside ASCII. Restoring
+  now carries on past a file that cannot come back and names it.
 - `content:"two words"` also finds the words where a line ends between them, as in most
   PDF files, and words written with joined letters (ﬁ, ﬂ) or a typographic apostrophe.
 - The status bar shows the available space together with the size of the drive, as in

@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::config::IconSizes;
 use crate::item::{Item, SearchItem};
@@ -49,6 +51,43 @@ pub trait TrashExt {
     fn scan(_sizes: IconSizes) -> Vec<Item>;
 
     fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _query: &SearchQuery);
+}
+
+/// Choose what undoing a move to Trash puts back: for each of `paths`, the entry deleted from
+/// there last, but none deleted before `since`, when the move began. Also returns the paths
+/// that have no such entry.
+pub fn just_trashed(
+    entries: Vec<TrashItem>,
+    paths: &[PathBuf],
+    since: SystemTime,
+) -> (Vec<TrashItem>, Vec<PathBuf>) {
+    // Trash records deletion dates in whole seconds
+    let since = since
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(since, |age| {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(age.as_secs())
+        });
+
+    let mut newest = HashMap::<PathBuf, TrashItem>::new();
+    for entry in entries {
+        if entry.time_deleted.is_some_and(|time| time >= since)
+            && newest
+                .get(&entry.original_path)
+                .is_none_or(|other| other.time_deleted < entry.time_deleted)
+        {
+            newest.insert(entry.original_path.clone(), entry);
+        }
+    }
+
+    let mut found = Vec::with_capacity(paths.len());
+    let mut missing = Vec::new();
+    for path in paths {
+        match newest.remove(path) {
+            Some(entry) => found.push(entry),
+            None => missing.push(path.clone()),
+        }
+    }
+    (found, missing)
 }
 
 fn is_trash_root(root: &Path) -> bool {

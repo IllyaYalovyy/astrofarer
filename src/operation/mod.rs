@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use zip::AesMode::Aes256;
 
@@ -1170,11 +1171,13 @@ fn item_label(paths: &[PathBuf]) -> String {
     label_with_others(&file_name(first), paths.len())
 }
 
-fn trash_item_label(items: &[TrashItem]) -> String {
-    let Some(first) = items.first() else {
-        return fl!("unknown-folder");
+fn trash_item_label(items: &[TrashItem], missing: &[PathBuf]) -> String {
+    let name = match (items.first(), missing.first()) {
+        (Some(item), _) => item.name.to_string_lossy().into_owned(),
+        (None, Some(path)) => file_name(path).into_owned(),
+        (None, None) => return fl!("unknown-folder"),
     };
-    label_with_others(&first.name.to_string_lossy(), items.len())
+    label_with_others(&name, items.len() + missing.len())
 }
 
 fn label_with_others(name: &str, count: usize) -> String {
@@ -1217,6 +1220,8 @@ pub struct OperationSelection {
     pub changed: Vec<PathBuf>,
     /// Confirmed moves of selected roots, including their actual destination names.
     pub moved: Vec<(PathBuf, PathBuf)>,
+    /// When a move to Trash began, so that undoing it can tell its entries from older ones.
+    pub trashed_since: Option<SystemTime>,
 }
 
 /// In-memory progress of an extraction batch waiting for a password.
@@ -1308,6 +1313,8 @@ pub enum Operation {
     /// Restore a path from the trash
     Restore {
         items: Vec<TrashItem>,
+        /// Paths that were to be restored and have no entry in Trash.
+        missing: Vec<PathBuf>,
     },
     /// Set executable and launch
     SetExecutableAndLaunch {
@@ -1330,7 +1337,7 @@ pub enum OperationErrorType {
     Generic(String),
     PasswordRequired,
     /// The unfinished extraction batch and its published outputs.
-    ExtractPasswordRequired(ExtractionProgress),
+    ExtractPasswordRequired(Box<ExtractionProgress>),
     /// A failure or cancellation that could not remove its temporary data. The message names
     /// what remains, so it is shown even after a cancellation.
     LeftBehind {
@@ -1485,7 +1492,9 @@ impl Operation {
                 fl!("renaming", from = file_name(from), to = file_name(to))
             }
             Self::RemoveFromRecents { paths } => fl!("removing-from-recents", items = paths.len()),
-            Self::Restore { items } => fl!("restoring", items = items.len(), progress = progress()),
+            Self::Restore { items, .. } => {
+                fl!("restoring", items = items.len(), progress = progress())
+            }
             Self::SetExecutableAndLaunch { path } => {
                 fl!("setting-executable-and-launching", name = file_name(path))
             }
@@ -1568,8 +1577,8 @@ impl Operation {
             Self::Extract { paths, .. }
             | Self::PermanentlyDelete { paths }
             | Self::RemoveFromRecents { paths } => item_label(paths),
-            Self::DeleteTrash { items } => trash_item_label(items),
-            Self::Restore { items } => trash_item_label(items),
+            Self::DeleteTrash { items } => trash_item_label(items, &[]),
+            Self::Restore { items, missing } => trash_item_label(items, missing),
             Self::EmptyTrash => String::new(),
             Self::NewFile { path }
             | Self::NewFolder { path }
@@ -1710,7 +1719,7 @@ impl Operation {
             Self::PermanentlyDelete { paths } => fl!("permanently-deleted", items = paths.len()),
             Self::RemoveFromRecents { paths } => fl!("removed-from-recents", items = paths.len()),
             Self::Rename { from, to } => fl!("renamed", from = file_name(from), to = file_name(to)),
-            Self::Restore { items } => fl!("restored", items = items.len()),
+            Self::Restore { items, .. } => fl!("restored", items = items.len()),
             Self::SetExecutableAndLaunch { path } => {
                 fl!("set-executable-and-launched", name = file_name(path))
             }
@@ -1860,6 +1869,7 @@ impl Operation {
                 copy_or_move(paths, to, Method::Copy, verify, msg_tx, controller).await
             }
             Self::Delete { paths } => {
+                let since = SystemTime::now();
                 let total = paths.len();
                 for (i, path) in paths.into_iter().enumerate() {
                     controller
@@ -1875,7 +1885,10 @@ impl Operation {
                         .map_err(wrap_compio_spawn_error)?
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                 }
-                Ok(OperationSelection::default())
+                Ok(OperationSelection {
+                    trashed_since: Some(since),
+                    ..OperationSelection::default()
+                })
             }
             Self::DeleteTrash { items } => {
                 let controller_clone = controller.clone();
@@ -2008,10 +2021,10 @@ impl Operation {
                                         ) {
                                             error.kind =
                                                 OperationErrorType::ExtractPasswordRequired(
-                                                    ExtractionProgress {
+                                                    Box::new(ExtractionProgress {
                                                         next_archive: i,
                                                         selection: op_sel,
-                                                    },
+                                                    }),
                                                 );
                                         }
                                         return Err(error);
@@ -2169,9 +2182,13 @@ impl Operation {
             }
             .await
             .map_err(wrap_compio_spawn_error)?,
-            Self::Restore { items } => {
+            Self::Restore { items, missing } => {
                 let total = items.len();
                 let mut paths = Vec::with_capacity(total);
+                let mut failures: Vec<String> = missing
+                    .iter()
+                    .map(|path| fl!("restore-not-in-trash", name = file_name(path)))
+                    .collect();
                 for (i, item) in items.into_iter().enumerate() {
                     controller
                         .check()
@@ -2181,18 +2198,32 @@ impl Operation {
                     controller.set_progress((i as f32) / (total as f32));
                     controller.set_files(i as u64, total as u64, Some(item.original_path.clone()));
 
-                    paths.push(item.original_path.clone());
+                    let path = item.original_path.clone();
 
-                    compio::runtime::spawn_blocking(|| Trash::restore(item))
+                    match compio::runtime::spawn_blocking(|| Trash::restore(item))
                         .await
                         .map_err(wrap_compio_spawn_error)?
-                        .map_err(|e| OperationError::from_err(e, &controller))?;
+                    {
+                        Ok(()) => paths.push(path),
+                        // One file that cannot come back must not keep the others in Trash
+                        Err(reason) => failures.push(fl!(
+                            "restore-failed",
+                            name = file_name(&path),
+                            reason = reason
+                        )),
+                    }
                 }
-                Ok(OperationSelection {
-                    ignored: Vec::new(),
+                let selection = OperationSelection {
                     selected: paths,
                     ..OperationSelection::default()
-                })
+                };
+                if failures.is_empty() {
+                    Ok(selection)
+                } else {
+                    let mut error = OperationError::from_err(failures.join("\n"), &controller);
+                    error.selection = Some(Box::new(selection));
+                    Err(error)
+                }
             }
             Self::SetExecutableAndLaunch { path } => {
                 controller

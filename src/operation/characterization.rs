@@ -25,8 +25,8 @@ use super::reader::throttle::Throttle;
 use super::test_support::case_insensitive_drive;
 use super::test_support::dir_on_another_device;
 use super::{
-    Controller, ExtractionProgress, Operation, OperationError, OperationErrorType,
-    OperationSelection, Password, ReplaceResult,
+    Controller, Operation, OperationError, OperationErrorType, OperationSelection, Password,
+    ReplaceResult,
 };
 use crate::app::{DialogPage, Message};
 use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
@@ -3351,12 +3351,9 @@ async fn encrypted_7z_requires_its_password_to_extract() {
         assert!(matches!(
             outcome.result,
             Err(OperationError {
-                kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
-                    next_archive: 0,
-                    ..
-                }),
+                kind: OperationErrorType::ExtractPasswordRequired(progress),
                 ..
-            })
+            }) if progress.next_archive == 0
         ));
         assert!(snapshot(&out).is_empty());
     }
@@ -3435,23 +3432,17 @@ async fn zip_with_password_requires_that_password_to_extract() {
     assert!(matches!(
         missing.result,
         Err(OperationError {
-            kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
-                next_archive: 0,
-                ..
-            }),
+            kind: OperationErrorType::ExtractPasswordRequired(progress),
             ..
-        })
+        }) if progress.next_archive == 0
     ));
     let wrong = perform(extract_op(&archive, &out, Some("wrong"))).await;
     assert!(matches!(
         wrong.result,
         Err(OperationError {
-            kind: OperationErrorType::ExtractPasswordRequired(ExtractionProgress {
-                next_archive: 0,
-                ..
-            }),
+            kind: OperationErrorType::ExtractPasswordRequired(progress),
             ..
-        })
+        }) if progress.next_archive == 0
     ));
 
     assert!(snapshot(&out).is_empty());
