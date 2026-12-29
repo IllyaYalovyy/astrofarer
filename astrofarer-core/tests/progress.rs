@@ -26,6 +26,7 @@ fn snapshot_is_shared_with_clones_and_leaves_the_fraction_alone() {
         files_done: 1,
         total_files: Some(3),
         current_path: Some(PathBuf::from("/a/b")),
+        verifying: None,
     });
     let seen = observer.snapshot();
     assert_eq!(seen.bytes_done, 10);

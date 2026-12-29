@@ -183,13 +183,22 @@ pub(crate) mod throttle {
             .cloned()
     }
 
+    /// Bytes an operation has written, and those it has compared of the current file.
+    fn work_done(controller: &Controller) -> u64 {
+        let snapshot = controller.snapshot();
+        snapshot.bytes_done
+            + snapshot
+                .verifying
+                .map_or(0, |verifying| verifying.bytes_done)
+    }
+
     pub(super) fn wait(controller: &Controller) {
         let Some(entry) = find(controller) else {
             return;
         };
         std::thread::sleep(entry.delay);
         entry.passed.fetch_add(1, Ordering::SeqCst);
-        while controller.snapshot().bytes_done >= entry.held_at.load(Ordering::SeqCst)
+        while work_done(controller) >= entry.held_at.load(Ordering::SeqCst)
             && !controller.is_cancelled()
         {
             std::thread::sleep(Duration::from_millis(1));

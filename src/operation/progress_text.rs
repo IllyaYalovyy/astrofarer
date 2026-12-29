@@ -203,13 +203,19 @@ pub struct ProgressText {
     /// `12 of 340 files`
     pub files: Option<String>,
     pub rates: RateText,
+    /// `Verifying: 1.2 GB of 4.0 GB`, for the current item only.
+    pub verifying: Option<String>,
     /// Name of the item being processed.
     pub item: Option<String>,
 }
 
 impl ProgressText {
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_none() && self.files.is_none() && self.rates.is_empty() && self.item.is_none()
+        self.bytes.is_none()
+            && self.files.is_none()
+            && self.rates.is_empty()
+            && self.verifying.is_none()
+            && self.item.is_none()
     }
 }
 
@@ -256,6 +262,18 @@ pub fn progress_text(
                 total = total
             )
         });
+    let verifying = snapshot.verifying.map(|verifying| {
+        fl!(
+            "progress-verifying",
+            done = format_size(verifying.bytes_done),
+            total = format_size(verifying.total_bytes)
+        )
+    });
+    // With all bytes copied, the speed would only sink to zero while the last file is compared
+    let only_verifying = snapshot.verifying.is_some()
+        && snapshot
+            .total_bytes
+            .is_some_and(|total| snapshot.bytes_done >= total);
     let item = snapshot
         .current_path
         .as_deref()
@@ -265,7 +283,8 @@ pub fn progress_text(
     ProgressText {
         bytes,
         files,
-        rates: rate_text(rates, status, is_finished(snapshot)),
+        rates: rate_text(rates, status, is_finished(snapshot) || only_verifying),
+        verifying,
         item,
     }
 }
@@ -433,6 +452,7 @@ mod tests {
     use super::*;
     use astrofarer_core::controller::ControllerState;
     use astrofarer_core::estimator::ManualClock;
+    use astrofarer_core::progress::Verifying;
     use std::path::PathBuf;
 
     /// Messages wrap placeables in Unicode isolation marks, which are not part of what is said.
@@ -503,6 +523,7 @@ mod tests {
             files_done,
             total_files: Some(2),
             current_path: Some(PathBuf::from("a")),
+            verifying: None,
         };
         // Only the item is known while the work is being looked over
         let opened = ProgressSnapshot {
@@ -567,6 +588,7 @@ mod tests {
             files_done: files,
             total_files,
             current_path: Some(PathBuf::from("/data/video.mkv")),
+            verifying: None,
         }
     }
 
@@ -603,6 +625,31 @@ mod tests {
         );
         assert_eq!(text.rates.paused, None);
         assert_eq!(text.item.as_deref(), Some("video.mkv"));
+    }
+
+    #[test]
+    fn verifying_the_last_file_has_its_own_amount_beside_the_totals() {
+        let copied = snapshot(4_000_000, Some(4_000_000), 0, Some(1));
+        let verifying = ProgressSnapshot {
+            verifying: Some(Verifying {
+                bytes_done: 1_000_000,
+                total_bytes: 4_000_000,
+            }),
+            ..copied.clone()
+        };
+        let text = |snapshot| progress_text(snapshot, &Rates::default(), ControllerState::Running);
+
+        assert_eq!(
+            text(&verifying).verifying.map(plain).as_deref(),
+            Some("Verifying: 1.0 MB of 4.0 MB")
+        );
+        assert_eq!(
+            ProgressText {
+                verifying: None,
+                ..text(&verifying)
+            },
+            text(&copied)
+        );
     }
 
     #[test]

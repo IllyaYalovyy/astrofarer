@@ -518,6 +518,7 @@ fn report_archive_progress(
         files_done: files_done as u64,
         total_files: Some(total_files as u64),
         current_path: Some(path.to_path_buf()),
+        verifying: None,
     });
 }
 

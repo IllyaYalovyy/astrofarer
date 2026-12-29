@@ -1141,6 +1141,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
                 files_done: i as u64,
                 total_files: Some(total_files as u64),
                 current_path: Some(outpath.clone()),
+                verifying: None,
             });
         };
         report(entry_start);
@@ -1442,6 +1443,7 @@ fn sevenz_extract<R: Read + io::Seek>(
                 files_done,
                 total_files: Some(total_files),
                 current_path: Some(outpath.clone()),
+                verifying: None,
             });
             controller.set_progress(bytes_done as f32 / total_bytes.max(1) as f32);
         };

@@ -162,6 +162,7 @@ fn snapshot_reads_never_see_a_half_written_update() {
                         files_done: step,
                         total_files: Some(3),
                         current_path: None,
+                        verifying: None,
                     });
                     writer.set_progress(step as f32 / 3.0);
                 }

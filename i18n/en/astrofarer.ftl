@@ -313,6 +313,7 @@ progress-files = {$done} of {$total} {$total ->
         [one] file
         *[other] files
     }
+progress-verifying = Verifying: {$done} of {$total}
 progress-speed = {$speed}/s
 time-left-under-minute = less than a minute left
 time-left-minutes = about {$minutes} min left

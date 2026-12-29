@@ -152,6 +152,7 @@ impl Controller {
             files_done,
             total_files: Some(total_files),
             current_path,
+            verifying: None,
         });
     }
 

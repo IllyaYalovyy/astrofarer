@@ -51,9 +51,10 @@ fn rate_row<'a>(text: RateText) -> Element<'a, Message> {
         .unwrap_or_else(|| widget::space::vertical().height(0).into())
 }
 
-/// The lines under the title of an operation in the operations panel.
-fn progress_detail<'a>(text: ProgressText) -> Element<'a, Message> {
-    let mut lines = widget::column::with_capacity(3);
+/// The lines under the title of an operation in the operations panel. An operation that
+/// `verifies` keeps the last line free between comparisons, so that nothing moves with each file.
+fn progress_detail<'a>(text: ProgressText, verifies: bool) -> Element<'a, Message> {
+    let mut lines = widget::column::with_capacity(4);
     if let Some(row) = detail_cells(text.bytes, text.files) {
         lines = lines.push(row);
     }
@@ -62,6 +63,9 @@ fn progress_detail<'a>(text: ProgressText) -> Element<'a, Message> {
     }
     if let Some(item) = text.item {
         lines = lines.push(detail_line(item));
+    }
+    if verifies {
+        lines = lines.push(detail_line(text.verifying.unwrap_or_default()));
     }
     lines.into()
 }
@@ -135,7 +139,14 @@ pub fn pending_row<'a>(
         );
     }
 
-    column.push(controls).push(progress_detail(detail)).into()
+    let verifies = matches!(
+        op,
+        Operation::Copy { verify: true, .. } | Operation::Move { verify: true, .. }
+    );
+    column
+        .push(controls)
+        .push(progress_detail(detail, verifies))
+        .into()
 }
 
 fn cancel_button<'a>(id: u64) -> Element<'a, Message> {

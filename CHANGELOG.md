@@ -38,6 +38,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [README](README.md#add-your-own-tools). They are the entries already offered in the context
   menu, which can now also use the current folder (`%d`), start in it, name a file more than
   once, and show a message when they cannot be started.
+- With **Verify copied files** on, the operations panel shows how much of the current file has been
+  compared with its original, as in `Verifying: 1.2 GB of 4.0 GB`.
 
 ### Fixed
 

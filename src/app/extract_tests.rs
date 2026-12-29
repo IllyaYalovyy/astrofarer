@@ -1074,6 +1074,196 @@ fn footer_shows(app: &App, text: &str, name: &str) {
     }
 }
 
+/// Held half way through the comparison of a moved file. Renders go to `KTASK_ARTIFACT_DIR`.
+#[test]
+fn verifying_shows_its_amount_and_can_be_paused_and_cancelled() {
+    use crate::clipboard::{ClipboardKind, ClipboardPaste};
+    use crate::operation::ControllerStatus;
+    use crate::operation::reader::throttle::Throttle;
+
+    const LEN: u64 = 4 * 1024 * 1024;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let amount = |bytes| {
+        fl!(
+            "progress-verifying",
+            done = crate::format_size(bytes),
+            total = crate::format_size(LEN)
+        )
+    };
+    let wait_until = |what: &str, reached: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !reached() {
+            assert!(start.elapsed() < Duration::from_secs(30), "never {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    for cancel in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = crate::operation::test_support::dir_on_another_device(tmp.path());
+        let source = tmp.path().join("video.bin");
+        fs::write(&source, vec![7; LEN as usize]).unwrap();
+        let throttle = Throttle::holding(tmp.path(), LEN + LEN / 4);
+
+        let mut app = app_in(tmp.path());
+        app.config.verify_copies = true;
+        let id = app.pending_operation_id;
+        // The unrun task owns the primary controller: dropping it would cancel the job
+        let _task = app.update(Message::PasteContents(
+            other.path().to_path_buf(),
+            ClipboardPaste {
+                kind: ClipboardKind::Cut { is_dnd: false },
+                paths: vec![source.clone()],
+            },
+        ));
+        let (operation, controller) = app.pending_operations[&id].clone();
+        let job = controller.clone();
+        let worker = std::thread::spawn(move || {
+            let (tx, _rx) = mpsc::channel(1);
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), job))
+        });
+        let compared = || controller.snapshot().verifying.map(|it| it.bytes_done);
+
+        for part in [LEN / 4, LEN / 2] {
+            throttle.hold_at(LEN + part);
+            wait_until("compared that far", &|| compared() == Some(part));
+            let _ = app.update(Message::ProgressTick);
+            panel_text(&app, &amount(part));
+            // All is copied, and the file is not done
+            assert_eq!(controller.snapshot().bytes_done, LEN);
+            assert_eq!(controller.snapshot().files_done, 0);
+            render_panel(&app, &format!("verifying-{}-percent.png", part * 100 / LEN));
+        }
+
+        let pause = click_below_title(&app, id, 72.0, PANEL.height).expect("a pause button");
+        assert!(matches!(pause, Message::PendingPause(_, true)));
+        let _ = app.update(pause);
+        throttle.hold_at(u64::MAX);
+        wait_until("paused", &|| {
+            controller.status() == ControllerStatus::Paused
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(compared(), Some(LEN / 2), "compared on while paused");
+        let _ = app.update(Message::ProgressTick);
+        panel_text(&app, &amount(LEN / 2));
+        render_panel(&app, "verifying-paused.png");
+
+        let from_right = if cancel { 36.0 } else { 72.0 };
+        let click = click_below_title(&app, id, from_right, PANEL.height).expect("a button");
+        let _ = app.update(click);
+        let result = worker.join().unwrap();
+        let copy = other.path().join("video.bin");
+        if cancel {
+            assert!(result.is_err());
+            assert_eq!(fs::read(&source).unwrap(), vec![7; LEN as usize]);
+            assert!(!copy.exists(), "the copy is removed");
+        } else {
+            assert_eq!(result.unwrap().verified, 1);
+            assert_eq!(fs::read(&copy).unwrap(), vec![7; LEN as usize]);
+            assert!(!source.exists());
+        }
+    }
+}
+
+/// The speed and time left are those of the whole job, so they stay, at their place, while one
+/// of its files is compared.
+#[test]
+fn verifying_one_of_many_files_leaves_the_speed_and_time_left_in_place() {
+    use crate::clipboard::{ClipboardKind, ClipboardPaste};
+    use crate::operation::progress_text::rate_text;
+    use crate::operation::reader::throttle::Throttle;
+
+    const LEN: u64 = 1024 * 1024;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, target) = (tmp.path().join("source"), tmp.path().join("target"));
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let paths: Vec<_> = (0..3).map(|n| source.join(format!("{n}.jpg"))).collect();
+    for path in &paths {
+        fs::write(path, vec![7; LEN as usize]).unwrap();
+    }
+    let throttle = Throttle::holding(&source, LEN / 4);
+
+    let mut app = app_in(tmp.path());
+    app.config.verify_copies = true;
+    let id = app.pending_operation_id;
+    // The unrun task owns the primary controller: dropping it would cancel the job
+    let _task = app.update(Message::PasteContents(
+        target.clone(),
+        ClipboardPaste {
+            kind: ClipboardKind::Copy,
+            paths,
+        },
+    ));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let job = controller.clone();
+    let worker = std::thread::spawn(move || {
+        let (tx, _rx) = mpsc::channel(1);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), job))
+    });
+    // Both the bytes copied and those compared of the current file
+    let hold_at = |app: &mut App, copied, compared: Option<u64>| {
+        throttle.hold_at(copied + compared.unwrap_or(0));
+        let start = std::time::Instant::now();
+        loop {
+            let snapshot = controller.snapshot();
+            if snapshot.bytes_done == copied
+                && snapshot.verifying.map(|it| it.bytes_done) == compared
+            {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{snapshot:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = app.update(Message::ProgressTick);
+    };
+    let places = |app: &App| {
+        let rates = app.progress_trackers[&id].rates();
+        let text = rate_text(rates, controller.status(), false);
+        [
+            text.speed.expect("a speed"),
+            text.remaining.expect("a time left"),
+            "0.jpg".into(),
+        ]
+        .map(|text| panel_text(app, &text))
+        .map(|bounds| (bounds.x, bounds.y))
+    };
+
+    hold_at(&mut app, LEN / 4, None);
+    // As long as the estimate needs
+    std::thread::sleep(Duration::from_millis(1100));
+    hold_at(&mut app, LEN / 2, None);
+    let copying = places(&app);
+    render_panel(&app, "many-files-copying.png");
+    hold_at(&mut app, LEN, Some(LEN / 2));
+    assert_eq!(places(&app), copying);
+    panel_text(
+        &app,
+        &fl!(
+            "progress-verifying",
+            done = crate::format_size(LEN / 2),
+            total = crate::format_size(LEN)
+        ),
+    );
+    render_panel(&app, "many-files-verifying.png");
+
+    throttle.hold_at(u64::MAX);
+    assert_eq!(worker.join().unwrap().unwrap().verified, 3);
+}
+
 #[test]
 fn a_throttled_copy_holds_still_while_paused_and_ends_with_the_same_bytes() {
     use crate::clipboard::{ClipboardKind, ClipboardPaste};

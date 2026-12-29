@@ -226,6 +226,7 @@ fn lone_move(from: &Path, to: &Path) -> (Op, Progress) {
         all_bytes: Some(BIG as u64),
         files_done: 0,
         total_files: 1,
+        verifying: None,
     };
     (op, progress)
 }
@@ -1956,6 +1957,46 @@ async fn copy_reports_bytes_monotonically_and_ends_at_the_total() {
     assert_eq!(controller.snapshot().bytes_done, total);
 }
 
+/// The totals are those of a copy without verification, and beside them every file with content
+/// is compared from its start to its end.
+#[test(compio::test)]
+async fn verification_reports_its_own_growing_amount_for_each_file() {
+    for verify in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (from, total) = make_mixed(tmp.path());
+        let to = tmp.path().join("copy");
+        let controller = Controller::default();
+        let (ctx, seen) = recording_context(&controller);
+
+        ctx.with_verify(verify)
+            .recursive_copy_or_move([(from.clone(), to.clone())], Method::Copy)
+            .await
+            .ok()
+            .unwrap();
+
+        let seen = seen.borrow();
+        assert_byte_accurate(&seen, total, MIXED_FILES, &to);
+        let mut amounts: HashMap<PathBuf, Vec<u64>> = HashMap::new();
+        for (snapshot, _) in seen.iter() {
+            if let Some(verifying) = snapshot.verifying {
+                let file = snapshot.current_path.clone().unwrap();
+                assert_eq!(verifying.total_bytes, fs::metadata(&file).unwrap().len());
+                amounts.entry(file).or_default().push(verifying.bytes_done);
+            }
+        }
+        // All but the empty file and the link
+        assert_eq!(amounts.len(), if verify { 41 } else { 0 });
+        for (file, amounts) in &amounts {
+            assert!(amounts.is_sorted_by(|a, b| a < b), "{amounts:?}");
+            assert_eq!(*amounts.last().unwrap(), fs::metadata(file).unwrap().len());
+        }
+        if verify {
+            assert!(amounts[&from.join("big.bin")].len() > 1);
+        }
+        assert_eq!(controller.snapshot().verifying, None);
+    }
+}
+
 #[test(compio::test)]
 async fn same_device_move_reports_every_file_by_size() {
     let tmp = tempdir().unwrap();
@@ -2958,15 +2999,18 @@ async fn verified_move_keeping_both_removes_the_source() {
 
 #[test(compio::test)]
 async fn cancelling_while_verifying_keeps_the_source_and_discards_the_copy() {
-    let (_tmp, dst, from, to) = across_devices();
+    let (_tmp, _dst, from, to) = across_devices();
     let controller = Controller::default();
     let cancel = controller.clone();
-    let tamper = Tamper::in_dir(dst.path(), move |_| cancel.cancel());
 
     let result = verifying_context(controller.clone())
+        .on_progress(move |_, progress| {
+            if progress.verifying.is_some() {
+                cancel.cancel();
+            }
+        })
         .recursive_copy_or_move([(from.clone(), to.clone())], MOVE)
         .await;
-    drop(tamper);
 
     assert!(result.is_err());
     assert!(controller.is_cancelled(), "reported as cancelled");

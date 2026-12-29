@@ -52,11 +52,13 @@ pub(super) fn forget_cached(file: &impl std::os::fd::AsFd) {
 }
 
 /// Whether `copy` holds exactly the bytes of `source`. Both are streamed a chunk at a time, and
-/// the controller can pause or stop between chunks.
+/// the controller can pause or stop between chunks. `on_progress` gets the bytes compared so far
+/// after each chunk.
 pub(super) async fn same_content(
     source: &Path,
     copy: &Path,
     controller: &Controller,
+    mut on_progress: impl FnMut(u64),
 ) -> Result<bool, Interrupted> {
     #[cfg(test)]
     tamper::before_comparing(copy);
@@ -89,6 +91,10 @@ pub(super) async fn same_content(
             Err(err) => return Err(Interrupted::Copy(err)),
         }
         pos += count as u64;
+        on_progress(pos);
+
+        #[cfg(test)]
+        super::reader::throttle::wait_async(controller).await;
     }
 }
 
@@ -180,7 +186,9 @@ mod tests {
         for (content, same) in cases {
             fs::write(&copy, &content).unwrap();
             assert_eq!(
-                same_content(&source, &copy, &controller).await.unwrap(),
+                same_content(&source, &copy, &controller, |_| ())
+                    .await
+                    .unwrap(),
                 same,
                 "copy of {} bytes",
                 content.len()
@@ -189,7 +197,11 @@ mod tests {
 
         fs::write(&source, b"").unwrap();
         fs::write(&copy, b"").unwrap();
-        assert!(same_content(&source, &copy, &controller).await.unwrap());
+        assert!(
+            same_content(&source, &copy, &controller, |_| ())
+                .await
+                .unwrap()
+        );
     }
 
     /// Following it would compare the source with itself.
@@ -200,7 +212,7 @@ mod tests {
         fs::write(&source, "content").unwrap();
         std::os::unix::fs::symlink(&source, &copy).unwrap();
 
-        let result = same_content(&source, &copy, &Controller::default()).await;
+        let result = same_content(&source, &copy, &Controller::default(), |_| ()).await;
 
         assert!(matches!(result, Err(Interrupted::Copy(_))), "{result:?}");
     }

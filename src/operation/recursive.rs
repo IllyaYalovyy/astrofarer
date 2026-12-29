@@ -12,7 +12,7 @@ use super::verify::{self, Interrupted};
 use super::{Controller, OperationSelection, ReplaceResult, file_name, unique_path};
 use crate::fl;
 use crate::operation::{OperationError, OperationErrorType, SYNC_BATCH, sync_to_disk};
-use astrofarer_core::progress::ProgressSnapshot;
+use astrofarer_core::progress::{ProgressSnapshot, Verifying};
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::driver::ToSharedFd;
@@ -1252,6 +1252,7 @@ impl Context {
                 all_bytes: self.totals.bytes,
                 files_done: self.totals.files_done,
                 total_files: self.totals.files,
+                verifying: None,
             };
             (self.on_progress)(&op, &progress);
             if op.is_cleanup && !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
@@ -1348,6 +1349,7 @@ impl Context {
                                 all_bytes: self.totals.bytes,
                                 files_done: self.totals.files_done,
                                 total_files: self.totals.files,
+                                verifying: None,
                             },
                         );
                     }
@@ -1878,6 +1880,8 @@ pub struct Progress {
     pub all_bytes: Option<u64>,
     pub files_done: u64,
     pub total_files: u64,
+    /// How far the current file, copied in full, has been verified.
+    pub verifying: Option<Verifying>,
 }
 
 impl Progress {
@@ -1896,6 +1900,7 @@ impl Progress {
             files_done: self.files_done,
             total_files: Some(self.total_files),
             current_path: Some(path.to_path_buf()),
+            verifying: self.verifying,
         }
     }
 }
@@ -2539,14 +2544,16 @@ impl Op {
             crate::operation::actively_writing_add(final_to.clone());
         }
         ctx.written = Written::Nothing;
-        let mut result = self.copy(ctx, progress, &mut saved, overwrite).await;
+        let mut result = self
+            .copy(ctx, progress.clone(), &mut saved, overwrite)
+            .await;
         let mut verified = None;
         if ctx.verify
             && let Ok(copied) = &mut result
         {
             // Compared while still under a temporary name, so a bad copy replaces nothing
             let written = copied.sync_file.take();
-            match self.verify_copy(ctx, written, &final_to).await {
+            match self.verify_copy(ctx, progress, written, &final_to).await {
                 Ok(stamp) => verified = Some(stamp),
                 Err(err) => result = Err(err),
             }
@@ -2669,6 +2676,7 @@ impl Op {
     async fn verify_copy(
         &self,
         ctx: &Context,
+        mut progress: Progress,
         written: Option<compio::fs::File>,
         final_to: &Path,
     ) -> Result<SourceStamp, Failure> {
@@ -2687,8 +2695,25 @@ impl Op {
                 .map_err(|err| ctx.commit_error(Step::Save, err))?;
         }
 
-        let stamp = SourceStamp::of(&self.to).map_err(|err| ctx.commit_error(Step::Check, err))?;
-        let same = verify::same_content(&self.from, &self.to, &ctx.controller)
+        let metadata =
+            fs::symlink_metadata(&self.to).map_err(|err| ctx.commit_error(Step::Check, err))?;
+        let stamp = SourceStamp::from_metadata(&metadata);
+        let total_bytes = metadata.len();
+        progress.current_bytes = total_bytes;
+        progress.total_bytes = Some(total_bytes);
+        let mut last_progress_update = Instant::now();
+        let on_progress = |bytes_done| {
+            let current = Instant::now();
+            if current.duration_since(last_progress_update) >= PROGRESS_INTERVAL {
+                last_progress_update = current;
+                progress.verifying = Some(Verifying {
+                    bytes_done,
+                    total_bytes,
+                });
+                (ctx.on_progress)(self, &progress);
+            }
+        };
+        let same = verify::same_content(&self.from, &self.to, &ctx.controller, on_progress)
             .await
             .map_err(|interrupted| match interrupted {
                 Interrupted::Source(err) => Failure::at(Step::Read, err),

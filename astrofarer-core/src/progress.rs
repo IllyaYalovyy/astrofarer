@@ -2,6 +2,13 @@
 
 use std::path::PathBuf;
 
+/// How far a finished copy has been compared with its source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Verifying {
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+}
+
 /// How much work an operation has done and how much is left.
 ///
 /// Numbers are only reported when the operation knows them: an operation that cannot
@@ -20,6 +27,9 @@ pub struct ProgressSnapshot {
     pub total_files: Option<u64>,
     /// Item being processed right now.
     pub current_path: Option<PathBuf>,
+    /// Set while the item is being verified. The counts above leave this work out, so that
+    /// each file counts once.
+    pub verifying: Option<Verifying>,
 }
 
 impl ProgressSnapshot {
