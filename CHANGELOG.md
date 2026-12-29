@@ -53,6 +53,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Search in an Open or Save dialog lists only files of the type chosen in the dialog, as
+  its folders do, and changing the type searches again. A click on a pinned file of another
+  type no longer hands it to the application.
 - Extracting an archive whose own name is not valid Unicode text no longer reports success
   without extracting anything.
 - A thumbnail helper that gets stuck on a file is stopped after 10 seconds, so it no

@@ -70,6 +70,7 @@ use crate::path_bar::Places;
 use crate::scan::{MatchingLine, SearchOutcome};
 use crate::templates::Templates;
 use crate::trash::TrashItemSize;
+use crate::type_filter::TypeFilter;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
 
 mod dir_sizes;
@@ -653,6 +654,8 @@ pub struct Tab {
     file_details: file_details::KeptDetails,
     /// Git badges as last read for the folder, shared by the tabs read together
     git_badges: Arc<GitBadges>,
+    /// The types the file dialog showing this tab was asked for.
+    pub(crate) type_filter: Option<Arc<TypeFilter>>,
 }
 
 /// Calculate file checksums in a single pass over the file. To add another
@@ -760,6 +763,7 @@ impl Tab {
             file_details: FxHashMap::default(),
             dir_size_listing: None,
             git_badges: Arc::default(),
+            type_filter: None,
         };
         tab.begin_search(None);
         tab
@@ -794,6 +798,24 @@ impl Tab {
 
     pub const fn items_opt_mut(&mut self) -> Option<&mut Vec<Item>> {
         self.items_opt.as_mut()
+    }
+
+    /// Limits what a file dialog offers to the types of `filter`. Other rows leave at once,
+    /// not only when the folder has been read anew, so that none can be opened meanwhile.
+    /// A search starts over, as the filter chose which results it kept.
+    pub(crate) fn set_type_filter(&mut self, filter: Option<Arc<TypeFilter>>) {
+        if self.type_filter == filter {
+            return;
+        }
+        self.type_filter = filter;
+        if matches!(self.location, Location::Search(..)) {
+            self.restart_search();
+        } else if let Some(filter) = self.type_filter.clone()
+            && self.items_opt.is_some()
+        {
+            self.change_items(|items| items.retain(|item| filter.admits_item(item)));
+            self.check_focused_group();
+        }
     }
 
     pub fn set_items(&mut self, items: Vec<Item>) {

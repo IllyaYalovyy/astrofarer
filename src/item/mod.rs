@@ -27,6 +27,7 @@ use crate::tab::{
     get_mode_part, set_mode_part, text_editor_class,
 };
 use crate::trash::{TrashItem, TrashItemSize, item_from_trash_entry};
+use crate::type_filter::TypeFilter;
 use crate::{fl, format_size, mime_app};
 
 mod fs_kind;
@@ -449,6 +450,30 @@ pub fn item_from_search_item(search_item: SearchItem, sizes: IconSizes) -> Item 
     }
 }
 
+/// Whether the entry at `path` is too far away to be read for its details, and whether it
+/// is on a gvfs mount.
+fn locality(path: &Path, metadata: &fs::Metadata) -> (bool, bool) {
+    match FsKind::new(metadata) {
+        FsKind::Local => (false, false),
+        FsKind::Remote => (true, false),
+        #[cfg(feature = "gvfs")]
+        FsKind::Gvfs => (path.parent().is_none_or(gvfs_dir_is_remote), true),
+        #[cfg(not(feature = "gvfs"))]
+        FsKind::Gvfs => {
+            log::info!(
+                "gvfs feature not enabled, info may be inaccurate for {}",
+                path.display()
+            );
+            (true, false)
+        }
+    }
+}
+
+/// The type that [`item_from_entry`] lists the file at `path` with.
+pub(crate) fn entry_mime(path: &Path, metadata: &fs::Metadata) -> Mime {
+    mime_for_path(path, Some(metadata), locality(path, metadata).0)
+}
+
 pub fn item_from_entry(
     path: PathBuf,
     name: String,
@@ -456,27 +481,10 @@ pub fn item_from_entry(
     sizes: IconSizes,
 ) -> Item {
     let mut is_desktop = false;
-    let mut is_gvfs = false;
 
     let hidden = name.starts_with('.') || hidden_attribute(&metadata);
 
-    let remote = match FsKind::new(&metadata) {
-        FsKind::Local => false,
-        FsKind::Remote => true,
-        #[cfg(feature = "gvfs")]
-        FsKind::Gvfs => {
-            is_gvfs = true;
-            path.parent().is_none_or(gvfs_dir_is_remote)
-        }
-        #[cfg(not(feature = "gvfs"))]
-        FsKind::Gvfs => {
-            log::info!(
-                "gvfs feature not enabled, info may be inaccurate for {}",
-                path.display()
-            );
-            true
-        }
-    };
+    let (remote, is_gvfs) = locality(&path, &metadata);
 
     let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) =
         if metadata.is_dir() {
@@ -487,7 +495,7 @@ pub fn item_from_entry(
                 folder_icon(&path, sizes.list_condensed()),
             )
         } else {
-            let mime = mime_for_path(&path, Some(&metadata), remote);
+            let mime = entry_mime(&path, &metadata);
             let icon_name_opt = if presents_itself(&mime, &path) {
                 is_desktop = true;
                 get_desktop_file_icon(&path)
@@ -1114,6 +1122,28 @@ impl SearchItem {
             #[cfg(feature = "gvfs")]
             Self::Gvfs(path, _) => Some(path),
             Self::Trash(..) => None,
+        }
+    }
+
+    /// Whether `filter` offers it, judged as the item made of it would be.
+    pub(crate) fn is_admitted_by(&self, filter: &TypeFilter) -> bool {
+        match self {
+            Self::Path(path, name, metadata) => {
+                // A search describes a link by itself, the folder view by what it leads to
+                let target = metadata.is_symlink().then(|| fs::metadata(path).ok());
+                let target = target.flatten();
+                let metadata = target.as_ref().unwrap_or(metadata);
+                filter.admits(metadata.is_dir(), name, || entry_mime(path, metadata))
+            }
+            #[cfg(feature = "gvfs")]
+            Self::Gvfs(path, info) => {
+                filter.admits(info.is_dir, &info.name, || mime_for_path(path, None, true))
+            }
+            Self::Trash(entry, size) => filter.admits(
+                matches!(size, TrashItemSize::Entries(_)),
+                &entry.name.to_string_lossy(),
+                || mime_for_path(&entry.original_path, None, true),
+            ),
         }
     }
 

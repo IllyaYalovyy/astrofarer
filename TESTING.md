@@ -193,6 +193,9 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Search a large folder for `content:absent`: under the results a spinner turns and the counts rise until the row
       says "Search finished". The same row appears in an Open dialog. Stopping the search leaves only the note about
       partial results.
+- [ ] In an application's Open dialog limited to one type (such as PDF), search for a name that files of several
+      types share: only that type and folders are listed. Change the type during the search: the results follow. A
+      click on a pinned file of another type does nothing.
 - [ ] In a disposable folder, search `content:"quarterly budget"`: text files (also in subfolders) containing it in
       any case appear, whatever their names; binary files, folders and Trash do not. Search a large folder for a
       missing phrase and clear the search: disk reading stops at once.

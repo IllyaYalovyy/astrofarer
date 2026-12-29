@@ -66,6 +66,7 @@ mod templates;
 mod thumbnail_cacher;
 mod thumbnailer;
 pub(crate) mod trash;
+mod type_filter;
 mod zoom;
 
 pub(crate) type FxOrderMap<K, V> = ordermap::OrderMap<K, V, rustc_hash::FxBuildHasher>;

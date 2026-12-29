@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use super::{Message, Tab};
 use crate::config::IconSizes;
 use crate::fl;
-use crate::item::Item;
+use crate::item::{Item, SearchItem};
 use crate::location::{Location, SearchLocation};
 use crate::scan::{
     EntryFacts, FoundBy, MAX_SEARCH_RESULTS, SearchFeed, SearchOutcome, SearchProgress,
     SearchQuery, TreeIndex, scan_search, scan_search_contents,
 };
+use crate::type_filter::TypeFilter;
 
 /// How long a term must stand before names are searched, so that a word typed at once is
 /// one search.
@@ -101,6 +102,8 @@ struct SearchRun {
     location: Location,
     tree: Option<Arc<TreeIndex>>,
     sizes: IconSizes,
+    /// Applied before the results are limited in number, so that other types crowd out none.
+    filter: Option<Arc<TypeFilter>>,
 }
 
 impl Hash for SearchRun {
@@ -146,6 +149,16 @@ impl SearchRun {
         }) {
             return SearchOutcome::default();
         }
+        let push = |item: SearchItem, line, found_by| {
+            if self
+                .filter
+                .as_ref()
+                .is_none_or(|filter| item.is_admitted_by(filter))
+            {
+                feed.push(item, line, found_by);
+            }
+            true
+        };
         let begun = Instant::now();
         let mut outcome = scan_search(
             scope,
@@ -154,10 +167,7 @@ impl SearchRun {
             self.tree.as_deref(),
             cancelled,
             progress,
-            |item, line| {
-                feed.push(item, line, FoundBy::Name);
-                true
-            },
+            |item, line| push(item, line, FoundBy::Name),
         );
         if continues_in_contents(scope, &query) && !feed.is_full() && wait(CONTENT_DELAY) {
             log::info!("searched names for {term:?} in {:?}", begun.elapsed());
@@ -168,10 +178,7 @@ impl SearchRun {
                 self.tree.as_deref(),
                 cancelled,
                 progress,
-                |item, line| {
-                    feed.push(item, line, FoundBy::Contents);
-                    true
-                },
+                |item, line| push(item, line, FoundBy::Contents),
             ));
         }
         log::info!(
@@ -311,6 +318,7 @@ impl Tab {
             location: self.location.clone(),
             tree: self.search.tree.clone(),
             sizes: self.config.icon_sizes,
+            filter: self.type_filter.clone(),
         };
         Some(Subscription::run_with(run, |run| {
             let run = run.clone();
@@ -319,6 +327,18 @@ impl Tab {
                 std::future::pending().await
             })
         }))
+    }
+
+    /// Runs the search shown once more, without the results found so far.
+    pub(super) fn restart_search(&mut self) {
+        if let Location::Search(.., start) = &mut self.location {
+            // Another location, so that results still on the way are dropped
+            *start = Instant::now();
+            self.items_opt = None;
+            self.scroll_opt = None;
+            self.select_focus = None;
+            self.begin_search(Some(Vec::new()));
+        }
     }
 
     pub(super) fn search_began(&mut self, location: &Location, context: SearchContext) {

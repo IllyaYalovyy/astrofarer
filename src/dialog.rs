@@ -20,7 +20,6 @@ use cosmic::widget::menu::key_bind::Modifier;
 use cosmic::widget::menu::{Action as MenuAction, KeyBind};
 use cosmic::widget::{self, Operation, segmented_button};
 use cosmic::{Application, ApplicationExt, Element, cosmic_config, cosmic_theme, executor, theme};
-use mime_guess::{Mime, mime};
 use notify_debouncer_full::notify::{self, RecommendedWatcher};
 use notify_debouncer_full::{DebouncedEvent, Debouncer, RecommendedCache, new_debouncer};
 use recently_used_xbel::update_recently_used;
@@ -37,7 +36,7 @@ use crate::app::{Action, ContextPage, Message as AppMessage, PreviewKind, REPLAC
 use crate::config::{
     Config, DialogConfig, State, TIME_CONFIG_ID, ThumbCfg, TimeConfig, TypeToSearch,
 };
-use crate::item::{Item, folder_icon_symbolic};
+use crate::item::{Item, entry_mime, folder_icon_symbolic};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
@@ -47,8 +46,9 @@ use crate::mounter::{
 use crate::name_check::NameCheck;
 use crate::path_bar::Places;
 use crate::tab::{self, HeadingOptions, Tab};
+use crate::type_filter::TypeFilter;
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
-use crate::{fl, home_dir, menu, mime_icon};
+use crate::{fl, home_dir, menu};
 
 pub(crate) const DIALOG_APP_ID: &str = "io.github.IllyaYalovyy.AstrofarerDialog";
 
@@ -353,7 +353,7 @@ impl<M: Send + 'static> Dialog<M> {
         self.cosmic.app.filter_selected = filter_selected;
         self.cosmic
             .app
-            .rescan_tab(None)
+            .apply_filter()
             .map(DialogMessage)
             .map(move |message| cosmic::action::app(mapper(message)))
     }
@@ -650,7 +650,7 @@ impl App {
     }
 
     /// Answers a click on a sidebar entry that is not a folder: a pinned file, or nothing any
-    /// more.
+    /// more. An Open dialog does not return a type it was not asked for.
     fn choose_pinned(&mut self, path: PathBuf) -> Task<Message> {
         if self.flags.kind.is_dir() || !path.exists() {
             return Task::none();
@@ -658,8 +658,33 @@ impl App {
         if self.flags.kind.save() {
             return self.show_in_folder(&[path], true);
         }
+        if !self.admits_file(&path) {
+            return Task::none();
+        }
         self.remember_recent(&path);
         self.finish(vec![path])
+    }
+
+    /// Shows only what the selected filter admits, in the folder or in the search.
+    fn apply_filter(&mut self) -> Task<Message> {
+        let filter = self
+            .filter_selected
+            .and_then(|filter_i| self.filters.get(filter_i))
+            .map(|filter| Arc::new(TypeFilter::new(&filter.patterns)));
+        self.tab.set_type_filter(filter);
+        self.rescan_tab(None)
+    }
+
+    /// Whether the active filter admits the existing file at `path`.
+    fn admits_file(&self, path: &Path) -> bool {
+        let (Some(filter), Some(name)) = (&self.tab.type_filter, path.file_name()) else {
+            return true;
+        };
+        fs::metadata(path).is_ok_and(|metadata| {
+            filter.admits(metadata.is_dir(), &name.to_string_lossy(), || {
+                entry_mime(path, &metadata)
+            })
+        })
     }
 
     fn remember_recent(&self, path: &PathBuf) {
@@ -1504,7 +1529,7 @@ impl Application for App {
                 } else {
                     self.filter_selected = None;
                 }
-                return self.rescan_tab(None);
+                return self.apply_filter();
             }
             Message::Key(modifiers, key, physical_key, text) => {
                 for (key_bind, action) in &self.key_binds {
@@ -1878,46 +1903,8 @@ impl Application for App {
                 let searches = location.is_same_search_scope(&self.tab.location);
                 if searches || location == self.tab.location {
                     self.tab.record_dir_size_scan(&items);
-                    // Filter
-                    if let Some(filter_i) = self.filter_selected
-                        && let Some(filter) = self.filters.get(filter_i)
-                    {
-                        let mut parsed_globs = Vec::new();
-                        let mut mimes = Vec::new();
-                        for pattern in &filter.patterns {
-                            match pattern {
-                                DialogFilterPattern::Glob(value) => {
-                                    match glob::Pattern::new(value) {
-                                        Ok(glob) => parsed_globs.push(glob),
-                                        Err(err) => {
-                                            log::warn!("failed to parse glob {value:?}: {err}");
-                                        }
-                                    }
-                                }
-                                DialogFilterPattern::Mime(value) => match value.parse::<Mime>() {
-                                    Ok(parsed) => mimes.push(parsed),
-                                    Err(err) => {
-                                        log::warn!("failed to parse mime {value:?}: {err}");
-                                    }
-                                },
-                            }
-                        }
-
-                        items.retain(|item| {
-                            // Directories are always shown
-                            item.metadata.is_dir()
-                                // Check for mime type match (first because it is faster)
-                                    || mimes.iter().any(|filter_mime| {
-                                        if filter_mime.subtype() == mime::STAR {
-                                            filter_mime.type_() == item.mime.type_()
-                                        } else {
-                                            *filter_mime == item.mime
-                                                || mime_icon::is_mime_subclass_of(&item.mime, filter_mime)
-                                        }
-                                    })
-                                // Check for glob match (last because it is slower)
-                                    || parsed_globs.iter().any(|glob| glob.matches(&item.name))
-                        });
+                    if let Some(filter) = &self.tab.type_filter {
+                        items.retain(|item| filter.admits_item(item));
                     }
 
                     // Select based on filename

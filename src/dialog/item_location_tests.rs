@@ -186,6 +186,144 @@ fn item_location_search_menu_and_shortcut_return_full_paths() {
     }
 }
 
+fn listed(app: &App) -> Vec<PathBuf> {
+    let items = app.tab.items_opt().unwrap().iter();
+    let mut paths: Vec<_> = items.filter_map(|item| item.path_opt().cloned()).collect();
+    paths.sort();
+    paths
+}
+
+fn choose_filter(runtime: &tokio::runtime::Runtime, app: &mut App, filter: usize) {
+    let task = app.update(Message::Filter(filter));
+    runtime.block_on(deliver_scan(app, task));
+    runtime.block_on(search_results(app));
+}
+
+#[test]
+fn item_location_search_offers_only_the_types_of_the_filter() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let folder = root.join("reports");
+    fs::create_dir(&folder).unwrap();
+    // Older than more text files than a search shows, which must not crowd it out
+    let pdf = root.join("report.pdf");
+    fs::write(&pdf, "%PDF-1.4").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&pdf)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    for i in 0..250 {
+        fs::write(root.join(format!("report-{i}.txt")), "fixture").unwrap();
+    }
+    // Found by its contents only
+    fs::write(root.join("notes.txt"), "the report").unwrap();
+
+    for pattern in [
+        DialogFilterPattern::Mime("application/pdf".into()),
+        DialogFilterPattern::Glob("*.pdf".into()),
+    ] {
+        let mut app = chooser(&root, DialogKind::OpenMultipleFiles);
+        app.filters = vec![
+            DialogFilter {
+                label: "All files".into(),
+                patterns: vec![DialogFilterPattern::Glob("*".into())],
+            },
+            DialogFilter {
+                label: "PDF".into(),
+                patterns: vec![pattern],
+            },
+        ];
+        let _ = app.update(Message::Filter(1));
+        let task = app.update(Message::SearchInput("report".into()));
+        runtime.block_on(deliver_scan(&mut app, task));
+        runtime.block_on(search_results(&mut app));
+        let mut admitted = vec![pdf.clone(), folder.clone()];
+        admitted.sort();
+        assert_eq!(listed(&app), admitted);
+
+        choose_filter(&runtime, &mut app, 0);
+        let all = listed(&app);
+        assert_eq!(all.len(), 200);
+        assert!(all.iter().any(|path| path.ends_with("report-249.txt")));
+
+        // Results still on the way from before the filter changed are not listed
+        let unfiltered = app.tab.location.clone();
+        let late = app.tab.items_opt().unwrap().clone();
+        app.tab.select_all();
+        choose_filter(&runtime, &mut app, 1);
+        let _ = app.update(Message::TabMessage(tab::Message::SearchResults(
+            unfiltered, late,
+        )));
+        assert_eq!(listed(&app), admitted);
+        let _ = app.update(Message::Open);
+        assert_eq!(app.result_opt.as_ref().map(|_| ()), None);
+
+        app.tab.select_paths(vec![pdf.clone()]);
+        let task = app.update(shortcut());
+        runtime.block_on(deliver_scan(&mut app, task));
+        assert_eq!(selected(&app), std::slice::from_ref(&pdf));
+        let _ = app.update(Message::Open);
+        assert!(
+            matches!(&app.result_opt, Some(DialogResult::Open(paths)) if paths == std::slice::from_ref(&pdf))
+        );
+    }
+}
+
+#[test]
+fn item_location_search_judges_links_as_the_folder_view_does() {
+    use std::os::unix::fs::symlink;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let temp = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let folder = elsewhere.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let pdf = elsewhere.path().join("file.pdf");
+    fs::write(&pdf, "%PDF-1.4").unwrap();
+    let text = elsewhere.path().join("file.txt");
+    fs::write(&text, "fixture").unwrap();
+    let to_folder = root.join("report-folder");
+    let to_pdf = root.join("report-linked.pdf");
+    let to_text = root.join("report-linked.txt");
+    let broken = root.join("report-broken.pdf");
+    symlink(&folder, &to_folder).unwrap();
+    symlink(&pdf, &to_pdf).unwrap();
+    symlink(&text, &to_text).unwrap();
+    symlink(elsewhere.path().join("gone"), &broken).unwrap();
+
+    for (pattern, offered) in [
+        (
+            DialogFilterPattern::Mime("application/pdf".into()),
+            vec![&to_folder, &to_pdf],
+        ),
+        (
+            DialogFilterPattern::Glob("*.pdf".into()),
+            vec![&broken, &to_folder, &to_pdf],
+        ),
+    ] {
+        let mut app = chooser(&root, DialogKind::OpenFile);
+        app.filters = vec![DialogFilter {
+            label: "PDF".into(),
+            patterns: vec![pattern],
+        }];
+        let task = app.update(Message::Filter(0));
+        runtime.block_on(deliver_scan(&mut app, task));
+        let in_folder = listed(&app);
+        assert_eq!(in_folder.iter().collect::<Vec<_>>(), offered);
+
+        let task = app.update(Message::SearchInput("report".into()));
+        runtime.block_on(deliver_scan(&mut app, task));
+        runtime.block_on(search_results(&mut app));
+        assert_eq!(listed(&app), in_folder);
+    }
+}
+
 #[test]
 fn item_location_from_recents_uses_the_selected_files_folder() {
     let runtime = tokio::runtime::Builder::new_current_thread()

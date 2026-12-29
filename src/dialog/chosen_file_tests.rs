@@ -238,6 +238,59 @@ fn a_file_whose_name_is_not_unicode_is_returned_and_saved_over_as_itself() {
 }
 
 #[test]
+fn a_pinned_file_of_another_type_is_not_returned() {
+    let runtime = Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (_temp, root, report) = fixture();
+    let pdf = root.join("sub/report.pdf");
+    fs::write(&pdf, "fixture").unwrap();
+    for kind in [DialogKind::OpenFile, DialogKind::OpenMultipleFiles] {
+        let mut app = dialog(&runtime, &root, kind, &[&report, &pdf]);
+        app.filters = vec![DialogFilter {
+            label: "PDF".into(),
+            patterns: vec![DialogFilterPattern::Mime("application/pdf".into())],
+        }];
+        let scan = app.update(Message::Filter(0));
+        runtime.block_on(deliver_scan(&mut app, scan));
+        let _ = click_pinned(&mut app, &report);
+        assert_eq!(returned(&app), None);
+        assert_eq!(app.tab.location.path_opt(), Some(&root));
+        let _ = click_pinned(&mut app, &pdf);
+        assert_eq!(returned(&app), Some([pdf.clone()].as_slice()));
+    }
+}
+
+#[test]
+fn a_change_of_type_bars_the_other_files_before_the_folder_is_read_anew() {
+    let runtime = Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (_temp, root, _) = fixture();
+    let pdf = root.join("report.pdf");
+    fs::write(&pdf, "%PDF-1.4").unwrap();
+    let text = root.join("shown.txt");
+    for (kind, chosen) in [
+        (DialogKind::OpenFile, vec![&text]),
+        (DialogKind::OpenMultipleFiles, vec![&text, &pdf]),
+    ] {
+        let mut app = dialog(&runtime, &root, kind, &[]);
+        app.filters = vec![DialogFilter {
+            label: "PDF".into(),
+            patterns: vec![DialogFilterPattern::Mime("application/pdf".into())],
+        }];
+        let paths = chosen.iter().map(|&path| path.clone()).collect();
+        app.tab.select_paths(paths);
+        // The scan this asks for is not delivered
+        let _scan = app.update(Message::Filter(0));
+        let _ = app.update(Message::Open);
+        if chosen.contains(&&pdf) {
+            assert_eq!(returned(&app), Some([pdf.clone()].as_slice()));
+        } else {
+            assert_eq!(returned(&app), None);
+        }
+    }
+}
+
+#[test]
 fn a_type_filter_shows_a_document_whose_name_is_not_unicode() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -257,7 +310,7 @@ fn a_type_filter_shows_a_document_whose_name_is_not_unicode() {
         patterns: vec![DialogFilterPattern::Mime(docx.into())],
     }];
     app.filter_selected = Some(0);
-    let scan = app.rescan_tab(None);
+    let scan = app.apply_filter();
     runtime.block_on(deliver_scan(&mut app, scan));
     let files = app.tab.items_opt().unwrap().iter();
     let files: Vec<_> = files.filter(|item| !item.metadata.is_dir()).collect();
