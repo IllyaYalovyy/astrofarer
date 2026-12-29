@@ -99,6 +99,9 @@ extract-to-title = Extract to folder
 extract-invalid-zip = "{$name}" is damaged or is not a valid ZIP archive.
 extract-invalid-gzip-tar = "{$name}" is damaged or is not a gzip-compressed TAR archive.
 extract-invalid-zstd-tar = "{$name}" is damaged or is not a Zstandard-compressed TAR archive.
+extract-invalid-tar = "{$name}" is damaged or is not a valid TAR archive.
+extract-invalid-bzip2-tar = "{$name}" is damaged or is not a bzip2-compressed TAR archive.
+extract-invalid-xz-tar = "{$name}" is damaged or is not an xz-compressed TAR archive.
 extract-invalid-7z = "{$name}" is damaged or is not a valid 7z archive.
 extract-unsupported-7z-method = "{$name}" is compressed with {$method}, which cannot be read.
 extract-unsupported-7z = "{$name}" uses a feature of the 7z format that cannot be read, such as a newer format version.
@@ -108,6 +111,8 @@ extract-encrypted-rar = "{$name}" is encrypted, and encrypted RAR archives canno
 extract-unsupported-rar = "{$name}" uses a feature of the RAR format that cannot be read.
 extract-rar-volume = "{$name}" is one part of a RAR archive split into several files, which cannot be read.
 extract-rar-needs-libarchive = "{$name}" is a RAR archive, which can be read only when libarchive is installed.
+extract-item-write-failed = Writing "{$item}" from the archive to "{$path}" failed: {$error}
+extract-item-save-failed = Saving "{$item}" from the archive to "{$path}" failed: {$error}
 extract-unsupported = "{$name}" is not a supported archive.
 
 ## Archive test results

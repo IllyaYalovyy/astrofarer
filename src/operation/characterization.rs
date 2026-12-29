@@ -3812,11 +3812,37 @@ fn assert_names_stage(message: &str, stage: Stage, destination: &Path) {
     };
     let first = plain(message.lines().next().unwrap());
     assert!(first.starts_with(start), "{stage:?}: {message}");
+    assert!(!first.contains(".astrofarer-"), "{stage:?}: {message}");
     let quoted = format!("\"{}\"", destination.display());
     assert!(first.contains(&quoted), "{stage:?}: {message}");
     assert!(
         first.contains("Transport endpoint is not connected"),
         "{stage:?}: {message}"
+    );
+}
+
+/// The error of an extraction that lost `destination` at `stage` while working on an item of the
+/// archive of [`project_tree`]. Which item comes first depends on the drive.
+fn assert_names_item(message: &str, stage: Stage, destination: &Path) {
+    let first = plain(message.lines().next().unwrap());
+    let (action, rest) = first.split_once(" \"proj/").expect(message);
+    assert_eq!(
+        action,
+        if stage == Stage::Save {
+            "Saving"
+        } else {
+            "Writing"
+        }
+    );
+    let (item, rest) = rest.split_once('"').expect(message);
+    assert!(!item.is_empty(), "{message}");
+    assert_eq!(
+        rest,
+        format!(
+            " from the archive to \"{}\" failed: {}",
+            destination.display(),
+            std::io::Error::from_raw_os_error(libc::ENOTCONN)
+        )
     );
 }
 
@@ -3876,7 +3902,7 @@ async fn disconnect_during_extraction_keeps_the_archive_and_names_the_leftover()
     use Stage::{Create, Publish, Save, Write};
 
     // The files of a TAR are written inside the library, where no disconnect can be simulated.
-    // `extract_write_failure_names_the_destination` covers those with a real error.
+    // `extract_write_failure_names_the_item_and_the_destination` covers those with a real error.
     for (archive_type, stages) in [
         (ArchiveType::Zip, &[Create, Write, Save, Publish][..]),
         (ArchiveType::Tgz, &[Create, Save, Publish][..]),
@@ -3907,7 +3933,11 @@ async fn disconnect_during_extraction_keeps_the_archive_and_names_the_leftover()
             } else {
                 assert_reports_leftover(result, &leftover(&mounted))
             };
-            assert_names_stage(&message, stage, &mounted);
+            if archive_type == ArchiveType::Zip && matches!(stage, Write | Save) {
+                assert_names_item(&message, stage, &mounted);
+            } else {
+                assert_names_stage(&message, stage, &mounted);
+            }
 
             drop(storage);
             let sel = perform(op).await.ok();
@@ -3998,11 +4028,12 @@ mod final_write_failure {
     }
 
     #[test(compio::test)]
-    async fn extract_write_failure_names_the_destination() {
+    async fn extract_write_failure_names_the_item_and_the_destination() {
         for archive_type in ArchiveType::all() {
             let tmp = tempdir().unwrap();
-            let source = tmp.path().join("a.txt");
-            write(&source, &"a".repeat(4096), 0o644);
+            let source = tmp.path().join("sub");
+            fs::create_dir(&source).unwrap();
+            write(&source.join("a.txt"), &"a".repeat(4096), 0o644);
             let archive = tmp.path().join(format!("a{}", archive_type.extension()));
             perform(compress_op(&[&source], &archive, *archive_type))
                 .await
@@ -4030,7 +4061,8 @@ mod final_write_failure {
             .err();
 
         let expected = fl!(
-            "destination-write-failed",
+            "extract-item-write-failed",
+            item = "sub/a.txt",
             path = out.display().to_string(),
             error = std::io::Error::from_raw_os_error(libc::EFBIG).to_string()
         );
@@ -4555,8 +4587,30 @@ fn damaged_archives() -> Vec<(&'static str, Vec<u8>)> {
         // The stream ends with its checksum
         let at = bzip.len() - 3;
         bzip[at] ^= 0x10;
-        archives.push(("checksum.tar.bz2", bzip));
+        archives.push(("checksum.tar.bz2", bzip.clone()));
+        bzip.truncate(bzip.len() / 2);
+        archives.push(("cut.tar.bz2", bzip));
+        archives.push(("empty.tar.bz2", Vec::new()));
+        archives.push(("notes.tar.bz2", bzip_stream(b"a single compressed file")));
     }
+    #[cfg(feature = "lzma-rust2")]
+    {
+        let mut xz = lzma_rust2::XzWriter::new(Vec::new(), Default::default()).unwrap();
+        xz.write_all(&tar).unwrap();
+        let xz = xz.finish().unwrap();
+        archives.push(("cut.tar.xz", xz[..xz.len() / 2].to_vec()));
+        // The files are complete, and the index and footer after them are not
+        archives.push(("no-footer.tar.xz", xz[..xz.len() - 12].to_vec()));
+        let mut flipped = xz;
+        let at = flipped.len() / 2;
+        flipped[at] ^= 0x10;
+        archives.push(("altered.tar.xz", flipped));
+        archives.push(("empty.tar.xz", Vec::new()));
+    }
+    // Between two files, in place of a header
+    let mut header = tar;
+    header[1536] ^= 1;
+    archives.push(("header.tar", header));
     archives
 }
 
@@ -4579,9 +4633,21 @@ async fn damaged_archive_leaves_the_destination_as_it_was() {
         let out = occupied_destination(tmp.path(), name);
         let before = snapshot(&out);
 
+        let format = match name.split_once('.').unwrap().1 {
+            "zip" => "a valid ZIP archive",
+            "tar" => "a valid TAR archive",
+            "tar.gz" => "a gzip-compressed TAR archive",
+            "tar.bz2" => "a bzip2-compressed TAR archive",
+            "tar.xz" => "an xz-compressed TAR archive",
+            other => panic!("{other}"),
+        };
         // A second attempt finds nothing left over from the first
         for _ in 0..2 {
-            perform(extract_op(&archive, &out, None)).await.err();
+            let message = perform(extract_op(&archive, &out, None)).await.err();
+            assert_eq!(
+                plain(&message),
+                format!("\"{name}\" is damaged or is not {format}.")
+            );
             assert_eq!(snapshot(&out), before, "{name}");
         }
     }

@@ -322,9 +322,10 @@ pub fn extract(
             .map(|reader| io::BufReader::new(Recorded::new(reader, source.clone())))
             .map_err(|e| OperationError::from_err(e, controller))
     };
-    let unpack = |reader: &mut dyn Read, other: &dyn Fn(io::Error) -> OperationError| {
+    let unpack = |reader: &mut dyn Read, invalid: &dyn Fn() -> String| {
         unpack_tar(reader, new_dir, controller).map_err(|e| {
-            write_failure(&e, &source, destination, controller).unwrap_or_else(|| other(e))
+            write_failure(&e, &source, destination, controller)
+                .unwrap_or_else(|| read_error(e, invalid, controller))
         })
     };
     let plain = |e: io::Error| OperationError::from_err(e, controller);
@@ -334,7 +335,7 @@ pub fn extract(
             // Look at the first header before anything is created in the destination
             check_gzip_tar(path).map_err(|e| read_error(e, invalid, controller))?;
             let mut reader = GzipMembers::new(open()?);
-            unpack(&mut reader, &|e| read_error(e, invalid, controller))
+            unpack(&mut reader, &invalid)
         }
         "application/x-zstd-compressed-tar" => {
             let invalid = || fl!("extract-invalid-zstd-tar", name = name());
@@ -342,9 +343,9 @@ pub fn extract(
             check_zstd_tar(path).map_err(|e| read_error(e, invalid, controller))?;
             let mut reader =
                 zstd_decoder(open()?).map_err(|e| read_error(e, invalid, controller))?;
-            unpack(&mut reader, &|e| read_error(e, invalid, controller))
+            unpack(&mut reader, &invalid)
         }
-        "application/x-tar" => unpack(&mut open()?, &plain),
+        "application/x-tar" => unpack(&mut open()?, &|| fl!("extract-invalid-tar", name = name())),
         "application/zip" => {
             let invalid = || fl!("extract-invalid-zip", name = name());
             let file = fs::File::open(path).map_err(|e| OperationError::from_err(e, controller))?;
@@ -428,11 +429,15 @@ pub fn extract(
         | "application/x-bzip2"
         | "application/x-bzip2-compressed-tar" => {
             // Parallel compressors join several streams
-            unpack(&mut BzipStreams::new(open()?), &plain)
+            unpack(&mut BzipStreams::new(open()?), &|| {
+                fl!("extract-invalid-bzip2-tar", name = name())
+            })
         }
         #[cfg(feature = "lzma-rust2")]
         "application/x-xz" | "application/x-xz-compressed-tar" => {
-            unpack(&mut lzma_rust2::XzReader::new(open()?, true), &plain)
+            unpack(&mut lzma_rust2::XzReader::new(open()?, true), &|| {
+                fl!("extract-invalid-xz-tar", name = name())
+            })
         }
         _ => Err(OperationError::from_err(
             fl!("extract-unsupported", name = name()),
@@ -778,18 +783,9 @@ fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> i
     // Opened before anything is unpacked, so that the flush also reports a failed write to a file
     // the library has already closed
     #[cfg(target_os = "linux")]
-    let handle = {
-        // The private staging parent is on the same filesystem as the new folder. Its own
-        // permissions allow creating a file even if the new folder has restrictive defaults.
-        let staging = directory.parent().unwrap_or(directory);
-        let (file, path) = tempfile::NamedTempFile::new_in(staging)
-            .map_err(|e| io::Error::other(Unsaved(e)))?
-            .into_parts();
-        path.close().map_err(|e| io::Error::other(Unsaved(e)))?;
-        file
-    };
+    let handle = staging_file(directory).map_err(|e| io::Error::other(Unsaved(e)))?;
     let mut archive = tar::Archive::new(Controlled::new(reader, controller.clone()));
-    archive.unpack(directory)?;
+    unpack_tar_entries(&mut archive, directory)?;
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     checkpoint(controller).map_err(io::Error::other)?;
     // The library writes and closes each file itself, so the whole filesystem is flushed. On FAT
@@ -800,6 +796,73 @@ fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> i
         .and_then(|()| handle.sync_all())
         .map_err(|e| io::Error::other(Unsaved(e)))?;
     checkpoint(controller).map_err(io::Error::other)
+}
+
+/// An open file, already removed again, on the filesystem of the new folder `directory`.
+fn staging_file(directory: &Path) -> io::Result<fs::File> {
+    // The private staging parent is on the same filesystem as the new folder. Its own
+    // permissions allow creating a file even if the new folder has restrictive defaults.
+    let staging = directory.parent().unwrap_or(directory);
+    tempfile::NamedTempFile::new_in(staging)
+        .and_then(|file| {
+            let (file, path) = file.into_parts();
+            path.close().map(|()| file)
+        })
+        .map_err(|e| hidden_system_error(&e).unwrap_or(e))
+}
+
+/// Does what [`tar::Archive::unpack`] does, and tells which item an error is about.
+fn unpack_tar_entries<R: Read>(archive: &mut tar::Archive<R>, directory: &Path) -> io::Result<()> {
+    let directory = &directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_path_buf());
+    let unpack = |entry: &mut tar::Entry<R>| {
+        let item = entry.path()?.into_owned();
+        entry.unpack_in(directory).map_err(|e| {
+            // The library drops some errors of looking up a folder, and a lost drive then looks
+            // like an item outside of the new folder. So the drive is asked before the archive
+            // is blamed.
+            let cause = hidden_system_error(&e).or_else(|| {
+                destination::reach(Stage::Write, directory)
+                    .and_then(|()| staging_file(directory))
+                    .err()
+            });
+            ItemError::wrap(item, cause.unwrap_or(e))
+        })
+    };
+    let mut folders = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type() == tar::EntryType::Directory {
+            folders.push(entry);
+        } else {
+            unpack(&mut entry)?;
+        }
+    }
+    // A folder can be read-only, so it gets its mode after everything inside it is in place
+    folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut folder in folders {
+        unpack(&mut folder)?;
+    }
+    Ok(())
+}
+
+/// The system's error behind `error` of a library, without the library's own text, which names the
+/// hidden folder. Whatever the library was doing, such an error is never damage.
+fn hidden_system_error(error: &io::Error) -> Option<io::Error> {
+    if let Some(code) = system_cause(error).and_then(io::Error::raw_os_error) {
+        return Some(io::Error::from_raw_os_error(code));
+    }
+    // In some places a library keeps the system's error only as the start of a text
+    let mut innermost: &dyn std::error::Error = error;
+    while let Some(cause) = innermost.source() {
+        innermost = cause;
+    }
+    let text = innermost.to_string();
+    let (_, code) = text.split_once("(os error ")?;
+    let system = io::Error::from_raw_os_error(code.split_once(')')?.0.parse().ok()?);
+    // Names from the archive come later in the text, so they cannot pass for an error
+    text.starts_with(&system.to_string()).then_some(system)
 }
 
 /// Fails unless `path` starts like a gzip-compressed TAR.
@@ -861,12 +924,64 @@ fn write_failure(
     if controller.is_cancelled() || source.get().is_some() {
         return None;
     }
+    let (item, error) = match error.get_ref().and_then(|e| e.downcast_ref::<ItemError>()) {
+        Some(of_item) => (Some(&of_item.item), &of_item.error),
+        None => (None, error),
+    };
     // A known save failure belongs to the destination even when a library hides the OS error.
-    if let Some(unsaved) = error.get_ref().and_then(|e| e.downcast_ref::<Unsaved>()) {
-        return Some(Stage::Save.error(destination, &unsaved.0, controller));
+    let unsaved = error.get_ref().and_then(|e| e.downcast_ref::<Unsaved>());
+    let (stage, cause) = match unsaved {
+        Some(unsaved) => (Stage::Save, &unsaved.0),
+        None => (Stage::Write, system_cause(error)?),
+    };
+    let Some(item) = item else {
+        return Some(stage.error(destination, cause, controller));
+    };
+    let item = item.display().to_string();
+    let path = destination.display().to_string();
+    let error = cause.to_string();
+    let message = if unsaved.is_some() {
+        fl!(
+            "extract-item-save-failed",
+            item = item,
+            path = path,
+            error = error
+        )
+    } else {
+        fl!(
+            "extract-item-write-failed",
+            item = item,
+            path = path,
+            error = error
+        )
+    };
+    Some(OperationError::from_err(message, controller))
+}
+
+/// An error met while unpacking or saving one item of an archive.
+#[derive(Debug)]
+struct ItemError {
+    /// The path inside the archive
+    item: PathBuf,
+    error: io::Error,
+}
+
+impl ItemError {
+    fn wrap(item: PathBuf, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), Self { item, error })
     }
-    let cause = system_cause(error)?;
-    Some(Stage::Write.error(destination, cause, controller))
+}
+
+impl std::fmt::Display for ItemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ItemError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// An error preparing for or flushing unpacked files to storage.
@@ -974,6 +1089,13 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     use zip::result::ZipError;
 
     let check = || checkpoint(&controller).map_err(io::Error::other);
+    // Names the item unpacked to `path`. The new folder itself is not one.
+    let of_item = |path: &Path, error: io::Error| match path.strip_prefix(directory.as_ref()) {
+        Ok(item) if item != Path::new("") => ItemError::wrap(item.to_path_buf(), error),
+        _ => error,
+    };
+    let save_item =
+        |file: &fs::File, path: &Path| save(file, directory.as_ref()).map_err(|e| of_item(path, e));
     let mut buffer = vec![0; ARCHIVE_CHUNK];
     let total_files = archive.len();
     // Declared sizes of the entries, as the archive lists them. Unknown if any cannot be read.
@@ -1023,85 +1145,92 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         };
         report(entry_start);
 
-        // Never write through a symlink, whether it came from this archive or
-        // already existed: it could lead outside of the destination.
-        ensure_no_symlink_components(directory.as_ref(), &filepath)?;
+        let unpack = || -> zip::result::ZipResult<Option<fs::File>> {
+            // Never write through a symlink, whether it came from this archive or
+            // already existed: it could lead outside of the destination.
+            ensure_no_symlink_components(directory.as_ref(), &filepath)?;
 
-        if (file.is_dir() || file.is_symlink())
-            && let Some(last_modified) = file.last_modified()
-        {
-            files_by_last_modified.push((outpath.clone(), last_modified, file.is_symlink()));
-        }
+            if (file.is_dir() || file.is_symlink())
+                && let Some(last_modified) = file.last_modified()
+            {
+                files_by_last_modified.push((outpath.clone(), last_modified, file.is_symlink()));
+            }
 
-        if file.is_dir() {
-            make_writable_dir_all(&outpath, &mut target_dirs)?;
+            if file.is_dir() {
+                make_writable_dir_all(&outpath, &mut target_dirs)?;
+
+                if let Some(mode) = file.unix_mode() {
+                    files_by_unix_mode.push((outpath.clone(), mode));
+                }
+                return Ok(None);
+            }
+
+            if let Some(parent) = outpath.parent() {
+                make_writable_dir_all(parent, &mut target_dirs)?;
+            }
+
+            if file.is_symlink() && (cfg!(unix) || cfg!(windows)) {
+                // The declared size is untrusted: bound it before allocating anything
+                if file.size() > MAX_SYMLINK_TARGET_LEN {
+                    return Err(ZipError::InvalidArchive("Symlink target too long".into()));
+                }
+                let mut target = Vec::with_capacity(file.size() as usize);
+                (&mut file)
+                    .take(MAX_SYMLINK_TARGET_LEN + 1)
+                    .read_to_end(&mut target)?;
+                if target.len() as u64 > MAX_SYMLINK_TARGET_LEN {
+                    return Err(ZipError::InvalidArchive("Symlink target too long".into()));
+                }
+                ensure_symlink_target_inside(&filepath, &target)?;
+                drop(file);
+
+                use std::os::unix::ffi::OsStringExt;
+                let target = OsString::from_vec(target);
+                std::os::unix::fs::symlink(&target, outpath.as_path())?;
+
+                return Ok(None);
+            }
+
+            let total = file.size();
+            let mut outfile = fs::File::create(&outpath)?;
+            let mut current = 0;
+            loop {
+                check()?;
+
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                destination::reach(Stage::Write, &outpath)?;
+                outfile.write_all(&buffer[..count])?;
+                current += count as u64;
+
+                if current < total {
+                    let file_progress = current as f32 / total as f32;
+                    let total_progress = (i as f32 + file_progress) / total_files as f32;
+                    controller.set_progress(total_progress);
+                }
+                report(entry_start.saturating_add(current.min(entry_size)));
+            }
 
             if let Some(mode) = file.unix_mode() {
-                files_by_unix_mode.push((outpath, mode));
+                use std::os::unix::fs::PermissionsExt;
+                outfile.set_permissions(fs::Permissions::from_mode(mode))?;
             }
-            continue;
-        }
-
-        if let Some(parent) = outpath.parent() {
-            make_writable_dir_all(parent, &mut target_dirs)?;
-        }
-
-        if file.is_symlink() && (cfg!(unix) || cfg!(windows)) {
-            // The declared size is untrusted: bound it before allocating anything
-            if file.size() > MAX_SYMLINK_TARGET_LEN {
-                return Err(ZipError::InvalidArchive("Symlink target too long".into()));
+            if let Some(modified) = file.last_modified().and_then(zip_date_time_to_system_time) {
+                outfile.set_modified(modified)?;
             }
-            let mut target = Vec::with_capacity(file.size() as usize);
-            (&mut file)
-                .take(MAX_SYMLINK_TARGET_LEN + 1)
-                .read_to_end(&mut target)?;
-            if target.len() as u64 > MAX_SYMLINK_TARGET_LEN {
-                return Err(ZipError::InvalidArchive("Symlink target too long".into()));
-            }
-            ensure_symlink_target_inside(&filepath, &target)?;
-            drop(file);
+            Ok(Some(outfile))
+        };
+        let outfile = unpack().map_err(|e| match e {
+            ZipError::Io(e) => ZipError::Io(of_item(&outpath, e)),
+            e => e,
+        })?;
 
-            use std::os::unix::ffi::OsStringExt;
-            let target = OsString::from_vec(target);
-            std::os::unix::fs::symlink(&target, outpath.as_path())?;
-
-            continue;
-        }
-
-        let total = file.size();
-        let mut outfile = fs::File::create(&outpath)?;
-        let mut current = 0;
-        loop {
-            check()?;
-
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            destination::reach(Stage::Write, &outpath)?;
-            outfile.write_all(&buffer[..count])?;
-            current += count as u64;
-
-            if current < total {
-                let file_progress = current as f32 / total as f32;
-                let total_progress = (i as f32 + file_progress) / total_files as f32;
-                controller.set_progress(total_progress);
-            }
-            report(entry_start.saturating_add(current.min(entry_size)));
-        }
-
-        if let Some(mode) = file.unix_mode() {
-            use std::os::unix::fs::PermissionsExt;
-            outfile.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        if let Some(modified) = file.last_modified().and_then(zip_date_time_to_system_time) {
-            outfile.set_modified(modified)?;
-        }
-
-        dirty_fds.push(outfile);
+        dirty_fds.extend(outfile.map(|file| (file, outpath)));
         if dirty_fds.len() >= SYNC_BATCH {
-            for fd in dirty_fds.drain(..) {
-                save(&fd, directory.as_ref())?;
+            for (fd, path) in dirty_fds.drain(..) {
+                save_item(&fd, &path)?;
             }
         }
     }
@@ -1115,7 +1244,8 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     }
     for (path, mode) in files_by_unix_mode {
         check()?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            .map_err(|e| of_item(&path, e))?;
     }
 
     for (path, last_modified, is_symlink) in files_by_last_modified {
@@ -1123,20 +1253,22 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         if let Some(modified) = zip_date_time_to_system_time(last_modified) {
             let file_time = filetime::FileTime::from_system_time(modified);
             if is_symlink {
-                filetime::set_symlink_file_times(&path, file_time, file_time)?;
+                filetime::set_symlink_file_times(&path, file_time, file_time)
             } else {
-                filetime::set_file_mtime(&path, file_time)?;
+                filetime::set_file_mtime(&path, file_time)
             }
+            .map_err(|e| of_item(&path, e))?;
         }
     }
 
-    for fd in dirty_fds {
+    for (fd, path) in dirty_fds {
         check()?;
-        save(&fd, directory.as_ref())?;
+        save_item(&fd, &path)?;
     }
     for dir in target_dirs {
         check()?;
-        save(&fs::File::open(dir)?, directory.as_ref())?;
+        let folder = fs::File::open(&dir).map_err(|e| of_item(&dir, e))?;
+        save_item(&folder, &dir)?;
     }
 
     Ok(())

@@ -104,6 +104,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - With **Verify copied files** on, a copy or move in which files were skipped no longer says that
   everything was verified. The message and the history give the number of files verified and the
   number not copied or moved. If part of a move was only renamed, they say so.
+- When a drive refuses an item of a ZIP or TAR-based archive, for example a file that is too
+  large or a name it does not allow, the message names that item and the reason, not only the
+  destination. A link or folder refused this way, or a network share that is lost
+  meanwhile, is no longer called a damaged archive.
+- A damaged `.tar`, `.tar.bz2` or `.tar.xz` is called damaged, without the name of a hidden
+  temporary folder or the text "failed to iterate over archive".
 
 ## [1.18.3] - 2026-12-25
 

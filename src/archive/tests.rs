@@ -698,7 +698,7 @@ fn tar_of(entries: &[(&str, tar::EntryType, &[u8], u32)]) -> Vec<u8> {
         header.set_entry_type(kind);
         header.set_mode(mode);
         header.set_mtime(1);
-        if kind.is_symlink() {
+        if kind.is_symlink() || kind.is_hard_link() {
             header.set_size(0);
             builder
                 .append_link(
@@ -962,6 +962,251 @@ fn tar_cancelled_while_saving_publishes_nothing() {
     assert!(unpacked.get());
     assert!(controller.is_cancelled());
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// The message of extracting an archive called `name` with the content `bytes`, as the app does,
+/// without the marks around names, and the destination it names.
+fn refused(name: &str, bytes: &[u8]) -> (String, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let archive = root.path().join(name);
+    fs::write(&archive, bytes).unwrap();
+    let out = root.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let controller = Controller::default();
+    let error = crate::operation::extraction::into_new_folder(&out, "new", &controller, |dir| {
+        extract(&archive, dir, &out, &None, &controller)
+    })
+    .unwrap_err();
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "{name}");
+    let message = error.to_string().replace(['\u{2068}', '\u{2069}'], "");
+    (message, out)
+}
+
+/// The library passes the system's error on in different ways, for some items only as text. The
+/// items here are refused on every drive, as another item is in their place or by their name.
+#[test]
+fn item_the_drive_refuses_is_named_with_its_path_in_the_archive() {
+    use tar::EntryType::{Directory, Link, Regular, Symlink};
+
+    let long = format!("sub/{}", "n".repeat(300));
+    let file = ("sub/file", Regular, &b"data"[..], 0o644);
+    let below = ("sub/there/file", Regular, &b"data"[..], 0o644);
+    let tars = [
+        (
+            "sub/there",
+            libc::EISDIR,
+            [below, ("sub/there", Symlink, b"file", 0o777)],
+        ),
+        (
+            "sub/there",
+            libc::EEXIST,
+            [
+                ("sub/there", Regular, b"data", 0o644),
+                ("sub/there", Link, b"sub/there", 0o644),
+            ],
+        ),
+        (
+            "sub/file/",
+            libc::EEXIST,
+            [file, ("sub/file/", Directory, b"", 0o755)],
+        ),
+        (
+            "sub/file/below",
+            libc::ENOTDIR,
+            [file, ("sub/file/below", Regular, b"", 0o644)],
+        ),
+        (
+            "sub/link",
+            libc::ENOENT,
+            [file, ("sub/link", Link, b"missing", 0o644)],
+        ),
+        (
+            &long,
+            libc::ENAMETOOLONG,
+            [file, (&long, Regular, b"data", 0o644)],
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (item, code, entries) in &tars {
+        let tar = tar_of(entries);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gzip.write_all(&tar).unwrap();
+        cases.push(("a.tar.gz", *item, *code, gzip.finish().unwrap()));
+        cases.push(("a.tar", *item, *code, tar));
+    }
+    let options = SimpleFileOptions::default();
+    let too_long = build_zip(|zip| zip.start_file(&long, options).unwrap());
+    let link_over_folder = build_zip(|zip| {
+        zip.add_directory("sub/there/", options).unwrap();
+        zip.add_symlink("sub/there", "file", options).unwrap();
+    });
+    for (item, code, zip) in [
+        (long.as_str(), libc::ENAMETOOLONG, too_long),
+        ("sub/there", libc::EEXIST, link_over_folder),
+    ] {
+        cases.push(("a.zip", item, code, zip.into_inner().into_inner()));
+    }
+
+    for (name, item, code, bytes) in cases {
+        let (message, out) = refused(name, &bytes);
+        let cause = io::Error::from_raw_os_error(code);
+        assert_eq!(
+            message,
+            format!(
+                "Writing \"{item}\" from the archive to \"{}\" failed: {cause}",
+                out.display()
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// The library notices a lost destination first when it looks up the folder of the next item.
+#[test]
+fn destination_lost_between_two_tar_items_is_not_damage() {
+    use tar::EntryType::{Directory, Link, Regular, Symlink};
+
+    type Lose = fn(&Path);
+    let losses: [(i32, Lose); 2] = [
+        (libc::EACCES, |staging| {
+            fs::set_permissions(staging, fs::Permissions::from_mode(0o000)).unwrap();
+        }),
+        (libc::ENOENT, |staging| {
+            fs::remove_dir_all(staging.join("folder")).unwrap();
+        }),
+    ];
+    /// Loses the destination once the first item is read, and gives no data itself.
+    struct LoseNow<'a>(Lose, &'a Path);
+    impl Read for LoseNow<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            (self.0)(self.1);
+            Ok(0)
+        }
+    }
+    for (code, lose) in losses {
+        for (item, kind, data) in [
+            ("two", Regular, &b"data"[..]),
+            ("sub/two", Regular, b"data"),
+            ("link", Symlink, b"one"),
+            ("hard", Link, b"one"),
+            ("sub/", Directory, b""),
+        ] {
+            let (_root, _outside, staging) = setup();
+            let folder = staging.join("folder");
+            fs::create_dir(&folder).unwrap();
+            let tar = tar_of(&[("one", Regular, b"data", 0o644), (item, kind, data, 0o755)]);
+            // A header and one block of data
+            let (first, second) = tar.split_at(1024);
+            let reader = first.chain(LoseNow(lose, &staging)).chain(second);
+            let controller = Controller::default();
+
+            let error = unpack_tar(reader, &folder, &controller).unwrap_err();
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let to = Path::new("/media/share");
+            let shown = write_failure(&error, &FirstError::default(), to, &controller)
+                .unwrap_or_else(|| read_error(error, || "damaged".into(), &controller))
+                .to_string()
+                .replace(['\u{2068}', '\u{2069}'], "");
+            let cause = io::Error::from_raw_os_error(code);
+            assert_eq!(
+                shown,
+                format!("Writing \"{item}\" from the archive to \"/media/share\" failed: {cause}")
+            );
+        }
+    }
+}
+
+/// On a lost mount the library drops the system's error and reports the next item as outside of the
+/// new folder, just as an item behind a link that leads out of it.
+#[test]
+fn tar_item_called_outside_is_damage_only_while_the_destination_answers() {
+    use tar::EntryType::{Regular, Symlink};
+
+    let tar = tar_of(&[
+        ("out", Symlink, b"..", 0o777),
+        ("out/file", Regular, b"data", 0o644),
+    ]);
+    for lost in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("a.tar");
+        fs::write(&archive, &tar).unwrap();
+        let share = root.path().join("share");
+        let folder = share.join("staging/folder");
+        fs::create_dir_all(&folder).unwrap();
+        let _storage = lost.then(|| Disconnect::at(Stage::Write, &share));
+
+        let error = extract(&archive, &folder, &share, &None, &Controller::default()).unwrap_err();
+
+        let expected = if lost {
+            format!(
+                "Writing \"out/file\" from the archive to \"{}\" failed: {}",
+                share.display(),
+                io::Error::from_raw_os_error(libc::ENOTCONN)
+            )
+        } else {
+            "\"a.tar\" is damaged or is not a valid TAR archive.".into()
+        };
+        let shown = error.to_string().replace(['\u{2068}', '\u{2069}'], "");
+        assert_eq!(shown, expected);
+    }
+}
+
+#[test]
+fn failure_to_read_a_tar_inside_an_item_shows_only_the_cause() {
+    let tar = tar_of(&[("file", tar::EntryType::Regular, &[b'x'; 4096], 0o644)]);
+    struct Lost;
+    impl Read for Lost {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+    let source = FirstError::default();
+    let reader = Recorded::new((&tar[..1024]).chain(Lost), source.clone());
+    let (_root, _outside, dest) = setup();
+    let controller = Controller::default();
+
+    let error = unpack_tar(reader, &dest, &controller).unwrap_err();
+
+    assert!(write_failure(&error, &source, &dest, &controller).is_none());
+    let shown = read_error(error, || "damaged".into(), &controller).to_string();
+    assert_eq!(shown, io::Error::from_raw_os_error(libc::EIO).to_string());
+}
+
+#[test]
+fn read_only_folders_extract_with_what_is_in_them() {
+    use tar::EntryType::{Directory, Regular};
+    let tar = tar_of(&[
+        ("locked/", Directory, b"", 0o555),
+        ("locked/sub/", Directory, b"", 0o555),
+        ("locked/sub/file", Regular, b"data", 0o444),
+    ]);
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let read_only = SimpleFileOptions::default().unix_permissions(0o555);
+    zip.add_directory("locked/", read_only).unwrap();
+    zip.add_directory("locked/sub/", read_only).unwrap();
+    zip.start_file("locked/sub/file", read_only).unwrap();
+    zip.write_all(b"data").unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+
+    for (name, bytes) in [("a.tar", tar), ("a.zip", zip)] {
+        let (root, _outside, dest) = setup();
+        let archive = root.path().join(name);
+        fs::write(&archive, bytes).unwrap();
+        extract(&archive, &dest, &dest, &None, &Controller::default()).unwrap();
+        let folders = [dest.join("locked"), dest.join("locked/sub")];
+        assert_eq!(
+            fs::read(folders[1].join("file")).unwrap(),
+            b"data",
+            "{name}"
+        );
+        for folder in folders {
+            let mode = fs::metadata(&folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o555, "{name} {folder:?}");
+            // Let the temporary folder be removed
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 }
 
 #[test]

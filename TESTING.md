@@ -96,6 +96,8 @@ This document provides a regression testing checklist for Astrofarer.
       with a changed byte Failed, and one with files stored without compression or encrypted Incomplete, saying
       which. An encrypted RAR or one part of a split RAR is not extracted and says why. Without libarchive,
       RAR files offer no Extract or Test archive.
+- [ ] Extract a disposable ZIP and a `.tar.gz` that hold a file over 4 GB, or one named `a:b`, to a FAT USB stick: the
+      message names the file by its path in the archive, the destination and the reason, and nothing is left on the stick.
 - [ ] Compress a disposable folder as `.tar.zst`, then Extract it: the folder comes back unchanged. Select a
       disposable ZIP, TGZ, TAR.ZST, TGZ cut short, TAR.ZST cut short and `.tar` -> Test archive: one dialog
       reports Passed, Passed, Passed, Failed, Failed and Incomplete, and no file or folder appears. An encrypted ZIP asks for its password;

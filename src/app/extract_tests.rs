@@ -2948,6 +2948,18 @@ fn invalid_input_gets_a_readable_error() {
         ("notes.gz", &gzip(b"a single compressed file")[..], tgz),
         ("cut.bin", &TGZ[..20], tgz),
         ("cut.tgz", &cut_inside[..], tgz),
+        #[cfg(feature = "bzip2")]
+        (
+            "broken.tar.bz2",
+            &b"not an archive"[..],
+            "is damaged or is not a bzip2-compressed TAR archive.",
+        ),
+        #[cfg(feature = "lzma-rust2")]
+        (
+            "broken.tar.xz",
+            &b"not an archive"[..],
+            "is damaged or is not an xz-compressed TAR archive.",
+        ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -2970,7 +2982,7 @@ fn invalid_input_gets_a_readable_error() {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "{name}");
         assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
 
-        if matches!(name, "cut.zip" | "notes.gz")
+        if matches!(name, "cut.zip" | "notes.gz" | "broken.tar.xz")
             && let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR")
         {
             iced_test::Simulator::with_size(
