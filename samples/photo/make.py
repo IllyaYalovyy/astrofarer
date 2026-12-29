@@ -1,4 +1,7 @@
-"""Writes the photos in this folder. Needs pillow-heif 1.9, which encodes with x265."""
+"""Writes the pictures in this folder.
+
+Needs pillow-heif 1.9, which encodes HEIC with x265, and Pillow 13, which encodes AVIF with libavif.
+"""
 
 from pathlib import Path
 
@@ -33,10 +36,24 @@ def landscape():
     return image
 
 
+def badge():
+    """A red disc at the left and a half transparent green square at the right, on nothing."""
+    image = Image.new("RGBA", (160, 80), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((10, 10, 70, 70), fill=(200, 30, 30, 255))
+    draw.rectangle((90, 10, 149, 69), fill=(40, 140, 50, 128))
+    return image
+
+
 # As an iPhone does: the sensor's picture in tiles, and its turn both in the container and in Exif
 exif = Image.Exif()
 exif[ORIENTATION] = 6
-save(portrait().rotate(90, expand=True), "portrait.heic", exif=exif.tobytes(), tile_size=64)
+turned = portrait().rotate(90, expand=True)
+save(turned, "portrait.heic", exif=exif.tobytes(), tile_size=64)
+
+# The encoder also tells the container the turn that Exif tells
+turned.save(HERE / "portrait.avif", quality=80, exif=exif.tobytes())
+badge().save(HERE / "badge.avif", quality=80)
 
 # A single picture with 10 bits per color
 wide = landscape()

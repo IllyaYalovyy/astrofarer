@@ -42,6 +42,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   compared with its original, as in `Verifying: 1.2 GB of 4.0 GB`.
 - HEIC and HEIF photos, as phones take them, have thumbnails and open in the gallery, upright and
   without any other program installed.
+- AVIF images have thumbnails and open in the gallery without any other program installed.
+  Their transparent areas stay transparent.
 
 ### Fixed
 

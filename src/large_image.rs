@@ -200,7 +200,7 @@ fn image_decoder<'a>(
         let mut decoder: Box<dyn ImageDecoder + 'a> = match added {
             Some("xbm" | "bm") => Box::new(XbmDecoder::new(reader.into_inner())?),
             Some("xpm") => Box::new(XpmDecoder::new(reader.into_inner())?),
-            Some("heic" | "heif" | "hif" | "heics" | "heifs") => {
+            Some("heic" | "heif" | "hif" | "heics" | "heifs" | "avif" | "avis") => {
                 Box::new(HeifDecoder::new(reader.into_inner())?)
             }
             _ => {
@@ -219,8 +219,9 @@ fn image_decoder<'a>(
     Ok(Box::new(reader.into_decoder()?))
 }
 
-/// Whether the file at `path` is a HEIF photo by its content. Its decoder turns it upright as the
-/// container says. The Exif orientation only repeats that turn, and must not be applied as well.
+/// Whether the file at `path` is a HEIF or AVIF image, which share a container, by its content.
+/// Their decoder turns it upright as the container says. The Exif orientation only repeats that
+/// turn, and must not be applied as well.
 pub fn is_heif(path: &Path) -> bool {
     let mut start = [0; 8];
     regular_file::open(path, u64::MAX, start.len() as u64)
@@ -785,6 +786,8 @@ mod tests {
         let heic = include_bytes!("../samples/photo/small.heic").to_vec();
         let mut other_brand = heic.clone();
         other_brand[8..12].copy_from_slice(b"miaf");
+        let mut other_avif_brand = picture(ImageFormat::Avif);
+        other_avif_brand[8..12].copy_from_slice(b"miaf");
         let added = [
             ("a.heic", heic.clone()),
             ("a.heif", heic.clone()),
@@ -793,6 +796,9 @@ mod tests {
             ("a.heifs", heic.clone()),
             ("heic.jpg", heic),
             ("brand.heic", other_brand),
+            ("avif.jpg", picture(ImageFormat::Avif)),
+            ("a.avis", picture(ImageFormat::Avif)),
+            ("brand.avif", other_avif_brand),
             ("a.jxl", jxl.to_vec()),
             ("a.xbm", xbm.clone()),
             ("a.bm", xbm.clone()),
@@ -804,8 +810,7 @@ mod tests {
         ];
         let added = added.map(|(name, data)| (name.to_string(), data));
         ImageFormat::all()
-            // This build can only write AVIF, although the library lists it as readable
-            .filter(|format| format.reading_enabled() && *format != ImageFormat::Avif)
+            .filter(ImageFormat::reading_enabled)
             .map(|format| {
                 let name = format!("a.{}", format.extensions_str()[0]);
                 (name, picture(format))
@@ -825,7 +830,7 @@ mod tests {
         let pictures = pictures();
         for ending in [
             "dds", "icns", "ora", "otb", "pcx", "bw", "rgb", "rgba", "iris", "sgi", "wbmp", "xbm",
-            "bm", "xpm", "jxl", "heic", "heif", "hif", "heics", "heifs",
+            "bm", "xpm", "jxl", "heic", "heif", "hif", "heics", "heifs", "avif", "avis",
         ] {
             let name = format!("a.{ending}");
             assert!(

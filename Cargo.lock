@@ -391,7 +391,7 @@ checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
 name = "astrofarer"
-version = "1.26.0"
+version = "1.27.0"
 dependencies = [
  "anyhow",
  "astrofarer-core",
@@ -3184,11 +3184,18 @@ version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "245b3988994964e620e7fad76db4c62babb4d0fcab56228e2860f958157219db"
 dependencies = [
+ "heifer-av1-dec",
  "heifer-core",
  "heifer-hevc-dec",
  "heifer-isobmff",
  "image",
 ]
+
+[[package]]
+name = "heifer-av1-dec"
+version = "1.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a49bd81d688dbe52a1bdf6d9782c8d6acac058b46fbefb1dbf71fecb7603732"
 
 [[package]]
 name = "heifer-core"

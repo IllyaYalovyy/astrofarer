@@ -32,7 +32,8 @@ const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
 /// Maximum file size (bytes) to attempt text preview; files larger than this are skipped entirely.
 const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MB
 
-/// Held while a HEIF photo is decoded in all the memory for thumbnails and not one worker's share.
+/// Held while a HEIF or AVIF image is decoded in all the memory for thumbnails and not one
+/// worker's share.
 static WHOLE_BUDGET: Mutex<()> = Mutex::new(());
 
 #[derive(Debug)]

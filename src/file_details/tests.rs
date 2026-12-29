@@ -134,6 +134,17 @@ fn heic_photo_is_measured_upright() {
 }
 
 #[test]
+fn avif_photo_is_measured_upright() {
+    heifer::image_crate::register_image_decoder_hooks();
+    // Its Exif orientation repeats the turn that its container already tells
+    let photo = include_bytes!("../../samples/photo/portrait.avif");
+    assert_eq!(
+        lines("photo.avif", "image/avif", photo),
+        ["Dimensions: 120 × 160", "Color depth: 24 bits per pixel"]
+    );
+}
+
+#[test]
 fn values_a_camera_did_not_know_are_left_out() {
     let data = photo(&[
         (Tag::Model, ascii("  ")),

@@ -1,4 +1,4 @@
-//! HEIC and HEIF photos are shown upright on a desktop without a thumbnail helper for them.
+//! HEIC, HEIF and AVIF images are shown upright on a desktop without a thumbnail helper for them.
 
 use super::*;
 use crate::config::ThumbCfg;
@@ -6,6 +6,7 @@ use crate::item::ItemThumbnail;
 use crate::tab::tests::Subscriptions;
 use cosmic::iced::futures::StreamExt;
 use image::RgbaImage;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command as Process;
 
 /// Tells the child process its scratch folder.
@@ -27,22 +28,41 @@ const LANDSCAPE: [(&str, (u32, u32), [u8; 3]); 4] = [
     ("water", (120, 105), [30, 60, 160]),
 ];
 
+/// Places in `badge.avif` and their colors. The transparent ones have no color of their own.
+const BADGE: [(&str, (u32, u32), [u8; 4]); 5] = [
+    ("disc", (40, 40), [200, 30, 30, 255]),
+    ("square", (120, 40), [40, 140, 50, 128]),
+    ("corner", (2, 2), [0; 4]),
+    ("between the disc and the square", (80, 40), [0; 4]),
+    ("other corner", (157, 77), [0; 4]),
+];
+
 #[test]
 fn photos_are_shown_without_a_thumbnail_helper() {
+    run_alone("photos_in_a_process_of_its_own");
+}
+
+#[test]
+fn avif_images_are_shown_without_a_thumbnail_helper() {
+    run_alone("avif_images_in_a_process_of_its_own");
+}
+
+/// Runs the ignored `test` of this module in a process with an empty cache and no helpers.
+fn run_alone(test: &str) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     let system = path.join("system");
     fs::create_dir_all(system.join("mime")).unwrap();
     fs::write(
         system.join("mime/globs2"),
-        "50:image/heif:*.heic\n50:image/heif:*.heif\n",
+        "50:image/heif:*.heic\n50:image/heif:*.heif\n50:image/avif:*.avif\n",
     )
     .unwrap();
     std::os::unix::fs::symlink("/usr/share/icons", system.join("icons")).unwrap();
     // Helpers and types are read once per process
     let output = Process::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "--nocapture"])
-        .arg("app::heif_photo_tests::photos_in_a_process_of_its_own")
+        .arg(format!("app::heif_photo_tests::{test}"))
         .env(ROOT_VAR, path)
         .env("XDG_CACHE_HOME", path.join("cache"))
         .env("XDG_DATA_HOME", path.join("data"))
@@ -292,4 +312,92 @@ fn photos_in_a_process_of_its_own() {
         let picture = decode(&runtime, commands).expect("the gallery decodes nothing");
         assert_shows(&picture, size, places);
     }
+}
+
+/// Checks that `picture` is `badge.avif`, which may be scaled, with its transparency.
+fn assert_shows_badge(picture: &RgbaImage) {
+    let (width, height) = picture.dimensions();
+    assert_eq!(width, height * 2, "{width}x{height}");
+    for (place, (x, y), color) in BADGE {
+        let pixel = picture.get_pixel(x * width / 160, y * height / 80).0;
+        let same = if color[3] == 0 {
+            pixel[3] == 0
+        } else {
+            pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 12)
+        };
+        assert!(same, "{place}: {pixel:?} instead of {color:?}");
+    }
+}
+
+/// The successful thumbnails below `cache`, with what changes when one is written anew.
+fn cached_thumbnails(cache: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut found: Vec<_> = walkdir::WalkDir::new(cache)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| !entry.path().starts_with(cache.join("thumbnails/fail")))
+        .map(|entry| {
+            let metadata = entry.metadata().unwrap();
+            let modified = metadata.modified().unwrap();
+            (entry.into_path(), metadata.ino(), modified)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test_log::test]
+#[ignore = "runs only in the child process that its parent test starts"]
+fn avif_images_in_a_process_of_its_own() {
+    let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) else {
+        return;
+    };
+    // As the app does when it starts
+    heifer::image_crate::register_image_decoder_hooks();
+    let dir = root.join("pictures");
+    fs::create_dir(&dir).unwrap();
+    let portrait = include_bytes!("../../samples/photo/portrait.avif");
+    let badge = include_bytes!("../../samples/photo/badge.avif");
+    for (name, content) in [
+        ("badge.avif", &badge[..]),
+        ("cut.avif", &portrait[..portrait.len() * 3 / 4]),
+        ("portrait.avif", portrait),
+    ] {
+        fs::write(dir.join(name), content).unwrap();
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let cache = root.join("cache");
+    let show = |picture: &str| {
+        let mut tab = photo_tab(&dir);
+        load_thumbnails(&runtime, &mut tab);
+        if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            let path = PathBuf::from(artifacts).join(picture);
+            draw(&tab).matches_image(path).unwrap();
+        }
+        let thumbnail = |name| &tab.items_opt().unwrap()[index(&tab, name)].thumbnail_opt;
+        let read = |name| match thumbnail(name) {
+            Some(ItemThumbnail::Image(widget::image::Handle::Path(_, file), _)) => {
+                assert!(file.starts_with(&cache));
+                image::open(file).unwrap().into_rgba8()
+            }
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_shows(&read("portrait.avif"), (120, 160), &PORTRAIT);
+        assert_shows_badge(&read("badge.avif"));
+        let cut = thumbnail("cut.avif");
+        assert!(matches!(cut, Some(ItemThumbnail::NotImage)), "{cut:?}");
+        tab
+    };
+
+    show("avif-folder.png");
+    let cached = cached_thumbnails(&cache);
+    assert_eq!(cached.len(), 2, "{cached:?}");
+    let mut tab = show("avif-folder-reopened.png");
+    assert_eq!(cached_thumbnails(&cache), cached);
+
+    select(&mut tab, "badge.avif");
+    let commands = tab.update(tab::Message::GalleryToggle, Modifiers::empty());
+    assert_shows_badge(&decode(&runtime, commands).expect("the gallery decodes nothing"));
 }
