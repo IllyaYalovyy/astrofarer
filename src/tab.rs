@@ -282,11 +282,7 @@ fn tab_complete(path: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
     };
 
     let child_os = path.strip_prefix(parent)?;
-    let child = child_os
-        .to_str()
-        .ok_or_else(|| format!("invalid UTF-8 {}", child_os.display()))?;
-
-    let pattern = format!("^{}", regex::escape(child));
+    let pattern = format!("^{}", regex::escape(&child_os.to_string_lossy()));
     let regex = regex::RegexBuilder::new(&pattern)
         .case_insensitive(true)
         .build()?;
@@ -295,15 +291,13 @@ fn tab_complete(path: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
     for entry_res in fs::read_dir(parent)? {
         let entry = entry_res?;
         let file_name_os = entry.file_name();
-        let Some(file_name) = file_name_os.to_str() else {
-            continue;
-        };
+        let file_name = file_name_os.to_string_lossy();
         // Don't list hidden files before entering a pattern
         if pattern == "^" && file_name.starts_with('.') {
             continue;
         }
-        if regex.is_match(file_name) {
-            completions.push((file_name.to_string(), entry.path()));
+        if regex.is_match(&file_name) {
+            completions.push((file_name.into_owned(), entry.path()));
         }
     }
 
@@ -998,7 +992,8 @@ impl Tab {
         self.focused_group = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
-                item.state.selected = item.name == name;
+                item.state.selected =
+                    item.path_opt().and_then(|path| path.file_name()) == Some(name.as_ref());
                 if item.state.selected {
                     self.select_focus = Some(i);
                 }
@@ -3813,7 +3808,7 @@ impl Tab {
                         .id(self.edit_location_id.clone())
                         .on_input(move |input| {
                             Message::EditLocation(Some(
-                                resolved_location.with_path(PathBuf::from(input)).into(),
+                                resolved_location.with_path_text(&input).into(),
                             ))
                         })
                         .on_submit(|_| Message::EditLocationSubmit)

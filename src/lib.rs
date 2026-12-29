@@ -142,7 +142,7 @@ pub fn is_wayland() -> bool {
 /// Runs application with these settings
 #[rustfmt::skip]
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if env::args().skip(1).any(|arg| arg == "--version" || arg == "-V") {
+    if env::args_os().skip(1).any(|arg| arg == "--version" || arg == "-V") {
         println!("astrofarer {}", about::version());
         return Ok(());
     }
@@ -171,23 +171,23 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut daemonize = std::io::stdin().is_terminal();
     let mut locations = Vec::new();
     let mut uris = Vec::new();
-    for arg in env::args().skip(1) {
-        let location = if &arg == "--no-daemon" {
+    for arg in env::args_os().skip(1) {
+        let location = if arg == "--no-daemon" {
             daemonize = false;
             continue;
-        } else if &arg == "--trash" {
+        } else if arg == "--trash" {
             Location::Trash
-        } else if &arg == "--recents" {
+        } else if arg == "--recents" {
             if config.show_recents {
                 Location::Recents
             } else {
                 log::warn!("recents feature is disabled in config");
                 continue;
             }
-        } else if &arg == "--network" {
+        } else if arg == "--network" {
             Location::Network("network:///".to_string(), fl!("networks"), None)
         } else {
-            let path = match url::Url::parse(&arg) {
+            let path = match url::Url::parse(&arg.to_string_lossy()) {
                 Ok(url) if url.scheme() == "file" => if let Ok(path) = url.to_file_path() { path } else {
                     log::warn!("invalid argument {arg:?}");
                     continue;

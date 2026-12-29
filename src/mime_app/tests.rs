@@ -335,7 +335,7 @@ mod open_with {
     /// Runs every `sandboxed_child_` scenario, here and in `app`.
     #[test]
     fn open_with_scenarios_pass_with_private_xdg_directories() {
-        run_child_scenarios(18);
+        run_child_scenarios(19);
     }
 
     #[test]

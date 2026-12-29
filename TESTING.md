@@ -72,6 +72,15 @@ This document provides a regression testing checklist for Astrofarer.
 - [ ] Right-click in the empty folder -> Create a new file.
 - [ ] Navigate to the parent folder, create another new file, then drag it into the created folder.
 - [ ] Files can be renamed.
+- [ ] Names that are not valid Unicode text: in a disposable folder run
+      `touch $'caf\xe9.txt' $'caf\xe8.txt' plain.txt; mkdir $'d\xe9j\xe0'`. All four are listed, the unreadable
+      letters as `�`, and Ctrl+A selects four. Compress them to `.tgz`: `tar tzf` lists all four. Delete one of
+      the two look-alikes: the other stays, Trash lists the deleted one, and Restore brings back its name
+      (`ls -b`). F2 on it shows the name with `�`; confirming it unchanged changes nothing. Enter the folder;
+      Open in new window shows it too, and Add to sidebar says that it must be renamed first.
+- [ ] Type of such a file: `cp -p /usr/bin/true $'factur\xe9.pdf'` and copy a real document to `$'r\xe9sum\xe9.docx'`.
+      Both have the icon of their ending. The first opens in the PDF viewer and is not run, the second in the
+      word processor. Compress a folder to `.tar.zst` and rename it with `mv` to `$'arch\xe9v.tar.zst'`: Extract works.
 - [ ] Files can be opened with non-default apps & browsing store for new apps works.
 - [ ] Open With dialog (use a disposable `.png`; back up `~/.config/mimeapps.list` first): the current
       default app is marked `(default)` and the checkbox `Always use for PNG image files` is off

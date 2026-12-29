@@ -1546,7 +1546,7 @@ impl Application for App {
                                 let mut path_string = path.to_string_lossy().to_string();
                                 path_string.push_str(&text);
                                 self.tab.edit_location =
-                                    Some(location.with_path(PathBuf::from(path_string)).into());
+                                    Some(location.with_path_text(&path_string).into());
                             }
                         }
                         TypeToSearch::SelectByPrefix => {
@@ -1921,9 +1921,9 @@ impl Application for App {
                     }
 
                     // Select based on filename
-                    if let DialogKind::SaveFile { filename } = &self.flags.kind {
+                    if let Some(save_path) = self.save_path() {
                         for item in &mut items {
-                            item.state.selected = &item.name == filename;
+                            item.state.selected = item.path_opt() == Some(&save_path);
                         }
                     }
 

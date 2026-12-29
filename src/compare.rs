@@ -79,8 +79,12 @@ fn base(location: &Location) -> Option<&Path> {
 /// name in a folder and its path from the searched folder in search results.
 fn relative_name<'a>(item: &'a Item, base: &Path) -> &'a Path {
     item.path_opt()
-        .and_then(|path| path.strip_prefix(base).ok())
-        .filter(|relative| !relative.as_os_str().is_empty())
+        .and_then(|path| {
+            path.strip_prefix(base)
+                .ok()
+                .filter(|relative| !relative.as_os_str().is_empty())
+                .or(path.file_name().map(Path::new))
+        })
         .unwrap_or_else(|| Path::new(&item.name))
 }
 

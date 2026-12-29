@@ -162,7 +162,7 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
 
 pub fn item_from_trash_child(
     path: PathBuf,
-    name: String,
+    name: OsString,
     metadata: fs::Metadata,
     sizes: IconSizes,
 ) -> Option<Item> {
@@ -186,7 +186,7 @@ pub fn item_from_trash_child(
     };
     let entry = TrashItem {
         file: gio::File::for_path(path),
-        name: std::ffi::OsString::from(&name),
+        name,
         original_path,
         size,
         time_deleted: None,

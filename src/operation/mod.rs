@@ -17,7 +17,7 @@ use zip::AesMode::Aes256;
 use crate::app::{DialogPage, Message, REPLACE_BUTTON_ID};
 use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::config::IconSizes;
-use crate::item::{Item, item_from_entry};
+use crate::item::{Item, item_from_entry, shown_name};
 use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
@@ -135,31 +135,29 @@ async fn handle_replace(
     Ok(rx.recv().await.unwrap_or(ReplaceResult::Cancel))
 }
 
-/// One side of the Replace question. A name that is not valid Unicode is shown with replacement
-/// marks; the operation goes on using the path.
+/// One side of the Replace question.
 fn replace_item(path: PathBuf, metadata: fs::Metadata, sizes: IconSizes) -> Item {
-    let name = path.file_name().map_or_else(
-        || fl!("filesystem"),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    let name = shown_name(&path);
     item_from_entry(path, name, metadata, sizes)
 }
 
-fn get_directory_name(file_name: &str) -> &str {
+fn get_directory_name(file_name: &OsStr) -> &OsStr {
     let name = strip_archive_extension(file_name);
     // "..zip" would leave a name that stands for the folder it is in, or its parent
-    if matches!(name, "" | "." | "..") {
+    if matches!(name.as_encoded_bytes(), b"" | b"." | b"..") {
         file_name
     } else {
         name
     }
 }
 
-fn strip_archive_extension(file_name: &str) -> &str {
+fn strip_archive_extension(file_name: &OsStr) -> &OsStr {
+    use std::os::unix::ffi::OsStrExt;
+
     // TODO: Chain with COMPOUND_EXTENSIONS once more formats are supported
     for ext in crate::archive::SUPPORTED_EXTENSIONS {
-        if let Some(stripped) = file_name.strip_suffix(ext) {
-            return stripped;
+        if let Some(stripped) = file_name.as_bytes().strip_suffix(ext.as_bytes()) {
+            return OsStr::from_bytes(stripped);
         }
     }
     // An archive recognized by its content can have any extension. Drop it, so the folder is not
@@ -167,7 +165,7 @@ fn strip_archive_extension(file_name: &str) -> &str {
     let path = Path::new(file_name);
     match (path.file_stem(), path.extension()) {
         (Some(stem), Some(ext)) if ext.as_encoded_bytes().iter().any(u8::is_ascii_alphabetic) => {
-            stem.to_str().unwrap_or(file_name)
+            stem
         }
         _ => file_name,
     }
@@ -632,6 +630,8 @@ fn unique_paths<'a>(
     to: &'a Path,
     is_dir: bool,
 ) -> impl Iterator<Item = impl Iterator<Item = PathBuf>> + 'a {
+    use std::os::unix::ffi::OsStrExt;
+
     const COMPOUND_EXTENSIONS: &[&str] = &[
         ".tar.gz",
         ".tar.bz2",
@@ -648,10 +648,9 @@ fn unique_paths<'a>(
 
     let file_name = from.file_name().unwrap_or_default();
     // Names that are not UTF-8 are numbered too, as bytes
-    let compound = file_name.to_str().and_then(|name| {
-        COMPOUND_EXTENSIONS
-            .iter()
-            .find_map(|ext| Some((name.strip_suffix(ext)?, &ext[1..])))
+    let compound = COMPOUND_EXTENSIONS.iter().find_map(|ext| {
+        let stem = file_name.as_bytes().strip_suffix(ext.as_bytes())?;
+        Some((OsStr::from_bytes(stem), &ext[1..]))
     });
     let (stem, ext): (OsString, Option<&OsStr>) = if is_dir {
         (file_name.to_owned(), None)
@@ -2049,7 +2048,7 @@ impl Operation {
                                 ..ProgressSnapshot::default()
                             });
 
-                            if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
+                            if let Some(file_name) = path.file_name() {
                                 // Each archive appears as soon as it is complete
                                 let new_dir = extraction::into_new_folder(
                                     &to,

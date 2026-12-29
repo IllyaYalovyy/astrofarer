@@ -29,7 +29,7 @@ pub(super) enum DocumentKind {
 impl DocumentKind {
     /// The kind of the file at `path`, which starts with `head`. `None` if it is none of these.
     pub(super) fn of(path: &Path, head: &[u8]) -> Option<Self> {
-        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
         if head.starts_with(ZIP_MAGIC) {
             if name.ends_with(".fb2.zip") {
                 return Some(Self::Zip(|part| part.ends_with(".fb2")));

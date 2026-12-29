@@ -208,6 +208,64 @@ fn saving_over_a_search_result_asks_about_that_file_and_returns_it() {
 }
 
 #[test]
+fn a_file_whose_name_is_not_unicode_is_returned_and_saved_over_as_itself() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let runtime = Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (_temp, root, _) = fixture();
+    let [chosen, look_alike] =
+        [&b"caf\xe9.txt"[..], b"caf\xe8.txt"].map(|name| root.join(OsStr::from_bytes(name)));
+    for path in [&chosen, &look_alike] {
+        fs::write(path, "fixture").unwrap();
+    }
+
+    let mut app = dialog(&runtime, &root, DialogKind::OpenFile, &[]);
+    click(&mut app, &chosen);
+    let _ = app.update(Message::Open);
+    assert_eq!(returned(&app), Some([chosen.clone()].as_slice()));
+
+    let mut app = save_dialog(&runtime, &root, &[]);
+    click(&mut app, &chosen);
+    assert_eq!(name_field(&app), "caf\u{fffd}.txt");
+    // Another program changes the folder
+    let scan = app.rescan_tab(None);
+    runtime.block_on(deliver_scan(&mut app, scan));
+    assert_eq!(selected(&app), std::slice::from_ref(&chosen));
+    let _ = app.update(Message::Save);
+    confirm_replacing(&mut app, &chosen);
+}
+
+#[test]
+fn a_type_filter_shows_a_document_whose_name_is_not_unicode() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let runtime = Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (_temp, root, _) = fixture();
+    // By its content alone it is a ZIP archive
+    let document = root.join(OsStr::from_bytes(b"r\xe9sum\xe9.docx"));
+    let content = include_bytes!("../../samples/archive/fixture.zip");
+    fs::write(&document, content).unwrap();
+
+    let mut app = chooser(&root, DialogKind::OpenFile);
+    let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    app.filters = vec![DialogFilter {
+        label: "Word documents".into(),
+        patterns: vec![DialogFilterPattern::Mime(docx.into())],
+    }];
+    app.filter_selected = Some(0);
+    let scan = app.rescan_tab(None);
+    runtime.block_on(deliver_scan(&mut app, scan));
+    let files = app.tab.items_opt().unwrap().iter();
+    let files: Vec<_> = files.filter(|item| !item.metadata.is_dir()).collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path_opt(), Some(&document));
+}
+
+#[test]
 fn a_picked_result_counts_until_the_name_is_typed_or_a_folder_is_shown() {
     let runtime = Runtime::new().unwrap();
     let _runtime = runtime.enter();

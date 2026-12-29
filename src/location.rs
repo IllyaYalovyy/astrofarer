@@ -6,6 +6,7 @@ use std::{fmt, fs};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clipboard;
 use crate::config::IconSizes;
 use crate::fl;
 use crate::item::{Item, folder_name, item_from_path};
@@ -183,7 +184,10 @@ impl Location {
     pub(crate) fn path_text(&self) -> Option<String> {
         match (self, self.path_opt()) {
             // Collecting the components drops the trailing slash of a normalized folder
-            (_, Some(path)) => Some(path.components().collect::<PathBuf>().display().to_string()),
+            (_, Some(path)) => {
+                let path: PathBuf = path.components().collect();
+                Some(clipboard::path_text(&path).into_owned())
+            }
             (Self::Network(uri, ..), None) => Some(uri.clone()),
             _ => None,
         }
@@ -220,6 +224,27 @@ impl Location {
 
             other => other.clone(),
         }
+    }
+
+    /// This location after its path was edited to read `text`. Folders at its start that read
+    /// as before are the same ones, also where the text cannot hold their names.
+    pub(crate) fn with_path_text(&self, text: &str) -> Self {
+        let path = self
+            .path_opt()
+            .into_iter()
+            // Without the slash at the end, which the text may have lost
+            .flat_map(|path| path.components().as_path().ancestors())
+            .find_map(|folder| {
+                let shown = folder.to_string_lossy();
+                let added = text.strip_prefix(&*shown)?;
+                (added.is_empty() || added.starts_with('/') || shown.ends_with('/')).then(|| {
+                    let mut path = folder.as_os_str().to_owned();
+                    path.push(added);
+                    PathBuf::from(path)
+                })
+            })
+            .unwrap_or_else(|| PathBuf::from(text));
+        self.with_path(path)
     }
 
     pub fn with_uri(&self, uri: String) -> Self {
@@ -394,6 +419,35 @@ mod tests {
         assert_eq!(network("network:///", "Networks", None).enclosing(), None);
         assert_eq!(Location::Path("/".into()).enclosing(), None);
         assert_eq!(Location::Trash.enclosing(), None);
+    }
+
+    #[test]
+    fn an_edited_path_keeps_the_folders_that_read_as_before() {
+        let raw = |path: &[u8]| Location::Path(OsString::from_vec(path.to_vec()).into());
+        for (before, text, after) in [
+            (
+                &b"/old/caf\xe9/"[..],
+                "/old/caf\u{fffd}/",
+                &b"/old/caf\xe9/"[..],
+            ),
+            (b"/old/caf\xe9/", "/old/caf\u{fffd}", b"/old/caf\xe9"),
+            (
+                b"/old/caf\xe9/",
+                "/old/caf\u{fffd}/new",
+                b"/old/caf\xe9/new",
+            ),
+            (b"/old/caf\xe9/a/b", "/old/caf\u{fffd}/c", b"/old/caf\xe9/c"),
+            // Another name, as typed
+            (
+                b"/old/caf\xe9",
+                "/old/caf\u{fffd}s",
+                "/old/caf\u{fffd}s".as_bytes(),
+            ),
+            (b"/old/caf\xe9/", "/old/caf", b"/old/caf"),
+            (b"/old/plain/", "relative", b"relative"),
+        ] {
+            assert_eq!(raw(before).with_path_text(text), raw(after), "{text}");
+        }
     }
 
     #[test]

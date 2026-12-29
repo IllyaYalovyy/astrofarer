@@ -141,12 +141,13 @@ pub fn folder_name<P: AsRef<Path>>(path: P) -> (String, bool) {
                 found_home = true;
                 fl!("home")
             } else {
-                match (get_filename_from_path(path), fs::metadata(path)) {
-                    (Ok(name), Ok(metadata)) => {
+                let name = name.to_string_lossy();
+                match fs::metadata(path) {
+                    Ok(metadata) => {
                         let is_gvfs = FsKind::new(&metadata) == FsKind::Gvfs;
                         display_name_for_file(path, &name, is_gvfs, false)
                     }
-                    _ => name.to_string_lossy().into_owned(),
+                    Err(_) => name.into_owned(),
                 }
             }
         }
@@ -206,19 +207,12 @@ fn get_desktop_file_display_name(path: &Path) -> Option<String> {
     entry.name(&locales).map(|s| s.into_owned())
 }
 
-pub fn get_filename_from_path(path: &Path) -> Result<String, String> {
-    Ok(match path.file_name() {
-        Some(name_os) => name_os
-            .to_str()
-            .ok_or_else(|| {
-                format!(
-                    "failed to parse file name for {}: {name_os:?} is not valid UTF-8",
-                    path.display()
-                )
-            })?
-            .to_string(),
-        None => fl!("filesystem"),
-    })
+/// The name of the item at `path` as shown to people, see [`Item::name`].
+pub fn shown_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || fl!("filesystem"),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 // Whether a dir lives on a remote filesystem, according to GIO.
@@ -558,7 +552,7 @@ pub fn item_from_entry(
 
 pub fn item_from_path<P: Into<PathBuf>>(path: P, sizes: IconSizes) -> Result<Item, String> {
     let path = path.into();
-    let name = get_filename_from_path(&path)?;
+    let name = shown_name(&path);
     let metadata = fs::metadata(&path)
         .map_err(|err| format!("failed to read metadata for {}: {}", path.display(), err))?;
     Ok(item_from_entry(path, name, metadata, sizes))
@@ -644,6 +638,8 @@ pub struct FileChecksums {
 
 #[derive(Clone, Debug)]
 pub struct Item {
+    /// The name for people to read. Bytes that are not valid Unicode are replaced by marks, so
+    /// items of one folder can share it: only the path tells which file this is.
     pub name: String,
     pub is_mount_point: bool,
     /// The entry is a symbolic link, whether the other fields describe the link or its target.

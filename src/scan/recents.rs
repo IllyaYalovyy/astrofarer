@@ -28,8 +28,7 @@ pub fn scan_recents(sizes: IconSizes) -> Vec<Item> {
             let last_visit = bookmark.visited.parse::<jiff::Timestamp>().ok()?;
 
             if path.exists() {
-                let file_name = path.file_name()?;
-                let name = file_name.to_string_lossy().to_string();
+                let name = path.file_name()?.to_string_lossy().into_owned();
 
                 let metadata = match path.metadata() {
                     Ok(ok) => ok,

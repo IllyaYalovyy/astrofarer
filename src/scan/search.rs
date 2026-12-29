@@ -426,9 +426,9 @@ impl<'a> ContentReader<'a> {
             if indexed.knows(path)
                 && let Ok(metadata) = fs::symlink_metadata(path)
                 && indexed.contains(path, &metadata)
-                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+                && let Some(name) = path.file_name()
             {
-                let name = name.to_owned();
+                let name = name.to_string_lossy().into_owned();
                 if !callback(SearchItem::Path(entry.path, name, metadata), None) {
                     break;
                 }
@@ -1248,7 +1248,7 @@ impl<F: Fn(SearchItem, Option<MatchingLine>) -> bool + Sync> TreeSearch<'_, F> {
             if self.cancelled.load(Ordering::Relaxed) {
                 return false;
             }
-            if self.query.matches_name(name)
+            if self.query.matches_name(&name)
                 && let Some(item) = folder.entry(position, false)
                 && !item
                     .path()
@@ -1712,6 +1712,24 @@ mod tests {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, vec![b'x'; size]).unwrap();
+    }
+
+    #[test]
+    fn files_are_found_by_name_and_contents_if_their_names_are_not_unicode() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            (&b"caf\xe9.txt"[..], "coffee"),
+            (b"caf\xe8.html", "<p>coffee</p>"),
+            (b"tea.txt", "tea"),
+        ] {
+            fs::write(dir.path().join(OsStr::from_bytes(name)), text).unwrap();
+        }
+        let both = ["caf\u{fffd}.html", "caf\u{fffd}.txt"];
+        assert_eq!(search(dir.path(), "caf"), both);
+        assert_eq!(search(dir.path(), "content:coffee"), both);
     }
 
     /// A disposable tree with names, types and sizes around the filters' edges.

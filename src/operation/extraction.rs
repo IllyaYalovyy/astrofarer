@@ -4,6 +4,7 @@
 //! Being on the same file system, it is then renamed to its final name in one step. A process
 //! that is killed can leave the hidden folder behind, but never a partial folder under that name.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ const STAGING_PREFIX: &str = ".astrofarer-extract-";
 /// cancelled, everything written is removed, and what cannot be removed is named in the error.
 pub fn into_new_folder(
     to: &Path,
-    name: &str,
+    name: impl AsRef<OsStr>,
     controller: &Controller,
     fill: impl FnOnce(&Path) -> Result<(), OperationError>,
 ) -> Result<PathBuf, OperationError> {
@@ -34,7 +35,7 @@ pub fn into_new_folder(
         // A cancellation that arrived after the last read still counts
         .and_then(|()| checkpoint(controller))
         .and_then(|()| {
-            publish(&folder, to, name).map_err(|unpublished| {
+            publish(&folder, to, name.as_ref()).map_err(|unpublished| {
                 let error = Stage::Publish.error(to, &unpublished.error, controller);
                 match unpublished.placeholder {
                     Some(path) => destination::left_behind(error, &path),
@@ -120,7 +121,7 @@ impl From<io::Error> for Unpublished {
 }
 
 /// Moves `folder` to `to/name`, or to a numbered name, without replacing anything.
-fn publish(folder: &Path, to: &Path, name: &str) -> Result<PathBuf, Unpublished> {
+fn publish(folder: &Path, to: &Path, name: &OsStr) -> Result<PathBuf, Unpublished> {
     // Moving a folder to another parent needs write access to it, which an archive can deny
     let read_only = {
         use std::os::unix::fs::PermissionsExt;

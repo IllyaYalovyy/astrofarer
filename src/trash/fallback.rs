@@ -22,7 +22,7 @@ pub fn item_from_trash_entry(_entry: TrashItem, _size: TrashItemSize, _sizes: Ic
 
 pub fn item_from_trash_child(
     path: PathBuf,
-    name: String,
+    name: OsString,
     metadata: fs::Metadata,
     sizes: IconSizes,
 ) -> Option<Item> {

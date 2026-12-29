@@ -45,7 +45,7 @@ use tokio::sync::{mpsc, watch};
 pub use crate::archive::{ArchiveType, CompressionLevel, CompressionThreads};
 use crate::clipboard::{
     ClipboardCache, ClipboardCopy, ClipboardKind, ClipboardPaste, ClipboardPasteImage,
-    ClipboardPasteText, ClipboardPasteVideo,
+    ClipboardPasteText, ClipboardPasteVideo, path_text,
 };
 use crate::compare::{self, Difference};
 use crate::config::{
@@ -56,7 +56,7 @@ use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSetti
 use crate::folder_size;
 use crate::git_status::{GitBadges, read_badges};
 use crate::grouping::GroupBy;
-use crate::item::{FsKind, Item, ItemMetadata, folder_icon_symbolic, item_from_path};
+use crate::item::{FsKind, Item, ItemMetadata, folder_icon_symbolic, item_from_path, shown_name};
 use crate::key_bind::key_binds;
 #[cfg(feature = "desktop")]
 use crate::launcher::{self, Launcher};
@@ -1131,9 +1131,7 @@ impl App {
             Ok(()) => Task::none(),
             Err(message) => {
                 log::warn!("{message}");
-                self.toasts
-                    .push(widget::toaster::Toast::new(message))
-                    .map(cosmic::Action::App)
+                self.show_toast(message)
             }
         }
     }
@@ -1925,11 +1923,9 @@ impl App {
 
                 // If a favorite for a path has been renamed or moved, update it.
                 if let Operation::Rename { ref from, ref to } = op {
-                    if self.update_favorites([(from, to)].as_slice()) {
-                        commands.push(self.update_config());
-                    }
-                } else if self.update_favorites(&op_sel_pending.moved) {
-                    commands.push(self.update_config());
+                    commands.push(self.update_favorites([(from, to)].as_slice()));
+                } else {
+                    commands.push(self.update_favorites(&op_sel_pending.moved));
                 }
 
                 if matches!(op, Operation::RemoveFromRecents { .. }) {
@@ -1969,9 +1965,7 @@ impl App {
                 if matches!(op, Operation::Copy { .. } | Operation::Move { .. }) {
                     if let Some(partial) = err.selection.take() {
                         self.invalidate_folder_sizes(&partial.changed);
-                        if self.update_favorites(&partial.moved) {
-                            tasks.push(self.update_config());
-                        }
+                        tasks.push(self.update_favorites(&partial.moved));
                         if controller.is_cancelled() {
                             selection.ignored.extend(partial.ignored);
                             selection.selected.extend(partial.selected);
@@ -3247,27 +3241,62 @@ impl App {
     /// are favorites stay where they are.
     fn insert_favorites(&mut self, row_slot: usize, paths: &[PathBuf]) -> Task<Message> {
         let shown: Vec<usize> = self.nav_favorites().iter().map(|&(_, i)| i).collect();
-        let mut favorites = self.config.favorites.clone();
-        let mut index = sidebar::insert_index(&shown, row_slot)
-            .unwrap_or(favorites.len())
-            .min(favorites.len());
-        for path in paths {
-            let favorite = Favorite::from_path(path.clone());
-            let favorite_path = favorite.path_opt();
-            if !favorites.iter().any(|f| f.path_opt() == favorite_path) {
-                favorites.insert(index, favorite);
-                index += 1;
-            }
-        }
-        if favorites == self.config.favorites || !self.save_favorites(favorites) {
-            return Task::none();
-        }
-        self.update_config()
+        let count = self.config.favorites.len();
+        let index = sidebar::insert_index(&shown, row_slot).map_or(count, |i| i.min(count));
+        self.add_favorites(index, paths.iter().cloned().map(Favorite::from_path))
     }
 
-    // Update favorites based on renaming or moving dirs.
-    fn update_favorites(&mut self, path_changes: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> bool {
+    /// Adds those of `added` that are not favorites yet before the favorite number `index`.
+    fn add_favorites(
+        &mut self,
+        mut index: usize,
+        added: impl IntoIterator<Item = Favorite>,
+    ) -> Task<Message> {
+        let mut favorites = self.config.favorites.clone();
+        let mut refused = None;
+        for favorite in added {
+            let path = favorite.path_opt();
+            if favorites.iter().any(|f| f.path_opt() == path) {
+                continue;
+            }
+            if let Some(reason) = path.as_deref().and_then(not_for_sidebar) {
+                refused.get_or_insert(reason);
+                continue;
+            }
+            favorites.insert(index, favorite);
+            index += 1;
+        }
+        let refused = refused.map_or_else(Task::none, |reason| self.show_toast(reason));
+        if favorites == self.config.favorites || !self.save_favorites(favorites) {
+            return refused;
+        }
+        Task::batch([refused, self.update_config()])
+    }
+
+    fn show_toast(&mut self, message: String) -> Task<Message> {
+        self.toasts
+            .push(widget::toaster::Toast::new(message))
+            .map(cosmic::Action::App)
+    }
+
+    /// Lets favorites follow folders that were renamed or moved. One stays as it was if the
+    /// settings cannot store its new path.
+    fn update_favorites(
+        &mut self,
+        path_changes: &[(impl AsRef<Path>, impl AsRef<Path>)],
+    ) -> Task<Message> {
         let mut favorites_changed = false;
+        let mut refused = None;
+        let mut follow = |path: PathBuf| match not_for_sidebar(&path) {
+            Some(reason) => {
+                refused.get_or_insert(reason);
+                None
+            }
+            None => {
+                favorites_changed = true;
+                Some(path)
+            }
+        };
         let favorites = self
             .config
             .favorites
@@ -3280,8 +3309,8 @@ impl App {
                             if path.starts_with(from)
                                 && let Ok(relative) = path.strip_prefix(from)
                             {
-                                favorites_changed = true;
-                                return Favorite::from_path(to.join(relative));
+                                return follow(to.join(relative))
+                                    .map_or_else(|| favorite.clone(), Favorite::from_path);
                             }
                         }
                     }
@@ -3291,11 +3320,13 @@ impl App {
                             if path.starts_with(from)
                                 && let Ok(relative) = path.strip_prefix(from)
                             {
-                                favorites_changed = true;
-                                return Favorite::Named {
-                                    path: to.join(relative),
-                                    name: name.clone(),
-                                };
+                                return follow(to.join(relative)).map_or_else(
+                                    || favorite.clone(),
+                                    |path| Favorite::Named {
+                                        path,
+                                        name: name.clone(),
+                                    },
+                                );
                             }
                         }
                     }
@@ -3305,12 +3336,13 @@ impl App {
             })
             .collect();
 
+        let refused = refused.map_or_else(Task::none, |reason| self.show_toast(reason));
         if favorites_changed {
             if let Some(config_handler) = &self.config_handler {
                 match self.config.set_favorites(config_handler, favorites) {
                     Ok(updated) => {
                         if updated {
-                            return true;
+                            return Task::batch([refused, self.update_config()]);
                         }
                     }
                     Err(err) => {
@@ -3325,7 +3357,7 @@ impl App {
             }
         }
 
-        false
+        refused
     }
 }
 
@@ -3378,6 +3410,23 @@ fn close_open_with(
     Some((path, app, result))
 }
 
+/// Why the sidebar cannot keep `path`, if so: the settings store paths as text.
+fn not_for_sidebar(path: &Path) -> Option<String> {
+    let unreadable = path
+        .ancestors()
+        .filter(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|name| name.to_str().is_none())
+        })
+        .last()?;
+    Some(fl!(
+        "not-for-sidebar",
+        item = shown_name(path),
+        name = shown_name(unreadable)
+    ))
+}
+
 /// The "Open with" dialog: a searchable list of applications and, below it, a checkbox to make
 /// the chosen application the default for the file type.
 #[allow(clippy::too_many_arguments)]
@@ -3395,10 +3444,7 @@ fn open_with_dialog<'a>(
     let cosmic_theme::Spacing {
         space_xxs, space_s, ..
     } = theme::spacing();
-    let name = match path.file_name() {
-        Some(file_name) => file_name.to_str(),
-        None => path.as_os_str().to_str(),
-    };
+    let name = shown_name(path);
 
     let mut column = widget::list_column();
     let item_height = 32.0;
@@ -4140,7 +4186,7 @@ impl Application for App {
                 return self.read_git_badges();
             }
             Message::AddToSidebar(entity_opt) => {
-                let mut favorites = self.config.favorites.clone();
+                let mut added = Vec::new();
                 // Without an entity, the selection of the active tab is used
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
 
@@ -4175,18 +4221,13 @@ impl Application for App {
                         }
                     });
                     let name = Location::Path(path.clone()).title();
-                    let favorite = if let Some((uri, _, _)) = is_network.clone() {
+                    added.push(if let Some((uri, _, _)) = is_network.clone() {
                         Favorite::Network { uri, name, path }
                     } else {
                         Favorite::from_path(path)
-                    };
-                    let favorite_path = favorite.path_opt();
-                    if !favorites.iter().any(|f| f.path_opt() == favorite_path) {
-                        favorites.push(favorite);
-                    }
+                    });
                 }
-                config_set!(favorites, favorites);
-                return self.update_config();
+                return self.add_favorites(self.config.favorites.len(), added);
             }
             Message::AppTheme(app_theme) => {
                 config_set!(app_theme, app_theme);
@@ -4204,7 +4245,7 @@ impl Application for App {
                     }
                 {
                     let to = parent.to_path_buf();
-                    let name = suggested.to_str().unwrap_or_default().to_string();
+                    let name = suggested.to_string_lossy().into_owned();
                     let archive_type = ArchiveType::default();
                     return self.push_dialog(
                         DialogPage::Compress {
@@ -4264,8 +4305,7 @@ impl Application for App {
             }
             Message::CopyPath(entity_opt) => {
                 let paths = self.selected_paths(entity_opt);
-                let path_strings: Vec<String> =
-                    paths.into_iter().map(|p| p.display().to_string()).collect();
+                let path_strings: Vec<String> = paths.map(|p| path_text(&p).into_owned()).collect();
                 let text = path_strings.join("\n");
                 return clipboard::write(text);
             }
@@ -4521,7 +4561,12 @@ impl Application for App {
                         DialogPage::RenameItem {
                             from, parent, name, ..
                         } => {
-                            let to = parent.join(name);
+                            // Its own name can hold bytes that the text cannot
+                            let to = if name == shown_name(&from) {
+                                from.clone()
+                            } else {
+                                parent.join(name)
+                            };
                             tasks.push(self.operation(Operation::Rename { from, to }));
                         }
                         DialogPage::Replace { .. } => {
@@ -4680,7 +4725,7 @@ impl Application for App {
                                         let mut path_string = path.to_string_lossy().into_owned();
                                         path_string.push_str(&text);
                                         tab.edit_location =
-                                            Some(location.with_path(path_string.into()).into());
+                                            Some(location.with_path_text(&path_string).into());
                                     }
                                 }
                             }
@@ -5548,13 +5593,12 @@ impl Application for App {
                         let mut last_name = String::new();
                         let mut tasks = Vec::with_capacity(selected.len() + 1);
                         for path in selected {
-                            let (Some(parent), Some(name)) = (
-                                path.parent(),
-                                path.file_name().and_then(|name| name.to_str()),
-                            ) else {
+                            let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                            else {
                                 continue;
                             };
-                            let (parent, name) = (parent.to_path_buf(), name.to_string());
+                            let parent = parent.to_path_buf();
+                            let name = name.to_string_lossy().into_owned();
                             let dir = path.is_dir();
                             last_name.clone_from(&name);
                             tasks.push(self.dialog_pages.push_back(
@@ -5644,6 +5688,11 @@ impl Application for App {
                     self.tab_model.data::<Tab>(entity).map(|tab| &tab.location)
                     && !query.trim().is_empty()
                 {
+                    if let SearchLocation::Path(folder) = scope
+                        && let Some(reason) = not_for_sidebar(folder)
+                    {
+                        return self.show_toast(reason);
+                    }
                     let search = SavedSearch {
                         name: query.trim().to_string(),
                         scope: scope.clone(),
@@ -5873,14 +5922,8 @@ impl Application for App {
                             self.set_show_context(true);
                         }
                         tab::Command::AddToSidebar(path) => {
-                            let mut favorites = self.config.favorites.clone();
-                            let favorite = Favorite::from_path(path);
-                            let favorite_path = favorite.path_opt();
-                            if !favorites.iter().any(|f| f.path_opt() == favorite_path) {
-                                favorites.push(favorite);
-                            }
-                            config_set!(favorites, favorites);
-                            commands.push(self.update_config());
+                            let end = self.config.favorites.len();
+                            commands.push(self.add_favorites(end, [Favorite::from_path(path)]));
                         }
                         tab::Command::AutoScroll(scroll_speed) => {
                             // converting an f32 to an i16 here by multiplying by 10 and casting to i16
@@ -6397,10 +6440,7 @@ impl Application for App {
                         .data::<Location>(entity)
                         .and_then(|location| self.config.new_network_favorite(location))
                     {
-                        let mut favorites = self.config.favorites.clone();
-                        favorites.push(favorite);
-                        config_set!(favorites, favorites);
-                        return self.update_config();
+                        return self.add_favorites(self.config.favorites.len(), [favorite]);
                     }
                 }
                 NavMenuAction::ClearRecents => match recently_used_xbel::clear_recently_used() {
@@ -7545,10 +7585,7 @@ impl Application for App {
                 }
             }
             DialogPage::SetExecutableAndLaunch { path } => {
-                let name = match path.file_name() {
-                    Some(file_name) => file_name.to_str(),
-                    None => path.as_os_str().to_str(),
-                };
+                let name = shown_name(path);
                 widget::dialog()
                     .title(fl!("set-executable-and-launch"))
                     .primary_action(
@@ -7685,7 +7722,7 @@ impl Application for App {
                 .title(fl!("favorite-path-error"))
                 .body(fl!(
                     "favorite-path-error-description",
-                    path = path.as_os_str().to_str()
+                    path = path.to_string_lossy()
                 ))
                 .icon(icon::from_name("dialog-error").size(64))
                 .primary_action(
@@ -8329,6 +8366,9 @@ mod header_tests;
 
 #[cfg(test)]
 mod tools_tests;
+
+#[cfg(test)]
+mod undecodable_names_tests;
 
 #[cfg(all(test, feature = "desktop"))]
 mod thumbnail_timeout_tests;

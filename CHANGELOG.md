@@ -44,9 +44,17 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   without any other program installed.
 - AVIF images have thumbnails and open in the gallery without any other program installed.
   Their transparent areas stay transparent.
+- Files and folders whose names are not valid Unicode text, as on old drives and in old
+  archives, are listed, also in Trash, in searches and in file dialogs. The unreadable
+  letters are shown as `�`. These items can be selected, opened, copied, moved, renamed
+  and deleted like any other, and compressed to `.tgz` or `.tar.zst`, and keep their names
+  unless renamed. **Copy path** gives a `file://` address for them, as text cannot hold such
+  a path. The sidebar cannot keep them until they are renamed, and says so.
 
 ### Fixed
 
+- Extracting an archive whose own name is not valid Unicode text no longer reports success
+  without extracting anything.
 - A thumbnail helper that gets stuck on a file is stopped after 10 seconds, so it no
   longer keeps the other files without thumbnails. The next registered helper is tried,
   and if none works the file keeps its icon.

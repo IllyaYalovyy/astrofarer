@@ -66,11 +66,11 @@ pub fn mime_for_path(
     let path = path.as_ref();
     let mut gb = SHARED_MIME_INFO.guess_mime_type();
     gb.zero_size(false);
-    if remote {
-        if let Some(file_name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-            gb.file_name(file_name);
-        }
-    } else {
+    // Given only a path, the library ignores a name that is not Unicode and goes by the content
+    if let Some(file_name) = path.file_name() {
+        gb.file_name(&file_name.to_string_lossy());
+    }
+    if !remote {
         gb.path(path);
     }
     if let Some(metadata) = metadata_opt {

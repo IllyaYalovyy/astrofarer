@@ -5,8 +5,11 @@
 //! The memory for this is limited. Folders that do not fit are left to each search,
 //! which lists them without keeping them.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,11 +44,11 @@ fn path_bytes(path: &Path) -> usize {
     2 * size_of::<PathBuf>() + path.as_os_str().len() + ALLOCATION
 }
 
-/// The entries of a folder, or of a part of a large one. The names are kept in one string,
-/// as an index may hold millions of them.
+/// The entries of a folder, or of a part of a large one. The names are kept in one buffer,
+/// as an index may hold millions of them, with the bytes the folder has for them.
 pub(super) struct IndexedFolder {
     path: PathBuf,
-    names: String,
+    names: Vec<u8>,
     /// Where each name ends in `names`.
     ends: Vec<u32>,
     /// What the server of a gvfs mount told about each entry; empty for other folders,
@@ -60,7 +63,7 @@ impl IndexedFolder {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            names: String::new(),
+            names: Vec::new(),
             ends: Vec::new(),
             #[cfg(feature = "gvfs")]
             infos: Vec::new(),
@@ -72,8 +75,8 @@ impl IndexedFolder {
         &self.path
     }
 
-    fn push(&mut self, name: &str) {
-        self.names.push_str(name);
+    fn push(&mut self, name: &[u8]) {
+        self.names.extend_from_slice(name);
         self.ends.push(self.names.len() as u32);
     }
 
@@ -110,12 +113,16 @@ impl IndexedFolder {
         self.ends.len()
     }
 
-    /// The names with their positions.
-    pub(super) fn names(&self) -> impl Iterator<Item = (usize, &str)> {
+    /// The names as shown to people, with their positions.
+    pub(super) fn names(&self) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
         (0..self.len()).map(|position| (position, self.name(position)))
     }
 
-    fn name(&self, position: usize) -> &str {
+    fn name(&self, position: usize) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.name_bytes(position))
+    }
+
+    fn name_bytes(&self, position: usize) -> &[u8] {
         let start = position.checked_sub(1).map_or(0, |last| self.ends[last]);
         &self.names[start as usize..self.ends[position] as usize]
     }
@@ -125,7 +132,7 @@ impl IndexedFolder {
         if let Some(info) = self.infos.get(position) {
             return self.path.join(&info.name);
         }
-        self.path.join(self.name(position))
+        self.path.join(OsStr::from_bytes(self.name_bytes(position)))
     }
 
     /// The entry at `position`, or `None` if it is gone. With `again`, a server is asked
@@ -146,7 +153,7 @@ impl IndexedFolder {
         match fs::symlink_metadata(&path) {
             Ok(metadata) => Some(SearchItem::Path(
                 path,
-                self.name(position).to_owned(),
+                self.name(position).into_owned(),
                 metadata,
             )),
             Err(err) => {
@@ -407,10 +414,10 @@ impl Walk {
                 return false;
             }
             let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|name| self.lists(name)) else {
+            if !self.lists(name.as_bytes()) {
                 continue;
-            };
-            parts.part.push(name);
+            }
+            parts.part.push(name.as_bytes());
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 parts.subfolders.push(entry.path());
             }
@@ -435,7 +442,7 @@ impl Walk {
             if stopped.load(Ordering::Relaxed) {
                 return false;
             }
-            if !self.lists(&info.name) {
+            if !self.lists(info.name.as_bytes()) {
                 continue;
             }
             // A linked folder may contain the link.
@@ -443,7 +450,7 @@ impl Walk {
                 parts.subfolders.push(parts.part.path.join(&info.name));
             }
             // Some servers name files by number and show another name.
-            parts.part.push(&info.display_name);
+            parts.part.push(info.display_name.as_bytes());
             parts.part.infos.push(info);
             if !parts.flush_if_full() {
                 return false;
@@ -452,8 +459,8 @@ impl Walk {
         true
     }
 
-    fn lists(&self, name: &str) -> bool {
-        self.show_hidden || !name.starts_with('.')
+    fn lists(&self, name: &[u8]) -> bool {
+        self.show_hidden || !name.starts_with(b".")
     }
 
     fn is_of(&self, root: &Path, show_hidden: bool) -> bool {
@@ -682,6 +689,30 @@ mod tests {
             listed(&TreeIndex::open_in(memory(1 << 20), root, true), root),
             all
         );
+    }
+
+    #[test]
+    fn names_that_are_not_unicode_are_kept_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(OsStr::from_bytes(b"d\xe9j\xe0"));
+        put(&folder, &["in.txt"]);
+        let file = folder.join(OsStr::from_bytes(b"caf\xe9.txt"));
+        fs::write(&file, "text").unwrap();
+        fs::write(folder.join(OsStr::from_bytes(b".\xe9")), "text").unwrap();
+
+        let tree = TreeIndex::open_in(memory(1 << 20), dir.path(), false);
+        let shown = "d\u{fffd}j\u{fffd}";
+        assert_eq!(
+            listed(&tree, dir.path()),
+            [
+                shown.to_string(),
+                format!("{shown}/caf\u{fffd}.txt"),
+                format!("{shown}/in.txt"),
+            ]
+        );
+        let listed = tree.folder(1, &AtomicBool::new(false)).unwrap();
+        let paths: Vec<_> = (0..listed.len()).map(|i| listed.path_of(i)).collect();
+        assert!(paths.contains(&file), "{paths:?}");
     }
 
     #[cfg(feature = "gvfs")]

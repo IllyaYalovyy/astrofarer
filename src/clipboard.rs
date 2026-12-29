@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 use std::str;
 use url::Url;
 
+/// `path` as text that leads to it. If it is not valid Unicode only a URL can hold it.
+pub fn path_text(path: &Path) -> Cow<'_, str> {
+    match (path.to_str(), Url::from_file_path(path)) {
+        (None, Ok(url)) => Cow::Owned(url.into()),
+        _ => path.to_string_lossy(),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ClipboardKind {
     Copy,
@@ -42,21 +50,11 @@ impl ClipboardCopy {
         for path in paths {
             let path = path.as_ref();
 
-            match path.to_str() {
-                Some(path_str) => {
-                    if !text_plain.is_empty() {
-                        text_plain.push_str(cr_nl);
-                    }
-                    //TODO: what if the path contains CR or NL?
-                    text_plain.push_str(path_str);
-                }
-                None => {
-                    log::warn!(
-                        "{} is not valid UTF-8, not adding to text/plain clipboard",
-                        path.display()
-                    );
-                }
+            if !text_plain.is_empty() {
+                text_plain.push_str(cr_nl);
             }
+            //TODO: what if the path contains CR or NL?
+            text_plain.push_str(&path_text(path));
 
             match Url::from_file_path(path) {
                 Ok(url) => {
@@ -335,4 +333,35 @@ pub enum ClipboardCache {
     Video(ClipboardPasteVideo),
     Text(ClipboardPasteText),
     Empty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_path_that_is_not_unicode_is_copied_as_its_url() {
+        let raw = Path::new(OsStr::from_bytes(b"/old/caf\xe9.txt"));
+        let paths = [Path::new("/old/caf\u{e9} 1.txt"), raw];
+        assert_eq!(path_text(paths[0]), "/old/caf\u{e9} 1.txt");
+        assert_eq!(path_text(raw), "file:///old/caf%E9.txt");
+
+        let copy = ClipboardCopy::new(ClipboardKind::Copy, paths);
+        assert_eq!(
+            str::from_utf8(&copy.text_plain).unwrap(),
+            "/old/caf\u{e9} 1.txt\r\nfile:///old/caf%E9.txt"
+        );
+        for (data, mime) in [
+            (copy.text_uri_list, "text/uri-list"),
+            (
+                copy.x_special_gnome_copied_files,
+                "x-special/gnome-copied-files",
+            ),
+        ] {
+            let pasted = ClipboardPaste::try_from((data.into_owned(), mime.into())).unwrap();
+            assert_eq!(pasted.paths, paths, "{mime}");
+        }
+    }
 }

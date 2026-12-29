@@ -69,7 +69,7 @@ impl Sandbox {
             }
         }
         // The MIME database of the child: a log is a kind of plain text, a TGZ of gzip,
-        // and packages are built on archive formats
+        // and packages are built on archive formats. Programs and ZIPs are known by content
         let mime = sandbox.root.join("data-dirs").join("mime");
         fs::create_dir_all(&mime).unwrap();
         fs::write(
@@ -91,7 +91,17 @@ impl Sandbox {
                  50:application/x-rpm:*.rpm\n50:application/x-source-rpm:*.src.rpm\n\
                  50:application/vnd.debian.binary-package:*.deb\n\
                  50:application/x-desktop:*.desktop\n\
-                 50:application/vnd.appimage:*.AppImage\n",
+                 50:application/vnd.appimage:*.AppImage\n\
+                 50:application/pdf:*.pdf\n\
+                 50:application/vnd.openxmlformats-officedocument.wordprocessingml.document:*.docx\n",
+        )
+        .unwrap();
+        fs::write(
+            mime.join("magic"),
+            b"MIME-Magic\0\n\
+              [60:application/vnd.appimage]\n>8=\0\x03AI\x02\n\
+              [50:application/x-executable]\n>0=\0\x04\x7fELF\n\
+              [50:application/zip]\n>0=\0\x04PK\x03\x04\n",
         )
         .unwrap();
 

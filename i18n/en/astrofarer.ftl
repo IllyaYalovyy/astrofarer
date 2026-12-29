@@ -200,6 +200,7 @@ rename-confirm = Rename
 
 ## Change Sidebar Label Dialog
 sidebar-label = Sidebar label
+not-for-sidebar = "{$item}" cannot be kept in the sidebar. Rename "{$name}" first: its name is not valid Unicode text.
 
 ## Replace Dialog
 replace = Replace

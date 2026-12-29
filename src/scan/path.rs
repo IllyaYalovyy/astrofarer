@@ -134,19 +134,9 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
 
                         let path = entry.path();
 
-                        let name = entry
-                            .file_name()
-                            .into_string()
-                            .inspect_err(|name_os| {
-                                log::warn!(
-                                    "failed to parse entry at {}: {:?} is not valid UTF-8",
-                                    path.display(),
-                                    name_os
-                                )
-                            })
-                            .ok()?;
+                        let file_name = entry.file_name();
 
-                        if name == ".hidden" {
+                        if file_name == ".hidden" {
                             hidden_files = parse_hidden_file(&path);
                         }
 
@@ -163,8 +153,9 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
                             .ok()?;
 
                         if trash {
-                            item_from_trash_child(path, name, metadata, sizes)
+                            item_from_trash_child(path, file_name, metadata, sizes)
                         } else {
+                            let name = file_name.to_string_lossy().into_owned();
                             Some(item::item_from_entry(path, name, metadata, sizes))
                         }
                     })
@@ -181,7 +172,11 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
         _ => LANGUAGE_SORTER.compare(&a.display_name, &b.display_name),
     });
     for item in &mut items {
-        if hidden_files.contains(&item.name) {
+        let file_name = item.path_opt().and_then(|path| path.file_name());
+        if hidden_files
+            .iter()
+            .any(|hidden| file_name == Some(hidden.as_ref()))
+        {
             item.hidden = true;
         }
     }

@@ -2241,6 +2241,88 @@ mod trash {
     }
 
     #[test]
+    fn a_name_that_is_not_utf8_is_listed_in_a_private_trash_and_restored() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("data")).unwrap();
+        fs::create_dir(root.path().join("fixture")).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+                "private_trash_not_utf8_child",
+            ])
+            .env(ROOT_VAR, root.path())
+            .env("HOME", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("TMPDIR", root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// Only meaningful inside the child process started above; a no-op otherwise.
+    #[test(compio::test)]
+    #[ignore = "runs only in the child process that its parent test starts"]
+    async fn private_trash_not_utf8_child() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        use crate::config::IconSizes;
+        use crate::item::ItemMetadata;
+
+        let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) else {
+            return;
+        };
+        // Refuse to run against anything but the private trash.
+        assert_eq!(
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+            Some(root.join("data"))
+        );
+        let fixture = root.join("fixture");
+        let names = [b"caf\xe9", b"caf\xe8"].map(|name| OsStr::from_bytes(name));
+        for name in names {
+            write(&fixture.join(name), &format!("{name:?}"), 0o644);
+        }
+        let before = snapshot(&fixture);
+
+        perform(Operation::Delete {
+            paths: names.map(|name| fixture.join(name)).to_vec(),
+        })
+        .await
+        .ok();
+        assert!(snapshot(&fixture).is_empty());
+
+        let listed = crate::scan::scan_path(&root.join("data/Trash/files"), IconSizes::default());
+        let shown: Vec<_> = listed.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(shown, ["caf\u{fffd}"; 2]);
+        let items: Vec<_> = listed
+            .into_iter()
+            .map(|item| match item.metadata {
+                ItemMetadata::Trash { entry, .. } => entry,
+                other => panic!("not in the trash: {other:?}"),
+            })
+            .collect();
+        let mut stored: Vec<_> = items.iter().map(|item| item.name.as_os_str()).collect();
+        stored.sort();
+        assert_eq!(stored, [names[1], names[0]]);
+
+        perform(Operation::Restore {
+            items,
+            missing: Vec::new(),
+        })
+        .await
+        .ok();
+        assert_eq!(snapshot(&fixture), before);
+    }
+
+    #[test]
     fn delete_keeps_same_named_items_apart_in_a_private_trash() {
         let root = tempdir().unwrap();
         fs::create_dir(root.path().join("data")).unwrap();
@@ -3402,6 +3484,69 @@ fn sevenz_fixture(tmp: &Path, name: &str, bytes: &[u8]) -> (PathBuf, PathBuf) {
     let out = tmp.join("out");
     fs::create_dir(&out).unwrap();
     (archive, out)
+}
+
+#[test(compio::test)]
+async fn an_archive_whose_name_is_not_utf8_is_extracted_into_a_folder_of_that_name() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("a.txt");
+    write(&source, "alpha", 0o644);
+    let packed = tmp.path().join("packed.tgz");
+    perform(compress_op(&[&source], &packed, ArchiveType::Tgz))
+        .await
+        .ok();
+    let archive = tmp.path().join(OsStr::from_bytes(b"caf\xe9.tar.gz"));
+    fs::rename(&packed, &archive).unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    let done = perform(extract_op(&archive, &out, None)).await.ok();
+
+    let folder = out.join(OsStr::from_bytes(b"caf\xe9"));
+    assert_eq!(done.selected, std::slice::from_ref(&folder));
+    assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"alpha");
+}
+
+/// Two names in one folder that read the same once shown to the user.
+#[test(compio::test)]
+async fn deleting_or_renaming_one_of_two_look_alike_names_leaves_the_other() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Permanent deletion runs on tokio's blocking pool
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let [chosen, other] = [b"caf\xe9", b"caf\xe8"].map(|name| Path::new(OsStr::from_bytes(name)));
+    for delete in [true, false] {
+        let tmp = tempdir().unwrap();
+        write(&tmp.path().join(chosen), "chosen", 0o644);
+        write(&tmp.path().join(other), "other", 0o644);
+        let from = tmp.path().join(chosen);
+        let mut expected = BTreeMap::from([(other.to_path_buf(), file("other", 0o644))]);
+        perform(if delete {
+            Operation::PermanentlyDelete {
+                paths: Box::new([from]),
+            }
+        } else {
+            expected.insert("café".into(), file("chosen", 0o644));
+            rename_op(&from, &tmp.path().join("café"))
+        })
+        .await
+        .ok();
+        assert_eq!(snapshot(tmp.path()), expected);
+    }
+
+    // The name confirmed as it was shown
+    let tmp = tempdir().unwrap();
+    let from = tmp.path().join(chosen);
+    write(&from, "chosen", 0o644);
+    perform(rename_op(&from, &from)).await.ok();
+    assert_eq!(fs::read(&from).unwrap(), b"chosen");
 }
 
 #[test(compio::test)]
@@ -4617,7 +4762,7 @@ fn damaged_archives() -> Vec<(&'static str, Vec<u8>)> {
 /// `<tmp>/out` holding a file and a folder with the name that `archive` would extract to.
 fn occupied_destination(tmp: &Path, archive: &str) -> PathBuf {
     let out = tmp.join("out");
-    let folder = out.join(super::get_directory_name(archive));
+    let folder = out.join(super::get_directory_name(archive.as_ref()));
     fs::create_dir_all(&folder).unwrap();
     write(&folder.join("one"), "mine", 0o600);
     write(&out.join("two"), "also mine", 0o640);
