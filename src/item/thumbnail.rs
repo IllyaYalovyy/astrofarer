@@ -1,10 +1,11 @@
 use cosmic::widget;
-use image::{DynamicImage, ImageReader};
+use image::{DynamicImage, ImageError, ImageReader};
 use mime_guess::mime;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::process::{self, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
@@ -12,7 +13,7 @@ use tempfile::NamedTempFile;
 use crate::format_size;
 use crate::item::{ItemMetadata, svg};
 use crate::large_image::{
-    decode_image, exceeds_memory_limit, get_image_dimensions, should_use_tiling,
+    decode_image, exceeds_memory_limit, get_image_dimensions, is_heif, should_use_tiling,
 };
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
@@ -31,9 +32,14 @@ const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024;
 /// Maximum file size (bytes) to attempt text preview; files larger than this are skipped entirely.
 const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MB
 
+/// Held while a HEIF photo is decoded in all the memory for thumbnails and not one worker's share.
+static WHOLE_BUDGET: Mutex<()> = Mutex::new(());
+
 #[derive(Debug)]
 pub enum ItemThumbnail {
     NotImage,
+    /// A thumbnail, and the dimensions of the image if the toolkit can show it from its file.
+    /// Without them the gallery decodes the image itself.
     Image(widget::image::Handle, Option<(u32, u32)>),
     Svg(widget::svg::Handle),
     Text(widget::text_editor::Content),
@@ -68,6 +74,8 @@ impl ItemThumbnail {
             return Self::NotImage;
         }
 
+        // The toolkit turns every image as its Exif orientation says, also one already upright
+        let toolkit_can_show = |_: &(u32, u32)| !is_heif(path);
         let is_pdf = mime.essence_str() == "application/pdf";
         let thumbnail_cacher =
             ThumbnailCacher::new(path, ThumbnailSize::from_pixel_size(thumbnail_size));
@@ -81,7 +89,7 @@ impl ItemThumbnail {
 
                     return Self::Image(
                         widget::image::Handle::from_path(thumbnail_path),
-                        original_dims,
+                        original_dims.filter(toolkit_can_show),
                     );
                 }
                 CachedThumbnail::Failed => {
@@ -154,9 +162,21 @@ impl ItemThumbnail {
             }
 
             tried_supported_file = true;
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(max_mem * 1000 * 1000 / jobs as u64);
-            let dyn_img = match decode_image(path, max_bytes, limits) {
+            let decode = |max_alloc| {
+                let mut limits = image::Limits::default();
+                limits.max_alloc = Some(max_alloc);
+                decode_image(path, max_bytes, limits)
+            };
+            let budget = max_mem * 1000 * 1000;
+            let decoded = match decode(budget / jobs as u64) {
+                // Its decoder takes up to 14 bytes for a pixel, so 50 megapixels exceed a share
+                Err(ImageError::Limits(_)) if is_heif(path) => {
+                    let _alone = WHOLE_BUDGET.lock().unwrap_or_else(PoisonError::into_inner);
+                    decode(budget)
+                }
+                decoded => decoded,
+            };
+            let dyn_img = match decoded {
                 Ok(dyn_img) => Some(dyn_img),
                 Err(err) => {
                     log::warn!("failed to decode {}: {}", path.display(), err);
@@ -165,14 +185,15 @@ impl ItemThumbnail {
             };
 
             if let Some(dyn_img) = dyn_img {
-                let (img_width, img_height) = (dyn_img.width(), dyn_img.height());
+                let original_dims =
+                    Some((dyn_img.width(), dyn_img.height())).filter(toolkit_can_show);
 
                 if let Ok(cacher) = thumbnail_cacher.as_ref() {
                     match cacher.update_with_image(dyn_img) {
                         Ok(thumb_path) => {
                             return Self::Image(
                                 widget::image::Handle::from_path(thumb_path),
-                                Some((img_width, img_height)),
+                                original_dims,
                             );
                         }
                         Err(err) => {
@@ -189,7 +210,7 @@ impl ItemThumbnail {
                             thumbnail.height(),
                             thumbnail.into_raw(),
                         ),
-                        Some((img_width, img_height)),
+                        original_dims,
                     );
                 }
             }

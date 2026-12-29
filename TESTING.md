@@ -148,6 +148,8 @@ take a screenshot or recording of the panel and the footer for each case.
 ### Advanced navigation & view settings
 
 - [ ] Image and video thumbnails generate & display in local folders.
+- [ ] Without a HEIF thumbnailer registered, open a copy of `samples/photo` and a portrait photo from an iPhone: each
+      shows a thumbnail, and is upright in the grid, the gallery and Details. One cut short with `head -c` keeps its icon.
 - [ ] In a disposable folder, make `picture.svg` a link to `/dev/zero`, `x.png` a named pipe (`mkfifo`), `.hidden` a link
       to `/proc/self/pagemap`, and an SVG with `<image xlink:href="/dev/ptmx"/>` beside a shape, all next to a photo and an
       ordinary SVG: the folder opens at once, the window responds, the last three show previews, and memory stays low.

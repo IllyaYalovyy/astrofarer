@@ -8,6 +8,7 @@ use std::io::{BufReader, Seek};
 use std::path::Path;
 
 use super::{Field, FileDetails};
+use crate::large_image::is_heif;
 
 /// Files in formats based on TIFF, like raw photos, are read whole up to this size.
 const MAX_EXIF_FILE: u64 = 256 << 20;
@@ -31,7 +32,8 @@ pub(super) fn read(path: &Path, details: &mut FileDetails) {
     };
     if let Some((width, height)) = size {
         // These orientations turn the image a quarter
-        let turned = matches!(exif_number(Tag::Orientation), Some(5..=8));
+        let turned = matches!(exif_number(Tag::Orientation), Some(5..=8))
+            && (decoder.is_none() || !is_heif(path));
         let (width, height) = if turned {
             (height, width)
         } else {

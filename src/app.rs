@@ -8332,3 +8332,6 @@ mod tools_tests;
 
 #[cfg(all(test, feature = "desktop"))]
 mod thumbnailer_alias_tests;
+
+#[cfg(all(test, feature = "desktop"))]
+mod heif_photo_tests;

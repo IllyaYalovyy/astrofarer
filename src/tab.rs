@@ -1506,6 +1506,14 @@ impl Tab {
         let mut history_i_opt = None;
         let mod_ctrl = modifiers.contains(Modifiers::CTRL) && self.mode.multiple();
         let mod_shift = modifiers.contains(Modifiers::SHIFT) && self.mode.multiple();
+        // The keys for these reach the tab behind an open gallery and change its picture
+        let mut gallery_needs_decode = matches!(
+            message,
+            Message::ItemPageDown
+                | Message::ItemPageUp
+                | Message::SelectFirst
+                | Message::SelectLast
+        );
         match message {
             Message::AddNetworkDrive => {
                 commands.push(Command::AddNetworkDrive);
@@ -2653,6 +2661,7 @@ impl Tab {
                 }
             }
             Message::Thumbnail(path, thumbnail) => {
+                gallery_needs_decode = self.shows_in_gallery(&path);
                 if let Some(ref mut items) = self.items_opt {
                     let location = Location::Path(path);
                     for item in items.iter_mut() {
@@ -2897,6 +2906,10 @@ impl Tab {
             Message::CopyChecksum(value) => {
                 commands.push(Command::Iced(cosmic::iced::clipboard::write(value).into()));
             }
+        }
+
+        if gallery_needs_decode {
+            commands.extend(self.trigger_async_decode());
         }
 
         // Scroll to top if needed

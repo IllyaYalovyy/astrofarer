@@ -1,9 +1,10 @@
 use cosmic::widget;
+use heifer::image_crate::HeifDecoder;
 use image::hooks::decoding_hook_registered;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits};
 use image_extras::{xbm::XbmDecoder, xpm::XpmDecoder};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufRead, BufReader, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use crate::regular_file::{self, LimitedFile};
@@ -199,6 +200,9 @@ fn image_decoder<'a>(
         let mut decoder: Box<dyn ImageDecoder + 'a> = match added {
             Some("xbm" | "bm") => Box::new(XbmDecoder::new(reader.into_inner())?),
             Some("xpm") => Box::new(XpmDecoder::new(reader.into_inner())?),
+            Some("heic" | "heif" | "hif" | "heics" | "heifs") => {
+                Box::new(HeifDecoder::new(reader.into_inner())?)
+            }
             _ => {
                 reader.clear_format();
                 if let Some(format) = ImageFormat::from_extension(&ending) {
@@ -213,6 +217,15 @@ fn image_decoder<'a>(
     }
     reader.limits(limits);
     Ok(Box::new(reader.into_decoder()?))
+}
+
+/// Whether the file at `path` is a HEIF photo by its content. Its decoder turns it upright as the
+/// container says. The Exif orientation only repeats that turn, and must not be applied as well.
+pub fn is_heif(path: &Path) -> bool {
+    let mut start = [0; 8];
+    regular_file::open(path, u64::MAX, start.len() as u64)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok_and(|()| start.ends_with(b"ftyp"))
 }
 
 fn open_for_dimensions(path: &Path) -> io::Result<LimitedFile> {
@@ -744,6 +757,7 @@ mod tests {
         // As the toolkit and the app do when it starts
         image_extras::register();
         jxl_image_rs_integration::register_image_decoding_hook();
+        heifer::image_crate::register_image_decoder_hooks();
         // Written by ImageMagick, as there is no encoder
         let jxl = [
             0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a, 0x00, 0x00,
@@ -768,7 +782,17 @@ mod tests {
                 "};\n",
             )
         };
+        let heic = include_bytes!("../samples/photo/small.heic").to_vec();
+        let mut other_brand = heic.clone();
+        other_brand[8..12].copy_from_slice(b"miaf");
         let added = [
+            ("a.heic", heic.clone()),
+            ("a.heif", heic.clone()),
+            ("a.hif", heic.clone()),
+            ("a.heics", heic.clone()),
+            ("a.heifs", heic.clone()),
+            ("heic.jpg", heic),
+            ("brand.heic", other_brand),
             ("a.jxl", jxl.to_vec()),
             ("a.xbm", xbm.clone()),
             ("a.bm", xbm.clone()),
@@ -801,7 +825,7 @@ mod tests {
         let pictures = pictures();
         for ending in [
             "dds", "icns", "ora", "otb", "pcx", "bw", "rgb", "rgba", "iris", "sgi", "wbmp", "xbm",
-            "bm", "xpm", "jxl",
+            "bm", "xpm", "jxl", "heic", "heif", "hif", "heics", "heifs",
         ] {
             let name = format!("a.{ending}");
             assert!(

@@ -40,6 +40,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   once, and show a message when they cannot be started.
 - With **Verify copied files** on, the operations panel shows how much of the current file has been
   compared with its original, as in `Verifying: 1.2 GB of 4.0 GB`.
+- HEIC and HEIF photos, as phones take them, have thumbnails and open in the gallery, upright and
+  without any other program installed.
 
 ### Fixed
 

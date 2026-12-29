@@ -1,6 +1,6 @@
 [package]
 name = "astrofarer"
-version = "1.25.2"
+version = "1.26.0"
 authors = [
     "Jeremy Soller <jeremy@system76.com>",
     "Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.com>",
@@ -77,6 +77,8 @@ md-5 = "0.11"
 sha2 = "0.11"
 png = "0.18"
 jxl-image-rs-integration = "0.8"
+# Reads HEIC and HEIF photos without a system library, as many desktops have none for them
+heifer = { version = "1.12", default-features = false, features = ["heic", "image"] }
 filetime = "0.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
