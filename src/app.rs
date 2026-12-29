@@ -8329,3 +8329,6 @@ mod header_tests;
 
 #[cfg(test)]
 mod tools_tests;
+
+#[cfg(all(test, feature = "desktop"))]
+mod thumbnailer_alias_tests;

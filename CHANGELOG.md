@@ -43,6 +43,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- MKV videos show a frame again on desktops that call them `video/matroska` while the video
+  thumbnailer is registered for `video/x-matroska`, such as Fedora COSMIC. Thumbnailers are
+  now found under any alias of a file's type, and one listed under several runs only once.
 - A folder with a crafted picture, `.hidden` file or launcher no longer freezes the app or uses
   up the memory. Previews and launcher names are read only from regular files, not from pipes or
   devices. An SVG is shown without the other files it refers to; one that unpacks to more than

@@ -5,10 +5,21 @@
 use cosmic::desktop::fde::GenericEntry;
 use mime_guess::Mime;
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use std::{fs, process};
+
+use crate::mime_icon::SHARED_MIME_INFO;
+
+/// The name a MIME type is registered and looked up by. A helper and a file may use different
+/// aliases of one type, such as `video/x-matroska` and `video/matroska`.
+fn canonical(mime: &Mime) -> Cow<'_, Mime> {
+    SHARED_MIME_INFO
+        .unalias_mime_type(mime)
+        .map_or(Cow::Borrowed(mime), Cow::Owned)
+}
 
 #[derive(Clone, Debug)]
 pub struct Thumbnailer {
@@ -146,11 +157,14 @@ impl ThumbnailerCache {
                     log::trace!("thumbnailer {}={}", mime, path.display());
                     let apps = self
                         .cache
-                        .entry(mime)
+                        .entry(canonical(&mime).into_owned())
                         .or_insert_with(|| Vec::with_capacity(1));
-                    apps.push(Thumbnailer {
-                        exec: exec.to_string(),
-                    });
+                    // A helper that lists several names of one type must run only once
+                    if apps.iter().all(|cached| cached.exec != exec) {
+                        apps.push(Thumbnailer {
+                            exec: exec.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -160,7 +174,9 @@ impl ThumbnailerCache {
     }
 
     pub fn get(&self, key: &Mime) -> Vec<Thumbnailer> {
-        self.cache.get(key).map_or_else(Vec::new, Vec::clone)
+        self.cache
+            .get(canonical(key).as_ref())
+            .map_or_else(Vec::new, Vec::clone)
     }
 }
 
