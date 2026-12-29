@@ -39,6 +39,8 @@ pub use self::fs_kind::FsKind;
 pub use self::metadata::{ItemMetadata, Owner, permissions_label};
 pub use self::state::ItemState;
 pub use self::thumbnail::ItemThumbnail;
+#[cfg(all(test, feature = "desktop"))]
+pub use self::thumbnail::TEST_HELPER_TIMEOUT;
 
 static SPECIAL_DIRS: LazyLock<FxHashMap<PathBuf, &'static str>> = LazyLock::new(|| {
     let mut special_dirs = FxHashMap::default();

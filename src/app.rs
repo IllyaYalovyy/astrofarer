@@ -8331,6 +8331,9 @@ mod header_tests;
 mod tools_tests;
 
 #[cfg(all(test, feature = "desktop"))]
+mod thumbnail_timeout_tests;
+
+#[cfg(all(test, feature = "desktop"))]
 mod thumbnailer_alias_tests;
 
 #[cfg(all(test, feature = "desktop"))]

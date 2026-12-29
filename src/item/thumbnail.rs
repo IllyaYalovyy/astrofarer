@@ -1,8 +1,10 @@
 use cosmic::widget;
 use image::{DynamicImage, ImageError, ImageReader};
 use mime_guess::mime;
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -21,10 +23,21 @@ use crate::thumbnailer::thumbnailer;
 /// Poppler's renderer, from poppler-utils, which previews the first page of a
 /// PDF that no registered thumbnailer previewed.
 pub const PDF_RENDERER: &str = "pdftocairo";
-/// How long a PDF first page may take to render before the renderer is stopped.
-const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often a running renderer is checked for exit.
-const RENDER_POLL: Duration = Duration::from_millis(20);
+/// How long a thumbnail helper or the PDF renderer may work on one file before it is stopped.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a running helper is checked for exit.
+const HELPER_POLL: Duration = Duration::from_millis(20);
+/// Shortens [`HELPER_TIMEOUT`] in a test's own process.
+#[cfg(test)]
+pub static TEST_HELPER_TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+fn helper_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(&timeout) = TEST_HELPER_TIMEOUT.get() {
+        return timeout;
+    }
+    HELPER_TIMEOUT
+}
 
 /// Maximum bytes of text to pass to the editor for preview; caps shaping work to avoid blocking.
 /// Files larger than this get a truncated preview (first N bytes only).
@@ -234,7 +247,7 @@ impl ItemThumbnail {
                         path,
                         thumbnail_size,
                         thumbnail_dir,
-                        PDF_RENDER_TIMEOUT,
+                        helper_timeout(),
                     )
                 },
             );
@@ -354,28 +367,10 @@ impl ItemThumbnail {
             let Some(mut command) = thumbnailer.command(path, file.path(), thumbnail_size) else {
                 continue;
             };
-            match command.status() {
-                Ok(status) => {
-                    if status.success() {
-                        if let Some(item_thumbnail) = Self::decode_thumbnail_file(path, &file) {
-                            return Some((item_thumbnail, file));
-                        }
-                    } else {
-                        log::warn!(
-                            "failed to run {:?} for {}: {}",
-                            thumbnailer,
-                            path.display(),
-                            status
-                        );
-                    }
-                }
-                Err(err) => {
-                    log::warn!(
-                        "failed to run {thumbnailer:?} for {}: {}",
-                        path.display(),
-                        err
-                    );
-                }
+            if Self::run_with_timeout(&mut command, helper_timeout(), path)
+                && let Some(item_thumbnail) = Self::decode_thumbnail_file(path, &file)
+            {
+                return Some((item_thumbnail, file));
             }
         }
 
@@ -436,7 +431,6 @@ impl ItemThumbnail {
             .arg(&input)
             // With -singlefile, `-` writes the page to standard output.
             .arg("-")
-            .stdin(Stdio::null())
             .stdout(output)
             .stderr(Stdio::null());
         if !Self::run_with_timeout(&mut command, timeout, path) {
@@ -446,9 +440,12 @@ impl ItemThumbnail {
         Some((item_thumbnail, file))
     }
 
-    /// Runs `command` to completion, killing it after `timeout`. Returns
-    /// whether it ran and succeeded.
+    /// Runs `command` to completion, killing it and the processes it started
+    /// after `timeout`. Returns whether it ran and succeeded.
     fn run_with_timeout(command: &mut process::Command, timeout: Duration, path: &Path) -> bool {
+        // A process group of its own lets a wrapper script's children be killed with it.
+        // Outside the terminal's foreground group, reading the terminal would suspend it.
+        command.process_group(0).stdin(Stdio::null());
         let mut child = match command.spawn() {
             Ok(ok) => ok,
             Err(err) => {
@@ -475,7 +472,7 @@ impl ItemThumbnail {
                     }
                     return status.success();
                 }
-                Ok(None) if start.elapsed() < timeout => thread::sleep(RENDER_POLL),
+                Ok(None) if start.elapsed() < timeout => thread::sleep(HELPER_POLL),
                 Ok(None) => {
                     log::warn!(
                         "stopped {:?} for {}: no result after {:?}",
@@ -483,7 +480,7 @@ impl ItemThumbnail {
                         path.display(),
                         timeout
                     );
-                    let _ = child.kill();
+                    let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
                     let _ = child.wait();
                     return false;
                 }
@@ -494,7 +491,7 @@ impl ItemThumbnail {
                         path.display(),
                         err
                     );
-                    let _ = child.kill();
+                    let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
                     let _ = child.wait();
                     return false;
                 }
@@ -549,7 +546,7 @@ mod tests {
             &path,
             128,
             Some(dir.path()),
-            PDF_RENDER_TIMEOUT,
+            HELPER_TIMEOUT,
         )
         .expect("a text PDF gets a preview");
         assert!(matches!(thumbnail, ItemThumbnail::Image(_, None)));
@@ -585,7 +582,7 @@ mod tests {
                 &path,
                 128,
                 Some(&thumbnails),
-                PDF_RENDER_TIMEOUT,
+                HELPER_TIMEOUT,
             )
             .is_none()
         );
@@ -605,7 +602,7 @@ mod tests {
                 &path,
                 128,
                 Some(dir.path()),
-                PDF_RENDER_TIMEOUT,
+                HELPER_TIMEOUT,
             )
             .is_none()
         );
