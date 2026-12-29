@@ -1,6 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 
 // Made by WinRAR, from the tests of libarchive; see samples/archive/README.md. The files in
 // RAR4 are stored without compression.
@@ -182,6 +183,55 @@ fn rar5_without_crc() -> Vec<u8> {
         }
         at = start + size + data as usize;
     }
+}
+
+/// `bytes`, a RAR 4 archive, with the entry `name` stored as made on Unix with `mode`.
+fn rar4_with_mode(mut bytes: Vec<u8>, name: &[u8], mode: u32) -> Vec<u8> {
+    // The first block follows the 7 bytes of the signature
+    let mut at = 7;
+    loop {
+        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        let (kind, flags, size) = (bytes[at + 2], u16_at(at + 3), u16_at(at + 5) as usize);
+        let named = kind == 0x74 && u16_at(at + 26) as usize == name.len();
+        if named && bytes[at + 32..].starts_with(name) {
+            // The host system and the attributes
+            bytes[at + 15] = 3;
+            bytes[at + 28..at + 32].copy_from_slice(&mode.to_le_bytes());
+            rar4_seal(&mut bytes, at, size);
+            return bytes;
+        }
+        let data = if flags & 0x8000 != 0 {
+            u32::from_le_bytes(bytes[at + 7..at + 11].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        at += size + data;
+    }
+}
+
+#[test]
+fn modes_of_rar_entries_are_kept_without_setuid() {
+    let bytes = [
+        (&b"testdir"[..], 0o40500),
+        (b"testdir\\test.txt", 0o104755),
+        (b"test.txt", 0o100640),
+        (b"testemptydir", 0o42755),
+    ]
+    .into_iter()
+    .fold(RAR4.to_vec(), |bytes, (name, mode)| {
+        rar4_with_mode(bytes, name, mode)
+    });
+    let (tmp, result) = extract_rar(&bytes);
+    result.unwrap();
+    let dest = tmp.path().join("dest");
+    let mode = |name: &str| fs::metadata(dest.join(name)).unwrap().permissions().mode();
+    assert_eq!(mode("testdir/test.txt") & 0o7777, 0o755);
+    assert_eq!(mode("test.txt") & 0o7777, 0o640);
+    assert_eq!(mode("testemptydir") & 0o7777, 0o755);
+    // The folder became read-only only after what is in it was written
+    assert_eq!(mode("testdir") & 0o7777, 0o500);
+    // Let the temporary folder be removed
+    fs::set_permissions(dest.join("testdir"), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

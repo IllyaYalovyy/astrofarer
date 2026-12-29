@@ -1214,6 +1214,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
                 report(entry_start.saturating_add(current.min(entry_size)));
             }
 
+            // The zip library's `unix_mode()` already leaves out setuid, setgid and sticky
             if let Some(mode) = file.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
                 outfile.set_permissions(fs::Permissions::from_mode(mode))?;

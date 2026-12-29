@@ -205,6 +205,60 @@ fn system_errors_and_cancellation_are_not_blamed_on_the_archive() {
     }
 }
 
+/// A ZIP of folders (names ending in `/`) and files that stores exactly these Unix modes. The
+/// writer keeps only the access bits, so the others are set in the central directory.
+fn zip_with_modes(entries: &[(&str, u32)]) -> zip::ZipArchive<io::Cursor<Vec<u8>>> {
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for &(name, _) in entries {
+        let options = SimpleFileOptions::default();
+        if name.ends_with('/') {
+            writer.add_directory(name, options).unwrap();
+        } else {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"data").unwrap();
+        }
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    let mut at = 0;
+    for &(name, mode) in entries {
+        at += bytes[at..]
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        // The upper half of the external attributes, at offset 38, holds the Unix mode
+        assert_eq!(&bytes[at + 46..at + 46 + name.len()], name.as_bytes());
+        bytes[at + 40..at + 42].copy_from_slice(&u16::try_from(mode).unwrap().to_le_bytes());
+        // Made on Unix, without which the upper half is not read as a mode
+        assert_eq!(bytes[at + 5], 3, "{name}");
+        let stored = u32::from_le_bytes(bytes[at + 38..at + 42].try_into().unwrap());
+        assert_eq!(stored >> 16, mode, "{name}");
+        at += 46;
+    }
+    zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap()
+}
+
+#[test]
+fn modes_of_zip_entries_are_kept_without_setuid() {
+    let (_root, _outside, dest) = setup();
+    let mut archive = zip_with_modes(&[
+        ("tree/", 0o40500),
+        ("tree/setuid", 0o104755),
+        ("tree/setgid", 0o102755),
+        ("tree/plain", 0o100640),
+        ("shared/", 0o42755),
+    ]);
+    zip_extract(&mut archive, &dest, None, Controller::default()).unwrap();
+    let mode = |name: &str| fs::metadata(dest.join(name)).unwrap().permissions().mode();
+    assert_eq!(mode("tree/setuid") & 0o7777, 0o755);
+    assert_eq!(mode("tree/setgid") & 0o7777, 0o755);
+    assert_eq!(mode("tree/plain") & 0o7777, 0o640);
+    assert_eq!(mode("shared") & 0o7777, 0o755);
+    // The folder became read-only only after what is in it was written
+    assert_eq!(mode("tree") & 0o7777, 0o500);
+    // Let the temporary folder be removed
+    fs::set_permissions(dest.join("tree"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 /// A name, its data (none for a folder) and its Unix mode.
 type Entry<'a> = (&'a str, Option<&'a [u8]>, Option<u32>);
 
