@@ -34,12 +34,16 @@ impl Window {
     }
 
     fn copy(&mut self, from: &Path, to: &Path) -> (u64, Controller) {
-        let id = self.app.pending_operation_id;
-        let task = self.app.operation(Operation::Copy {
+        self.start(Operation::Copy {
             paths: vec![from.to_path_buf()],
             to: to.to_path_buf(),
             verify: false,
-        });
+        })
+    }
+
+    fn start(&mut self, operation: Operation) -> (u64, Controller) {
+        let id = self.app.pending_operation_id;
+        let task = self.app.operation(operation);
         run(task, &self.tx);
         (id, self.app.pending_operations[&id].1.clone())
     }
@@ -224,5 +228,54 @@ async fn running_and_queued_copies_finish_after_the_window_closed() {
 
     for folder in [target, queued] {
         assert_eq!(fs::read(folder.join("source.bin")).unwrap(), data());
+    }
+}
+
+/// Nobody sees the message in the window or History then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_left_out_after_the_window_closed_is_told_on_the_desktop() {
+    for (with_socket, close) in [(true, true), (false, true), (true, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("settings");
+        fs::create_dir_all(folder.join("agent")).unwrap();
+        fs::write(folder.join("data"), data()).unwrap();
+        let _socket = with_socket.then(|| {
+            std::os::unix::net::UnixListener::bind(folder.join("agent/S.gpg-agent")).unwrap()
+        });
+        let mut window = Window::new(tmp.path());
+        let held = Throttle::holding(&folder.join("data"), 1);
+        let (id, controller) = window.start(Operation::Compress {
+            paths: vec![folder],
+            to: tmp.path().join("settings.tgz"),
+            archive_type: ArchiveType::Tgz,
+            level: Default::default(),
+            threads: Default::default(),
+            password: None,
+        });
+        until("the compression is under way", || {
+            controller.snapshot().bytes_done > 0
+        })
+        .await;
+
+        if close {
+            window.update(Message::WindowClose);
+        }
+        drop(held);
+        window.finish().await;
+
+        assert!(window.app.complete_operations.contains_key(&id));
+        assert!(tmp.path().join("settings.tgz").exists());
+        let shown: Vec<_> = LASTING_NOTIFICATIONS
+            .take()
+            .into_iter()
+            .map(|text| text.replace(['\u{2068}', '\u{2069}'], ""))
+            .collect();
+        let parent = tmp.path().file_name().unwrap().to_str().unwrap();
+        let expected = format!(
+            "Compressed 1 item from \"{parent}\" to \"settings.tgz\". Left out, because an \
+             archive cannot hold sockets, devices or links to them: \"settings/agent/S.gpg-agent\""
+        );
+        let expected = (with_socket && close).then_some(expected);
+        assert_eq!(shown, Vec::from_iter(expected), "{with_socket} {close}");
     }
 }

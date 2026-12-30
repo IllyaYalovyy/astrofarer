@@ -142,7 +142,9 @@ fn history_reports_real_job_outcomes() {
     assert_eq!(fs::read(target.join("report.txt")).unwrap(), b"report");
     assert!(panel_shows(
         &app,
-        &app.complete_operations[&id].0.completed_text(None)
+        &app.complete_operations[&id]
+            .0
+            .completed_text(&OperationSelection::default())
     ));
     render_panel(&app, "history-failed-and-complete.png");
 
@@ -1812,13 +1814,16 @@ fn extraction_password_resumes_only_the_unfinished_archives() {
             assert_eq!(selected, expected);
 
             let (operation, _) = &app.complete_operations[&id];
-            let text = operation.completed_text(None);
+            let text = operation.completed_text(&OperationSelection::default());
             let plain_text = text.replace(['\u{2068}', '\u{2069}'], "");
             assert!(
                 plain_text.starts_with(&format!("Extracted {} items", expected.len())),
                 "{plain_text}"
             );
-            assert_eq!(operation.toast(None).as_deref(), Some(text.as_str()));
+            assert_eq!(
+                operation.toast(&OperationSelection::default()).as_deref(),
+                Some(text.as_str())
+            );
             assert!(panel_shows(&app, &text), "{text}");
             assert!(app.failed_operations.is_empty());
             assert!(!panel_shows(&app, &fl!("failed")));
@@ -2879,7 +2884,7 @@ fn history_of_a_drag_to_another_drive_does_not_single_out_the_skipped_file() {
     };
     tx.try_send(ReplaceResult::Skip(false)).unwrap();
     let selection = performed.join().unwrap().expect("the drag finished");
-    assert_eq!(operation.toast(selection.skipped), None);
+    assert_eq!(operation.toast(&selection), None);
     let _ = app.update(Message::PendingComplete(id, selection));
 
     assert_eq!(contents(&source), originals);

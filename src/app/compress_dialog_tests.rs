@@ -674,50 +674,87 @@ fn collisions_reach_the_failure_dialog_and_keep_existing_files() {
 }
 
 #[test]
-fn a_special_file_is_named_in_the_failure_dialog() {
+fn a_named_pipe_is_named_in_the_failure_dialog() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let _runtime = runtime.enter();
-    for (name, render) in [
-        ("socket", "compress-socket.png"),
-        ("pipe", "compress-pipe.png"),
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let settings = dir.join("settings");
-        fs::create_dir(&settings).unwrap();
-        fs::write(settings.join("plain.txt"), "plain").unwrap();
-        let _socket;
-        if name == "socket" {
-            _socket = std::os::unix::net::UnixListener::bind(settings.join(name)).unwrap();
-        } else {
-            let pipe =
-                std::ffi::CString::new(settings.join(name).as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: `pipe` is a valid NUL-terminated string.
-            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-        }
-        let mut app = app_in(dir);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let settings = dir.join("settings");
+    fs::create_dir(&settings).unwrap();
+    fs::write(settings.join("plain.txt"), "plain").unwrap();
+    let pipe =
+        std::ffi::CString::new(settings.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `pipe` is a valid NUL-terminated string.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let mut app = app_in(dir);
 
-        let body = fail_to_compress(&mut app, dir, &[settings], render);
+    let body = fail_to_compress(&mut app, dir, &[settings], "compress-pipe.png");
 
-        let item = format!("settings/{name}");
-        let expected = if name == "pipe" {
-            fl!("archive-zip-pipe", name = item.as_str())
-        } else {
-            fl!("archive-zip-special", name = item.as_str())
-        };
-        let expected = format!("Couldn't compress \"settings\"\n{expected}");
-        assert_eq!(body, expected.replace(['\u{2068}', '\u{2069}'], ""));
-        assert!(!dir.join("photos.zip").exists());
-        let mut left: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        left.sort();
-        assert_eq!(left, ["settings"]);
+    let expected = fl!("archive-zip-pipe", name = "settings/pipe");
+    let expected = format!("Couldn't compress \"settings\"\n{expected}");
+    assert_eq!(body, expected.replace(['\u{2068}', '\u{2069}'], ""));
+    let left: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["settings"]);
+}
+
+#[test]
+fn history_names_every_socket_and_device_left_out() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("home");
+    let agent = dir.join("settings/agent");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(dir.join("settings/plain.txt"), "plain").unwrap();
+    let names = ["S.agent", "S.browser", "S.extra", "S.ssh", "log"];
+    let _sockets = names[..4]
+        .iter()
+        .map(|name| std::os::unix::net::UnixListener::bind(agent.join(name)).unwrap())
+        .collect::<Vec<_>>();
+    std::os::unix::fs::symlink("/dev/null", agent.join("log")).unwrap();
+    let mut app = app_in(&dir);
+    compress(&mut app, &dir, "settings");
+    let id = app.pending_operation_id;
+    // The unrun task owns the primary controller: dropping it would cancel the operation
+    let _queued = app.update(Message::DialogComplete);
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let (tx, _rx) = mpsc::channel(1);
+    let done = compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(operation.perform(&Arc::new(tokio::sync::Mutex::new(tx)), controller))
+        .unwrap();
+    let _ = app.update(Message::PendingComplete(id, done));
+
+    let text = fl!(
+        "compressed-without-special",
+        completed = fl!("compressed", items = 1, from = "home", to = "settings.zip"),
+        names = names
+            .map(|name| format!("\"settings/agent/{name}\""))
+            .join(", ")
+    );
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(480.0, 360.0),
+        app.edit_history(),
+    );
+    if let Some(artifacts) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        ui.snapshot(&cosmic::Theme::dark())
+            .expect("render the history")
+            .matches_image(PathBuf::from(artifacts).join("compress-left-out-history.png"))
+            .expect("write the render");
     }
+    assert!(ui.find(text.clone()).is_ok(), "{text}");
+    assert!(app.dialog_pages.front().is_none());
+    assert!(dir.join("settings.zip").exists());
 }
 
 #[test]

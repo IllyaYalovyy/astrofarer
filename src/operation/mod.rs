@@ -34,7 +34,7 @@ pub mod reader;
 
 pub(crate) mod active_copy;
 mod archive_items;
-use self::archive_items::ArchiveItem;
+use self::archive_items::{ArchiveItem, Collected};
 
 pub(crate) mod destination;
 use self::destination::{FirstError, Recorded, Stage, StagedFile};
@@ -957,6 +957,9 @@ fn publish_staging_file(
     Err(discard_staging_file(staging, error))
 }
 
+/// How many items left out of an archive a short message names. History names all.
+const NAMES_IN_MESSAGE: usize = 3;
+
 /// Writes the archive of `items` into `file`, its staging file, and saves it to storage. A failure
 /// of that file is reported as one of the destination `to`; the sources are only read.
 #[allow(clippy::too_many_arguments)]
@@ -1021,15 +1024,9 @@ fn write_archive(
                     // A link is judged by what it leads to, as it is read through. What cannot
                     // be examined is left to the open below.
                     if let Ok(meta) = fs::metadata(path)
-                        && !meta.is_file()
-                        && !meta.is_dir()
+                        && meta.file_type().is_fifo()
                     {
-                        // Only a pipe can be written to a TAR archive
-                        let message = if meta.file_type().is_fifo() {
-                            fl!("archive-zip-pipe", name = text.as_str())
-                        } else {
-                            fl!("archive-zip-special", name = text.as_str())
-                        };
+                        let message = fl!("archive-zip-pipe", name = text.as_str());
                         return Err(OperationError::from_err(message, controller));
                     }
                     Ok(text)
@@ -1243,6 +1240,9 @@ pub struct OperationSelection {
     /// it stays in the source: the number of selected items of which nothing was moved because
     /// of it.
     pub skipped: Option<usize>,
+    /// Selected items, and items below them, that an archive does not hold because they cannot be
+    /// stored in one.
+    pub not_archived: Vec<PathBuf>,
     /// When a move to Trash began, so that undoing it can tell its entries from older ones.
     pub trashed_since: Option<SystemTime>,
 }
@@ -1670,16 +1670,34 @@ impl Operation {
     }
 
     /// What was done, without a claim of verification, which [`Self::verified_text`] makes.
-    /// `skipped` is the one of the [`OperationSelection`] that the operation returned.
-    pub fn completed_text(&self, skipped: Option<usize>) -> String {
-        let moved = |paths: &[PathBuf]| paths.len() - skipped.unwrap_or(0);
+    /// `done` is what the operation returned.
+    pub fn completed_text(&self, done: &OperationSelection) -> String {
+        self.completed_text_naming(done, usize::MAX)
+    }
+
+    /// [`Self::completed_text`], naming at most `limit` of the items left out of an archive.
+    fn completed_text_naming(&self, done: &OperationSelection, limit: usize) -> String {
+        let moved = |paths: &[PathBuf]| paths.len() - done.skipped.unwrap_or(0);
         let text = match self {
-            Self::Compress { paths, to, .. } => fl!(
-                "compressed",
-                items = paths.len(),
-                from = paths_parent_name(paths),
-                to = file_name(to)
-            ),
+            Self::Compress { paths, to, .. } => {
+                let archived = |path: &&PathBuf| !done.not_archived.contains(path);
+                let text = fl!(
+                    "compressed",
+                    items = paths.iter().filter(archived).count(),
+                    from = paths_parent_name(paths),
+                    to = file_name(to)
+                );
+                if done.not_archived.is_empty() {
+                    text
+                } else {
+                    let base = archive_base(paths);
+                    fl!(
+                        "compressed-without-special",
+                        completed = text,
+                        names = archive_items::name_list(&done.not_archived, &base, limit)
+                    )
+                }
+            }
             Self::Copy { paths, to, .. } => fl!(
                 "copied",
                 items = paths.len(),
@@ -1737,7 +1755,7 @@ impl Operation {
             }
             Self::Verify { path, .. } => fl!("test-passed", name = file_name(path)),
         };
-        with_skipped(text, skipped)
+        with_skipped(text, done.skipped)
     }
 
     /// What a copy or move with verification did, if there is something to tell about the
@@ -1810,13 +1828,15 @@ impl Operation {
         }
     }
 
-    pub fn toast(&self, skipped: Option<usize>) -> Option<String> {
+    pub fn toast(&self, done: &OperationSelection) -> Option<String> {
         match self {
             Self::Compress { .. } | Self::Delete { .. } | Self::Extract { .. } => {
-                Some(self.completed_text(skipped))
+                Some(self.completed_text_naming(done, NAMES_IN_MESSAGE))
             }
             // The folder shown afterwards does not tell that something stayed in the other one
-            Self::Move { .. } if skipped.is_some() => Some(self.completed_text(skipped)),
+            Self::Move { .. } if done.skipped.is_some() => {
+                Some(self.completed_text_naming(done, NAMES_IN_MESSAGE))
+            }
             //TODO: more toasts
             _ => None,
         }
@@ -1863,7 +1883,17 @@ impl Operation {
                         let ignored = paths.clone();
                         let base = archive_base(&paths);
 
-                        let items = archive_items::collect(paths, &base, &controller)?;
+                        let Collected { items, left_out } =
+                            archive_items::collect(paths, &base, &controller)?;
+                        let not_archived: Vec<_> = left_out.into_iter().collect();
+                        if items.is_empty() {
+                            let names =
+                                archive_items::name_list(&not_archived, &base, NAMES_IN_MESSAGE);
+                            return Err(OperationError::from_err(
+                                fl!("archive-only-special", names = names),
+                                &controller,
+                            ));
+                        }
 
                         // A selected folder and an item inside it, or one item listed twice
                         if let Some(name) = archive_items::duplicate_entry(&items, &base) {
@@ -1902,6 +1932,7 @@ impl Operation {
                         Ok(OperationSelection {
                             ignored,
                             selected: vec![to],
+                            not_archived,
                             ..OperationSelection::default()
                         })
                     },

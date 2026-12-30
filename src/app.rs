@@ -106,6 +106,41 @@ fn show_background_notification() {
     }
 }
 
+/// Shows `text` on the desktop until the user closes it, also after the process has ended. Returns
+/// once the desktop has it, so that the process may end right after.
+#[cfg(not(test))]
+fn show_lasting_notification(text: String) {
+    #[cfg(feature = "notify")]
+    {
+        // Showing blocks, which the async runtime does not allow on this thread
+        let shown = std::thread::spawn(move || {
+            notify_rust::Notification::new()
+                .summary(&fl!("notification-finished"))
+                .body(&text)
+                .timeout(notify_rust::Timeout::Never)
+                .show()
+        })
+        .join();
+        if let Ok(Err(err)) = shown {
+            log::warn!("failed to create notification: {err}");
+        }
+    }
+    #[cfg(not(feature = "notify"))]
+    log::warn!("{text}");
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread would have shown with [`show_lasting_notification`].
+    static LASTING_NOTIFICATIONS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn show_lasting_notification(text: String) {
+    LASTING_NOTIFICATIONS.with_borrow_mut(|shown| shown.push(text));
+}
+
 static PERMANENT_DELETE_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("permanent-delete-button"));
 
@@ -1894,10 +1929,7 @@ impl App {
                     self.invalidate_folder_sizes(&op_sel_pending.selected);
                 }
                 // Show toast for some operations
-                if let Some(description) = verified
-                    .clone()
-                    .or_else(|| op.toast(op_sel_pending.skipped))
-                {
+                if let Some(description) = verified.clone().or_else(|| op.toast(&op_sel_pending)) {
                     if let Operation::Delete { ref paths } = op
                         && let Some(since) = op_sel_pending.trashed_since
                     {
@@ -1912,6 +1944,10 @@ impl App {
                                 )
                                 .map(cosmic::Action::App),
                         );
+                    } else if self.core.main_window_id().is_none()
+                        && !op_sel_pending.not_archived.is_empty()
+                    {
+                        show_lasting_notification(description);
                     } else {
                         commands.push(
                             self.toasts
@@ -1941,7 +1977,7 @@ impl App {
                 {
                     op = Operation::NewFile { path: path.clone() };
                 }
-                let text = verified.unwrap_or_else(|| op.completed_text(op_sel_pending.skipped));
+                let text = verified.unwrap_or_else(|| op.completed_text(&op_sel_pending));
                 self.complete_operations.insert(id, (op, text));
             } else {
                 self.invalidate_folder_sizes(&op_sel_pending.selected);

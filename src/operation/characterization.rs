@@ -1454,7 +1454,7 @@ async fn a_skip_in_the_last_item_leaves_nothing_of_the_others_in_both_places() {
                 (PathBuf::from("b/three"), file("three", 0o644)),
             ])
         );
-        let text = op.completed_text(selection.skipped);
+        let text = op.completed_text(&selection);
         let plain = text.replace(['\u{2068}', '\u{2069}'], "");
         assert_eq!(
             plain,
@@ -1463,8 +1463,8 @@ async fn a_skip_in_the_last_item_leaves_nothing_of_the_others_in_both_places() {
                 dst.file_name().unwrap().to_str().unwrap()
             )
         );
-        assert_eq!(op.toast(selection.skipped), Some(text));
-        assert_eq!(op.toast(None), None);
+        assert_eq!(op.toast(&selection), Some(text));
+        assert_eq!(op.toast(&OperationSelection::default()), None);
     }
 }
 
@@ -1482,10 +1482,10 @@ async fn items_skipped_as_a_whole_are_not_counted_as_moved() {
 
     let out = perform_with(op.clone(), ReplaceResult::Skip(true)).await;
 
-    let skipped = out.ok().skipped;
-    assert_eq!(skipped, Some(2));
+    let done = out.ok();
+    assert_eq!(done.skipped, Some(2));
     assert!(!src.join("new").exists());
-    let text = op.completed_text(skipped);
+    let text = op.completed_text(&done);
     let plain = text.replace(['\u{2068}', '\u{2069}'], "");
     assert!(plain.starts_with("Moved 1 item from"), "{plain}");
 }

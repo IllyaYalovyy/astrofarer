@@ -113,6 +113,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the files behind it are stored. A link that leads nowhere, or to a folder that contains the
   selection, stops the job with a message naming it, and no archive is created. So does an
   item that cannot be read, also one behind a link.
+- Compressing a folder that holds sockets, as the settings folders of running programs do,
+  devices, or links to them such as one to `/dev/null`, no longer refuses the whole folder. These
+  items are left out, and a message and the history name them. If the window was closed
+  meanwhile, a desktop notification does.
 - Compressing to `.tgz` or `.tar.zst` while another program writes to one of the files no longer
   leaves an archive that cannot be extracted. A file that grows is stored with the length it had
   when its turn came. If a file becomes shorter while it is read, the job stops with a message

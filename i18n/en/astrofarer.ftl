@@ -16,6 +16,7 @@ filesystem = Filesystem
 home = Home
 networks = Networks
 notification-in-progress = File operations are in progress
+notification-finished = File operation finished
 trash = Trash
 recents = Recents
 undo = Undo
@@ -333,7 +334,7 @@ archive-already-exists = "{$name}" already exists and was not replaced. Choose a
 archive-duplicate-entry = "{$name}" would be added to the archive more than once. Select each item only once, without also selecting items inside a selected folder.
 archive-zip-name = "{$name}" has a name that is not valid Unicode text, which a ZIP archive cannot store. Choose .tgz or .tar.zst instead.
 archive-zip-pipe = "{$name}" is a named pipe, or a link to one, which a ZIP archive cannot store. Choose .tgz or .tar.zst instead.
-archive-zip-special = "{$name}" is a socket or device, or a link to one, which cannot be put into an archive. Compress the other items instead, and leave this one where it is: a running program may be using it.
+archive-only-special = Nothing that can be put into an archive is selected, so no archive was created: {$names}. Sockets, devices and links to them hold no content that could be stored. Leave them where they are: a running program may be using them.
 archive-link-above = "{$name}" is a link to "{$target}", a folder that contains the link itself or the items you are compressing, so it cannot be put into the archive. Compress the items beside the link instead, and leave the link where it is.
 archive-link-broken = "{$name}" is a link to "{$target}", which is missing or cannot be opened, so it cannot be put into the archive. Compress the other items instead, or put back what the link leads to.
 archive-read-failed = "{$name}" could not be read, so no archive was created: {$error}. Check that you are allowed to open it, or compress the other items without it.
@@ -421,6 +422,8 @@ compressed = Compressed {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+compressed-without-special = {$completed}. Left out, because an archive cannot hold sockets, devices or links to them: {$names}
+names-and-others = {$names} and {$others} more
 copy_noun = Copy
 pasted-image = Pasted Image
 pasted-text = Pasted Text

@@ -1,9 +1,10 @@
 //! What goes into an archive: the selected items and everything below them, with links to folders
-//! resolved so that nothing the selection shows is missing from it.
+//! resolved so that nothing the selection shows is missing from it unnoticed.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, DirEntry, FileType};
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::{Controller, OperationError, checkpoint};
@@ -23,6 +24,14 @@ impl ArchiveItem {
     fn content(path: PathBuf) -> Self {
         Self { path, link: None }
     }
+}
+
+/// What an archive will hold of a selection, and what it cannot hold.
+#[derive(Debug, Default)]
+pub(super) struct Collected {
+    pub items: Vec<ArchiveItem>,
+    /// The sockets, devices and links to them that are left out, each once.
+    pub left_out: BTreeSet<PathBuf>,
 }
 
 /// The folders stored whole, by where they really are, each with its path in the archive.
@@ -47,11 +56,13 @@ impl StoredFolders {
 /// is stored as a link if the archive holds that folder anyway. Otherwise the files behind it are
 /// stored in its place, as they are for a selected link and for links to files. A link that can be
 /// stored neither way is refused by its name relative to `base`.
+///
+/// Sockets and devices have no content to store, so they and links to them are left out.
 pub(super) fn collect(
     roots: Vec<PathBuf>,
     base: &Path,
     controller: &Controller,
-) -> Result<Vec<ArchiveItem>, OperationError> {
+) -> Result<Collected, OperationError> {
     collect_from(roots, base, controller, |folder| fs::read_dir(folder))
 }
 
@@ -61,7 +72,7 @@ fn collect_from<Entries: Iterator<Item = io::Result<DirEntry>>>(
     base: &Path,
     controller: &Controller,
     open: impl Fn(&Path) -> io::Result<Entries>,
-) -> Result<Vec<ArchiveItem>, OperationError> {
+) -> Result<Collected, OperationError> {
     let unreadable = |path: &Path, error: io::Error| {
         OperationError::from_err(read_failure(path, base, &error), controller)
     };
@@ -82,19 +93,25 @@ fn collect_from<Entries: Iterator<Item = io::Result<DirEntry>>>(
     let mut stored = StoredFolders(HashMap::new());
     let mut selected = Vec::new();
     let mut to_walk = VecDeque::new();
-    for path in &roots {
+    let mut collected = Collected::default();
+    for path in roots {
         if path.is_symlink() {
-            resolve(path, base, controller)?;
+            resolve(&path, base, controller)?;
+        }
+        if leads_to_special_file(&path) {
+            collected.left_out.insert(path);
+            continue;
         }
         if path.is_dir() {
-            let real = path.canonicalize().map_err(|e| unreadable(path, e))?;
+            let real = path.canonicalize().map_err(|e| unreadable(&path, e))?;
             stored.insert(real.clone(), path.clone());
             selected.push(real.clone());
             to_walk.push_back((path.clone(), real));
         }
+        collected.items.push(ArchiveItem::content(path));
     }
 
-    let mut items: Vec<_> = roots.into_iter().map(ArchiveItem::content).collect();
+    let Collected { items, left_out } = &mut collected;
     while let Some((folder, real_folder)) = to_walk.pop_front() {
         // The next entry is the last one here, so a folder's contents come right after it
         let mut pending = list(&folder)?;
@@ -102,6 +119,10 @@ fn collect_from<Entries: Iterator<Item = io::Result<DirEntry>>>(
         while let Some((path, kind)) = pending.pop() {
             checkpoint(controller)?;
             if !kind.is_symlink() {
+                if is_special(kind) {
+                    left_out.insert(path);
+                    continue;
+                }
                 if kind.is_dir() {
                     pending.extend(list(&path)?.into_iter().rev());
                 }
@@ -109,7 +130,9 @@ fn collect_from<Entries: Iterator<Item = io::Result<DirEntry>>>(
                 continue;
             }
             let real = resolve(&path, base, controller)?;
-            if !real.is_dir() {
+            if leads_to_special_file(&real) {
+                left_out.insert(path);
+            } else if !real.is_dir() {
                 items.push(ArchiveItem::content(path));
             } else if let Some(target) = stored.archived(&real) {
                 let link = Some(relative_target(&path, &target));
@@ -130,7 +153,16 @@ fn collect_from<Entries: Iterator<Item = io::Result<DirEntry>>>(
             }
         }
     }
-    Ok(items)
+    Ok(collected)
+}
+
+fn is_special(kind: FileType) -> bool {
+    kind.is_socket() || kind.is_char_device() || kind.is_block_device()
+}
+
+/// What cannot be examined is no special file: reading it later tells why.
+fn leads_to_special_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| is_special(meta.file_type()))
 }
 
 /// An entry name, relative to `base`, that `items` would add to an archive more than once.
@@ -140,6 +172,21 @@ pub(super) fn duplicate_entry<'a>(items: &'a [ArchiveItem], base: &Path) -> Opti
         .iter()
         .filter_map(|item| item.path.strip_prefix(base).ok())
         .find(|name| !names.insert(*name))
+}
+
+/// Names the items at `paths`, or as many of them as `limit` allows and the number of the others.
+pub(super) fn name_list(paths: &[PathBuf], base: &Path, limit: usize) -> String {
+    let (named, others) = paths.split_at(paths.len().min(limit));
+    let names: Vec<_> = named
+        .iter()
+        .map(|path| format!("\"{}\"", name_in(path, base)))
+        .collect();
+    let names = names.join(", ");
+    if others.is_empty() {
+        names
+    } else {
+        fl!("names-and-others", names = names, others = others.len())
+    }
 }
 
 /// Names the item at `path`, which could not be read because of `error`.
@@ -264,9 +311,9 @@ mod tests {
             fs::write(project.join(file), file).unwrap();
         }
 
-        let items = collect(vec![project.clone()], tmp.path(), &Controller::default()).unwrap();
+        let collected = collect(vec![project.clone()], tmp.path(), &Controller::default()).unwrap();
 
-        let paths: Vec<_> = items.into_iter().map(|item| item.path).collect();
+        let paths: Vec<_> = collected.items.into_iter().map(|item| item.path).collect();
         let walked: Vec<_> = walkdir::WalkDir::new(&project)
             .into_iter()
             .map(|entry| entry.unwrap().into_path())

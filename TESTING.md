@@ -111,6 +111,11 @@ This document provides a regression testing checklist for Astrofarer.
       disposable ZIP, TGZ, TAR.ZST, TGZ cut short, TAR.ZST cut short and `.tar` -> Test archive: one dialog
       reports Passed, Passed, Passed, Failed, Failed and Incomplete, and no file or folder appears. An encrypted ZIP asks for its password;
       closing that prompt, or cancelling a running test, reports Incomplete.
+- [ ] In a disposable folder run `mkdir -p s/agent; echo a > s/a; ln -s /dev/null s/agent/log;
+      python3 -c "import socket; socket.socket(socket.AF_UNIX).bind('s/agent/S.x')"`. Compress `s` as `.zip`, `.tgz` and
+      `.tar.zst`: each archive holds the rest, and the message and History name `s/agent/S.x` and `s/agent/log`. With a
+      file of some GB in `s`, close the window during the job: a notification names both and stays. Compress only
+      `S.x`: it is refused by name and no archive appears.
 - [ ] Settings -> turn on Verify copied files. Copy a disposable folder: the job says `Copying and
       verifying` and ends as `Copied and verified`. Move it to another device: the sources go only after
       their copies were compared. Cancel one while a large file is copied: its source stays.

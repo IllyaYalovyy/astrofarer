@@ -566,15 +566,10 @@ fn folder_with_special_files(
 }
 
 #[test(compio::test)]
-async fn zip_refuses_special_files_and_leaves_nothing() -> Result<(), Box<dyn std::error::Error>> {
+async fn zip_refuses_named_pipes_and_leaves_nothing() -> Result<(), Box<dyn std::error::Error>> {
     // Each folder holds one special item, so the item named does not depend on the drive's
     // listing order.
-    for (name, pipe) in [
-        ("pipe", true),
-        ("socket", false),
-        ("pipe-link", true),
-        ("device-link", false),
-    ] {
+    for name in ["pipe", "pipe-link"] {
         let fs = tempdir()?;
         let (folder, _sockets) = folder_with_special_files(fs.path(), &[name])?;
         let out = fs.path().join("out");
@@ -594,13 +589,116 @@ async fn zip_refuses_special_files_and_leaves_nothing() -> Result<(), Box<dyn st
         let error = comes_to_an_end(compress).await.unwrap_err().to_string();
 
         let item = format!("settings/{name}");
-        let expected = if pipe {
-            fl!("archive-zip-pipe", name = item.as_str())
-        } else {
-            fl!("archive-zip-special", name = item.as_str())
-        };
+        let expected = fl!("archive-zip-pipe", name = item.as_str());
         assert_eq!(error, expected, "{name}");
         assert_eq!(fs::read_dir(&out)?.count(), 0, "{name}");
+    }
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn compressing_leaves_sockets_and_devices_out_and_names_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    for archive_type in [ArchiveType::Zip, ArchiveType::Tgz, ArchiveType::TarZst] {
+        let fs = tempdir()?;
+        let root = fs.path();
+        let (folder, _sockets) = folder_with_special_files(root, &["socket", "device-link"])?;
+        fs::create_dir_all(folder.join("keys/agent"))?;
+        fs::write(folder.join("keys/agent/key"), "key")?;
+        let _deep = UnixListener::bind(folder.join("keys/agent/deep"))?;
+        symlink("../socket", folder.join("keys/socket-link"))?;
+        let selected_socket = root.join("selected");
+        let _selected = UnixListener::bind(&selected_socket)?;
+        let archive = root.join(format!("backup{}", archive_type.extension()));
+
+        // As in search results, an item inside a selected folder is selected too
+        let paths = vec![
+            folder.clone(),
+            selected_socket.clone(),
+            folder.join("socket"),
+        ];
+        let done = compress(paths.clone(), &archive, archive_type, None).await?;
+
+        let not_archived = [
+            selected_socket,
+            folder.join("device-link"),
+            folder.join("keys/agent/deep"),
+            folder.join("keys/socket-link"),
+            folder.join("socket"),
+        ];
+        assert_eq!(done.not_archived, not_archived, "{archive_type:?}");
+        let operation = Operation::Compress {
+            paths,
+            to: archive.clone(),
+            archive_type,
+            level: CompressionLevel::default(),
+            threads: CompressionThreads::default(),
+            password: None,
+        };
+        let plain = |text: String| text.replace(['\u{2068}', '\u{2069}'], "");
+        let start = format!(
+            "Compressed 1 item from \"unknown folder\" to \"backup{}\". Left out, because an archive \
+             cannot hold sockets, devices or links to them: ",
+            archive_type.extension()
+        );
+        assert_eq!(
+            plain(operation.completed_text(&done)),
+            start.clone()
+                + "\"selected\", \"settings/device-link\", \"settings/keys/agent/deep\", \
+                   \"settings/keys/socket-link\", \"settings/socket\""
+        );
+        assert_eq!(
+            plain(operation.toast(&done).unwrap()),
+            start
+                + "\"selected\", \"settings/device-link\", \"settings/keys/agent/deep\" and 2 more"
+        );
+
+        let extracted = test_and_extract(&archive).await?;
+        let expected = [
+            ("settings", None),
+            ("settings/keys", None),
+            ("settings/keys/agent", None),
+            ("settings/keys/agent/key", Some("key")),
+            ("settings/plain.txt", Some("plain")),
+        ]
+        .map(|(name, text)| {
+            (
+                PathBuf::from(name),
+                text.map(|text| text.as_bytes().to_vec()),
+            )
+        });
+        assert_eq!(tree(&extracted), expected.into(), "{archive_type:?}");
+    }
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn compressing_only_sockets_and_devices_creates_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    for archive_type in [ArchiveType::Zip, ArchiveType::Tgz, ArchiveType::TarZst] {
+        let fs = tempdir()?;
+        let (folder, _sockets) = folder_with_special_files(fs.path(), &["socket", "device-link"])?;
+        let out = fs.path().join("out");
+        fs::create_dir(&out)?;
+
+        let error = compress(
+            vec![folder.join("socket"), folder.join("device-link")],
+            &out.join("settings.archive"),
+            archive_type,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        let names = "\"device-link\", \"socket\"";
+        assert_eq!(
+            error.to_string(),
+            fl!("archive-only-special", names = names),
+            "{archive_type:?}"
+        );
+        assert_eq!(fs::read_dir(&out)?.count(), 0, "{archive_type:?}");
     }
     Ok(())
 }
