@@ -1,10 +1,14 @@
 //! A thumbnail helper that stalls is stopped, and the files waiting for its worker get theirs.
 //! A thumbnail that is still being made keeps its worker, also when nobody waits for it.
+//! A helper that ran out of time is not held against the file for good.
 
 use super::*;
 use crate::config::ThumbCfg;
 use crate::item::{ItemThumbnail, TEST_HELPER_TIMEOUT};
 use crate::tab::tests::Subscriptions;
+use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
+use cosmic::iced::futures::StreamExt;
+use notify_debouncer_full::notify::event::{CreateKind, DataChange, EventKind, ModifyKind};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -35,6 +39,11 @@ fn a_stuck_device_does_not_hold_up_thumbnails_on_another() {
     run_in_a_process_of_its_own("stuck_device_in_a_process_of_its_own");
 }
 
+#[test]
+fn a_timed_out_file_is_tried_again_when_its_folder_is_listed_anew() {
+    run_in_a_process_of_its_own("timed_out_file_in_a_process_of_its_own");
+}
+
 /// Runs the ignored `test` in a child process with helpers and a type database made for it.
 fn run_in_a_process_of_its_own(test: &str) {
     let root = tempfile::tempdir().unwrap();
@@ -45,7 +54,7 @@ fn run_in_a_process_of_its_own(test: &str) {
     std::os::unix::fs::symlink("/usr/share/icons", system.join("icons")).unwrap();
     fs::write(
         system.join("mime/globs2"),
-        "50:application/x-stall:*.stall\n50:application/x-rescue:*.rescue\n50:image/png:*.png\n",
+        "50:video/x-stall:*.stall\n50:application/x-rescue:*.rescue\n50:application/x-fail:*.fail\n50:image/png:*.png\n",
     )
     .unwrap();
 
@@ -67,9 +76,10 @@ fn run_in_a_process_of_its_own(test: &str) {
             &user,
             "stall",
             &stalling,
-            "application/x-stall;application/x-rescue;",
+            "video/x-stall;application/x-rescue;",
         ),
         (&system, "rescue", &working, "application/x-rescue;"),
+        (&system, "fail", &"false %o".into(), "application/x-fail;"),
     ] {
         fs::create_dir_all(data_dir.join("thumbnailers")).unwrap();
         fs::write(
@@ -371,4 +381,252 @@ fn stalled_folder_in_a_process_of_its_own() {
         })
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// A window on the folder of a test, worked like its user and its watcher do.
+struct Window {
+    app: App,
+    runtime: tokio::runtime::Runtime,
+    subscriptions: Subscriptions,
+    dir: PathBuf,
+}
+
+impl Window {
+    fn new(dir: PathBuf) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let guard = runtime.enter();
+        let app = super::compress_dialog_tests::app_in(&dir);
+        let subscriptions = Subscriptions::new();
+        drop(guard);
+        let mut window = Self {
+            app,
+            runtime,
+            subscriptions,
+            dir,
+        };
+        window.reload();
+        window
+    }
+
+    fn tab(&mut self) -> &mut Tab {
+        let entity = self.app.tab_model.active();
+        self.app.tab_model.data_mut::<Tab>(entity).unwrap()
+    }
+
+    /// Delivers the folder scan that `task` starts, if it starts one.
+    fn deliver(&mut self, task: Task<Message>) {
+        let _runtime = self.runtime.enter();
+        let Some(mut actions) = cosmic::iced::runtime::task::into_stream(task) else {
+            return;
+        };
+        let scan = self.runtime.block_on(async {
+            while let Some(action) = actions.next().await {
+                if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::TabRescan(..),
+                )) = action
+                {
+                    return Some(message);
+                }
+            }
+            None
+        });
+        if let Some(scan) = scan {
+            let _ = self.app.update(scan);
+        }
+    }
+
+    fn update(&mut self, message: Message) {
+        let _runtime = self.runtime.enter();
+        let task = self.app.update(message);
+        drop(_runtime);
+        self.deliver(task);
+    }
+
+    fn reload(&mut self) {
+        self.update(Message::TabMessage(None, tab::Message::Reload));
+    }
+
+    fn search(&mut self, term: Option<&str>) {
+        let _runtime = self.runtime.enter();
+        let task = self.app.search_set_active(term.map(str::to_owned));
+        drop(_runtime);
+        self.deliver(task);
+    }
+
+    /// Writes `name` in the folder and tells the app as the watcher does.
+    fn write(&mut self, name: &str, content: &str, kind: EventKind) {
+        let path = self.dir.join(name);
+        fs::write(&path, content).unwrap();
+        let event = notify::Event::new(kind).add_path(path);
+        self.update(Message::NotifyEvents(vec![DebouncedEvent::new(
+            event,
+            Instant::now(),
+        )]));
+    }
+
+    /// A new file arrives, which lists the folder or runs the search again.
+    fn arrive(&mut self, name: &str) {
+        self.write(name, "content", EventKind::Create(CreateKind::File));
+    }
+
+    /// Draws the grid and starts the work that it then asks for.
+    fn show(&mut self) {
+        let _runtime = self.runtime.enter();
+        let tab = self.tab();
+        tab.config.view = tab::View::Grid;
+        draw(tab);
+        let subscription = self.tab().subscription();
+        self.subscriptions.track(subscription);
+    }
+
+    /// Rows that are out of view ask for nothing.
+    fn scroll_away(&mut self) {
+        let _runtime = self.runtime.enter();
+        self.subscriptions.track(cosmic::iced::Subscription::none());
+    }
+
+    /// Works until the stalling file is listed and no listed item waits for a thumbnail.
+    fn settle(&mut self) {
+        loop {
+            self.show();
+            let items = self.tab().items_opt().map_or(&[][..], |items| items);
+            if items.iter().any(|item| item.name == "a.stall")
+                && items.iter().all(|item| item.thumbnail_opt.is_some())
+            {
+                break;
+            }
+            let message = self.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(20), self.subscriptions.messages.recv())
+                    .await
+            });
+            let message = message.expect("a thumbnail never came").unwrap();
+            self.update(Message::TabMessage(None, message));
+        }
+    }
+
+    /// Lists the items of `trash` in the Trash view, as after a change there.
+    fn list_trash(&mut self, trash: &Path) {
+        let items = fs::read_dir(trash.join("files"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                let sizes = IconSizes::default();
+                crate::trash::item_from_trash_child(
+                    entry.path(),
+                    entry.file_name(),
+                    metadata,
+                    sizes,
+                )
+                .unwrap()
+            })
+            .collect();
+        self.tab().set_items(items);
+    }
+}
+
+#[test_log::test]
+#[ignore = "runs only in the child process that its parent test starts"]
+fn timed_out_file_in_a_process_of_its_own() {
+    let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) else {
+        return;
+    };
+    TEST_HELPER_TIMEOUT.set(DEADLINE).unwrap();
+    let dir = root.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let slow = dir.join("a.stall");
+    let broken = dir.join("b.fail");
+    for path in [&slow, &broken] {
+        fs::write(path, "content").unwrap();
+    }
+    let remembered = |path: &Path| {
+        // Any size up to 128 pixels shares a cache
+        let cacher = ThumbnailCacher::new(path, ThumbnailSize::from_pixel_size(128)).unwrap();
+        matches!(cacher.get_cached_thumbnail(), CachedThumbnail::Failed)
+    };
+    let starts = || helpers(&root).len();
+    let mut window = Window::new(dir.clone());
+
+    // Scrolled away before the helper gives up, and back after it did
+    window.show();
+    let start = Instant::now();
+    while helpers(&root).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no helper");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    window.scroll_away();
+    while exists(&helpers(&root)[0]) {
+        assert!(start.elapsed() < Duration::from_secs(10), "not stopped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    window.settle();
+    assert_eq!(starts(), 1, "started again after scrolling back");
+    assert!(remembered(&broken));
+    assert!(!remembered(&slow));
+    assert_eq!(files_below(&root.join("cache/thumbnails/fail")).len(), 1);
+
+    window.arrive("c.txt");
+    window.settle();
+    assert_eq!(starts(), 1, "started again by a new file");
+
+    // Written in place: the event for that lists nothing, the next file does
+    let data = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+    window.write("a.stall", "the finished content", data);
+    window.arrive("d.txt");
+    window.settle();
+    assert_eq!(starts(), 2, "a changed file was not tried again");
+
+    window.search(Some("stall"));
+    window.settle();
+    assert_eq!(starts(), 3, "not tried in a search that was just started");
+    window.arrive("e.txt");
+    window.settle();
+    window.search(Some("a.stall"));
+    window.settle();
+    assert_eq!(starts(), 3, "started again while the search stayed open");
+
+    window.reload();
+    window.settle();
+    assert_eq!(starts(), 4, "not tried again after Reload of a search");
+    window.search(None);
+    window.settle();
+    assert_eq!(starts(), 5, "not tried again in the folder opened anew");
+
+    window.reload();
+    window.settle();
+    assert_eq!(starts(), 6, "not tried again after Reload");
+
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    for location in [elsewhere, dir] {
+        window
+            .tab()
+            .change_location(&Location::Path(location), None);
+        window.scroll_away();
+        window.reload();
+    }
+    window.settle();
+    assert_eq!(starts(), 7, "not tried again on a later visit");
+    assert!(!remembered(&slow));
+
+    // XDG_DATA_HOME of this process
+    let trash = root.join("data/Trash");
+    for part in ["files", "info"] {
+        fs::create_dir_all(trash.join(part)).unwrap();
+    }
+    let trashed = |name: &str| {
+        fs::write(trash.join("files").join(name), "content").unwrap();
+        let info = format!("[Trash Info]\nPath=/tmp/{name}\n");
+        fs::write(trash.join(format!("info/{name}.trashinfo")), info).unwrap();
+    };
+    trashed("a.stall");
+    window.tab().change_location(&Location::Trash, None);
+    window.scroll_away();
+    window.list_trash(&trash);
+    window.settle();
+    assert_eq!(starts(), 8, "not tried in Trash");
+    trashed("f.txt");
+    window.list_trash(&trash);
+    window.settle();
+    assert_eq!(starts(), 8, "started again when Trash changed");
 }

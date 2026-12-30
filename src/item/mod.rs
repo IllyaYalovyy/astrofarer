@@ -42,6 +42,7 @@ pub use self::state::ItemState;
 pub use self::thumbnail::ItemThumbnail;
 #[cfg(all(test, feature = "desktop"))]
 pub use self::thumbnail::TEST_HELPER_TIMEOUT;
+pub use self::thumbnail::TimedOutFiles;
 
 static SPECIAL_DIRS: LazyLock<FxHashMap<PathBuf, &'static str>> = LazyLock::new(|| {
     let mut special_dirs = FxHashMap::default();

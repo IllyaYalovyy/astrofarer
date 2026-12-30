@@ -427,7 +427,8 @@ fn item_thumbnail_text_preview_small_utf8_returns_text() -> io::Result<()> {
         100 * 1024 * 1024,
         1,
         8,
-    );
+    )
+    .unwrap();
     assert!(
         matches!(thumb, ItemThumbnail::Text(_)),
         "small text file should produce Text thumbnail"
@@ -453,7 +454,8 @@ fn item_thumbnail_text_preview_empty_file_returns_not_image() -> io::Result<()> 
         100 * 1024 * 1024,
         1,
         8,
-    );
+    )
+    .unwrap();
     assert!(
         matches!(thumb, ItemThumbnail::NotImage),
         "empty text file should produce NotImage (no read)"
@@ -480,7 +482,8 @@ fn item_thumbnail_text_preview_invalid_utf8_uses_valid_prefix() -> io::Result<()
         100 * 1024 * 1024,
         1,
         8,
-    );
+    )
+    .unwrap();
     match &thumb {
         ItemThumbnail::Text(content) => {
             // Text editor content may add a trailing newline

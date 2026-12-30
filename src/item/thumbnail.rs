@@ -1,15 +1,16 @@
 use cosmic::widget;
 use image::{DynamicImage, ImageError, ImageReader};
 use mime_guess::mime;
+use rustc_hash::FxHashMap;
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::NamedTempFile;
 
 use crate::format_size;
@@ -19,6 +20,15 @@ use crate::large_image::{
 };
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
+
+/// How a thumbnail helper's run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperRun {
+    Succeeded,
+    /// It did not start, or it exited with an error.
+    Failed,
+    TimedOut,
+}
 
 /// Poppler's renderer, from poppler-utils, which previews the first page of a
 /// PDF that no registered thumbnailer previewed.
@@ -49,6 +59,39 @@ const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MB
 /// worker's share.
 static WHOLE_BUDGET: Mutex<()> = Mutex::new(());
 
+/// The files of one visit whose helper ran out of time. That says nothing lasting about a file, so
+/// no fail marker records it, but until the visit ends the file is left alone unless it changes.
+///
+/// A worker writes here itself, as the row that asked for the thumbnail may be gone by then.
+#[derive(Clone, Debug, Default)]
+pub struct TimedOutFiles(Arc<Mutex<FxHashMap<PathBuf, FileVersion>>>);
+
+/// A file's modification time and size, where they can be read.
+type FileVersion = Option<(SystemTime, u64)>;
+
+impl TimedOutFiles {
+    /// The thumbnail that `make` gets for the file at `path`, where None means that a helper ran
+    /// out of time. `make` is not called again for that version of the file.
+    pub fn thumbnail(
+        &self,
+        path: &Path,
+        make: impl FnOnce() -> Option<ItemThumbnail>,
+    ) -> ItemThumbnail {
+        // Read first, so that a file written to while its helper runs counts as changed
+        let version = fs::metadata(path)
+            .ok()
+            .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
+        let files = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if files().get(path) == Some(&version) {
+            return ItemThumbnail::NotImage;
+        }
+        make().unwrap_or_else(|| {
+            files().insert(path.to_path_buf(), version);
+            ItemThumbnail::NotImage
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum ItemThumbnail {
     NotImage,
@@ -74,6 +117,8 @@ impl Clone for ItemThumbnail {
 }
 
 impl ItemThumbnail {
+    /// Makes the thumbnail of the file at `path`. None if there is none because a helper ran out
+    /// of time, except for a PDF, which is tried again like any PDF without a preview.
     pub fn new(
         path: &Path,
         metadata: ItemMetadata,
@@ -82,10 +127,10 @@ impl ItemThumbnail {
         max_mem: u64,
         jobs: usize,
         max_size_mb: u64,
-    ) -> Self {
+    ) -> Option<Self> {
         // A pipe or a device can block or never end, here as well as in a thumbnail helper
         if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
-            return Self::NotImage;
+            return Some(Self::NotImage);
         }
 
         // The toolkit turns every image as its Exif orientation says, also one already upright
@@ -101,14 +146,14 @@ impl ItemThumbnail {
                     let original_dims = get_image_dimensions(path)
                         .or_else(|| size.map(|s| (s.pixel_size(), s.pixel_size())));
 
-                    return Self::Image(
+                    return Some(Self::Image(
                         widget::image::Handle::from_path(thumbnail_path),
                         original_dims.filter(toolkit_can_show),
-                    );
+                    ));
                 }
                 CachedThumbnail::Failed => {
                     if mime.type_() != mime::IMAGE && !is_pdf {
-                        return Self::NotImage;
+                        return Some(Self::NotImage);
                     }
                 }
                 CachedThumbnail::RequiresUpdate(size) => {
@@ -172,7 +217,7 @@ impl ItemThumbnail {
             };
 
             if !dimensions_ok {
-                return Self::NotImage;
+                return Some(Self::NotImage);
             }
 
             tried_supported_file = true;
@@ -205,10 +250,10 @@ impl ItemThumbnail {
                 if let Ok(cacher) = thumbnail_cacher.as_ref() {
                     match cacher.update_with_image(dyn_img) {
                         Ok(thumb_path) => {
-                            return Self::Image(
+                            return Some(Self::Image(
                                 widget::image::Handle::from_path(thumb_path),
                                 original_dims,
-                            );
+                            ));
                         }
                         Err(err) => {
                             log::warn!("cacher failed to decode {}: {}", path.display(), err);
@@ -218,14 +263,14 @@ impl ItemThumbnail {
                     let thumbnail = dyn_img
                         .thumbnail(thumbnail_size, thumbnail_size)
                         .into_rgba8();
-                    return Self::Image(
+                    return Some(Self::Image(
                         widget::image::Handle::from_rgba(
                             thumbnail.width(),
                             thumbnail.height(),
                             thumbnail.into_raw(),
                         ),
                         original_dims,
-                    );
+                    ));
                 }
             }
         }
@@ -235,34 +280,39 @@ impl ItemThumbnail {
             .as_ref()
             .ok()
             .map(ThumbnailCacher::thumbnail_dir);
-        let generated =
-            Self::generate_thumbnail_external(path, &mime, thumbnail_size, thumbnail_dir).or_else(
-                || {
-                    if !is_pdf {
-                        return None;
-                    }
-                    let renderer = crate::scan::find_program(PDF_RENDERER)?;
-                    Self::generate_pdf_thumbnail(
-                        &renderer,
-                        path,
-                        thumbnail_size,
-                        thumbnail_dir,
-                        helper_timeout(),
-                    )
-                },
-            );
+        let mut helper_timed_out = false;
+        let generated = Self::generate_thumbnail_external(
+            path,
+            &mime,
+            thumbnail_size,
+            thumbnail_dir,
+            &mut helper_timed_out,
+        )
+        .or_else(|| {
+            if !is_pdf {
+                return None;
+            }
+            let renderer = crate::scan::find_program(PDF_RENDERER)?;
+            Self::generate_pdf_thumbnail(
+                &renderer,
+                path,
+                thumbnail_size,
+                thumbnail_dir,
+                helper_timeout(),
+            )
+        });
         if let Some((item_thumbnail, temp_file)) = generated {
             if let Ok(cache) = thumbnail_cacher
                 && let Err(err) = cache.update_with_temp_file(temp_file)
             {
                 log::warn!("failed to update cache for {}: {}", path.display(), err);
             }
-            return item_thumbnail;
+            return Some(item_thumbnail);
         }
 
         // A PDF helper can become available or succeed on a later attempt.
         if is_pdf {
-            return Self::NotImage;
+            return Some(Self::NotImage);
         }
 
         tried_supported_file = tried_supported_file || !thumbnailer(&mime).is_empty();
@@ -276,7 +326,7 @@ impl ItemThumbnail {
             tried_supported_file = true;
             // Try built-in svg thumbnailer
             match svg::load(path, max_mem / jobs as u64) {
-                Ok(data) => return Self::Svg(widget::svg::Handle::from_memory(data)),
+                Ok(data) => return Some(Self::Svg(widget::svg::Handle::from_memory(data))),
                 Err(err) => log::warn!("no preview for {}: {}", path.display(), err),
             }
         } else if mime.type_() == mime::TEXT && check_size("text", TEXT_PREVIEW_MAX_FILE_BYTES) {
@@ -300,7 +350,9 @@ impl ItemThumbnail {
                             }
                         };
                         if !text.is_empty() {
-                            return Self::Text(widget::text_editor::Content::with_text(&text));
+                            return Some(Self::Text(widget::text_editor::Content::with_text(
+                                &text,
+                            )));
                         }
                     }
                     Err(err) => {
@@ -309,6 +361,10 @@ impl ItemThumbnail {
                 }
             }
             // size == 0: empty file or unknown size; skip read and allocation
+        }
+
+        if helper_timed_out {
+            return None;
         }
 
         // If we weren't able to create a thumbnail, but we should have
@@ -325,7 +381,7 @@ impl ItemThumbnail {
             );
         }
 
-        Self::NotImage
+        Some(Self::NotImage)
     }
 
     fn generate_thumbnail_external(
@@ -333,6 +389,7 @@ impl ItemThumbnail {
         mime: &mime::Mime,
         thumbnail_size: u32,
         thumbnail_dir: Option<&Path>,
+        timed_out: &mut bool,
     ) -> Option<(Self, NamedTempFile)> {
         for thumbnailer in thumbnailer(mime) {
             let is_evince = thumbnailer.exec.starts_with("evince-thumbnailer ");
@@ -367,10 +424,14 @@ impl ItemThumbnail {
             let Some(mut command) = thumbnailer.command(path, file.path(), thumbnail_size) else {
                 continue;
             };
-            if Self::run_with_timeout(&mut command, helper_timeout(), path)
-                && let Some(item_thumbnail) = Self::decode_thumbnail_file(path, &file)
-            {
-                return Some((item_thumbnail, file));
+            match Self::run_with_timeout(&mut command, helper_timeout(), path) {
+                HelperRun::Succeeded => {
+                    if let Some(item_thumbnail) = Self::decode_thumbnail_file(path, &file) {
+                        return Some((item_thumbnail, file));
+                    }
+                }
+                HelperRun::Failed => {}
+                HelperRun::TimedOut => *timed_out = true,
             }
         }
 
@@ -433,7 +494,7 @@ impl ItemThumbnail {
             .arg("-")
             .stdout(output)
             .stderr(Stdio::null());
-        if !Self::run_with_timeout(&mut command, timeout, path) {
+        if Self::run_with_timeout(&mut command, timeout, path) != HelperRun::Succeeded {
             return None;
         }
         let item_thumbnail = Self::decode_thumbnail_file(path, &file)?;
@@ -441,8 +502,12 @@ impl ItemThumbnail {
     }
 
     /// Runs `command` to completion, killing it and the processes it started
-    /// after `timeout`. Returns whether it ran and succeeded.
-    fn run_with_timeout(command: &mut process::Command, timeout: Duration, path: &Path) -> bool {
+    /// after `timeout`.
+    fn run_with_timeout(
+        command: &mut process::Command,
+        timeout: Duration,
+        path: &Path,
+    ) -> HelperRun {
         // A process group of its own lets a wrapper script's children be killed with it.
         // Outside the terminal's foreground group, reading the terminal would suspend it.
         command.process_group(0).stdin(Stdio::null());
@@ -455,7 +520,7 @@ impl ItemThumbnail {
                     path.display(),
                     err
                 );
-                return false;
+                return HelperRun::Failed;
             }
         };
         let start = Instant::now();
@@ -470,7 +535,11 @@ impl ItemThumbnail {
                             status
                         );
                     }
-                    return status.success();
+                    return if status.success() {
+                        HelperRun::Succeeded
+                    } else {
+                        HelperRun::Failed
+                    };
                 }
                 Ok(None) if start.elapsed() < timeout => thread::sleep(HELPER_POLL),
                 Ok(None) => {
@@ -482,7 +551,7 @@ impl ItemThumbnail {
                     );
                     let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
                     let _ = child.wait();
-                    return false;
+                    return HelperRun::TimedOut;
                 }
                 Err(err) => {
                     log::warn!(
@@ -493,7 +562,7 @@ impl ItemThumbnail {
                     );
                     let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
                     let _ = child.wait();
-                    return false;
+                    return HelperRun::Failed;
                 }
             }
         }
@@ -614,11 +683,12 @@ mod tests {
         let mut command = process::Command::new("sleep");
         command.arg("30");
         let start = Instant::now();
-        assert!(!ItemThumbnail::run_with_timeout(
+        let run = ItemThumbnail::run_with_timeout(
             &mut command,
             Duration::from_millis(200),
             Path::new("stuck.pdf"),
-        ));
+        );
+        assert_eq!(run, HelperRun::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

@@ -172,6 +172,8 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Register a thumbnailer in `~/.local/share/thumbnailers` for a type of disposable files whose script only runs
       `sleep 60`, and restart. Open a folder with four such files before an image: after about 10 seconds the image
       has its thumbnail, the four keep their icons and `pgrep sleep` shows none of the script's processes.
+      Add a file to the folder: the helper is not started again. Press F5: it is (`pgrep sleep`).
+      Search for those files and, after 10 seconds, add files to the folder: no further helper starts.
 - [ ] Without a HEIF or AVIF thumbnailer registered, open a copy of `samples/photo` and a portrait photo from an iPhone: each
       shows a thumbnail, and is upright in the grid, the gallery and Details. One cut short with `head -c` keeps its icon.
       The background shows through `badge.avif`, also after the folder is opened again.

@@ -75,7 +75,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   without extracting anything.
 - A thumbnail helper that gets stuck on a file is stopped after 10 seconds, so it no
   longer keeps the other files without thumbnails. The next registered helper is tried,
-  and if none works the file keeps its icon.
+  and if none works the file keeps its icon. A file whose helper ran out of time, as on a
+  busy computer or a slow drive, is tried again when you open or reload its folder or
+  start a search that lists it. If the file has changed since, as when it was still being
+  written, it is also tried the next time the open folder is listed again, for example
+  when another file arrives.
 - MKV videos show a frame again on desktops that call them `video/matroska` while the video
   thumbnailer is registered for `video/x-matroska`, such as Fedora COSMIC. Thumbnailers are
   now found under any alias of a file's type, and one listed under several runs only once.

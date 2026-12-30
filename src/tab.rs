@@ -61,7 +61,7 @@ use crate::grouping::{GroupBy, GroupKey};
 use crate::icon_badge::with_badges;
 use crate::item::{
     ChecksumState, DirProgress, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, Owner,
-    item_from_path, permissions_label,
+    TimedOutFiles, item_from_path, permissions_label,
 };
 use crate::large_image::{
     LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
@@ -682,6 +682,8 @@ pub struct Tab {
     time_formatter: DateTimeFormatter<fieldsets::T>,
     window_id: Option<window::Id>,
     large_image_manager: LargeImageManager,
+    /// Replaced when the user opens or reloads a folder or starts a search.
+    timed_out: TimedOutFiles,
     /// Total folder sizes of the list view; interior mutability lets drawing read the
     /// mounts and building the subscriptions start walks.
     pub(crate) folder_sizes: RefCell<FolderSizes>,
@@ -798,6 +800,7 @@ impl Tab {
             time_formatter: time_formatter(config.military_time),
             window_id,
             large_image_manager: LargeImageManager::new(),
+            timed_out: TimedOutFiles::default(),
             folder_sizes: RefCell::default(),
             user_names: FxHashMap::default(),
             available_space: None,
@@ -1501,6 +1504,11 @@ impl Tab {
         let normalized = location.normalize_beside(&self.location);
         let same_folder = self.location.is_same_folder(&normalized);
         let refined = self.location.is_refined_by(&normalized);
+        // Arriving files run a search again, and typing changes its term: neither is a new visit.
+        // Reload gives the location shown.
+        if self.location == normalized || !self.location.is_same_search_scope(&normalized) {
+            self.timed_out = TimedOutFiles::default();
+        }
         // Reloading a search creates a new scan identity even for the same query.
         let same_search = !refined && self.location.is_same_search_scope(&normalized);
         if self.location != normalized {
@@ -5644,6 +5652,7 @@ impl Tab {
                         effective_max_mb: u64,
                         effective_jobs: usize,
                         max_size: u64,
+                        timed_out: TimedOutFiles,
                     }
 
                     impl Hash for Wrapper {
@@ -5660,6 +5669,7 @@ impl Tab {
                             effective_max_mb,
                             effective_jobs,
                             max_size,
+                            timed_out: self.timed_out.clone(),
                         },
                         |wrapper| {
                             let Wrapper {
@@ -5669,6 +5679,7 @@ impl Tab {
                                 effective_max_mb,
                                 effective_jobs,
                                 max_size,
+                                timed_out,
                             } = wrapper.clone();
                             stream::channel(
                                 1,
@@ -5688,15 +5699,17 @@ impl Tab {
                                             // this thread goes on and keeps its decoded image
                                             let _permit = permit;
                                             let start = Instant::now();
-                                            let thumbnail = ItemThumbnail::new(
-                                                &path,
-                                                metadata,
-                                                mime,
-                                                THUMBNAIL_SIZE,
-                                                effective_max_mb,
-                                                effective_jobs,
-                                                max_size,
-                                            );
+                                            let thumbnail = timed_out.thumbnail(&path, || {
+                                                ItemThumbnail::new(
+                                                    &path,
+                                                    metadata,
+                                                    mime,
+                                                    THUMBNAIL_SIZE,
+                                                    effective_max_mb,
+                                                    effective_jobs,
+                                                    max_size,
+                                                )
+                                            });
                                             log::debug!(
                                                 "thumbnailed {} in {:?}",
                                                 path.display(),
