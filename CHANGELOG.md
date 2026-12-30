@@ -53,6 +53,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A RAR5 archive whose download or copy stopped exactly between two files is now
+  reported as damaged by Extract and Test archive; before, the files that had
+  arrived were extracted as if they were all. An archive in the older RAR4
+  format cut at such a place is still extracted without a warning, because a
+  complete one may end the same way.
 - Extracting a TAR archive, such as a `.tgz` or `.tar.zst`, gives back a named pipe as a pipe,
   no longer as an empty ordinary file. A pipe that the drive cannot hold, as on a FAT stick or a
   cloud drive mounted with rclone, and a device are left out instead of replaced by an empty

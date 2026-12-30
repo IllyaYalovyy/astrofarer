@@ -1908,8 +1908,9 @@ fn rar_unchecked_files(
     let mut unchecked = 0;
     loop {
         checkpoint(controller).map_err(io::Error::other)?;
-        // The CRC, type, flags and size of the header, which libarchive checked. libarchive
-        // accepts an archive that ends without an end header.
+        // The CRC, type, flags and size of the header, which libarchive checked. A complete
+        // archive from before RAR 3.0, or made with the `-en` switch, has no end header, and
+        // unrar accepts it, so one that is cut between two entries cannot be told apart.
         if source.fill_buf()?.is_empty() {
             return Ok(unchecked);
         }
@@ -1973,11 +1974,9 @@ fn rar5_unchecked_files(
     let mut unchecked = 0;
     loop {
         checkpoint(controller).map_err(io::Error::other)?;
-        // The CRC of the header, which libarchive checked, and then its size. libarchive
-        // accepts an archive that ends without an end header.
-        if source.fill_buf()?.is_empty() {
-            return Ok(unchecked);
-        }
+        // The CRC of the header, which libarchive checked, and then its size. Every RAR5
+        // archive ends with an end header, so input that ends before one is cut short, though
+        // libarchive accepts it.
         source.read_exact(&mut [0; 4])?;
         let mut size = Vec::with_capacity(10);
         while size.last().is_none_or(|byte| byte & 0x80 != 0) && size.len() < 10 {

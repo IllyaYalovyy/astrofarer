@@ -550,6 +550,64 @@ fn rar_cut_short_is_still_called_damaged_before_anything_is_written() {
     }
 }
 
+/// Where each header of the RAR5 archive `bytes` starts, up to and including the end header.
+fn rar5_headers(bytes: &[u8]) -> Vec<usize> {
+    let mut at = 8;
+    let mut headers = Vec::new();
+    loop {
+        headers.push(at);
+        let mut fields = Rar5Fields(&bytes[at + 4..]);
+        let size = fields.vint().unwrap() as usize;
+        let end = bytes.len() - fields.0.len() + size;
+        let mut fields = Rar5Fields(&fields.0[..size]);
+        let kind = fields.vint().unwrap();
+        let flags = fields.vint().unwrap();
+        if kind == 5 {
+            return headers;
+        }
+        if flags & 0x01 != 0 {
+            fields.vint().unwrap();
+        }
+        let data = if flags & 0x02 != 0 {
+            fields.vint().unwrap()
+        } else {
+            0
+        };
+        at = end + data as usize;
+    }
+}
+
+#[test]
+fn rar5_cut_between_two_headers_is_called_damaged() {
+    // Three entries, so some of these cuts fall exactly between two files
+    let headers = rar5_headers(RAR5_LINKS);
+    assert!(headers.contains(&82), "{headers:?}");
+    // Whole, it holds stored files, which is all that keeps it from passing
+    let whole = incomplete("whole.rar", RAR5_LINKS);
+    assert!(whole.contains("stored without compression"), "{whole}");
+    for len in headers {
+        let cut = &RAR5_LINKS[..len];
+        let (tmp, result) = extract_rar(cut);
+        let error = result.expect_err("cut.rar").to_string();
+        assert!(
+            error.contains("is damaged or is not a valid RAR"),
+            "{len}: {error}"
+        );
+        assert_eq!(fs::read_dir(tmp.path().join("dest")).unwrap().count(), 0);
+        fails("cut.rar", cut);
+    }
+}
+
+#[test]
+fn rar4_without_an_end_header_is_accepted() {
+    // Cut after the first file, which looks like a complete archive from an old RAR
+    let (tmp, result) = extract_rar(&RAR4[..90]);
+    result.unwrap();
+    assert_eq!(fs::read_dir(tmp.path().join("dest")).unwrap().count(), 1);
+    let error = incomplete("rar4.rar", &RAR4[..90]);
+    assert!(error.contains("stored without compression"), "{error}");
+}
+
 #[test]
 fn hostile_rar_does_not_escape() {
     for (name, bytes) in [
