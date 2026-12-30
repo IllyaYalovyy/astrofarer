@@ -34,11 +34,13 @@ use std::fmt;
 use std::fs::{self, File};
 use std::hash::Hash;
 use std::io::Read;
+use std::mem::{Discriminant, discriminant};
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::Semaphore;
 
 use crate::app::{Action, PreviewItem, PreviewKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
@@ -89,11 +91,51 @@ pub const HOVER_DURATION: Duration = Duration::from_millis(1600);
 pub const TYPE_SELECT_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32);
 
-/// Limits how many thumbnails are made at once.
-pub static THUMB_SEMAPHORE: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    tokio::sync::Semaphore::const_new(workers.min(4))
-});
+/// Limits how many thumbnails are made at once for files on the device of `metadata`. The limit
+/// is per device because one that stops answering keeps its places until it answers.
+fn thumbnail_slots(metadata: &ItemMetadata) -> Arc<Semaphore> {
+    type Device = (Discriminant<ItemMetadata>, Option<u64>);
+    static SLOTS: LazyLock<Mutex<FxHashMap<Device, Arc<Semaphore>>>> =
+        LazyLock::new(Mutex::default);
+
+    let number = match metadata {
+        ItemMetadata::Path { metadata, .. } => Some(metadata.dev()),
+        _ => None,
+    };
+    let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let slots = slots.entry((discriminant(metadata), number));
+    Arc::clone(slots.or_insert_with(|| {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        Arc::new(Semaphore::new(workers.min(4)))
+    }))
+}
+
+/// Takes the thumbnails of files that did not change over from the `listed` items, and the place
+/// on screen of those whose thumbnail is still being made, without which that would start again.
+fn keep_thumbnails(listed: Vec<Item>, items: &mut [Item]) {
+    let mut listed: FxHashMap<_, _> = listed
+        .into_iter()
+        .filter_map(|item| Some((item.location_opt.clone()?, item)))
+        .collect();
+    for item in items.iter_mut().filter(|item| item.thumbnail_opt.is_none()) {
+        let Some(old) = item.location_opt.as_ref().and_then(|l| listed.remove(l)) else {
+            continue;
+        };
+        let modified = item.metadata.modified();
+        if modified.is_none()
+            || modified != old.metadata.modified()
+            || item.metadata.file_size() != old.metadata.file_size()
+        {
+            continue;
+        }
+        match old.thumbnail_opt {
+            // Another attempt may succeed, as after a change of permissions
+            Some(ItemThumbnail::NotImage) => {}
+            Some(thumbnail) => item.show_thumbnail(thumbnail),
+            None => item.state.rect_opt = old.state.rect_opt,
+        }
+    }
+}
 
 pub(crate) static SORT_OPTION_FALLBACK: LazyLock<FxHashMap<String, (HeadingOptions, bool)>> =
     LazyLock::new(|| {
@@ -839,7 +881,10 @@ impl Tab {
                 item.state.selected = true;
             }
         }
-        self.change_items(|listed| *listed = items);
+        self.change_items(|listed| {
+            keep_thumbnails(std::mem::take(listed), &mut items);
+            *listed = items;
+        });
         self.relist_folder_sizes();
         self.deselect_collapsed();
         self.check_focused_group();
@@ -2683,24 +2728,7 @@ impl Tab {
                     let location = Location::Path(path);
                     for item in items.iter_mut() {
                         if item.location_opt.as_ref() == Some(&location) {
-                            let handle_opt = match &thumbnail {
-                                ItemThumbnail::NotImage => None,
-                                ItemThumbnail::Image(handle, _) => Some(widget::icon::Handle::new(
-                                    false,
-                                    widget::icon::Data::Image(handle.clone()),
-                                )),
-                                ItemThumbnail::Svg(handle) => Some(widget::icon::Handle::new(
-                                    false,
-                                    widget::icon::Data::Svg(handle.clone()),
-                                )),
-                                ItemThumbnail::Text(_text) => None,
-                            };
-                            if let Some(handle) = handle_opt {
-                                item.icon_handle_grid.clone_from(&handle);
-                                item.icon_handle_list.clone_from(&handle);
-                                item.icon_handle_list_condensed = handle;
-                            }
-                            item.thumbnail_opt = Some(thumbnail);
+                            item.show_thumbnail(thumbnail);
                             break;
                         }
                     }
@@ -5652,9 +5680,13 @@ impl Tab {
                                     let message = {
                                         let path = path.clone();
 
-                                        let _permit = THUMB_SEMAPHORE.acquire().await.unwrap();
+                                        let slots = thumbnail_slots(&metadata);
+                                        let permit = slots.acquire_owned().await.unwrap();
 
                                         tokio::task::spawn_blocking(move || {
+                                            // A rescan or scrolling drops the subscription, but
+                                            // this thread goes on and keeps its decoded image
+                                            let _permit = permit;
                                             let start = Instant::now();
                                             let thumbnail = ItemThumbnail::new(
                                                 &path,

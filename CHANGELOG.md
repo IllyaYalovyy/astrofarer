@@ -53,6 +53,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Copying photos, from an SSH folder or elsewhere, no longer makes the app use gigabytes of
+  memory while the receiving folder is open. Every new file started the thumbnails there
+  again beside those still being made. Thumbnails now stay on screen while files arrive, and
+  at most four are made at once for each drive, also while scrolling through photos.
 - Search in an Open or Save dialog lists only files of the type chosen in the dialog, as
   its folders do, and changing the type searches again. A click on a pinned file of another
   type no longer hands it to the application.

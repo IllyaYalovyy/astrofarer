@@ -162,6 +162,8 @@ take a screenshot or recording of the panel and the footer for each case.
 ### Advanced navigation & view settings
 
 - [ ] Image and video thumbnails generate & display in local folders.
+- [ ] Copy 40 different photos of 24 megapixels from an SFTP folder into a disposable folder that is open: thumbnails
+      appear there while the copy runs, and `RssAnon` in `/proc/<pid>/status` stays below 1 GB.
 - [ ] Register a thumbnailer in `~/.local/share/thumbnailers` for a type of disposable files whose script only runs
       `sleep 60`, and restart. Open a folder with four such files before an image: after about 10 seconds the image
       has its thumbnail, the four keep their icons and `pgrep sleep` shows none of the script's processes.

@@ -670,6 +670,22 @@ pub struct Item {
 }
 
 impl Item {
+    /// Sets the thumbnail, which also takes the place of the icon if it is a picture.
+    pub(crate) fn show_thumbnail(&mut self, thumbnail: ItemThumbnail) {
+        let picture = match &thumbnail {
+            ItemThumbnail::Image(handle, _) => Some(widget::icon::Data::Image(handle.clone())),
+            ItemThumbnail::Svg(handle) => Some(widget::icon::Data::Svg(handle.clone())),
+            ItemThumbnail::NotImage | ItemThumbnail::Text(_) => None,
+        };
+        if let Some(picture) = picture {
+            let handle = widget::icon::Handle::new(false, picture);
+            self.icon_handle_grid.clone_from(&handle);
+            self.icon_handle_list.clone_from(&handle);
+            self.icon_handle_list_condensed = handle;
+        }
+        self.thumbnail_opt = Some(thumbnail);
+    }
+
     pub(crate) fn display_name(name: &str) -> String {
         // In order to wrap at periods and underscores, add a zero width space after each one
         name.replace('.', ".\u{200B}").replace('_', "_\u{200B}")
