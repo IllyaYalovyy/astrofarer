@@ -53,6 +53,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The question about replacing a file shows its whole name also when it is long and has no
+  spaces, instead of cutting it off at the edge of the dialog.
 - Copying photos, from an SSH folder or elsewhere, no longer makes the app use gigabytes of
   memory while the receiving folder is open. Every new file started the thumbnails there
   again beside those still being made. Thumbnails now stay on screen while files arrive, and

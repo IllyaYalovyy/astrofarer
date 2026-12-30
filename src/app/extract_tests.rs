@@ -6,6 +6,7 @@ use crate::operation::progress_text::Phase;
 use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::mouse::{Button, Event as MouseEvent};
 use cosmic::iced::{Event, Point, Size};
+use iced_test::selector::Candidate;
 use std::io::Write;
 use std::time::Duration;
 
@@ -692,6 +693,75 @@ fn render_move_conflict_and_answer(
     let mut actions = cosmic::iced::runtime::task::into_stream(app.update(chosen)).unwrap();
     runtime.block_on(actions.next());
     performed.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_long_name_without_spaces_is_whole_in_the_replace_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let name = "long_".repeat(51);
+    let (source, to) = (temp.path().join(&name), temp.path().join("to"));
+    fs::write(&source, "new").unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::write(to.join(&name), "old").unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (performed, mut asked) = start(
+        Operation::Move {
+            paths: vec![source],
+            to: to.clone(),
+            cross_device_copy: false,
+            verify: false,
+        },
+        Controller::default(),
+    );
+    let message = next_question(&mut asked);
+    let mut app = app_in(&to);
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    let _ = app.update(message);
+    // Too short for the whole question
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(800.0, 400.0),
+        app.dialog().expect("a replace dialog"),
+    );
+
+    let heading = ui
+        .find(fl!("replace-title", filename = name.as_str()))
+        .unwrap()
+        .bounds();
+    // 255 characters do not fit in fewer lines of this width
+    assert!(heading.height >= 5.0 * 36.0, "{heading:?}");
+
+    ui.point_at(Point::new(200.0, 200.0));
+    let _ = ui.simulate([Event::Mouse(MouseEvent::WheelScrolled {
+        delta: cosmic::iced::mouse::ScrollDelta::Pixels {
+            x: 0.0,
+            y: -10_000.0,
+        },
+    })]);
+    // Text is found where it lay before the scrolling, so take the scrolled distance off
+    let scrolled = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Scrollable { translation, .. } => Some(translation),
+            _ => None,
+        })
+        .expect("the question scrolls");
+    let at = ui.find(fl!("replace")).unwrap().bounds().center() - scrolled;
+    assert!(at.y < 400.0, "the button stays out of reach: {at:?}");
+    ui.point_at(at);
+    let _ = ui.simulate([Event::Mouse(MouseEvent::CursorMoved { position: at })]);
+    let _ = ui.simulate(iced_test::simulator::click());
+    let chosen = ui.into_messages().find(|message| {
+        matches!(
+            message,
+            Message::ReplaceResult(ReplaceResult::Replace(false))
+        )
+    });
+    let mut actions =
+        cosmic::iced::runtime::task::into_stream(app.update(chosen.expect("Replace"))).unwrap();
+    runtime.block_on(cosmic::iced::futures::StreamExt::next(&mut actions));
+    performed.join().unwrap().unwrap();
+    assert_eq!(fs::read_to_string(to.join(&name)).unwrap(), "new");
 }
 
 /// The next thing an operation asks.

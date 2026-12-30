@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
 
-use crate::app::{Action, ContextPage, Message as AppMessage, PreviewKind, REPLACE_BUTTON_ID};
+use crate::app::{
+    Action, ContextPage, Message as AppMessage, PreviewKind, REPLACE_BUTTON_ID, replace_heading,
+};
 use crate::config::{
     Config, DialogConfig, State, TIME_CONFIG_ID, ThumbCfg, TimeConfig, TypeToSearch,
 };
@@ -1279,9 +1281,8 @@ impl Application for App {
                 let filename = path.file_name().unwrap_or_default().to_string_lossy();
                 let folder = path.parent().unwrap_or(path).display().to_string();
                 widget::dialog()
-                    .title(fl!("replace-title", filename = filename.as_ref()))
                     .icon(widget::icon::from_name("dialog-question").size(64))
-                    .body(fl!("replace-warning"))
+                    .control(replace_heading(&filename, fl!("replace-warning")))
                     .control(
                         widget::text::body(fl!("item-folder", path = folder))
                             .wrapping(text::Wrapping::WordOrGlyph),
@@ -1297,7 +1298,12 @@ impl Application for App {
             }
         };
 
-        Some(dialog.into())
+        let dialog: Element<'_, Message> = dialog.into();
+        Some(match dialog_page {
+            // A long name can make this question taller than the window
+            DialogPage::Replace { .. } => widget::scrollable(dialog).into(),
+            _ => dialog,
+        })
     }
 
     fn footer(&self) -> Option<Element<'_, Message>> {

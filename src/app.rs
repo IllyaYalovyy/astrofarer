@@ -7,6 +7,7 @@ use cosmic::app::{self, Core, Task, context_drawer};
 use cosmic::cosmic_config::{self, ConfigSet};
 use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::core::SmolStr;
+use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::core::widget::operation::focusable::unfocus;
 use cosmic::iced::futures::{self, SinkExt};
 use cosmic::iced::keyboard::key::Physical;
@@ -177,6 +178,22 @@ static MOUNT_ERROR_TRY_AGAIN_BUTTON_ID: LazyLock<widget::Id> =
 
 pub(crate) static REPLACE_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("replace-button"));
+
+/// The heading of a question about replacing `filename`, with `warning` below it.
+///
+/// Stands in for the dialog's own title and body, because that title wraps only between
+/// words and so cuts off a long name that has none.
+pub(crate) fn replace_heading<'a, M: 'a>(filename: &str, warning: String) -> Element<'a, M> {
+    let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
+    widget::column::with_capacity(2)
+        .push(
+            widget::text::title3(fl!("replace-title", filename = filename))
+                .wrapping(Wrapping::WordOrGlyph),
+        )
+        .push(widget::text::body(warning))
+        .spacing(space_xxs)
+        .into()
+}
 
 #[derive(Clone, Debug)]
 pub struct Flags {
@@ -7546,8 +7563,7 @@ impl Application for App {
             } => {
                 let military_time = self.config.tab.military_time;
                 let dialog = widget::dialog()
-                    .title(fl!("replace-title", filename = to.name.as_str()))
-                    .body(fl!("replace-warning-operation"))
+                    .control(replace_heading(&to.name, fl!("replace-warning-operation")))
                     .control(
                         to.replace_view(
                             fl!("original-file"),
@@ -7644,7 +7660,7 @@ impl Application for App {
             DialogPage::RunLauncher(launcher) => {
                 let text = |text: String| {
                     widget::text::body(text)
-                        .wrapping(cosmic::iced::core::text::Wrapping::WordOrGlyph)
+                        .wrapping(Wrapping::WordOrGlyph)
                         .width(Length::Fill)
                 };
                 widget::dialog()
@@ -7770,7 +7786,12 @@ impl Application for App {
                     widget::button::standard(fl!("keep")).on_press(Message::DialogCancel),
                 ),
         };
-        Some(dialog.into())
+        let dialog: Element<'_, Message> = dialog.into();
+        Some(match dialog_page {
+            // A long name can make this question taller than the window
+            DialogPage::Replace { .. } => widget::scrollable(dialog).into(),
+            _ => dialog,
+        })
     }
 
     fn footer(&self) -> Option<Element<'_, Message>> {

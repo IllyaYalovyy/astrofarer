@@ -407,3 +407,38 @@ fn a_file_row_does_nothing_where_a_folder_is_chosen() {
         assert_eq!(app.tab.location, Location::Path(sub.clone()).normalize());
     }
 }
+
+#[test]
+fn a_long_name_without_spaces_wraps_when_save_asks_to_replace() {
+    let runtime = Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (_temp, root, _report) = fixture();
+    let name = "long_".repeat(51);
+    let path = root.join(&name);
+    fs::write(&path, "fixture").unwrap();
+    let kind = DialogKind::SaveFile {
+        filename: name.clone(),
+    };
+    let mut app = dialog(&runtime, &root, kind, &[]);
+    let _ = app.update(Message::Save);
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(900.0, 600.0),
+            app.dialog().expect("a question"),
+        );
+        let heading = ui
+            .find(fl!("replace-title", filename = name.as_str()))
+            .unwrap()
+            .bounds();
+        // 255 characters do not fit in fewer lines of this width
+        assert!(heading.height >= 5.0 * 36.0, "{heading:?}");
+        if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the question")
+                .matches_image(PathBuf::from(dir).join("save-dialog"))
+                .expect("save the rendered question");
+        }
+    }
+    confirm_replacing(&mut app, &path);
+}
