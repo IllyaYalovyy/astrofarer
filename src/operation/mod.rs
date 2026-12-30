@@ -57,7 +57,7 @@ mod progress_evidence;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-use self::recursive::{Context, Method, Op, OpFlow, Progress};
+use self::recursive::{Context, Method, Note, Op, OpFlow, Progress, with_note};
 pub mod recursive;
 mod source_removal;
 pub(crate) mod verify;
@@ -957,7 +957,8 @@ fn publish_staging_file(
     Err(discard_staging_file(staging, error))
 }
 
-/// How many items left out of an archive a short message names. History names all.
+/// How many items left out of an archive, or not restored from one, a short message names. History
+/// names all.
 const NAMES_IN_MESSAGE: usize = 3;
 
 /// Writes the archive of `items` into `file`, its staging file, and saves it to storage. A failure
@@ -1243,8 +1244,29 @@ pub struct OperationSelection {
     /// Selected items, and items below them, that an archive does not hold because they cannot be
     /// stored in one.
     pub not_archived: Vec<PathBuf>,
+    /// Where items of an archive would be that could not be restored: devices, and pipes that the
+    /// drive cannot hold.
+    pub not_restored: Vec<PathBuf>,
     /// When a move to Trash began, so that undoing it can tell its entries from older ones.
     pub trashed_since: Option<SystemTime>,
+}
+
+impl OperationSelection {
+    /// Names at most `limit` of the items that an extraction into `to` could not restore.
+    pub fn not_restored_text(&self, to: &Path, limit: usize) -> Option<String> {
+        (!self.not_restored.is_empty()).then(|| {
+            let names = archive_items::name_list(&self.not_restored, to, limit);
+            fl!("not-restored", names = names)
+        })
+    }
+
+    /// `error`, which stopped an extraction into `to`, with what the finished part left out.
+    fn with_not_restored(&self, error: OperationError, to: &Path) -> OperationError {
+        match self.not_restored_text(to, usize::MAX) {
+            Some(text) => with_note(error, Note(text)),
+            None => error,
+        }
+    }
 }
 
 /// In-memory progress of an extraction batch waiting for a password.
@@ -1361,8 +1383,8 @@ pub enum OperationErrorType {
     PasswordRequired,
     /// The unfinished extraction batch and its published outputs.
     ExtractPasswordRequired(Box<ExtractionProgress>),
-    /// A failure or cancellation that could not remove its temporary data. The message names
-    /// what remains, so it is shown even after a cancellation.
+    /// A failure or cancellation that could not remove its temporary data, or whose finished part
+    /// left something out. The note names that, so it is shown even after a cancellation.
     LeftBehind {
         cause: String,
         note: String,
@@ -1675,7 +1697,8 @@ impl Operation {
         self.completed_text_naming(done, usize::MAX)
     }
 
-    /// [`Self::completed_text`], naming at most `limit` of the items left out of an archive.
+    /// [`Self::completed_text`], naming at most `limit` of the items left out of an archive or not
+    /// restored from one.
     fn completed_text_naming(&self, done: &OperationSelection, limit: usize) -> String {
         let moved = |paths: &[PathBuf]| paths.len() - done.skipped.unwrap_or(0);
         let text = match self {
@@ -1712,12 +1735,18 @@ impl Operation {
             ),
             Self::DeleteTrash { items } => fl!("deleted", items = items.len()),
             Self::EmptyTrash => fl!("emptied-trash"),
-            Self::Extract { paths, to, .. } => fl!(
-                "extracted",
-                items = paths.len(),
-                from = paths_parent_name(paths),
-                to = file_name(to)
-            ),
+            Self::Extract { paths, to, .. } => {
+                let text = fl!(
+                    "extracted",
+                    items = paths.len(),
+                    from = paths_parent_name(paths),
+                    to = file_name(to)
+                );
+                match done.not_restored_text(to, limit) {
+                    Some(note) => fl!("extracted-with-note", completed = text, note = note),
+                    None => text,
+                }
+            }
             Self::Move { paths, to, .. } => fl!(
                 "moved",
                 items = moved(paths),
@@ -2069,7 +2098,8 @@ impl Operation {
                                     .check()
                                     .await
                                     .map_err(|s| OperationError::from_state(s, &controller))
-                            })?;
+                            })
+                            .map_err(|error| op_sel.with_not_restored(error, &to))?;
 
                             controller.set_progress((i as f32) / total_paths as f32);
                             // Counts of what is inside the archive are reported once it is
@@ -2081,11 +2111,21 @@ impl Operation {
 
                             if let Some(file_name) = path.file_name() {
                                 // Each archive appears as soon as it is complete
+                                let mut not_restored = Vec::new();
                                 let new_dir = extraction::into_new_folder(
                                     &to,
                                     get_directory_name(file_name),
                                     &controller,
-                                    |dir| archive::extract(path, dir, &to, &password, &controller),
+                                    |dir| {
+                                        not_restored = archive::extract(
+                                            path,
+                                            dir,
+                                            &to,
+                                            &password,
+                                            &controller,
+                                        )?;
+                                        Ok(())
+                                    },
                                 );
                                 let new_dir = match new_dir {
                                     Ok(dir) => dir,
@@ -2101,12 +2141,16 @@ impl Operation {
                                                         selection: op_sel,
                                                     }),
                                                 );
+                                            return Err(error);
                                         }
-                                        return Err(error);
+                                        return Err(op_sel.with_not_restored(error, &to));
                                     }
                                 };
 
                                 op_sel.ignored.push(path.clone());
+                                op_sel
+                                    .not_restored
+                                    .extend(not_restored.iter().map(|item| new_dir.join(item)));
                                 op_sel.selected.push(new_dir);
                             }
                         }

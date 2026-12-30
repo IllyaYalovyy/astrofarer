@@ -298,7 +298,7 @@ fn extract_7z_with(
     let kept = tempfile::tempdir().unwrap();
     let archive = kept.path().join("archive.7z");
     fs::write(&archive, bytes).unwrap();
-    extract(&archive, dest, root, password, &Controller::default())
+    extract(&archive, dest, root, password, &Controller::default()).map(drop)
 }
 
 #[test]
@@ -770,7 +770,7 @@ fn tar_of(entries: &[(&str, tar::EntryType, &[u8], u32)]) -> Vec<u8> {
 }
 
 #[test]
-fn tar_with_pipes_unpacks_at_once_and_writes_none() {
+fn tar_with_pipes_unpacks_at_once_and_writes_to_none() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
@@ -822,8 +822,10 @@ fn tar_with_pipes_unpacks_at_once_and_writes_none() {
         );
         panic!("extraction did not finish");
     }
-    result.unwrap().unwrap();
+    assert!(result.unwrap().unwrap().is_empty());
 
+    let inner = fs::symlink_metadata(dest.join("inner-pipe")).unwrap();
+    assert!(inner.file_type().is_fifo());
     assert_eq!(fs::read(dest.join("file")).unwrap(), b"data");
     assert_eq!(fs::read(dest.join("through")).unwrap(), b"data");
     assert_eq!(fs::read(dest.join("sub/deeper")).unwrap(), b"data");
@@ -837,6 +839,204 @@ fn tar_with_pipes_unpacks_at_once_and_writes_none() {
         Err(e) => panic!("{e}"),
     }
     assert!(written.is_empty());
+}
+
+/// A TAR of one empty item, its name written as it is, with an old header or a GNU one.
+fn tar_of_one(name: &str, kind: tar::EntryType, old: bool) -> Vec<u8> {
+    let mut header = if old {
+        tar::Header::new_old()
+    } else {
+        tar::Header::new_gnu()
+    };
+    header.set_entry_type(kind);
+    header.set_mode(0o4620);
+    header.set_mtime(1_000_000);
+    header.set_size(0);
+    header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+    header.set_cksum();
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append(&header, io::empty()).unwrap();
+    builder.into_inner().unwrap()
+}
+
+/// Everything below `dir` with its kind, mode and time of change, without following links.
+fn listing(dir: &Path) -> Vec<(PathBuf, fs::FileType, u32, SystemTime)> {
+    let mut items: Vec<_> = walkdir::WalkDir::new(dir)
+        .min_depth(1)
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            (
+                entry.path().strip_prefix(dir).unwrap().to_path_buf(),
+                metadata.file_type(),
+                metadata.permissions().mode() & 0o7777,
+                metadata.modified().unwrap(),
+            )
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+}
+
+/// Compares with what the library alone makes of each name: only the empty file in the place of a
+/// pipe or device differs.
+#[test]
+fn pipes_and_devices_are_found_where_the_library_puts_them() {
+    use std::os::unix::fs::FileTypeExt;
+    use tar::EntryType::{Block, Char, Fifo};
+
+    let names = [
+        "pipe",
+        "run/pipe",
+        "./run/pipe",
+        "/run/pipe",
+        "run//./pipe",
+        "../pipe",
+        "run/../pipe",
+        "run/pipe/",
+        "./",
+        "/",
+    ];
+    let mut replaced = 0;
+    for (name, old) in names.iter().flat_map(|name| [(name, false), (name, true)]) {
+        for kind in [Fifo, Char, Block] {
+            let case = format!("{name} {kind:?} {old}");
+            let tar = tar_of_one(name, kind, old);
+            let (_root, _outside, dest) = setup();
+            let (_other, _outside, expected) = setup();
+            tar::Archive::new(&tar[..]).unpack(&expected).unwrap();
+
+            let left_out = unpack_tar(&tar[..], &dest, &Controller::default()).unwrap();
+
+            let (mut items, mut library) = (listing(&dest), listing(&expected));
+            if let Some(at) = library.iter().position(|item| item.1.is_file()) {
+                replaced += 1;
+                let (path, _, mode, modified) = library.remove(at);
+                if kind == Fifo {
+                    let (pipe, kind, pipe_mode, pipe_modified) = items.remove(at);
+                    assert!(kind.is_fifo(), "{case}");
+                    assert_eq!(
+                        (&pipe, pipe_mode, pipe_modified),
+                        (&path, mode, modified),
+                        "{case}"
+                    );
+                    assert_eq!(mode, 0o620, "{case}");
+                    assert!(left_out.is_empty(), "{case}");
+                } else {
+                    assert_eq!(left_out, [path], "{case}");
+                }
+            } else {
+                assert!(left_out.is_empty(), "{case}");
+            }
+            let shape = |items: Vec<(PathBuf, fs::FileType, u32, SystemTime)>| {
+                Vec::from_iter(items.into_iter().map(|item| (item.0, item.1, item.2)))
+            };
+            assert_eq!(shape(items), shape(library), "{case}");
+        }
+    }
+    // Five names lead to a file with both headers, and the one with a slash at its end with a GNU one
+    assert!(replaced >= 30, "{replaced}");
+}
+
+#[test]
+fn pipes_a_drive_cannot_hold_and_devices_are_left_out_and_named() {
+    use rustix::io::Errno;
+    use std::os::unix::fs::FileTypeExt;
+    use tar::EntryType::{Char, Directory, Fifo, Link, Regular, Symlink};
+
+    let tar = tar_of(&[
+        ("run/", Directory, b"", 0o555),
+        ("run/pipe", Fifo, b"", 0o644),
+        ("run/second-name", Link, b"run/pipe", 0o644),
+        ("run/third-name", Link, b"./run/second-name", 0o644),
+        ("run/alias", Symlink, b"pipe", 0o777),
+        ("run/hard-to-alias", Link, b"run/alias", 0o644),
+        // Reached through a link that then leads elsewhere
+        ("hop", Symlink, b"run", 0o777),
+        ("hop/through", Fifo, b"", 0o644),
+        ("hop", Symlink, b"..", 0o777),
+        ("run/newer", Fifo, b"", 0o644),
+        ("run/newer", Regular, b"file", 0o644),
+        ("run/link-to-newer", Link, b"run/newer", 0o644),
+        ("null", Char, b"", 0o666),
+        ("file", Regular, b"data", 0o644),
+    ]);
+    let extracted = |refusal: Option<Errno>, lost: bool| {
+        let (root, _outside, dest) = setup();
+        let archive = root.path().join("a.tar");
+        fs::write(&archive, &tar).unwrap();
+        let _drive = refusal.map(|error| {
+            destination::fault::RefusedPipe::in_folder(&root.path().canonicalize().unwrap(), error)
+        });
+        let _lost =
+            lost.then(|| Disconnect::at(Stage::Write, &root.path().canonicalize().unwrap()));
+        let result = extract(&archive, &dest, &dest, &None, &Controller::default());
+        if result.is_ok() {
+            fs::set_permissions(dest.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (result, root, dest)
+    };
+    let names = |dest: &Path| Vec::from_iter(listing(dest).into_iter().map(|item| item.0));
+
+    let (left_out, _root, dest) = extracted(None, false);
+    assert_eq!(left_out.unwrap(), [Path::new("null")]);
+    for name in [
+        "run/pipe",
+        "run/second-name",
+        "run/third-name",
+        "run/through",
+    ] {
+        let metadata = fs::symlink_metadata(dest.join(name)).unwrap();
+        assert!(metadata.file_type().is_fifo(), "{name}");
+    }
+
+    // What sshfs and a kernel filesystem without pipes, a desktop-mounted share, and an rclone
+    // mount answered
+    for refusal in [Errno::PERM, Errno::NOSYS, Errno::IO] {
+        let (left_out, _root, dest) = extracted(Some(refusal), false);
+        assert_eq!(
+            left_out.unwrap(),
+            [
+                "null",
+                "run/pipe",
+                "run/second-name",
+                "run/third-name",
+                "run/through"
+            ]
+            .map(Path::new),
+            "{refusal}"
+        );
+        assert_eq!(
+            names(&dest),
+            [
+                "file",
+                "hop",
+                "run",
+                "run/alias",
+                "run/hard-to-alias",
+                "run/link-to-newer",
+                "run/newer"
+            ]
+            .map(Path::new),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(dest.join("run/link-to-newer")).unwrap(), b"file");
+    }
+
+    // A drive that takes no files any more either
+    let (failed, _root, dest) = extracted(Some(Errno::NOSPC), true);
+    assert_eq!(
+        failed
+            .unwrap_err()
+            .to_string()
+            .replace(['\u{2068}', '\u{2069}'], ""),
+        format!(
+            "Writing \"run/pipe\" from the archive to \"{}\" failed: {}",
+            dest.display(),
+            io::Error::from_raw_os_error(libc::ENOSPC)
+        )
+    );
 }
 
 #[test]
@@ -878,7 +1078,7 @@ fn extract_tar_new(build: impl FnOnce(&Path) -> Vec<u8>) -> (tempfile::TempDir, 
     let out =
         crate::operation::extraction::into_new_folder(root.path(), "out", &controller, |dir| {
             fs::write(&archive, build(dir)).unwrap();
-            extract(&archive, dir, root.path(), &None, &controller)
+            extract(&archive, dir, root.path(), &None, &controller).map(drop)
         })
         .unwrap();
     (root, out)
@@ -1009,7 +1209,9 @@ fn tar_cancelled_while_saving_publishes_nothing() {
     crate::operation::extraction::into_new_folder(root.path(), "out", &controller, |dir| {
         let result = unpack_tar(archive, dir, &controller);
         unpacked.set(fs::read(dir.join("two")).is_ok_and(|data| data == b"second file"));
-        result.map_err(|e| OperationError::from_err(e, &controller))
+        result
+            .map(drop)
+            .map_err(|e| OperationError::from_err(e, &controller))
     })
     .unwrap_err();
 
@@ -1028,7 +1230,7 @@ fn refused(name: &str, bytes: &[u8]) -> (String, PathBuf) {
     fs::create_dir(&out).unwrap();
     let controller = Controller::default();
     let error = crate::operation::extraction::into_new_folder(&out, "new", &controller, |dir| {
-        extract(&archive, dir, &out, &None, &controller)
+        extract(&archive, dir, &out, &None, &controller).map(drop)
     })
     .unwrap_err();
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "{name}");

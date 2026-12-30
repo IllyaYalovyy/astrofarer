@@ -233,6 +233,35 @@ async fn running_and_queued_copies_finish_after_the_window_closed() {
 
 /// Nobody sees the message in the window or History then.
 #[tokio::test(flavor = "multi_thread")]
+async fn an_item_not_restored_after_the_window_closed_is_told_on_the_desktop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("system.tar");
+    super::extract_tests::tar_with_devices(&archive, &["dev/null"]);
+    let mut window = Window::new(tmp.path());
+    let held = Throttle::holding(&archive, 1);
+    let (id, _) = window.start(Operation::Extract {
+        paths: Box::new([archive]),
+        to: tmp.path().to_path_buf(),
+        password: None,
+        progress: Default::default(),
+    });
+
+    window.update(Message::WindowClose);
+    drop(held);
+    window.finish().await;
+
+    assert!(window.app.complete_operations.contains_key(&id));
+    let shown = LASTING_NOTIFICATIONS.take();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let shown = shown[0].replace(['\u{2068}', '\u{2069}'], "");
+    assert!(
+        shown.contains(". Not restored: \"system/dev/null\". Devices"),
+        "{shown}"
+    );
+}
+
+/// Nobody sees the message in the window or History then.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_socket_left_out_after_the_window_closed_is_told_on_the_desktop() {
     for (with_socket, close) in [(true, true), (false, true), (true, false)] {
         let tmp = tempfile::tempdir().unwrap();

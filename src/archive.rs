@@ -14,7 +14,7 @@ use mime_guess::Mime;
 use rustc_hash::FxHashMap;
 use sevenz_rust2::{Archive, ArchiveEntry, ArchiveReader, Error as SevenZError, Password};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -305,14 +305,15 @@ fn display_name(path: &Path) -> String {
 }
 
 /// Unpacks the archive at `path` into the empty folder `new_dir`. A failure to write there is
-/// reported as one of `destination`, the folder the user chose.
+/// reported as one of `destination`, the folder the user chose. Returns the items that could not be
+/// restored, by their paths in `new_dir`.
 pub fn extract(
     path: &Path,
     new_dir: &Path,
     destination: &Path,
     password: &Option<String>,
     controller: &Controller,
-) -> Result<(), OperationError> {
+) -> Result<Vec<PathBuf>, OperationError> {
     let password = password.as_deref();
     let name = || display_name(path);
     // Tells errors of reading the archive from errors of writing what it holds
@@ -353,20 +354,24 @@ pub fn extract(
             let file = Recorded::new(Controlled::new(file, controller.clone()), source.clone());
             let mut archive = zip::ZipArchive::new(io::BufReader::new(file))
                 .map_err(|e| zip_error(e, invalid, controller))?;
-            zip_extract(&mut archive, new_dir, password, controller.clone()).map_err(|e| match e {
-                ZipError::Io(ref cause)
-                    if let Some(error) = write_failure(cause, &source, destination, controller) =>
-                {
-                    error
-                }
-                ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)
-                | ZipError::InvalidPassword => {
-                    OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
-                }
-                // A wrong password can also look like damage, so then the cause is kept
-                ZipError::Io(e) if password.is_none() => read_error(e, invalid, controller),
-                _ => OperationError::from_err(e, controller),
-            })
+            zip_extract(&mut archive, new_dir, password, controller.clone()).map_err(
+                |e| match e {
+                    ZipError::Io(ref cause)
+                        if let Some(error) =
+                            write_failure(cause, &source, destination, controller) =>
+                    {
+                        error
+                    }
+                    ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)
+                    | ZipError::InvalidPassword => {
+                        OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
+                    }
+                    // A wrong password can also look like damage, so then the cause is kept
+                    ZipError::Io(e) if password.is_none() => read_error(e, invalid, controller),
+                    _ => OperationError::from_err(e, controller),
+                },
+            )?;
+            Ok(Vec::new())
         }
         "application/x-7z-compressed" => {
             let invalid = || fl!("extract-invalid-7z", name = name());
@@ -392,7 +397,8 @@ pub fn extract(
                             controller,
                         )
                     })
-            })
+            })?;
+            Ok(Vec::new())
         }
         rar if RAR_TYPES.contains(&rar) => {
             let invalid = || fl!("extract-invalid-rar", name = name());
@@ -421,7 +427,8 @@ pub fn extract(
             rar_extract(reader, new_dir, controller).map_err(|e| {
                 write_failure(&e, &source, destination, controller)
                     .unwrap_or_else(|| rar_error(e, invalid, &name(), controller))
-            })
+            })?;
+            Ok(Vec::new())
         }
         #[cfg(feature = "bzip2")]
         "application/x-bzip"
@@ -775,17 +782,21 @@ impl<D: Part> Read for Parts<D> {
 
 /// Unpacks the TAR from `reader` into `directory`, reads to the end and saves what was unpacked to
 /// storage. A compressed stream keeps its checksum after the last entry, and only that tells
-/// whether the data is intact.
+/// whether the data is intact. Returns the items that could not be restored.
 ///
 /// The checks for cancellation are on the unpacked side, as a little compressed input can hold a
 /// very large file.
-fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> io::Result<()> {
+fn unpack_tar(
+    reader: impl Read,
+    directory: &Path,
+    controller: &Controller,
+) -> io::Result<Vec<PathBuf>> {
     // Opened before anything is unpacked, so that the flush also reports a failed write to a file
     // the library has already closed
     #[cfg(target_os = "linux")]
     let handle = staging_file(directory).map_err(|e| io::Error::other(Unsaved(e)))?;
     let mut archive = tar::Archive::new(Controlled::new(reader, controller.clone()));
-    unpack_tar_entries(&mut archive, directory)?;
+    let not_restored = unpack_tar_entries(&mut archive, directory)?;
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     checkpoint(controller).map_err(io::Error::other)?;
     // The library writes and closes each file itself, so the whole filesystem is flushed. On FAT
@@ -795,7 +806,8 @@ fn unpack_tar(reader: impl Read, directory: &Path, controller: &Controller) -> i
         .and_then(|()| destination::sync_filesystem(&handle))
         .and_then(|()| handle.sync_all())
         .map_err(|e| io::Error::other(Unsaved(e)))?;
-    checkpoint(controller).map_err(io::Error::other)
+    checkpoint(controller).map_err(io::Error::other)?;
+    Ok(not_restored)
 }
 
 /// An open file, already removed again, on the filesystem of the new folder `directory`.
@@ -811,8 +823,12 @@ fn staging_file(directory: &Path) -> io::Result<fs::File> {
         .map_err(|e| hidden_system_error(&e).unwrap_or(e))
 }
 
-/// Does what [`tar::Archive::unpack`] does, and tells which item an error is about.
-fn unpack_tar_entries<R: Read>(archive: &mut tar::Archive<R>, directory: &Path) -> io::Result<()> {
+/// Does what [`tar::Archive::unpack`] does, and tells which item an error is about. Pipes become
+/// pipes. Returns the items left out: devices, pipes the drive cannot hold, and hard links to them.
+fn unpack_tar_entries<R: Read>(
+    archive: &mut tar::Archive<R>,
+    directory: &Path,
+) -> io::Result<Vec<PathBuf>> {
     let directory = &directory
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
@@ -822,29 +838,132 @@ fn unpack_tar_entries<R: Read>(archive: &mut tar::Archive<R>, directory: &Path) 
             // The library drops some errors of looking up a folder, and a lost drive then looks
             // like an item outside of the new folder. So the drive is asked before the archive
             // is blamed.
-            let cause = hidden_system_error(&e).or_else(|| {
-                destination::reach(Stage::Write, directory)
-                    .and_then(|()| staging_file(directory))
-                    .err()
-            });
+            let cause = hidden_system_error(&e).or_else(|| takes_files(directory).err());
             ItemError::wrap(item, cause.unwrap_or(e))
         })
     };
     let mut folders = Vec::new();
+    // By their real paths, as a link in an archive can lead somewhere else later on
+    let mut left_out = BTreeSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         if entry.header().entry_type() == tar::EntryType::Directory {
             folders.push(entry);
-        } else {
-            unpack(&mut entry)?;
+        } else if unpack(&mut entry)? {
+            let item = entry.path()?;
+            restore_special(&entry, &item, directory, &mut left_out)
+                .map_err(|e| ItemError::wrap(item.into_owned(), e))?;
         }
+    }
+    let left_out: Vec<_> = left_out
+        .iter()
+        .map(|path| path.strip_prefix(directory).unwrap_or(path).to_path_buf())
+        .collect();
+    // Only now, as some drives refuse a link to a missing file
+    for item in &left_out {
+        remove_empty_file(&directory.join(item)).map_err(|e| ItemError::wrap(item.clone(), e))?;
     }
     // A folder can be read-only, so it gets its mode after everything inside it is in place
     folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
     for mut folder in folders {
         unpack(&mut folder)?;
     }
+    Ok(left_out)
+}
+
+/// Removes what the library made for an item that is left out. On a drive that ignores case, another
+/// item can have taken its place.
+fn remove_empty_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(there) if there.is_file() && there.len() == 0 => fs::remove_file(path),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Puts a pipe in place of the empty file that the library made for the pipe `entry`, called
+/// `item`. If that is not possible, for a device and for a hard link to such an item, the file's
+/// real path is added to `left_out`.
+fn restore_special<R: Read>(
+    entry: &tar::Entry<R>,
+    item: &Path,
+    directory: &Path,
+    left_out: &mut BTreeSet<PathBuf>,
+) -> io::Result<()> {
+    use std::path::Component;
+
+    let kind = entry.header().entry_type();
+    let special = kind.is_fifo() || kind.is_character_special() || kind.is_block_special();
+    if !special && left_out.is_empty() {
+        return Ok(());
+    }
+    // Where the library puts it
+    let path: PathBuf = std::iter::once(directory.as_os_str())
+        .chain(item.components().filter_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        }))
+        .collect();
+    let restored = if special {
+        let made = fs::symlink_metadata(&path)?;
+        // The library makes a folder of some names
+        !made.is_file()
+            || made.len() > 0
+            || (kind.is_fifo() && replace_by_pipe(&path, &made, directory)?)
+    } else if kind.is_hard_link()
+        && let Some(target) = entry.link_name()?
+    {
+        !left_out.contains(&real_path(&directory.join(target))?)
+    } else {
+        true
+    };
+    let path = real_path(&path)?;
+    if restored {
+        // An archive can hold a newer item of the same name
+        left_out.remove(&path);
+    } else {
+        left_out.insert(path);
+    }
     Ok(())
+}
+
+/// The path of the item at `path` itself, without links on the way to it.
+fn real_path(path: &Path) -> io::Result<PathBuf> {
+    let parent = path.parent().unwrap_or(path).canonicalize()?;
+    Ok(parent.join(path.file_name().unwrap_or_default()))
+}
+
+/// Replaces the file at `path`, described by `file`, by a pipe with its mode and time. Returns
+/// false and keeps the file if the drive gives no pipe but still takes files.
+fn replace_by_pipe(path: &Path, file: &fs::Metadata, directory: &Path) -> io::Result<bool> {
+    // Beside the new folder, as in `staging_file`
+    let staging = directory.parent().unwrap_or(directory);
+    let replaced = tempfile::Builder::new()
+        .make_in(staging, destination::make_pipe)
+        .and_then(|pipe| {
+            let pipe = pipe.into_temp_path();
+            // By its path, as opening a pipe waits for another program
+            fs::set_permissions(&pipe, file.permissions())?;
+            let modified = filetime::FileTime::from_last_modification_time(file);
+            filetime::set_symlink_file_times(&pipe, modified, modified)?;
+            Ok(pipe.persist(path)?)
+        });
+    match replaced {
+        Ok(()) => Ok(true),
+        // The error does not tell: rclone mounts answer with an input/output error, as a broken
+        // drive does
+        Err(e) if takes_files(directory).is_ok() => {
+            log::warn!("no pipe at {}: {e}", path.display());
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Fails if the drive of the new folder `directory` no longer takes a file.
+fn takes_files(directory: &Path) -> io::Result<()> {
+    destination::reach(Stage::Write, directory)?;
+    staging_file(directory).map(drop)
 }
 
 /// The system's error behind `error` of a library, without the library's own text, which names the

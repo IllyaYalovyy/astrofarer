@@ -184,11 +184,11 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// Where something may be left, which is shown even after a cancellation.
-struct Note(String);
+/// Where something may be left, or what was left out, which is shown even after a cancellation.
+pub(super) struct Note(pub(super) String);
 
 /// `error` with `note` added. The note does not hide that the outcome is uncertain.
-fn with_note(error: OperationError, Note(note): Note) -> OperationError {
+pub(super) fn with_note(error: OperationError, Note(note): Note) -> OperationError {
     let kind = match error.kind {
         OperationErrorType::Unconfirmed(message) => {
             OperationErrorType::Unconfirmed(format!("{message}\n{note}"))

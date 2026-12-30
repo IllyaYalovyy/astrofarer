@@ -78,6 +78,15 @@ fn rename_with(from: &Path, to: &Path, flags: RenameFlags) -> io::Result<()> {
     })
 }
 
+/// Make a named pipe at `path` for its owner alone.
+pub(crate) fn make_pipe(path: &Path) -> io::Result<()> {
+    use rustix::fs::Mode;
+
+    #[cfg(test)]
+    fault::check_pipe(path)?;
+    Ok(rustix::fs::mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR)?)
+}
+
 /// Remove the file at `path` if `ours` tells that it is the one the operation made, without
 /// removing another program's file that takes the name meanwhile. What is there is first renamed
 /// to a hidden name that nothing else uses and looked at there; another file gets its name back.
@@ -376,6 +385,8 @@ pub(crate) mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use rustix::io::Errno;
+
     use super::Stage;
 
     static UNSUPPORTED_RENAMES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -409,6 +420,42 @@ pub(crate) mod fault {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(())
+    }
+
+    static REFUSED_PIPES: Mutex<Vec<(PathBuf, Errno)>> = Mutex::new(Vec::new());
+
+    /// Refuses named pipes under a disposable folder with the error of some filesystem.
+    pub(crate) struct RefusedPipe(PathBuf);
+
+    impl RefusedPipe {
+        pub(crate) fn in_folder(dir: &Path, error: Errno) -> Self {
+            REFUSED_PIPES
+                .lock()
+                .unwrap()
+                .push((dir.to_path_buf(), error));
+            Self(dir.to_path_buf())
+        }
+    }
+
+    impl Drop for RefusedPipe {
+        fn drop(&mut self) {
+            REFUSED_PIPES
+                .lock()
+                .unwrap()
+                .retain(|(dir, _)| *dir != self.0);
+        }
+    }
+
+    pub(super) fn check_pipe(path: &Path) -> Result<(), Errno> {
+        match REFUSED_PIPES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(dir, _)| path.starts_with(dir))
+        {
+            Some((_, error)) => Err(*error),
+            None => Ok(()),
+        }
     }
 
     /// A folder, the stage that finds it gone, and whether that has happened.

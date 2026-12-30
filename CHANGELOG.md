@@ -53,6 +53,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Extracting a TAR archive, such as a `.tgz` or `.tar.zst`, gives back a named pipe as a pipe,
+  no longer as an empty ordinary file. A pipe that the drive cannot hold, as on a FAT stick or a
+  cloud drive mounted with rclone, and a device are left out instead of replaced by an empty
+  file, and the message and the history name them.
 - The question about replacing a file shows its whole name also when it is long and has no
   spaces, instead of cutting it off at the edge of the dialog.
 - Copying photos, from an SSH folder or elsewhere, no longer makes the app use gigabytes of

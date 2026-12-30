@@ -1932,6 +1932,146 @@ fn extraction_password_resumes_only_the_unfinished_archives() {
     }
 }
 
+/// Creates a TAR holding `file` and a device for each of `devices`.
+pub(super) fn tar_with_devices(path: &Path, devices: &[&str]) {
+    let mut builder = tar::Builder::new(fs::File::create(path).unwrap());
+    let entry = |kind, size| {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(size);
+        header
+    };
+    for name in devices {
+        builder
+            .append_data(&mut entry(tar::EntryType::Char, 0), name, &b""[..])
+            .unwrap();
+    }
+    builder
+        .append_data(&mut entry(tar::EntryType::Regular, 4), "file", &b"data"[..])
+        .unwrap();
+    builder.finish().unwrap();
+}
+
+fn without_marks(text: &str) -> String {
+    text.replace(['\u{2068}', '\u{2069}'], "")
+}
+
+/// Only the message and History tell that something is missing from a folder that is there.
+#[test]
+fn items_not_restored_are_named_however_a_batch_ends() {
+    use crate::operation::reader::throttle::Throttle;
+
+    const NOTE: &str = "Not restored: \"a/dev/full\", \"a/dev/null\", \"a/dev/tty\", \"a/dev/zero\". \
+                        Devices are never restored from an archive, and named pipes only on a \
+                        drive that can hold them.";
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let window = |second: Option<&str>| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        tar_with_devices(
+            &dir.join("a.tar"),
+            &["dev/null", "dev/zero", "dev/full", "dev/tty"],
+        );
+        let mut app = app_in(&dir);
+        match second {
+            Some("damaged.tar") => fs::write(dir.join("damaged.tar"), [b'x'; 2048]).unwrap(),
+            Some("held.tar") => tar_with_devices(&dir.join("held.tar"), &["null"]),
+            Some(name) => encrypted_zip(&dir.join(name), "secret-password"),
+            None => {}
+        }
+        let names: Vec<_> = std::iter::once("a.tar").chain(second).collect();
+        select_all(&mut app, &dir, &names);
+        let id = app.pending_operation_id;
+        // The unrun task owns the primary controller: dropping it would cancel the operation
+        let queued = app.update(Message::ExtractHere(None));
+        (tmp, dir, app, id, queued)
+    };
+    let extracted = |dir: &Path| {
+        assert_eq!(fs::read(dir.join("a/file")).unwrap(), b"data");
+        assert_eq!(fs::read_dir(dir.join("a/dev")).unwrap().count(), 0);
+    };
+
+    let (_tmp, dir, mut app, id, _queued) = window(None);
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let done = start(operation.clone(), controller)
+        .0
+        .join()
+        .unwrap()
+        .unwrap();
+    extracted(&dir);
+    let toast = without_marks(&operation.toast(&done).unwrap());
+    assert!(
+        toast.contains(
+            ". Not restored: \"a/dev/full\", \"a/dev/null\", \"a/dev/tty\" and 1 more. Devices"
+        ),
+        "{toast}"
+    );
+    let _ = app.update(Message::PendingComplete(id, done));
+    let text = app.complete_operations[&id].1.clone();
+    let shown = without_marks(&text);
+    assert!(shown.starts_with("Extracted 1 item from"), "{shown}");
+    assert!(shown.ends_with(&format!(". {NOTE}")), "{shown}");
+    assert!(panel_shows(&app, &text));
+    render_panel(&app, "extract-not-restored-history.png");
+
+    let (_tmp, dir, mut app, id, _queued) = window(Some("damaged.tar"));
+    let _ = run_queued(&mut app, id);
+    extracted(&dir);
+    assert_eq!(
+        without_marks(&app.failed_operations[&id].2),
+        format!("\"damaged.tar\" is damaged or is not a valid TAR archive.\n{NOTE}")
+    );
+    assert!(matches!(
+        app.dialog_pages.front(),
+        Some(DialogPage::FailedOperations(_))
+    ));
+
+    let (_tmp, dir, mut app, id, _queued) = window(Some("held.tar"));
+    let (operation, controller) = app.pending_operations[&id].clone();
+    let held = Throttle::holding(&dir.join("held.tar"), 1);
+    let (performed, _asked) = start(operation, controller.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !dir.join("a").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing was extracted"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = app.update(Message::PendingCancel(id));
+    drop(held);
+    let error = performed.join().unwrap().unwrap_err();
+    let _ = app.update(Message::PendingError(id, error));
+    extracted(&dir);
+    assert!(!dir.join("held").exists());
+    let (_, (_, status), text) = &app.failed_operations[&id];
+    assert_eq!(*status, ControllerStatus::Cancelled);
+    assert_eq!(without_marks(text), NOTE);
+    assert!(panel_shows(&app, text));
+
+    for answer in [true, false] {
+        let (_tmp, dir, mut app, id, _queued) = window(Some("b.zip"));
+        let _ = run_queued(&mut app, id);
+        extracted(&dir);
+        check_password_prompt(&app, &dir.join("b.zip"));
+        let text = if answer {
+            let id = app.pending_operation_id;
+            let _ = answer_password(&mut app, "secret-password", None);
+            assert!(dir.join("b/secret").exists());
+            app.complete_operations[&id].1.clone()
+        } else {
+            let _ = app.update(Message::DialogCancel);
+            let (_, (_, status), text) = &app.failed_operations[&id];
+            assert_eq!(*status, ControllerStatus::Cancelled);
+            text.clone()
+        };
+        assert!(without_marks(&text).ends_with(NOTE), "{answer}: {text}");
+        assert!(panel_shows(&app, &text), "{answer}");
+    }
+}
+
 #[test]
 fn password_prompts_for_same_named_archives_identify_each_location() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

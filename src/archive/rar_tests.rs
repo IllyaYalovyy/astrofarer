@@ -40,7 +40,7 @@ fn extract_rar(bytes: &[u8]) -> (tempfile::TempDir, Result<(), OperationError>) 
     fs::create_dir(&dest).unwrap();
     let result = extract(&archive, &dest, tmp.path(), &None, &Controller::default());
     fs::remove_file(archive).unwrap();
-    (tmp, result)
+    (tmp, result.map(drop))
 }
 
 /// Tests `bytes` stored as `name`, and checks that this left the folder as it was.

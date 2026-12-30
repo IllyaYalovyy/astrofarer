@@ -467,6 +467,8 @@ extracted = Extracted {$items} {$items ->
         [one] item
         *[other] items
     } from "{$from}" to "{$to}"
+extracted-with-note = {$completed}. {$note}
+not-restored = Not restored: {$names}. Devices are never restored from an archive, and named pipes only on a drive that can hold them.
 verifying = Testing "{$name}" ({$progress})...
 setting-executable-and-launching = Setting "{$name}" as executable and launching
 set-executable-and-launched = Set "{$name}" as executable and launched

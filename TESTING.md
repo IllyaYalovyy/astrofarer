@@ -116,6 +116,11 @@ This document provides a regression testing checklist for Astrofarer.
       `.tar.zst`: each archive holds the rest, and the message and History name `s/agent/S.x` and `s/agent/log`. With a
       file of some GB in `s`, close the window during the job: a notification names both and stays. Compress only
       `S.x`: it is refused by name and no archive appears.
+- [ ] In a disposable folder run `mkdir -p s/run; echo a > s/a; mkfifo -m 620 s/run/pipe; ln -s pipe s/run/alias`,
+      compress `s` as `.tgz` and Extract it elsewhere: `ls -l` shows the pipe with its mode and time. Extract it to an
+      SSHFS mount: `s/s/run` holds only the link, and the message and History name `s/s/run/pipe`. The same without the
+      link on an rclone mount: `s/s/run` is empty. Extract a TAR made with `sudo tar cf d.tar -C / dev/null`: no `null`
+      appears, and `d/dev/null` is named.
 - [ ] Settings -> turn on Verify copied files. Copy a disposable folder: the job says `Copying and
       verifying` and ends as `Copied and verified`. Move it to another device: the sources go only after
       their copies were compared. Cancel one while a large file is copied: its source stays.

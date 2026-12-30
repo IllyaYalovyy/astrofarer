@@ -1962,7 +1962,8 @@ impl App {
                                 .map(cosmic::Action::App),
                         );
                     } else if self.core.main_window_id().is_none()
-                        && !op_sel_pending.not_archived.is_empty()
+                        && !(op_sel_pending.not_archived.is_empty()
+                            && op_sel_pending.not_restored.is_empty())
                     {
                         show_lasting_notification(description);
                     } else {
@@ -2236,12 +2237,18 @@ impl App {
                 self.finish_test(*id, &path, TestVerdict::Incomplete, reason);
                 return self.show_test_results();
             }
+            let left_out = match &operation {
+                Operation::Extract { to, progress, .. } => {
+                    progress.selection.not_restored_text(to, usize::MAX)
+                }
+                _ => None,
+            };
             self.failed_operations.insert(
                 *id,
                 (
                     operation,
                     (progress, ControllerStatus::Cancelled),
-                    String::new(),
+                    left_out.unwrap_or_default(),
                 ),
             );
         }
