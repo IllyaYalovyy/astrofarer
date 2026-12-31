@@ -66,17 +66,23 @@ takes up changes when the file is saved, and closes a menu of the menu bar that 
 | Placeholder | Stands for |
 | --- | --- |
 | `%f` | A selected file or folder; the command runs once for each |
-| `%F` | All selected files and folders, as separate arguments; use it on its own, without `%f` |
+| `%F` | All selected files and folders, as separate arguments |
 | `%d` | The current folder |
 | `%c` | The name of the tool |
 | `%%` | A percent sign |
+
+`%u` and `%U` are the same as `%f` and `%F`. `%f`, `%d`, `%c` and `%%` are filled in anywhere,
+also inside a word (`--output=%f.gpg`) and in the program (`%d/build.sh`). `%F` must be a word
+of its own after the program, and a step with `%F` cannot name the items a second time. A tool
+with any other `%` is not run, and a message names it: write `date +%%Y` for `date +%Y`.
 
 - `selection` limits a tool to `Files` or `Folders`; the default is `Any`. A tool without `%f`
   and `%F` also runs with nothing selected. Entries that do not fit the selection are grey.
 - `confirm: true` asks before each run.
 - Commands start in the current folder and are not read by a shell: give scripts with their
   full path, without `~` or `$HOME`. For pipes, call one:
-  `r#"sh -c 'sort "$1" > "$1.sorted"' sh %f"#`.
+  `r#"sh -c 'sort "$1" > "$1.sorted"' sh %f"#`. A script gets all items with `%F` as
+  `"$@"`: `r#"sh -c 'zip pack.zip "$@"' sh %F"#`.
 - Several `steps` start one after another without waiting for each other to finish. Put
   commands that depend on each other in a script.
 - Tools run on their own: they cannot take Astrofarer down and go on after it is closed. A

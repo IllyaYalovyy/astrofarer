@@ -252,6 +252,10 @@ take a screenshot or recording of the panel and the footer for each case.
       tool, the file and gpg's error code, which stays until it is closed. Run it on that file and two new ones: only
       the first is named, and the others are encrypted. Start a tool that writes a file after 10 seconds
       (`sh -c 'sleep 10; date > "$1/done"' sh %d`) and close Astrofarer: the file appears all the same.
+- [ ] Add tools with the steps `tar -cf pack.tar --files=%F`, `date +%Y` and, with `confirm: true`,
+      `sh -c 'zip pack.zip %F'`. With a disposable file selected, each shows a message that names the placeholder and
+      stays until closed, no question is asked and no file appears. With nothing selected, a tool with
+      `sh -c 'touch note-$(date +%F).md'` can be chosen and shows such a message. A step `%d/build.sh` runs the folder's script.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type, Size,

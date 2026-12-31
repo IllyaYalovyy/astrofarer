@@ -58,7 +58,6 @@ impl Launcher {
             name.as_deref().unwrap_or_default(),
             Some(path),
             &[] as &[&str; 0],
-            None,
         )
         .and_then(|commands| commands.into_iter().next())
         .ok_or("invalid Desktop Entry/Exec")?;

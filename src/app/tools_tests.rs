@@ -352,6 +352,161 @@ async fn a_failure_is_told_while_other_commands_go_on() {
 }
 
 #[test]
+fn a_placeholder_that_will_not_be_filled_in_is_named_and_nothing_runs() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    fs::write(dir.join("a"), "").unwrap();
+    let mut app = app_in(&dir);
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    select(&mut app, &dir, &["a"]);
+
+    let unknown = "is not a placeholder. For a percent sign, write %%.";
+    let list = "is only filled in as a word of its own after the program. \
+                For a percent sign, write %%.";
+    let twice = |step: &str| {
+        format!("%F stands for all selected items, so {step} can't name them a second time.")
+    };
+    for (step, told) in [
+        ("cp --files=%F x", format!("%F in cp --files=%F x {list}")),
+        ("sh -c 'ls %U'", format!("%U in sh -c 'ls %U' {list}")),
+        ("ls %F.bak", format!("%F in ls %F.bak {list}")),
+        ("%F", format!("%F in %F {list}")),
+        ("date +%Y", format!("%Y in date +%Y {unknown}")),
+        ("echo %k", format!("%k in echo %k {unknown}")),
+        ("echo 50%", format!("% in echo 50% {unknown}")),
+        ("echo '5% off'", format!("% in echo '5% off' {unknown}")),
+        ("%x/run", format!("%x in %x/run {unknown}")),
+        ("ls %f %F", twice("ls %f %F")),
+        ("ls %F %f", twice("ls %F %f")),
+        ("ls %F %F", twice("ls %F %F")),
+        ("ls 'a", "check the quotes in ls 'a".to_string()),
+    ] {
+        // The first step would leave a mark if it ran
+        for confirm in [false, true] {
+            let preset = ContextActionPreset {
+                confirm,
+                ..tool("T", &["touch %d/mark", step])
+            };
+            // So that it can be chosen and tell why, whatever the other step needs
+            assert!(preset.matches_selection(0, 0, true), "{step}");
+            assert!(preset.matches_selection(0, 0, false), "{step}");
+            set_tools(&mut app, vec![preset]);
+            let _ = app.update(Message::TabMessage(None, tab::Message::RunContextAction(0)));
+            assert_eq!(toasts(&app), [format!("Couldn't run \"T\": {told}")]);
+            assert!(app.dialog_pages.front().is_none(), "{step}");
+            app.toasts = widget::toaster::Toasts::new(Message::CloseToast);
+        }
+    }
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(900.0, 400.0),
+        {
+            set_tools(&mut app, vec![tool("Year", &["date +%Y"])]);
+            let _ = app.update(Message::TabMessage(None, tab::Message::RunContextAction(0)));
+            app.view()
+        },
+    );
+    save(&mut ui, "tools-unknown-placeholder");
+    assert!(!dir.join("mark").exists());
+}
+
+#[test]
+fn a_refused_folder_tool_can_be_chosen_with_nothing_selected() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let mut app = app_in(&dir);
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    select(&mut app, &dir, &[]);
+
+    for (step, placeholder) in [
+        ("sh -c 'touch note-$(date +%F).md'", "%F"),
+        ("sh -c 'touch week-$(date +%U)' sh %d", "%U"),
+    ] {
+        set_tools(&mut app, vec![tool("Note", &[step])]);
+        assert!(
+            click_tool(&mut app, 0, "tools-date-menu").is_some(),
+            "{step}"
+        );
+        let told = toasts(&app);
+        assert!(
+            told[0].starts_with(&format!("Couldn't run \"Note\": {placeholder} in ")),
+            "{told:?}"
+        );
+        app.toasts = widget::toaster::Toasts::new(Message::CloseToast);
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn a_repeated_item_and_the_folder_are_filled_in() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let scripts = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let out = scripts.path().join("out");
+    let script = recorder(scripts.path(), &out);
+    let path = dir.join("a b");
+    fs::write(&path, "").unwrap();
+
+    let step = format!(
+        r#"{} --passphrase "" %f.gpg 100%% %d/.gnupg %c %U"#,
+        script.display()
+    );
+    // `%U` beside `%f` is refused, so it gets a step of its own
+    let (step, list) = step.rsplit_once(' ').unwrap();
+    let mut app = app_in(&dir);
+    set_tools(&mut app, vec![tool("Encrypt", &[step])]);
+    select(&mut app, &dir, &["a b"]);
+    let _ = app.update(Message::TabMessage(None, tab::Message::RunContextAction(0)));
+    let (folder, item) = (dir.display(), path.display());
+    assert_eq!(
+        wait_for(&out),
+        format!("{folder}\n--passphrase\n\n{item}.gpg\n100%\n{folder}/.gnupg\nEncrypt\n")
+    );
+
+    fs::remove_file(&out).unwrap();
+    let all = format!("{} {list}", script.display());
+    set_tools(&mut app, vec![tool("All", &[&all])]);
+    let _ = app.update(Message::TabMessage(None, tab::Message::RunContextAction(0)));
+    assert_eq!(wait_for(&out), format!("{folder}\n{item}\n"));
+}
+
+#[test]
+fn placeholders_are_filled_in_the_program_and_inside_words() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let scripts = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    fs::write(dir.join("a b"), "").unwrap();
+    let out = scripts.path().join("out");
+    recorder(&dir, &out);
+
+    let mut app = app_in(&dir);
+    set_tools(
+        &mut app,
+        vec![tool("Build", &["%d/record.sh --in=%f +%%Y %F%%"])],
+    );
+    select(&mut app, &dir, &["a b"]);
+    // `%F` with text after it
+    let _ = app.update(Message::TabMessage(None, tab::Message::RunContextAction(0)));
+    assert!(!out.exists());
+
+    set_tools(
+        &mut app,
+        vec![tool("Build", &["%d/record.sh --in=%f +%%Y"])],
+    );
+    let _ = app.update(Message::TabMessage(None, tab::Message::RunContextAction(0)));
+    let shown = dir.display();
+    assert_eq!(wait_for(&out), format!("{shown}\n--in={shown}/a b\n+%Y\n"));
+}
+
+#[test]
 fn a_tool_can_ask_before_it_runs() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _runtime = runtime.enter();

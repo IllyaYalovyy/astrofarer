@@ -53,7 +53,7 @@ use crate::config::{
     AppTheme, Config, Favorite, SavedSearch, State, TIME_CONFIG_ID, TabConfig, TimeConfig,
     TypeToSearch,
 };
-use crate::context_action::{failure_messages, with_line_breaks};
+use crate::context_action::{ContextActionPreset, failure_messages, with_line_breaks};
 use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
 use crate::folder_size;
 use crate::folder_watch::FolderWatch;
@@ -1318,12 +1318,12 @@ impl App {
         paths: Box<[PathBuf]>,
         folder: Option<PathBuf>,
     ) -> Task<Message> {
-        if self
-            .config
-            .context_actions
-            .get(action)
-            .is_some_and(|preset| preset.confirm)
-        {
+        let preset = self.config.context_actions.get(action);
+        // Before the question, which must not offer to run what will be refused
+        if let Some(Err(message)) = preset.map(ContextActionPreset::check) {
+            return self.show_tool_failures(vec![message]);
+        }
+        if preset.is_some_and(|preset| preset.confirm) {
             return self.push_dialog(
                 DialogPage::RunContextAction {
                     action,

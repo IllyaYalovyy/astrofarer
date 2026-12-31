@@ -9,10 +9,13 @@ use cosmic::iced::futures::{Stream, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::fl;
 use crate::item::shown_name;
 use crate::operation::{NAMES_IN_MESSAGE, quoted_names};
 use crate::spawn_detached::spawn_in_own_session;
-use crate::{fl, mime_app};
+
+mod step;
+use step::{Refusal, Step};
 
 /// How long to wait for further failures after one. A tool runs for all selected files at once,
 /// and one message is to name all those it failed for.
@@ -158,40 +161,66 @@ pub fn with_line_breaks(text: &str, columns: usize) -> String {
     lines
 }
 
-/// The field codes that stand for the selected items.
-const ITEM_CODES: &[char] = &['f', 'F', 'u', 'U'];
-
-/// Whether `step` holds one of these field codes.
-fn step_uses(step: &str, codes: &[char]) -> bool {
-    let mut chars = step.chars();
-    while let Some(char) = chars.next() {
-        if char == '%' && chars.next().is_some_and(|code| codes.contains(&code)) {
-            return true;
-        }
-    }
-    false
-}
-
 impl ContextActionPreset {
-    /// Whether a command holds one of these field codes.
-    fn uses(&self, codes: &[char]) -> bool {
-        self.steps.iter().any(|step| step_uses(step, codes))
+    /// The steps as they are run, or a message for the user why one of them cannot be.
+    fn parse(&self) -> Result<Vec<Step>, String> {
+        let name = self.name.as_str();
+        if self.steps.is_empty() {
+            return Err(fl!("context-action-no-steps", name = name));
+        }
+        self.steps
+            .iter()
+            .map(|step| {
+                let step = step.as_str();
+                Step::parse(step).map_err(|refusal| match refusal {
+                    Refusal::Quotes => {
+                        fl!("context-action-invalid-step", name = name, step = step)
+                    }
+                    Refusal::Unknown(placeholder) => fl!(
+                        "context-action-unknown-placeholder",
+                        name = name,
+                        placeholder = placeholder,
+                        step = step
+                    ),
+                    Refusal::ListNotAlone(placeholder) => fl!(
+                        "context-action-list-placeholder",
+                        name = name,
+                        placeholder = placeholder,
+                        step = step
+                    ),
+                    Refusal::ItemsTwice(placeholder) => fl!(
+                        "context-action-items-twice",
+                        name = name,
+                        placeholder = placeholder,
+                        step = step
+                    ),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether every step can be run as written. The error is a message for the user.
+    pub fn check(&self) -> Result<(), String> {
+        self.parse().map(drop)
     }
 
     /// Whether the commands are given the selected items.
     pub fn uses_items(&self) -> bool {
-        self.uses(ITEM_CODES)
+        self.parse()
+            .is_ok_and(|steps| steps.iter().any(Step::uses_items))
     }
 
-    /// Whether this can run on a selection of `selected` items, `selected_dir` of them
-    /// folders. `in_folder` tells whether there is a current folder.
+    /// Whether this can be chosen for a selection of `selected` items, `selected_dir` of them
+    /// folders. `in_folder` tells whether there is a current folder. A tool that will be refused
+    /// needs neither items nor a folder, so that choosing it tells why.
     pub fn matches_selection(&self, selected: usize, selected_dir: usize, in_folder: bool) -> bool {
-        if !in_folder && self.uses(&['d']) {
+        let steps = self.parse().unwrap_or_default();
+        if !in_folder && steps.iter().any(Step::uses_folder) {
             return false;
         }
 
         match self.selection {
-            ContextActionSelection::Any if selected == 0 => !self.uses_items(),
+            ContextActionSelection::Any if selected == 0 => !steps.iter().any(Step::uses_items),
             _ if selected == 0 => false,
             ContextActionSelection::Any => true,
             ContextActionSelection::Files => selected_dir == 0,
@@ -208,21 +237,10 @@ impl ContextActionPreset {
         folder: Option<&Path>,
         failures: &UnboundedSender<ToolFailure>,
     ) -> Result<(), String> {
-        if self.steps.is_empty() {
-            return Err(fl!("context-action-no-steps", name = self.name.as_str()));
-        }
-
-        for step in &self.steps {
-            let commands = mime_app::exec_to_command(step, &self.name, None, paths, folder)
-                .ok_or_else(|| {
-                    fl!(
-                        "context-action-invalid-step",
-                        name = self.name.as_str(),
-                        step = step.as_str()
-                    )
-                })?;
-
-            let one_each = commands.len() == paths.len() && step_uses(step, ITEM_CODES);
+        // All steps are read first, so that none has run when a later one is refused
+        for step in self.parse()? {
+            let commands = step.commands(&self.name, paths, folder);
+            let one_each = commands.len() == paths.len() && step.uses_items();
             for (index, mut command) in commands.into_iter().enumerate() {
                 if let Some(folder) = folder {
                     command.current_dir(folder);

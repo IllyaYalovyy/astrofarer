@@ -65,14 +65,12 @@ pub async fn watch(mut emitter: impl FnMut() + 'static + Send) {
     }
 }
 
-/// The commands that `exec` starts for these paths. `folder` stands for `%d`, which desktop
-/// entries no longer use and custom tools do.
+/// The commands that the `Exec` line of a desktop entry starts for these paths.
 pub fn exec_to_command(
     exec: &str,
     entry_name: &str,
     entry_path: Option<&Path>,
     path_opt: &[impl AsRef<OsStr>],
-    folder: Option<&Path>,
 ) -> Option<Vec<process::Command>> {
     let arguments = shlex::split(exec)?;
 
@@ -109,12 +107,6 @@ pub fn exec_to_command(
                         Some('k') => {
                             if let Some(path) = entry_path {
                                 new_argument.push_str(path.as_os_str().as_bytes());
-                            }
-                        }
-
-                        Some('d') => {
-                            if let Some(folder) = folder {
-                                new_argument.push_str(folder.as_os_str().as_bytes());
                             }
                         }
 
@@ -294,7 +286,6 @@ impl MimeApp {
             &self.name,
             self.path.as_deref(),
             path_opt,
-            None,
         )
     }
 

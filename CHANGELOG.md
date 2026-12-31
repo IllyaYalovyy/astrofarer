@@ -38,6 +38,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [README](README.md#add-your-own-tools). They are the entries already offered in the context
   menu, which can now also use the current folder (`%d`), start in it, name a file more than
   once, and show a message when they cannot be started.
+- A tool whose command has a placeholder that would not be filled in, such as `%F` inside a
+  longer word or the `%Y` of `date +%Y`, is not run, and a message names the placeholder.
+  Placeholders are now also filled in the program, as in `%d/build.sh`.
 - A message tells when a tool from the **Tools** or context menu ends with an error, such as an
   encryption whose output file already exists. It names the tool, the files it failed for and
   the error code, and stays until you close it.
