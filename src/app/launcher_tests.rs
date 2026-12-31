@@ -110,8 +110,7 @@ impl Questions {
         self.cache = Some(ui.into_cache());
     }
 
-    /// Presses Enter and returns whether a widget of the question took it. The app gets the
-    /// key if none does.
+    /// Presses Enter and returns whether a widget of the question took it.
     fn enter(&mut self) -> bool {
         let key = keyboard::Key::Named(keyboard::key::Named::Enter);
         let physical_key = keyboard::key::Physical::Code(keyboard::key::Code::Enter);
@@ -134,12 +133,7 @@ impl Questions {
         );
         self.cache = Some(ui.into_cache());
 
-        let taken = !messages.is_empty();
-        if !taken {
-            let window_id = self.app.core.main_window_id().unwrap();
-            let modifiers = Modifiers::empty();
-            messages.push(Message::Key(window_id, modifiers, key, physical_key, None));
-        }
+        let taken = !matches!(messages[..], [Message::DialogKey(..)]);
         for message in messages {
             let task = self.app.update(message);
             self.run(task);

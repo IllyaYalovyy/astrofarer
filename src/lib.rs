@@ -51,6 +51,7 @@ pub mod location;
 mod menu;
 mod mime_app;
 pub mod mime_icon;
+mod modal_keys;
 mod mounter;
 mod mouse_area;
 mod name_check;
@@ -65,6 +66,8 @@ mod split;
 pub mod tab;
 mod tabs;
 mod templates;
+#[cfg(test)]
+mod test_window;
 mod thumbnail_cacher;
 mod thumbnailer;
 pub(crate) mod trash;

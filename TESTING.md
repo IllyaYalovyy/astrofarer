@@ -97,6 +97,15 @@ This document provides a regression testing checklist for Astrofarer.
       Compress and extract it: the same question. Open it together with a program file that is not executable: each
       question has its own focused button, and Enter in the launcher's one only closes it. A launcher in
       `/usr/share/applications` starts with one double-click.
+- [ ] In a disposable folder with a text file, an executable script and a file without read permission, select all,
+      copy and paste. At "Operations failed", press Enter, Delete and Shift+Delete and type a few letters: nothing is
+      opened, started, deleted or searched for. Escape closes the message and keeps the selection.
+- [ ] Pin a program to the sidebar. Copy the files above, click the pinned program, paste, and press Enter at
+      "Operations failed": the program does not start again. Repeat with a pinned launcher: Enter in its question
+      closes it, and it is not asked again. With the search box or the path bar in use when a message appears,
+      typing, Delete and Enter change nothing behind it. Tab reaches the message's button. Also
+      click the pinned program, select all and press Enter with a launcher among the files, then Enter at its question:
+      the program does not start again.
 - [ ] Make a disposable `.7z` with 7-Zip (a folder with a file and an empty file), then Extract it: the folder comes back
       unchanged. Test archive reports Passed, and Failed for a copy cut short. One that holds files compressed
       with Deflate64, which cannot be read, says so by name and creates nothing; an encrypted one asks for its password.

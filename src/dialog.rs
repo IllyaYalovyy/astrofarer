@@ -44,6 +44,7 @@ use crate::item::{Item, folder_icon_symbolic};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
+use crate::modal_keys::{behind_message, modal_keys};
 use crate::mounter::{
     MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage, take_mounted_at,
 };
@@ -465,6 +466,8 @@ enum Message {
     DialogComplete,
     DialogUpdate(DialogPage),
     Escape,
+    /// A key that no widget of the open question took
+    DialogKey(Modifiers, Key),
     Filename(String),
     Filter(usize),
     Key(Modifiers, Key, Physical, Option<SmolStr>),
@@ -597,6 +600,14 @@ fn is_writable_dir(path: &Path) -> bool {
 
 impl App {
     /// The folder a new folder can be created in, if the chooser shows a writable one.
+    /// The question drawn over the chooser. The gallery is drawn in its place.
+    fn shown_message(&self) -> Option<&DialogPage> {
+        if self.tab.gallery {
+            return None;
+        }
+        self.dialog_pages.front()
+    }
+
     fn new_folder_parent(&self) -> Option<&PathBuf> {
         self.tab
             .location
@@ -1304,7 +1315,7 @@ impl Application for App {
             );
         }
 
-        let dialog_page = self.dialog_pages.front()?;
+        let dialog_page = self.shown_message()?;
 
         let dialog = match dialog_page {
             DialogPage::NewFolder { parent, name } => {
@@ -1365,11 +1376,14 @@ impl Application for App {
         };
 
         let dialog: Element<'_, Message> = dialog.into();
-        Some(match dialog_page {
+        let dialog = match dialog_page {
             // A long name can make this question taller than the window
             DialogPage::Replace { .. } => widget::scrollable(dialog).into(),
             _ => dialog,
-        })
+        };
+        Some(modal_keys(dialog, |modifiers, key, _| {
+            Message::DialogKey(modifiers, key)
+        }))
     }
 
     fn footer(&self) -> Option<Element<'_, Message>> {
@@ -1448,8 +1462,9 @@ impl Application for App {
             nav = nav.max_width(280);
         }
 
-        Some(Element::from(
+        Some(behind_message(
             nav.width(Length::Shrink).height(Length::Fill),
+            self.shown_message().is_some(),
         ))
     }
 
@@ -1484,6 +1499,10 @@ impl Application for App {
             // Close gallery if open
             self.tab.gallery = false;
             return Task::none();
+        }
+
+        if !self.dialog_pages.is_empty() {
+            return self.update(Message::DialogCancel);
         }
 
         if self.tab.edit_location.is_some() {
@@ -1592,6 +1611,16 @@ impl Application for App {
                 return self.look_up_name();
             }
             Message::Escape => return self.on_escape(),
+            // Escape also arrives as `Message::Escape`, and the other keys do nothing
+            Message::DialogKey(modifiers, key) => {
+                if key == Key::Named(Named::Tab) && !modifiers.control() {
+                    return if modifiers.shift() {
+                        cosmic::iced::widget::operation::focus_previous()
+                    } else {
+                        cosmic::iced::widget::operation::focus_next()
+                    };
+                }
+            }
             Message::Filename(new_filename) => {
                 self.picked = None;
                 if let DialogKind::SaveFile { filename } = &mut self.flags.kind {
@@ -2330,3 +2359,6 @@ mod chosen_file_tests;
 
 #[cfg(test)]
 mod item_location_tests;
+
+#[cfg(test)]
+mod open_question_tests;

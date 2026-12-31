@@ -66,6 +66,7 @@ use crate::launcher::{self, Launcher};
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
 use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
+use crate::modal_keys::{behind_message, modal_keys};
 use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage, take_mounted_at,
 };
@@ -493,6 +494,8 @@ pub enum Message {
     /// The badges read for the files of these folders
     GitBadges(Vec<PathBuf>, Arc<GitBadges>),
     Key(window::Id, Modifiers, Key, Physical, Option<SmolStr>),
+    /// A key that no widget of the open message took
+    DialogKey(Modifiers, Key, Physical),
     LaunchUrl(String),
     MaybeExit,
     ModifiersChanged(window::Id, Modifiers),
@@ -1094,6 +1097,59 @@ impl App {
     /// Returns true if the clipboard cache contains pasteable content
     fn clipboard_has_content(&self) -> bool {
         !matches!(self.clipboard_cache, ClipboardCache::Empty)
+    }
+
+    /// The message or question drawn over the window. The gallery is drawn in its place.
+    fn shown_message(&self) -> Option<&DialogPage> {
+        let tab = self.tab_model.active_data::<Tab>();
+        if tab.is_some_and(|tab| tab.gallery) {
+            return None;
+        }
+        self.dialog_pages.front()
+    }
+
+    /// Does what a key still does while a message is open.
+    fn dialog_key(
+        &mut self,
+        modifiers: Modifiers,
+        key: &Key,
+        physical_key: Physical,
+    ) -> Task<Message> {
+        use cosmic::iced::keyboard::key::Named;
+
+        match key {
+            Key::Named(Named::Escape) => self.on_escape(),
+            // The toolkit moves the focus only for a key that no widget has taken
+            Key::Named(Named::Tab) if !modifiers.control() => {
+                if modifiers.shift() {
+                    cosmic::iced::widget::operation::focus_previous()
+                } else {
+                    cosmic::iced::widget::operation::focus_next()
+                }
+            }
+            // Enter must cancel this question even after a click beside its buttons took
+            // the focus from them
+            #[cfg(feature = "desktop")]
+            Key::Named(Named::Enter)
+                if matches!(self.dialog_pages.front(), Some(DialogPage::RunLauncher(_))) =>
+            {
+                self.update(Message::DialogCancel)
+            }
+            // These act on the window and on no file
+            _ => {
+                let window_action = self.key_binds.iter().find(|(key_bind, action)| {
+                    matches!(action, Action::WindowClose | Action::WindowNew)
+                        && key_bind.matches(modifiers, key, Some(&physical_key))
+                });
+                match window_action {
+                    Some((_, action)) => {
+                        let message = action.message(Some(self.tab_model.active()));
+                        self.update(message)
+                    }
+                    None => Task::none(),
+                }
+            }
+        }
     }
 
     fn push_dialog(&mut self, page: DialogPage, focus_id: Option<widget::Id>) -> Task<Message> {
@@ -4167,8 +4223,9 @@ impl Application for App {
             nav = nav.max_width(280);
         }
 
-        Some(Element::from(
+        Some(behind_message(
             nav.width(Length::Shrink).height(Length::Fill),
+            self.shown_message().is_some(),
         ))
     }
 
@@ -4952,16 +5009,6 @@ impl Application for App {
             }
             Message::Key(window_id, modifiers, key, physical_key, text) => {
                 if self.core.main_window_id() == Some(window_id) {
-                    // Enter must cancel this question even after a click beside its buttons took
-                    // the focus from them, and no key may move the focus to the files behind it
-                    #[cfg(feature = "desktop")]
-                    if matches!(self.dialog_pages.front(), Some(DialogPage::RunLauncher(_))) {
-                        return if key == Key::Named(cosmic::iced::keyboard::key::Named::Enter) {
-                            self.update(Message::DialogCancel)
-                        } else {
-                            Task::none()
-                        };
-                    }
                     let entity = self.tab_model.active();
                     for (key_bind, action) in &self.key_binds {
                         if key_bind.matches(modifiers, &key, Some(&physical_key)) {
@@ -5030,6 +5077,9 @@ impl Application for App {
                         }
                     }
                 }
+            }
+            Message::DialogKey(modifiers, key, physical_key) => {
+                return self.dialog_key(modifiers, &key, physical_key);
             }
             Message::MaybeExit => {
                 if self.core.main_window_id().is_none() && self.pending_operations.is_empty() {
@@ -6995,7 +7045,7 @@ impl Application for App {
                     .map(move |x| Message::TabMessage(Some(entity), x)),
             );
         }
-        let dialog_page = self.dialog_pages.front()?;
+        let dialog_page = self.shown_message()?;
 
         let cosmic_theme::Spacing {
             space_xxs, space_s, ..
@@ -7937,11 +7987,12 @@ impl Application for App {
                 ),
         };
         let dialog: Element<'_, Message> = dialog.into();
-        Some(match dialog_page {
+        let dialog = match dialog_page {
             // A long name can make this question taller than the window
             DialogPage::Replace { .. } => widget::scrollable(dialog).into(),
             _ => dialog,
-        })
+        };
+        Some(modal_keys(dialog, Message::DialogKey))
     }
 
     fn footer(&self) -> Option<Element<'_, Message>> {
@@ -8114,7 +8165,7 @@ impl Application for App {
             let entered = Rc::clone(&panes);
             let dropped = Rc::clone(&panes);
             tab_column = tab_column.push(
-                widget::container(
+                widget::container(behind_message(
                     widget::tab_bar::horizontal(self.tab_model.bar())
                         .button_height(32)
                         .button_spacing(space_xxs)
@@ -8135,7 +8186,8 @@ impl Application for App {
                             })
                         })
                         .drag_id(self.tab_drag_id),
-                )
+                    self.shown_message().is_some(),
+                ))
                 .width(Length::Fill)
                 .padding([0, space_s]),
             );
@@ -8543,6 +8595,9 @@ mod operation_queue_tests;
 
 #[cfg(test)]
 mod quit_tests;
+
+#[cfg(test)]
+mod open_message_tests;
 
 #[cfg(test)]
 mod extract_tests;

@@ -59,6 +59,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Keys pressed while a message or question is open no longer act on the window behind it,
+  whether the sidebar, the search box, the path bar or the files were used last. Enter used
+  to open the selected files or the clicked sidebar entry, starting programs, and Delete
+  used to move files to the Trash, for example at "Operations failed". Escape closes the
+  message, also in file dialogs, where it used to close the whole dialog or clear the
+  selection.
 - A network share or drive that has stopped answering no longer freezes the window. While the
   share is silent you can click, go to other folders, open menus and name dialogs, and cancel a
   copy that is stuck on it. A folder opens once its drive has answered; going elsewhere
