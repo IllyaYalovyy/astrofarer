@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Controller, OperationError, checkpoint};
+use super::{Controller, OperationError, checkpoint, quoted_names};
 use crate::fl;
 
 /// One entry of an archive being written.
@@ -176,17 +176,8 @@ pub(super) fn duplicate_entry<'a>(items: &'a [ArchiveItem], base: &Path) -> Opti
 
 /// Names the items at `paths`, or as many of them as `limit` allows and the number of the others.
 pub(super) fn name_list(paths: &[PathBuf], base: &Path, limit: usize) -> String {
-    let (named, others) = paths.split_at(paths.len().min(limit));
-    let names: Vec<_> = named
-        .iter()
-        .map(|path| format!("\"{}\"", name_in(path, base)))
-        .collect();
-    let names = names.join(", ");
-    if others.is_empty() {
-        names
-    } else {
-        fl!("names-and-others", names = names, others = others.len())
-    }
+    let names: Vec<_> = paths.iter().map(|path| name_in(path, base)).collect();
+    quoted_names(&names, limit)
 }
 
 /// Names the item at `path`, which could not be read because of `error`.

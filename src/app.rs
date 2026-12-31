@@ -53,6 +53,7 @@ use crate::config::{
     AppTheme, Config, Favorite, SavedSearch, State, TIME_CONFIG_ID, TabConfig, TimeConfig,
     TypeToSearch,
 };
+use crate::context_action::{failure_messages, with_line_breaks};
 use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
 use crate::folder_size;
 use crate::folder_watch::FolderWatch;
@@ -108,16 +109,16 @@ fn show_background_notification() {
     }
 }
 
-/// Shows `text` on the desktop until the user closes it, also after the process has ended. Returns
-/// once the desktop has it, so that the process may end right after.
+/// Shows `text` under `summary` on the desktop until the user closes it, also after the process has
+/// ended. Returns once the desktop has it, so that the process may end right after.
 #[cfg(not(test))]
-fn show_lasting_notification(text: String) {
+fn show_lasting_notification(summary: String, text: String) {
     #[cfg(feature = "notify")]
     {
         // Showing blocks, which the async runtime does not allow on this thread
         let shown = std::thread::spawn(move || {
             notify_rust::Notification::new()
-                .summary(&fl!("notification-finished"))
+                .summary(&summary)
                 .body(&text)
                 .timeout(notify_rust::Timeout::Never)
                 .show()
@@ -128,7 +129,7 @@ fn show_lasting_notification(text: String) {
         }
     }
     #[cfg(not(feature = "notify"))]
-    log::warn!("{text}");
+    log::warn!("{summary}: {text}");
 }
 
 #[cfg(test)]
@@ -139,7 +140,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn show_lasting_notification(text: String) {
+fn show_lasting_notification(_summary: String, text: String) {
     LASTING_NOTIFICATIONS.with_borrow_mut(|shown| shown.push(text));
 }
 
@@ -645,6 +646,8 @@ pub enum Message {
     ToggleFoldersFirst,
     ToggleShowHidden,
     Undo(usize),
+    /// A tool ended with an error, told by these messages
+    ToolFailed(Vec<String>),
     UndoTrash(widget::ToastId, Arc<[PathBuf]>, SystemTime),
     UndoTrashStart(Vec<TrashItem>, Vec<PathBuf>),
     WindowClose,
@@ -1344,13 +1347,39 @@ impl App {
             log::warn!("invalid context action index `{action}`");
             return Task::none();
         };
-        match preset.run(paths, folder) {
-            Ok(()) => Task::none(),
+        let (failed, failures) = mpsc::unbounded_channel();
+        let started = preset.run(paths, folder, &failed);
+        let watch = cosmic::Task::stream(failure_messages(preset.name.clone(), failures))
+            .map(|messages| cosmic::action::app(Message::ToolFailed(messages)));
+        match started {
+            Ok(()) => watch,
             Err(message) => {
                 log::warn!("{message}");
-                self.show_toast(message)
+                Task::batch([self.show_toast(message), watch])
             }
         }
+    }
+
+    /// Tells that a tool ended with an error. That can be long after its start, when the user looks
+    /// elsewhere, so the messages stay until they are closed.
+    fn show_tool_failures(&mut self, messages: Vec<String>) -> Task<Message> {
+        /// The toaster gives a text all the width it can use, which leaves none for the button
+        /// that closes the message. Lines of this length leave room in a window of 500 pixels.
+        const COLUMNS: usize = 60;
+
+        let window_open = self.core.main_window_id().is_some();
+        let mut tasks = Vec::new();
+        for message in messages {
+            log::warn!("{message}");
+            if window_open {
+                let toast = widget::toaster::Toast::new(with_line_breaks(&message, COLUMNS))
+                    .duration(Duration::MAX);
+                tasks.push(self.toasts.push(toast).map(cosmic::Action::App));
+            } else {
+                show_lasting_notification(fl!("notification-tool-failed"), message);
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn open_with_page(&self, path: PathBuf, mime: Mime) -> DialogPage {
@@ -2111,7 +2140,7 @@ impl App {
                         && !(op_sel_pending.not_archived.is_empty()
                             && op_sel_pending.not_restored.is_empty())
                     {
-                        show_lasting_notification(description);
+                        show_lasting_notification(fl!("notification-finished"), description);
                     } else {
                         commands.push(
                             self.toasts
@@ -6399,6 +6428,7 @@ impl Application for App {
                 }
             }
             Message::Undo(_id) => {}
+            Message::ToolFailed(messages) => return self.show_tool_failures(messages),
             Message::UndoTrash(id, recently_trashed, since) => {
                 self.toasts.remove(id);
 

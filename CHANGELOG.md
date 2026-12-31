@@ -38,6 +38,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [README](README.md#add-your-own-tools). They are the entries already offered in the context
   menu, which can now also use the current folder (`%d`), start in it, name a file more than
   once, and show a message when they cannot be started.
+- A message tells when a tool from the **Tools** or context menu ends with an error, such as an
+  encryption whose output file already exists. It names the tool, the files it failed for and
+  the error code, and stays until you close it.
 - With **Verify copied files** on, the operations panel shows how much of the current file has been
   compared with its original, as in `Verifying: 1.2 GB of 4.0 GB`.
 - HEIC and HEIF photos, as phones take them, have thumbnails and open in the gallery, upright and

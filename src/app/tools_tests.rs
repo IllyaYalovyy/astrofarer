@@ -54,9 +54,8 @@ fn save(ui: &mut Ui<'_>, name: &str) {
 }
 
 /// Clicks an entry of the Tools menu and applies what it sends. Returns nothing if the entry
-/// is off, or else the number of tasks it gave the window: closing a shown message is one,
-/// and the toaster draws that message where the widget search of the tests cannot see it.
-fn click_tool(app: &mut App, row: u8, render: &str) -> Option<usize> {
+/// is off, or else the task it gave the window.
+fn click_tool(app: &mut App, row: u8, render: &str) -> Option<Task<Message>> {
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
         Size::new(900.0, 400.0),
@@ -77,10 +76,28 @@ fn click_tool(app: &mut App, row: u8, render: &str) -> Option<usize> {
             )
         })
         .collect();
-    messages
-        .into_iter()
-        .map(|message| app.update(message).units())
-        .reduce(|a, b| a + b)
+    (!messages.is_empty())
+        .then(|| Task::batch(messages.into_iter().map(|message| app.update(message))))
+}
+
+/// The messages on screen, oldest first. The toaster draws them where the widget search of the
+/// tests cannot see them. Without the line breaks.
+fn toasts(app: &App) -> Vec<String> {
+    let shown = format!("{:?}", app.toasts).replace(['\u{2068}', '\u{2069}'], "");
+    let shown = shown.replace("\\u{2068}", "").replace("\\u{2069}", "");
+    shown
+        .split("message: \"")
+        .skip(1)
+        .map(|rest| rest.split("\", action: ").next().unwrap())
+        .map(|text| text.replace("\\n", "").replace("\\\"", "\""))
+        .collect()
+}
+
+/// Lets the tool that `task` watches end, and shows what the window is told about it.
+fn finish(app: &mut App, task: Option<Task<Message>>) {
+    for message in crate::ask::messages_of(task.expect("the tool ran")) {
+        let _ = app.update(message);
+    }
 }
 
 /// What a tool wrote to `path`, which it creates by renaming a finished file.
@@ -185,27 +202,24 @@ fn a_tool_that_crashes_or_cannot_start_leaves_the_app_running() {
     set_tools(&mut app, tools);
     select(&mut app, dir, &["a.txt"]);
 
-    // The first message to a tab also scrolls it to its top, which is a task
-    assert!(click_tool(&mut app, 0, "tools-failing").is_some());
-    wait_for(&ran);
-    assert_eq!(click_tool(&mut app, 0, "tools-failing"), Some(0));
+    app.core.set_main_window_id(Some(window::Id::unique()));
 
+    let crashed = click_tool(&mut app, 0, "tools-failing");
+    wait_for(&ran);
+    assert!(toasts(&app).is_empty());
+    finish(&mut app, crashed);
     for row in 1..4 {
-        assert_eq!(
-            click_tool(&mut app, row, "tools-failing"),
-            Some(1),
-            "row {row}"
-        );
+        assert!(click_tool(&mut app, row, "tools-failing").is_some());
     }
-    let paths = [dir.join("a.txt")];
-    let tools = &app.config.context_actions;
-    assert_eq!(tools[0].run(&paths, Some(dir)), Ok(()));
-    let message = tools[1].run(&paths, Some(dir)).unwrap_err();
-    assert!(message.contains("Missing"), "{message}");
-    assert!(message.contains("/nonexistent/tool"), "{message}");
-    assert!(message.contains("No such file"), "{message}");
-    assert!(tools[2].run(&paths, None).unwrap_err().contains("Quote"));
-    assert!(tools[3].run(&paths, None).unwrap_err().contains("Empty"));
+    assert_eq!(
+        toasts(&app),
+        [
+            "\"Crash\" failed: sh was stopped by signal 11",
+            "Couldn't run \"Missing\": /nonexistent/tool: No such file or directory (os error 2)",
+            "Couldn't run \"Quote\": check the quotes in echo 'open %f",
+            "\"Empty\" has no steps to run",
+        ]
+    );
 
     if std::env::var_os("KTASK_ARTIFACT_DIR").is_some() {
         let mut ui = iced_test::Simulator::with_size(
@@ -215,6 +229,126 @@ fn a_tool_that_crashes_or_cannot_start_leaves_the_app_running() {
         );
         save(&mut ui, "tools-cannot-start");
     }
+}
+
+/// A tool that ends with an error for files with "bad" in their name.
+fn refusing(name: &str) -> ContextActionPreset {
+    tool(name, &["sh -c 'case $1 in *bad*) exit 2;; esac' sh %f"])
+}
+
+#[test]
+fn a_tool_that_ends_with_an_error_is_told_with_the_files_it_failed_for() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let names = ["bad 1", "bad 2", "bad 3", "bad 4", "bad 5", "good"];
+    for name in names {
+        fs::write(dir.join(name), "").unwrap();
+    }
+    let mut app = app_in(dir);
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    let own_session = "sh -c 'set -- $(cat /proc/$$/stat); test $6 = $$'";
+    let tools = vec![
+        refusing("Encrypt"),
+        tool("All", &["sh -c 'exit 3' sh %F"]),
+        tool("Folder", &["true", "sh -c 'exit 4' sh %d"]),
+        tool("Half", &["false %f", "/nonexistent/tool"]),
+        tool("Session", &[own_session]),
+    ];
+    set_tools(&mut app, tools);
+
+    let mut told = |row, selected: &[&str]| {
+        select(&mut app, dir, selected);
+        let task = click_tool(&mut app, row, "tools-ending");
+        finish(&mut app, task);
+        let shown = toasts(&app);
+        app.toasts = widget::toaster::Toasts::new(Message::CloseToast);
+        shown
+    };
+    assert!(told(0, &["good"]).is_empty());
+    assert_eq!(
+        told(0, &["good", "bad 1"]),
+        ["\"Encrypt\" failed for \"bad 1\": sh ended with error code 2"]
+    );
+    let all = told(0, &names);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(
+        all[0].ends_with(" and 2 more: sh ended with error code 2"),
+        "{all:?}"
+    );
+    assert_eq!(
+        told(1, &["good", "bad 1"]),
+        ["\"All\" failed: sh ended with error code 3"]
+    );
+    assert_eq!(
+        told(2, &["good"]),
+        ["\"Folder\" failed: sh ended with error code 4"]
+    );
+    assert!(told(4, &[]).is_empty());
+
+    // The step that was started is watched although the next one cannot start. The first
+    // message goes away by itself, which `finish` waits for.
+    assert_eq!(
+        told(3, &["good"]),
+        ["\"Half\" failed for \"good\": false ended with error code 1"]
+    );
+}
+
+#[test]
+fn long_messages_are_broken_into_lines() {
+    use crate::context_action::with_line_breaks;
+
+    for (text, lines) in [
+        ("one two", "one two"),
+        ("one two three four", "one two \nthree four"),
+        ("a verylongfilename.txt", "a \nverylongfi\nlename.txt"),
+        ("exactly 10 ten", "exactly 10 \nten"),
+        ("報告書の一覧", "報告書の一\n覧"),
+    ] {
+        assert_eq!(with_line_breaks(text, 10), lines);
+    }
+}
+
+/// A program that stays open must not hold back that another one has failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_is_told_while_other_commands_go_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ended = dir.join("ended");
+    let wait = format!(
+        "sh -c 'while ! test -e \"$1\"; do sleep 0.01; done; exit 5' sh {}",
+        ended.display()
+    );
+    let mut app = app_in(dir);
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    set_tools(&mut app, vec![tool("Both", &[&wait, "false"])]);
+    let (tx, mut messages) = tokio::sync::mpsc::unbounded_channel();
+    super::operation_queue_tests::run(app.start_context_action(0, &[], None), &tx);
+
+    let _ = app.update(super::operation_queue_tests::next(&mut messages).await);
+    let first = "\"Both\" failed: false ended with error code 1";
+    assert_eq!(toasts(&app), [first]);
+    if std::env::var_os("KTASK_ARTIFACT_DIR").is_some() {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            Size::new(900.0, 400.0),
+            app.view(),
+        );
+        save(&mut ui, "tools-ended-with-error");
+    }
+
+    // Without a window the desktop shows it
+    app.core.set_main_window_id(None);
+    fs::write(&ended, "").unwrap();
+    let _ = app.update(super::operation_queue_tests::next(&mut messages).await);
+    assert_eq!(toasts(&app), [first]);
+    let shown = LASTING_NOTIFICATIONS.take();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(
+        shown[0].replace(['\u{2068}', '\u{2069}'], ""),
+        "\"Both\" failed: sh ended with error code 5"
+    );
 }
 
 #[test]

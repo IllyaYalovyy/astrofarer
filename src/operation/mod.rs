@@ -957,9 +957,20 @@ fn publish_staging_file(
     Err(discard_staging_file(staging, error))
 }
 
-/// How many items left out of an archive, or not restored from one, a short message names. History
-/// names all.
-const NAMES_IN_MESSAGE: usize = 3;
+/// How many items a short message names. History names all.
+pub(crate) const NAMES_IN_MESSAGE: usize = 3;
+
+/// Lists `names`, or as many of them as `limit` allows and the number of the others.
+pub(crate) fn quoted_names(names: &[String], limit: usize) -> String {
+    let (named, others) = names.split_at(names.len().min(limit));
+    let named: Vec<_> = named.iter().map(|name| format!("\"{name}\"")).collect();
+    let named = named.join(", ");
+    if others.is_empty() {
+        named
+    } else {
+        fl!("names-and-others", names = named, others = others.len())
+    }
+}
 
 /// Writes the archive of `items` into `file`, its staging file, and saves it to storage. A failure
 /// of that file is reported as one of the destination `to`; the sources are only read.

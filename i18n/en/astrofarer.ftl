@@ -17,6 +17,7 @@ home = Home
 networks = Networks
 notification-in-progress = File operations are in progress
 notification-finished = File operation finished
+notification-tool-failed = A tool failed
 trash = Trash
 recents = Recents
 undo = Undo
@@ -186,6 +187,10 @@ context-action-confirm-folder = This will run in the folder "{$folder}".
 context-action-no-steps = "{$name}" has no steps to run
 context-action-invalid-step = Couldn't run "{$name}": check the quotes in {$step}
 context-action-failed = Couldn't run "{$name}": {$program}: {$error}
+context-action-ended = "{$name}" failed: {$reason}
+context-action-ended-for = "{$name}" failed for {$items}: {$reason}
+context-action-exit-code = {$program} ended with error code {$code}
+context-action-stopped = {$program} was stopped by signal {$signal}
 run = Run
 
 ## Permanently delete Dialog

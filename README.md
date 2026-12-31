@@ -80,7 +80,10 @@ takes up changes when the file is saved, and closes a menu of the menu bar that 
 - Several `steps` start one after another without waiting for each other to finish. Put
   commands that depend on each other in a script.
 - Tools run on their own: they cannot take Astrofarer down and go on after it is closed. A
-  message tells when a tool cannot be started. What it prints is not shown.
+  message tells when a tool cannot be started. Another one tells when a command ends with an
+  error, that is with an exit code other than 0 or by a signal, and for which file; it stays
+  until you close it. What a tool prints is not shown, and once Astrofarer is closed nothing
+  tells of failures.
 - A file with a mistake is not used: a running window keeps the tools it has, and the next
   start shows none. `RUST_LOG=astrofarer=info astrofarer --no-daemon` prints the line and
   column of the mistake.

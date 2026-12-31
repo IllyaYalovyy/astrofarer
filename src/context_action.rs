@@ -1,11 +1,117 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
+use std::time::Duration;
 
+use cosmic::iced::futures::{Stream, stream};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::spawn_detached::spawn_detached;
+use crate::item::shown_name;
+use crate::operation::{NAMES_IN_MESSAGE, quoted_names};
+use crate::spawn_detached::spawn_in_own_session;
 use crate::{fl, mime_app};
+
+/// How long to wait for further failures after one. A tool runs for all selected files at once,
+/// and one message is to name all those it failed for.
+const GATHER_FAILURES: Duration = Duration::from_millis(500);
+
+/// A command of a tool that ended with an error.
+#[derive(Debug)]
+pub struct ToolFailure {
+    /// The name of the item it ran for, if it was given just one
+    item: Option<String>,
+    reason: String,
+}
+
+impl ToolFailure {
+    fn new(program: &str, item: Option<String>, status: ExitStatus) -> Option<Self> {
+        if status.success() {
+            return None;
+        }
+        let reason = match status.signal() {
+            Some(signal) => fl!(
+                "context-action-stopped",
+                program = program,
+                signal = signal.to_string()
+            ),
+            None => fl!(
+                "context-action-exit-code",
+                program = program,
+                code = status.code().unwrap_or_default().to_string()
+            ),
+        };
+        Some(Self { item, reason })
+    }
+}
+
+/// Waits for `child` on a thread of its own and tells `failures` if it ends with an error.
+fn watch(
+    mut child: Child,
+    program: String,
+    item: Option<String>,
+    failures: UnboundedSender<ToolFailure>,
+) {
+    let watcher = std::thread::Builder::new()
+        .name("tool".into())
+        .spawn(move || match child.wait() {
+            Ok(status) => {
+                if let Some(failure) = ToolFailure::new(&program, item, status) {
+                    let _ = failures.send(failure);
+                }
+            }
+            Err(err) => log::warn!("failed to wait for {program}: {err}"),
+        });
+    if let Err(err) = watcher {
+        log::warn!("failed to watch a tool: {err}");
+    }
+}
+
+/// The messages for the user about the tool called `name`, until all its commands have ended.
+pub fn failure_messages(
+    name: String,
+    failures: UnboundedReceiver<ToolFailure>,
+) -> impl Stream<Item = Vec<String>> {
+    stream::unfold((name, failures), |(name, mut failures)| async move {
+        let mut failed = vec![failures.recv().await?];
+        tokio::time::sleep(GATHER_FAILURES).await;
+        while let Ok(failure) = failures.try_recv() {
+            failed.push(failure);
+        }
+        Some((describe(&name, failed), (name, failures)))
+    })
+}
+
+/// One message for each reason, naming the items.
+fn describe(name: &str, failures: Vec<ToolFailure>) -> Vec<String> {
+    let mut reasons: Vec<(String, Vec<String>)> = Vec::new();
+    for ToolFailure { item, reason } in failures {
+        let known = reasons
+            .iter_mut()
+            .find(|(known, items)| *known == reason && items.is_empty() == item.is_none());
+        match known {
+            Some((_, items)) => items.extend(item),
+            None => reasons.push((reason, item.into_iter().collect())),
+        }
+    }
+    reasons
+        .into_iter()
+        .map(|(reason, items)| {
+            if items.is_empty() {
+                fl!("context-action-ended", name = name, reason = reason)
+            } else {
+                fl!(
+                    "context-action-ended-for",
+                    name = name,
+                    items = quoted_names(&items, NAMES_IN_MESSAGE),
+                    reason = reason
+                )
+            }
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ContextActionSelection {
@@ -27,23 +133,54 @@ pub struct ContextActionPreset {
     pub steps: Vec<String>,
 }
 
+/// `text` with line breaks, so that no line is wider than `columns` Latin letters. A long word is
+/// broken anywhere.
+pub fn with_line_breaks(text: &str, columns: usize) -> String {
+    // Chinese, Japanese and Korean letters take the room of two
+    let width_of = |char: char| if char < '\u{1100}' { 1 } else { 2 };
+    let mut lines = String::new();
+    let mut used = 0;
+    for word in text.split_inclusive(' ') {
+        let width: usize = word.trim_end().chars().map(width_of).sum();
+        if used > 0 && used + width > columns {
+            lines.push('\n');
+            used = 0;
+        }
+        for char in word.chars() {
+            if used + width_of(char) > columns && char != ' ' {
+                lines.push('\n');
+                used = 0;
+            }
+            lines.push(char);
+            used += width_of(char);
+        }
+    }
+    lines
+}
+
+/// The field codes that stand for the selected items.
+const ITEM_CODES: &[char] = &['f', 'F', 'u', 'U'];
+
+/// Whether `step` holds one of these field codes.
+fn step_uses(step: &str, codes: &[char]) -> bool {
+    let mut chars = step.chars();
+    while let Some(char) = chars.next() {
+        if char == '%' && chars.next().is_some_and(|code| codes.contains(&code)) {
+            return true;
+        }
+    }
+    false
+}
+
 impl ContextActionPreset {
     /// Whether a command holds one of these field codes.
     fn uses(&self, codes: &[char]) -> bool {
-        self.steps.iter().any(|step| {
-            let mut chars = step.chars();
-            while let Some(char) = chars.next() {
-                if char == '%' && chars.next().is_some_and(|code| codes.contains(&code)) {
-                    return true;
-                }
-            }
-            false
-        })
+        self.steps.iter().any(|step| step_uses(step, codes))
     }
 
     /// Whether the commands are given the selected items.
     pub fn uses_items(&self) -> bool {
-        self.uses(&['f', 'F', 'u', 'U'])
+        self.uses(ITEM_CODES)
     }
 
     /// Whether this can run on a selection of `selected` items, `selected_dir` of them
@@ -62,9 +199,15 @@ impl ContextActionPreset {
         }
     }
 
-    /// Starts the commands in `folder`, detached from Astrofarer. The error is a message for
-    /// the user.
-    pub fn run(&self, paths: &[PathBuf], folder: Option<&Path>) -> Result<(), String> {
+    /// Starts the commands in `folder`, so that they go on after Astrofarer has ended. The error is
+    /// a message for the user. Commands that end with an error later are sent to `failures`, also
+    /// when another one could not be started.
+    pub fn run(
+        &self,
+        paths: &[PathBuf],
+        folder: Option<&Path>,
+        failures: &UnboundedSender<ToolFailure>,
+    ) -> Result<(), String> {
         if self.steps.is_empty() {
             return Err(fl!("context-action-no-steps", name = self.name.as_str()));
         }
@@ -79,18 +222,22 @@ impl ContextActionPreset {
                     )
                 })?;
 
-            for mut command in commands {
+            let one_each = commands.len() == paths.len() && step_uses(step, ITEM_CODES);
+            for (index, mut command) in commands.into_iter().enumerate() {
                 if let Some(folder) = folder {
                     command.current_dir(folder);
                 }
-                spawn_detached(&mut command).map_err(|err| {
+                let program = command.get_program().to_string_lossy().into_owned();
+                let child = spawn_in_own_session(&mut command).map_err(|err| {
                     fl!(
                         "context-action-failed",
                         name = self.name.as_str(),
-                        program = command.get_program().to_string_lossy(),
+                        program = program.as_str(),
                         error = err.to_string()
                     )
                 })?;
+                let item = one_each.then(|| shown_name(&paths[index]));
+                watch(child, program, item, failures.clone());
             }
         }
         Ok(())

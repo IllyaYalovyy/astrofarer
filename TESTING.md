@@ -244,10 +244,14 @@ take a screenshot or recording of the panel and the footer for each case.
       lists the three tools. With nothing selected only Disk usage can be chosen; with a disposable file selected all
       can, and the chosen one gets that file. In split view the outlined pane's selection counts. Add a tool that
       crashes (`sh -c 'kill -SEGV $$'`) and one whose program does not exist while the window is open: both appear in
-      the menu, the second one shows a message, and the window goes on in both cases. In Trash all are grey.
+      the menu, each shows a message, and the window goes on in both cases. In Trash all are grey.
       Open Tools, then File, and each time let a script rewrite the file a few seconds later with more tools, fewer
       and none (`[]`): the menu closes, nothing crashes, and the menu bar shows the new tools. With a mistake in the
       file the menu bar stays as it is. Repeat in a window too narrow for the menu bar: it stays folded in its button.
+- [ ] Run the README's Encrypt twice on a disposable file: the first run shows nothing, the second a message with the
+      tool, the file and gpg's error code, which stays until it is closed. Run it on that file and two new ones: only
+      the first is named, and the others are encrypted. Start a tool that writes a file after 10 seconds
+      (`sh -c 'sleep 10; date > "$1/done"' sh %d`) and close Astrofarer: the file appears all the same.
 - [ ] Single-click to open setting takes effect.
 - [ ] Sorting options work.
 - [ ] List view: right-click the header, and View -> Columns: show and hide Modified, Created, Type, Size,
