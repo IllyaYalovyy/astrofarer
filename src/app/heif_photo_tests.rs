@@ -1,6 +1,7 @@
 //! HEIC, HEIF and AVIF images are shown upright on a desktop without a thumbnail helper for them.
 
 use super::*;
+use crate::config::IconSizes;
 use crate::config::ThumbCfg;
 use crate::item::ItemThumbnail;
 use crate::tab::tests::Subscriptions;

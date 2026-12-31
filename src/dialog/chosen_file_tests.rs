@@ -10,7 +10,8 @@ fn dialog(runtime: &Runtime, root: &Path, kind: DialogKind, pinned: &[&Path]) ->
         .iter()
         .map(|path| Favorite::Path(path.to_path_buf()))
         .collect();
-    app.update_nav_model();
+    let favorites = app.update_nav_model();
+    app.settle(favorites);
     let scan = app.rescan_tab(None);
     runtime.block_on(deliver_scan(&mut app, scan));
     app
@@ -23,14 +24,15 @@ fn save_dialog(runtime: &Runtime, root: &Path, pinned: &[&Path]) -> App {
     dialog(runtime, root, kind, pinned)
 }
 
-fn click_pinned(app: &mut App, path: &Path) -> Task<Message> {
+fn click_pinned(app: &mut App, path: &Path) {
     let location = Location::Path(path.to_path_buf());
     let entity = app
         .nav_model
         .iter()
         .find(|&entity| app.nav_model.data::<Location>(entity) == Some(&location))
         .unwrap();
-    app.on_nav_select(entity)
+    let task = app.on_nav_select(entity);
+    app.settle(task);
 }
 
 fn click(app: &mut App, path: &Path) {
@@ -44,7 +46,7 @@ fn double_click(app: &mut App, path: &Path) {
     click(app, path);
     let i = row(app, path);
     let _ = app.update(Message::TabMessage(tab::Message::Click(Some(i))));
-    let _ = app.update(Message::TabMessage(tab::Message::DoubleClick(Some(i))));
+    app.update_and_settle(Message::TabMessage(tab::Message::DoubleClick(Some(i))));
 }
 
 fn row(app: &App, path: &Path) -> usize {
@@ -122,9 +124,9 @@ fn a_pinned_file_is_what_an_open_dialog_returns() {
             if select_first {
                 click(&mut app, &root.join("shown.txt"));
             }
-            let _ = click_pinned(&mut app, &gone);
+            click_pinned(&mut app, &gone);
             assert_eq!(returned(&app), None);
-            let _ = click_pinned(&mut app, &report);
+            click_pinned(&mut app, &report);
             assert_eq!(returned(&app), Some([report.clone()].as_slice()));
         }
     }
@@ -144,7 +146,7 @@ fn a_pinned_file_does_nothing_where_a_folder_is_chosen() {
             }
             let location = app.tab.location.clone();
             for pinned in [&report, &gone] {
-                let _ = click_pinned(&mut app, pinned);
+                click_pinned(&mut app, pinned);
                 assert_eq!(returned(&app), None);
                 assert_eq!(app.tab.location, location);
             }
@@ -165,8 +167,7 @@ fn a_pinned_file_fills_in_a_save_dialog_and_waits_for_save() {
     let _runtime = runtime.enter();
     let (_temp, root, report) = fixture();
     let mut app = save_dialog(&runtime, &root, &[&report]);
-    let scan = click_pinned(&mut app, &report);
-    runtime.block_on(deliver_scan(&mut app, scan));
+    click_pinned(&mut app, &report);
     assert_eq!(
         app.tab.location,
         Location::Path(root.join("sub")).normalize()
@@ -176,7 +177,7 @@ fn a_pinned_file_fills_in_a_save_dialog_and_waits_for_save() {
     assert_eq!(returned(&app), None);
     assert!(app.dialog_pages.is_empty());
 
-    let _ = app.update(Message::Save);
+    app.update_and_settle(Message::Save);
     confirm_replacing(&mut app, &report);
 }
 
@@ -199,7 +200,7 @@ fn saving_over_a_search_result_asks_about_that_file_and_returns_it() {
                 click(&mut app, &report);
                 assert_eq!(returned(&app), None);
                 assert!(app.dialog_pages.is_empty());
-                let _ = app.update(Message::Save);
+                app.update_and_settle(Message::Save);
             }
             assert_eq!(name_field(&app), "report.txt");
             confirm_replacing(&mut app, &report);
@@ -223,7 +224,7 @@ fn a_file_whose_name_is_not_unicode_is_returned_and_saved_over_as_itself() {
 
     let mut app = dialog(&runtime, &root, DialogKind::OpenFile, &[]);
     click(&mut app, &chosen);
-    let _ = app.update(Message::Open);
+    app.update_and_settle(Message::Open);
     assert_eq!(returned(&app), Some([chosen.clone()].as_slice()));
 
     let mut app = save_dialog(&runtime, &root, &[]);
@@ -233,7 +234,7 @@ fn a_file_whose_name_is_not_unicode_is_returned_and_saved_over_as_itself() {
     let scan = app.rescan_tab(None);
     runtime.block_on(deliver_scan(&mut app, scan));
     assert_eq!(selected(&app), std::slice::from_ref(&chosen));
-    let _ = app.update(Message::Save);
+    app.update_and_settle(Message::Save);
     confirm_replacing(&mut app, &chosen);
 }
 
@@ -252,10 +253,10 @@ fn a_pinned_file_of_another_type_is_not_returned() {
         }];
         let scan = app.update(Message::Filter(0));
         runtime.block_on(deliver_scan(&mut app, scan));
-        let _ = click_pinned(&mut app, &report);
+        click_pinned(&mut app, &report);
         assert_eq!(returned(&app), None);
         assert_eq!(app.tab.location.path_opt(), Some(&root));
-        let _ = click_pinned(&mut app, &pdf);
+        click_pinned(&mut app, &pdf);
         assert_eq!(returned(&app), Some([pdf.clone()].as_slice()));
     }
 }
@@ -329,7 +330,7 @@ fn a_picked_result_counts_until_the_name_is_typed_or_a_folder_is_shown() {
     search(&runtime, &mut app, "repo");
     click(&mut app, &report);
     search(&runtime, &mut app, "report");
-    let _ = app.update(Message::Save);
+    app.update_and_settle(Message::Save);
     confirm_replacing(&mut app, &report);
 
     let mut app = save_dialog(&runtime, &root, &[]);
@@ -337,7 +338,7 @@ fn a_picked_result_counts_until_the_name_is_typed_or_a_folder_is_shown() {
     click(&mut app, &report);
     let _ = app.update(Message::Filename("report.txt".into()));
     assert!(selected(&app).is_empty());
-    let _ = app.update(Message::Save);
+    app.update_and_settle(Message::Save);
     assert_eq!(returned(&app), Some([in_root.clone()].as_slice()));
 
     let mut app = save_dialog(&runtime, &root, &[]);
@@ -345,7 +346,7 @@ fn a_picked_result_counts_until_the_name_is_typed_or_a_folder_is_shown() {
     click(&mut app, &report);
     let scan = app.update(Message::SearchClear);
     runtime.block_on(deliver_scan(&mut app, scan));
-    let _ = app.update(Message::Save);
+    app.update_and_settle(Message::Save);
     assert_eq!(returned(&app), Some([in_root].as_slice()));
 }
 
@@ -356,7 +357,7 @@ fn replace_returns_the_path_it_asked_about() {
     let (_temp, root, _) = fixture();
     let mut app = save_dialog(&runtime, &root, &[]);
     let _ = app.update(Message::Filename("shown.txt".into()));
-    let _ = app.update(Message::Save);
+    app.update_and_settle(Message::Save);
     let _ = app.update(Message::Filename("other.txt".into()));
     app.tab
         .change_location(&Location::Path(root.join("sub")), None);
@@ -409,6 +410,70 @@ fn a_file_row_does_nothing_where_a_folder_is_chosen() {
 }
 
 #[test]
+fn a_link_to_a_folder_found_by_search_is_a_folder() {
+    let runtime = Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let (_temp, root, report) = fixture();
+    let folder = root.join("target");
+    fs::create_dir(&folder).unwrap();
+    let (link, file_link) = (root.join("linked"), root.join("linked.txt"));
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    std::os::unix::fs::symlink(&report, &file_link).unwrap();
+    let find = |kind: DialogKind, chosen: &[&PathBuf]| {
+        let mut app = dialog(&runtime, &root, kind, &[]);
+        search(&runtime, &mut app, "linked");
+        app.tab
+            .select_paths(chosen.iter().copied().cloned().collect());
+        assert_eq!(selected(&app).len(), chosen.len());
+        app
+    };
+
+    let mut app = find(DialogKind::OpenFolder, &[&link]);
+    app.update_and_settle(Message::Open);
+    assert_eq!(returned(&app), Some([link.clone()].as_slice()));
+
+    let mut app = find(DialogKind::OpenFile, &[&link]);
+    app.update_and_settle(Message::Open);
+    assert_eq!(returned(&app), None);
+    assert_eq!(app.tab.location, Location::Path(folder.clone()));
+
+    let mut app = find(DialogKind::OpenFile, &[]);
+    double_click(&mut app, &link);
+    assert_eq!(returned(&app), None);
+    assert_eq!(app.tab.location, Location::Path(folder.clone()));
+
+    let mut app = find(DialogKind::OpenMultipleFiles, &[&link, &file_link]);
+    app.update_and_settle(Message::Open);
+    assert_eq!(returned(&app), None);
+
+    let mut app = find(DialogKind::OpenFile, &[&file_link]);
+    app.update_and_settle(Message::Open);
+    assert_eq!(returned(&app), Some([file_link.clone()].as_slice()));
+
+    // The answer comes after something else was chosen
+    let mut app = find(DialogKind::OpenFolder, &[&link]);
+    let late = app.update(Message::Open);
+    app.tab.select_paths(vec![file_link.clone()]);
+    app.settle(late);
+    assert_eq!(returned(&app), None);
+
+    // Only a link to a file gives the name to save as
+    for (chosen, name) in [(&link, "new.txt"), (&file_link, "linked.txt")] {
+        let kind = DialogKind::SaveFile {
+            filename: "new.txt".into(),
+        };
+        let mut app = find(kind, &[]);
+        let i = row(&app, chosen);
+        app.update_and_settle(Message::TabMessage(tab::Message::Click(Some(i))));
+        assert_eq!(name_field(&app), name);
+        assert_eq!(selected(&app), std::slice::from_ref(chosen));
+        app.update_and_settle(Message::OpenItemLocation);
+        assert_eq!(name_field(&app), name);
+        assert_eq!(app.tab.location, Location::Path(root.clone()));
+    }
+}
+
+#[test]
 fn a_long_name_without_spaces_wraps_when_save_asks_to_replace() {
     let runtime = Runtime::new().unwrap();
     let _runtime = runtime.enter();
@@ -420,7 +485,7 @@ fn a_long_name_without_spaces_wraps_when_save_asks_to_replace() {
         filename: name.clone(),
     };
     let mut app = dialog(&runtime, &root, kind, &[]);
-    let _ = app.update(Message::Save);
+    app.update_and_settle(Message::Save);
     {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),

@@ -7,7 +7,7 @@ use std::io::Read;
 
 /// The app showing `dir`, without a settings store. Needs an entered tokio runtime.
 pub(super) fn app_in(dir: &Path) -> App {
-    let (app, _) = App::init(
+    let (mut app, _) = App::init(
         Core::default(),
         Flags {
             config_handler: None,
@@ -18,6 +18,7 @@ pub(super) fn app_in(dir: &Path) -> App {
             uris: Vec::new(),
         },
     );
+    let _ = app.answer();
     app
 }
 
@@ -100,7 +101,7 @@ fn the_chosen_compression_level_reaches_the_operation() {
         *chosen_level = level;
         let _ = app.update(Message::DialogUpdate(page));
         let id = app.pending_operation_id;
-        let _queued = app.update(Message::DialogComplete);
+        let _queued = app.update_and_answer(Message::DialogComplete);
         let (operation, _controller) = app.pending_operations.remove(&id).unwrap();
         let Operation::Compress {
             archive_type: queued_type,
@@ -195,7 +196,7 @@ fn the_chosen_thread_limit_reaches_the_zstd_writer() {
         *threads = CompressionThreads::new(count);
         let _ = app.update(Message::DialogUpdate(page));
         let id = app.pending_operation_id;
-        let _queued = app.update(Message::DialogComplete);
+        let _queued = app.update_and_answer(Message::DialogComplete);
         let (operation, controller) = app.pending_operations.remove(&id).unwrap();
         let Operation::Compress { threads, .. } = &operation else {
             panic!("not a compression: {operation:?}");
@@ -387,7 +388,7 @@ fn a_zip_password_must_be_confirmed_and_then_opens_the_archive() {
         "{sent:?}"
     );
     // The unrun task owns the primary controller: dropping it would cancel the operation
-    let _queued: Vec<_> = sent.into_iter().map(|m| app.update(m)).collect();
+    let _queued: Vec<_> = sent.into_iter().map(|m| app.update_and_answer(m)).collect();
     let (operation, controller) = app.pending_operations[&id].clone();
     assert!(!format!("{operation:?}").contains(ZIP_PASSWORD));
     let (tx, _rx) = mpsc::channel(1);
@@ -484,7 +485,7 @@ fn a_selected_folder_is_archived_under_its_whole_name() {
         }
         let id = app.pending_operation_id;
         // The unrun task owns the primary controller: dropping it would cancel the operation
-        let _queued = app.update(Message::DialogComplete);
+        let _queued = app.update_and_answer(Message::DialogComplete);
         let (operation, controller) = app.pending_operations[&id].clone();
         let (tx, _rx) = mpsc::channel(1);
         compio::runtime::Runtime::new()
@@ -585,7 +586,13 @@ fn disconnect_while_compressing_is_shown_with_the_stage_and_leftover() {
 /// error back to the app, then draws the dialog the user is left with. Saved to
 /// `KTASK_ARTIFACT_DIR` as `render` when set; use `ICED_TEST_BACKEND=tiny-skia`.
 fn fail_to_compress(app: &mut App, dir: &Path, paths: &[PathBuf], render: &str) -> String {
-    let _ = app.update(Message::DialogPush(
+    offer_to_compress(app, dir, paths);
+    confirm_and_fail(app, render)
+}
+
+/// Opens the "Create archive" dialog with a name that nothing has.
+fn offer_to_compress(app: &mut App, dir: &Path, paths: &[PathBuf]) {
+    let _ = app.update_and_answer(Message::DialogPush(
         DialogPage::Compress {
             paths: paths.into(),
             to: dir.to_path_buf(),
@@ -598,6 +605,9 @@ fn fail_to_compress(app: &mut App, dir: &Path, paths: &[PathBuf], render: &str) 
         },
         None,
     ));
+}
+
+fn confirm_and_fail(app: &mut App, render: &str) -> String {
     let id = app.pending_operation_id;
     // The unrun task owns the primary controller: dropping it would cancel the operation
     let _queued = app.update(Message::DialogComplete);
@@ -662,8 +672,9 @@ fn collisions_reach_the_failure_dialog_and_keep_existing_files() {
     assert!(!dir.join("photos.zip").exists());
 
     // The name was free when the dialog offered "Create" and is taken by now.
+    offer_to_compress(&mut app, dir, &[photos]);
     fs::write(dir.join("photos.zip"), "keep me").unwrap();
-    let body = fail_to_compress(&mut app, dir, &[photos], "compress-existing-output.png");
+    let body = confirm_and_fail(&mut app, "compress-existing-output.png");
     assert_eq!(
         body,
         "Couldn't compress \"photos\"\n\
@@ -725,7 +736,7 @@ fn history_names_every_socket_and_device_left_out() {
     compress(&mut app, &dir, "settings");
     let id = app.pending_operation_id;
     // The unrun task owns the primary controller: dropping it would cancel the operation
-    let _queued = app.update(Message::DialogComplete);
+    let _queued = app.update_and_answer(Message::DialogComplete);
     let (operation, controller) = app.pending_operations[&id].clone();
     let (tx, _rx) = mpsc::channel(1);
     let done = compio::runtime::Runtime::new()

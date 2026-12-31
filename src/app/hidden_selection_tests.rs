@@ -51,7 +51,9 @@ impl Window {
     /// Sends `message` to the tab and delivers the folder scan it starts.
     fn send(&mut self, message: tab::Message) {
         let _runtime = self.runtime.enter();
-        let task = self.app.update(Message::TabMessage(None, message));
+        let task = self
+            .app
+            .update_and_answer(Message::TabMessage(None, message));
         let Some(mut actions) = cosmic::iced::runtime::task::into_stream(task) else {
             return;
         };

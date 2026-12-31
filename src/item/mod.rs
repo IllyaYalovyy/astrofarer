@@ -23,8 +23,8 @@ use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
 use crate::scan::MatchingLine;
 use crate::tab::{
-    MODE_NAMES, MODE_SHIFT_GROUP, MODE_SHIFT_OTHER, MODE_SHIFT_USER, Message, THUMBNAIL_SIZE,
-    get_mode_part, set_mode_part, text_editor_class,
+    MODE_NAMES, MODE_SHIFT_GROUP, MODE_SHIFT_OTHER, MODE_SHIFT_USER, Message, Properties,
+    THUMBNAIL_SIZE, get_mode_part, set_mode_part, text_editor_class,
 };
 use crate::trash::{TrashItem, TrashItemSize, item_from_trash_entry};
 use crate::type_filter::TypeFilter;
@@ -134,30 +134,24 @@ pub fn folder_icon_symbolic(path: &PathBuf, icon_size: u16) -> widget::icon::Han
     .handle()
 }
 
-pub fn folder_name<P: AsRef<Path>>(path: P) -> (String, bool) {
-    let path = path.as_ref();
-    let mut found_home = false;
-    let name = match path.file_name() {
-        Some(name) => {
-            if path == crate::home_dir() {
-                found_home = true;
-                fl!("home")
-            } else {
-                let name = name.to_string_lossy();
-                match fs::metadata(path) {
-                    Ok(metadata) => {
-                        let is_gvfs = FsKind::new(&metadata) == FsKind::Gvfs;
-                        display_name_for_file(path, &name, is_gvfs, false)
-                    }
-                    Err(_) => name.into_owned(),
-                }
-            }
-        }
-        None => {
-            fl!("filesystem")
-        }
-    };
-    (name, found_home)
+/// The name of a folder as far as its path tells.
+pub(crate) fn plain_folder_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(_) if path == crate::home_dir() => fl!("home"),
+        Some(name) => Item::display_name(&name.to_string_lossy()),
+        None => fl!("filesystem"),
+    }
+}
+
+/// The name of a folder. Asks the drive, as some servers display another name than the path has.
+pub(crate) fn folder_name(path: &Path) -> String {
+    if path != crate::home_dir()
+        && let Some(name) = path.file_name()
+        && fs::metadata(path).is_ok_and(|metadata| FsKind::new(&metadata) == FsKind::Gvfs)
+    {
+        return display_name_for_file(path, &name.to_string_lossy(), true, false);
+    }
+    plain_folder_name(path)
 }
 
 #[cfg(not(feature = "desktop"))]
@@ -751,11 +745,10 @@ impl Item {
         self.mime.type_() == mime::IMAGE || self.mime.type_() == mime::TEXT
     }
 
+    /// The metadata as listed, which GVfs drives do not tell in full.
     pub fn file_metadata(&self) -> Option<Metadata> {
         match &self.metadata {
             ItemMetadata::Path { metadata, .. } => Some(metadata.clone()),
-            #[cfg(feature = "gvfs")]
-            ItemMetadata::GvfsPath { .. } => self.path_opt().and_then(|p| fs::metadata(p).ok()),
             _ => None,
         }
     }
@@ -817,6 +810,7 @@ impl Item {
         military_time: bool,
         dir_size: Option<&DirSize>,
         file_details: Option<&FileDetails>,
+        properties: Option<&Properties>,
     ) -> Element<'a, Message> {
         let cosmic_theme::Spacing {
             space_xxxs,
@@ -865,7 +859,8 @@ impl Item {
             }
         }
 
-        if let Some(metadata) = self.file_metadata() {
+        let metadata_opt = Properties::metadata_of(self, properties);
+        if let Some(metadata) = &metadata_opt {
             if metadata.is_dir() {
                 if let Some(children) = self.metadata.children_count() {
                     details = details.push(widget::text::body(fl!("items", items = children)));
@@ -924,9 +919,8 @@ impl Item {
 
                 let mode = metadata.mode();
 
-                let user_name = uzers::get_user_by_uid(metadata.uid())
-                    .and_then(|user| user.name().to_str().map(ToOwned::to_owned))
-                    .unwrap_or_default();
+                let names = properties.map(|names| (names.owner.clone(), names.group.clone()));
+                let (user_name, group_name) = names.unwrap_or_default();
                 let user_path = path.clone();
                 settings.push(
                     widget::settings::item::builder(user_name)
@@ -947,9 +941,6 @@ impl Item {
                         )),
                 );
 
-                let group_name = uzers::get_group_by_gid(metadata.gid())
-                    .and_then(|group| group.name().to_str().map(ToOwned::to_owned))
-                    .unwrap_or_default();
                 let group_path = path.clone();
                 settings.push(
                     widget::settings::item::builder(group_name)
@@ -996,7 +987,7 @@ impl Item {
             column = column.push(widget::column::with_children(lines).spacing(space_xxxs));
         }
 
-        if let Some(metadata) = self.file_metadata()
+        if let Some(metadata) = metadata_opt
             && !metadata.is_dir()
             && let Some(path) = self.path_opt()
         {

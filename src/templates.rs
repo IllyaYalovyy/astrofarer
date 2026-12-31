@@ -23,29 +23,45 @@ enum Entry {
     Folder { label: String, entries: Vec<Self> },
 }
 
-/// The templates offered, read again whenever a menu may be about to open.
+/// The templates offered. They are read again when a window gains the focus and on a right click.
 #[derive(Debug, Default)]
 pub struct Templates {
     /// Changes with the list, so that an entry of a menu built from an older list does nothing
     generation: u32,
+    list: TemplateList,
+}
+
+/// The templates in a folder.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TemplateList {
     paths: Vec<PathBuf>,
     entries: Vec<Entry>,
+}
+
+impl TemplateList {
+    fn in_dir(dir: Option<&Path>) -> Self {
+        let mut paths = Vec::new();
+        let entries = dir.map_or_else(Vec::new, |dir| scan(dir, 0, &mut paths));
+        Self { paths, entries }
+    }
 }
 
 /// For views that offer no templates, such as the file chooser
 pub static NO_TEMPLATES: Templates = Templates {
     generation: 0,
-    paths: Vec::new(),
-    entries: Vec::new(),
+    list: TemplateList {
+        paths: Vec::new(),
+        entries: Vec::new(),
+    },
 };
 
 impl Templates {
-    /// Reads the configured Templates directory again.
-    pub fn refresh(&mut self) {
+    /// Reads the configured Templates directory. The answer goes to [`Self::replace`].
+    pub fn read() -> TemplateList {
         let home = dirs::home_dir();
         // xdg-user-dirs disables a directory by pointing it at home
         let dir = dirs::template_dir().filter(|dir| Some(dir) != home.as_ref());
-        self.load(dir.as_deref());
+        TemplateList::in_dir(dir.as_deref())
     }
 
     /// The templates in `dir`.
@@ -59,25 +75,28 @@ impl Templates {
     /// What the menu entry for `path` chooses.
     #[cfg(test)]
     pub(crate) fn action_for(&self, path: &Path) -> Option<Action> {
-        let index = self.paths.iter().position(|known| known == path)?;
+        let index = self.list.paths.iter().position(|known| known == path)?;
         Some(Action::NewFromTemplate(self.generation, index))
     }
 
     /// Reads the templates in `dir`, or none.
+    #[cfg(test)]
     pub(crate) fn load(&mut self, dir: Option<&Path>) {
-        let mut paths = Vec::new();
-        let entries = dir.map_or_else(Vec::new, |dir| scan(dir, 0, &mut paths));
-        if paths != self.paths || entries != self.entries {
+        self.replace(TemplateList::in_dir(dir));
+    }
+
+    /// Offers `list`.
+    pub(crate) fn replace(&mut self, list: TemplateList) {
+        if list != self.list {
             self.generation = self.generation.wrapping_add(1);
-            self.paths = paths;
-            self.entries = entries;
+            self.list = list;
         }
     }
 
     /// The template an entry of the current menu stands for.
     pub fn get(&self, generation: u32, index: usize) -> Option<&Path> {
         if generation == self.generation {
-            self.paths.get(index).map(PathBuf::as_path)
+            self.list.paths.get(index).map(PathBuf::as_path)
         } else {
             None
         }
@@ -88,8 +107,9 @@ impl Templates {
         &self,
         action: impl Fn(Action) -> A + Copy,
     ) -> Option<menu::Item<A, String>> {
-        (!self.entries.is_empty())
-            .then(|| menu::Item::Folder(fl!("new-document"), self.items(&self.entries, action)))
+        (!self.list.entries.is_empty()).then(|| {
+            menu::Item::Folder(fl!("new-document"), self.items(&self.list.entries, action))
+        })
     }
 
     fn items<A: MenuAction>(
@@ -223,7 +243,7 @@ mod tests {
         let mut templates = Templates::default();
         templates.load(Some(dir));
         assert_eq!(
-            labels(&templates.entries),
+            labels(&templates.list.entries),
             [
                 "Office [Sheet]",
                 "Linked",
@@ -234,7 +254,11 @@ mod tests {
             ]
         );
         let index_of = |templates: &Templates, name: &str| {
-            templates.paths.iter().position(|path| path.ends_with(name))
+            templates
+                .list
+                .paths
+                .iter()
+                .position(|path| path.ends_with(name))
         };
         let generation = templates.generation;
         let sheet = index_of(&templates, "Sheet.ods").expect("a sheet template");
@@ -264,9 +288,9 @@ mod tests {
     fn no_directory_offers_nothing() {
         let mut templates = Templates::default();
         templates.load(Some(Path::new("/nonexistent/templates")));
-        assert!(templates.entries.is_empty());
+        assert!(templates.list.entries.is_empty());
         templates.load(None);
-        assert!(templates.entries.is_empty());
+        assert!(templates.list.entries.is_empty());
         assert!(templates.menu_item(|action| action).is_none());
     }
 }

@@ -94,7 +94,7 @@ impl Fixture {
         )
         .0;
         // The running app highlights the open folder once its first tab has loaded
-        app.update_nav_model();
+        let _ = app.update_nav_model();
         app
     }
 }
@@ -261,7 +261,7 @@ fn dragging_a_favorite_saves_the_order_which_survives_a_restart() {
     assert_eq!(tab.location, Location::Path(fixture.path("alpha")));
 
     // The moved items are what a rebuilt sidebar shows
-    app.update_nav_model();
+    let _ = app.update_nav_model();
     assert_eq!(row_names(&app), expected);
     assert_eq!(row_names(&fixture.start("alpha")), expected);
 }
@@ -622,7 +622,7 @@ fn trash_sidebar_uses_deferred_state() {
         request: monitor_request,
         result: Err("count temporarily unavailable".into()),
     });
-    app.update_nav_model();
+    let _ = app.update_nav_model();
     assert_sidebar(&app, "user-trash-full-symbolic", true);
     render_trash_menu(&app, "sidebar-trash-full-menu");
 
@@ -735,7 +735,7 @@ fn a_favorite_opens_in_the_pane_beside_the_focused_one() {
             entries.iter().any(|&(_, a)| a == action),
             "{row}: {entries:?}"
         );
-        let _ = app.update(Message::NavMenuAction(action));
+        let _ = app.update_and_answer(Message::NavMenuAction(action));
     };
 
     choose(&mut app, "bravo");
@@ -952,9 +952,9 @@ fn in_split_view_files_go_into_the_favorite_and_resting_opens_it_in_the_focused_
     let fixture = Fixture::new();
     let mut app = fixture.start("alpha");
     let _runtime = fixture.runtime.enter();
-    let _ = app.update(Message::SplitToggle);
+    let _ = app.update_and_answer(Message::SplitToggle);
     let [left, right] = app.split_panes().expect("split view is on").panes;
-    let _ = app.update(Message::TabMessage(
+    let _ = app.update_and_answer(Message::TabMessage(
         Some(right),
         tab::Message::Location(Location::Path(fixture.path("echo"))),
     ));
@@ -988,7 +988,7 @@ fn in_split_view_files_go_into_the_favorite_and_resting_opens_it_in_the_focused_
     let _ = app.update(Message::DndEnterNav(entity(&app, "bravo")));
     let (hovered, since) = app.nav_dnd_hover.clone().expect("the favorite is hovered");
     app.nav_dnd_hover = Some((hovered.clone(), since.checked_sub(HOVER_DURATION).unwrap()));
-    let _ = app.update(Message::DndHoverLocTimeout(hovered));
+    let _ = app.update_and_answer(Message::DndHoverLocTimeout(hovered));
     assert_eq!(location(&app, right), Location::Path(fixture.path("bravo")));
     assert_eq!(location(&app, left), Location::Path(fixture.path("alpha")));
     assert!(app.tab_model.is_active(right));
@@ -1230,6 +1230,7 @@ fn open_row(app: &mut App, name: &str) {
         .collect();
     assert_eq!(selected, [entity(app, name)]);
     let _ = app.on_nav_select(selected[0]);
+    let _ = app.answer();
 }
 
 /// The search shown in the active tab, and the start of its run.

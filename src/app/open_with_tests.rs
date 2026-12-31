@@ -97,7 +97,7 @@ mod close {
             return;
         };
         let launches = Cell::new(0);
-        let outcome = close_open_with(&mut cache(), page(true), OpenWithClose::Cancel, |_| {
+        let outcome = close_open_with(&cache(), page(true), OpenWithClose::Cancel, |_| {
             launches.set(launches.get() + 1);
             Ok(())
         });
@@ -114,12 +114,12 @@ mod close {
         };
         let launches = Cell::new(0);
         let (path, app, result) =
-            close_open_with(&mut cache(), page(true), OpenWithClose::Open, |_| {
+            close_open_with(&cache(), page(true), OpenWithClose::Open, |_| {
                 launches.set(launches.get() + 1);
                 Ok(())
             })
             .expect("an application was selected");
-        assert!(result.is_ok());
+        MimeAppCache::save_default(&result.unwrap().expect("a default to save"), &app.id);
         assert_eq!(
             (path, app.id.as_str()),
             (PathBuf::from("picture.png"), "viewer-two")
@@ -135,11 +135,11 @@ mod close {
             return;
         };
         let (_, _, result) =
-            close_open_with(&mut cache(), page(false), OpenWithClose::Open, |_| Ok(())).unwrap();
-        assert!(result.is_ok());
+            close_open_with(&cache(), page(false), OpenWithClose::Open, |_| Ok(())).unwrap();
+        assert_eq!(result.unwrap(), None);
         assert_eq!(sandbox.list(), SEED);
 
-        let (_, _, result) = close_open_with(&mut cache(), page(true), OpenWithClose::Open, |_| {
+        let (_, _, result) = close_open_with(&cache(), page(true), OpenWithClose::Open, |_| {
             Err(std::io::Error::other("no such program"))
         })
         .unwrap();

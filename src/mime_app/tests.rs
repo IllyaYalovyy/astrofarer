@@ -324,8 +324,18 @@ mod open_with {
         MimeApp::for_test("viewer-two", "Viewer Two", &[])
     }
 
-    fn cache() -> MimeAppCache {
-        MimeAppCache::for_test(Vec::new())
+    /// Launches `app` as the "Open with" dialog does, then saves what it says to save.
+    fn open_with(
+        app: &MimeApp,
+        mime: &Mime,
+        path: &Path,
+        make_default: bool,
+        spawn: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(mime) = app.open(mime, path, make_default, spawn)? {
+            MimeAppCache::save_default(&mime, &app.id);
+        }
+        Ok(())
     }
 
     fn png() -> Mime {
@@ -345,13 +355,12 @@ mod open_with {
             return;
         };
         let launched = Cell::new(false);
-        cache()
-            .open_with(&app(), &png(), Path::new("a.png"), true, |command| {
-                assert_eq!(command.get_program(), "/usr/bin/viewer-two");
-                launched.set(true);
-                Ok(())
-            })
-            .unwrap();
+        open_with(&app(), &png(), Path::new("a.png"), true, |command| {
+            assert_eq!(command.get_program(), "/usr/bin/viewer-two");
+            launched.set(true);
+            Ok(())
+        })
+        .unwrap();
         assert!(launched.get());
         let list = sandbox.list();
         assert!(list.contains("image/png=viewer-two.desktop"), "{list}");
@@ -366,9 +375,7 @@ mod open_with {
         let Some(sandbox) = Sandbox::new() else {
             return;
         };
-        cache()
-            .open_with(&app(), &png(), Path::new("a.png"), false, |_| Ok(()))
-            .unwrap();
+        open_with(&app(), &png(), Path::new("a.png"), false, |_| Ok(())).unwrap();
         assert_eq!(sandbox.list(), SEED);
     }
 
@@ -383,30 +390,26 @@ mod open_with {
     }
 
     /// Chooses "chosen" with the checkbox on, then checks what double click (the first
-    /// cached app) and the details pane dropdown (the position of the default) read, both
-    /// in the running cache and in a fresh one, as after a restart.
+    /// cached app) and the details pane dropdown (the position of the default) read then.
     fn assert_becomes_default(mime: &Mime) {
-        let mut cache = MimeAppCache::new();
+        let cache = MimeAppCache::new();
         let chosen = cache
             .apps()
             .iter()
             .find(|app| app.id == "chosen")
             .cloned()
             .expect("fixture app");
-        cache
-            .open_with(&chosen, mime, Path::new("file"), true, |_| Ok(()))
-            .unwrap();
+        open_with(&chosen, mime, Path::new("file"), true, |_| Ok(())).unwrap();
 
-        for cache in [cache, MimeAppCache::new()] {
-            let first = cache.get(mime).first().expect("an app for the type");
-            assert_eq!(first.id, "chosen");
-            assert!(first.is_default(mime));
-            let dropdown = cache.get_apps_for_mime(mime, false);
-            assert_eq!(
-                dropdown.iter().position(|(app, _)| app.is_default(mime)),
-                Some(0)
-            );
-        }
+        let cache = MimeAppCache::new();
+        let first = cache.get(mime).first().expect("an app for the type");
+        assert_eq!(first.id, "chosen");
+        assert!(first.is_default(mime));
+        let dropdown = cache.get_apps_for_mime(mime, false);
+        assert_eq!(
+            dropdown.iter().position(|(app, _)| app.is_default(mime)),
+            Some(0)
+        );
     }
 
     #[test]
@@ -441,7 +444,7 @@ mod open_with {
         let Some(sandbox) = Sandbox::new() else {
             return;
         };
-        let result = cache().open_with(&app(), &png(), Path::new("a.png"), true, |_| {
+        let result = open_with(&app(), &png(), Path::new("a.png"), true, |_| {
             Err(io::Error::other("no such program"))
         });
         assert!(result.is_err());
@@ -449,7 +452,7 @@ mod open_with {
 
         let mut broken = app();
         broken.exec = None;
-        let result = cache().open_with(&broken, &png(), Path::new("a.png"), true, |_| Ok(()));
+        let result = open_with(&broken, &png(), Path::new("a.png"), true, |_| Ok(()));
         assert!(result.is_err());
         assert_eq!(sandbox.list(), SEED);
     }

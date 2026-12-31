@@ -43,6 +43,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Semaphore;
 
 use crate::app::{Action, PreviewItem, PreviewKind};
+use crate::ask::{self, PathKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
 use crate::columns::{
     CONDENSED_WIDTH, ColumnConfig, EXACT_SIZE_WIDTH, ListColumns, MIN_COLUMN_WIDTH,
@@ -73,13 +74,21 @@ use crate::scan::{MatchingLine, SearchOutcome};
 use crate::templates::Templates;
 use crate::trash::TrashItemSize;
 use crate::type_filter::TypeFilter;
+use crate::visit::{Arrival, FolderNames, Purpose, Target, Trail, Visit, enter_in_history};
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area, size_label};
 
+mod chosen;
 mod dir_sizes;
 mod file_details;
 mod list_groups;
+mod offers;
+mod properties;
 mod search;
 mod status_bar;
+
+pub use self::chosen::Chosen;
+pub use self::offers::Offers;
+pub use self::properties::Properties;
 
 pub use self::search::{SearchActivity, SearchContext, set_search_contents};
 pub use self::status_bar::Space;
@@ -340,13 +349,17 @@ fn tab_complete(path: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
             continue;
         }
         if regex.is_match(&file_name) {
-            completions.push((file_name.into_owned(), entry.path()));
+            let location = Location::Path(entry.path());
+            completions.push((file_name.into_owned(), location));
         }
     }
 
     completions.sort_by(|a, b| LANGUAGE_SORTER.compare(&a.0, &b.0));
     completions.truncate(8);
-    Ok(completions)
+    Ok(completions
+        .into_iter()
+        .filter_map(|(name, location)| Some((name, location.normalize().into_path_opt()?)))
+        .collect())
 }
 
 #[cfg(feature = "desktop")]
@@ -393,6 +406,21 @@ fn user_name(uid: u32) -> Option<String> {
     uzers::get_user_by_uid(uid).and_then(|user| user.name().to_str().map(str::to_owned))
 }
 
+/// Reads the item at `path` in the background. The task yields nothing if that fails.
+pub(crate) fn look_up_item(path: PathBuf) -> cosmic::Task<Item> {
+    let item = move || {
+        item_from_path(&path, IconSizes::default())
+            .inspect_err(|err| log::warn!("failed to get item from path {}: {err}", path.display()))
+            .ok()
+    };
+    ask::ask(item, |item| item).and_then(cosmic::Task::done)
+}
+
+/// Reads the item at `path` to preview it.
+pub(crate) fn look_up_preview(path: PathBuf) -> cosmic::Task<Message> {
+    look_up_item(path).map(|item| Message::Preview(PreviewItem(Box::new(item))))
+}
+
 pub struct TaskWrapper(pub cosmic::Task<Message>);
 
 impl From<cosmic::Task<Message>> for TaskWrapper {
@@ -425,8 +453,19 @@ pub enum Command {
     OpenFile(Vec<PathBuf>),
     OpenInNewTab(PathBuf),
     OpenInNewWindow(PathBuf),
+    /// A dialog that asks for a file is to use this one
+    PickFile(PathBuf),
     Preview(PreviewKind),
     RunContextAction(usize),
+    /// A sidebar entry was chosen that leads to no folder
+    SidebarFile {
+        location: Location,
+        kind: PathKind,
+        /// It is a file of a type that the file dialog was asked for
+        admitted: bool,
+    },
+    /// The entry last clicked in the sidebar is not waited for any more
+    SidebarClickGivenUp,
     SetOpenWith(Mime, String),
     SetPermissions(PathBuf, u32),
     SetMultiplePermissions(Vec<(PathBuf, u32)>),
@@ -440,6 +479,8 @@ pub enum Command {
 #[derive(Clone, Debug)]
 pub enum Message {
     AddNetworkDrive,
+    /// What the drive says about where the tab is going
+    Arrived(Arrival),
     AutoScroll(Option<f32>),
     Click(Option<usize>),
     DoubleClick(Option<usize>),
@@ -475,6 +516,16 @@ pub enum Message {
     ItemRight,
     ItemUp,
     Location(Location),
+    /// Goes to a folder, or to that of a file
+    Go(Location),
+    /// Opens an entry of the sidebar
+    SidebarLocation(Location),
+    /// Shows a location in this new tab, or else the fallback
+    ShowInNewTab {
+        location: Location,
+        select: Option<Vec<PathBuf>>,
+        fallback: Option<Location>,
+    },
     LocationUp,
     /// Copies the path of the current folder
     CopyLocation,
@@ -549,6 +600,14 @@ pub enum Message {
     DirectoryChildren(PathBuf, usize),
     Checksums(PathBuf, ChecksumState),
     CalculateChecksums(PathBuf),
+    /// The metadata now of files that changed in this listing
+    ChangedFiles(Location, Vec<(PathBuf, ItemMetadata)>),
+    /// The context menu opened
+    ContextMenuOpened,
+    Offers(Box<Offers>),
+    Preview(PreviewItem),
+    /// Answers for the listing of this number
+    Properties(u64, Vec<(PathBuf, Properties)>),
     CopyChecksum(String),
     ImageDecoded(PathBuf, u32, u32, Vec<u8>, Option<(u32, u32)>, u64), // path, width, height, pixels, display_size, generation
 }
@@ -640,6 +699,13 @@ pub struct Tab {
     /// The folders in the path bar with their names, innermost first
     pub location_ancestors: Vec<(Location, String)>,
     places: Arc<Places>,
+    /// The names of those folders that their drive told when the tab went there
+    folder_names: FolderNames,
+    /// The location was looked up, unlike the one a new tab begins with
+    location_known: bool,
+    /// Number of the last visit, whose answer is still awaited if [`Self::visiting`] is set
+    visits: u64,
+    pub(crate) visiting: Option<Visit>,
     pub location_title: String,
     /// Breadcrumb whose context menu is open, drawn as active while it shows
     pub location_context_menu_index: Option<usize>,
@@ -696,6 +762,11 @@ pub struct Tab {
     dir_size_listing: Option<Arc<dir_sizes::Listing>>,
     /// What files that were previewed said about themselves
     file_details: file_details::KeptDetails,
+    /// Number of the present state of the listed files
+    listing: u64,
+    properties: properties::KeptProperties,
+    offers: Offers,
+    changed_files: dir_sizes::ChangedFiles,
     /// Git badges as last read for the folder, shared by the tabs read together
     git_badges: Arc<GitBadges>,
     /// The types the file dialog showing this tab was asked for.
@@ -755,15 +826,19 @@ impl Tab {
             .or_else(|| SORT_OPTION_FALLBACK.get(&location_str))
             .copied()
             .unwrap_or((HeadingOptions::Name, true));
-        let location = location.normalize();
+        let location = location.as_folder();
         let places = Arc::<Places>::default();
-        let location_ancestors = places.crumbs(&location);
+        let location_ancestors = places.crumbs(&location, &FolderNames::default());
         let location_title = title_among(&location, &location_ancestors);
         let history = vec![location.clone()];
         let mut tab = Self {
             location,
             location_ancestors,
             places,
+            folder_names: FolderNames::default(),
+            location_known: false,
+            visits: 0,
+            visiting: None,
             location_title,
             location_context_menu_index: None,
             mode: Mode::App,
@@ -806,6 +881,10 @@ impl Tab {
             available_space: None,
             dir_sizes: FxHashMap::default(),
             file_details: FxHashMap::default(),
+            listing: 0,
+            properties: properties::KeptProperties::default(),
+            offers: Offers::default(),
+            changed_files: dir_sizes::ChangedFiles::default(),
             dir_size_listing: None,
             git_badges: Arc::default(),
             type_filter: None,
@@ -824,16 +903,24 @@ impl Tab {
             return false;
         }
         self.places = Arc::clone(places);
-        self.location_ancestors = self.places.crumbs(&self.location);
+        self.location_ancestors = self.places.crumbs(&self.location, &self.folder_names);
         self.location_title = title_among(&self.location, &self.location_ancestors);
         true
     }
 
-    /// The folder that "Up" opens. Search results have none.
-    fn location_up(&self) -> Option<Location> {
-        match self.location {
-            Location::Path(_) | Location::Network(..) => self.location.enclosing(),
-            _ => None,
+    /// Where the tab is, or will be once the drive has answered. Back, Forward and Up start from
+    /// there, so that pressing one repeatedly leads on while the drive is slow.
+    pub(crate) fn heading(&self) -> Trail {
+        self.visiting
+            .as_ref()
+            .map_or_else(|| self.trail(), Visit::heading)
+    }
+
+    fn trail(&self) -> Trail {
+        Trail {
+            at: self.location.clone(),
+            history: self.history.clone(),
+            history_i: self.history_i,
         }
     }
 
@@ -888,6 +975,7 @@ impl Tab {
             keep_thumbnails(std::mem::take(listed), &mut items);
             *listed = items;
         });
+        self.listing += 1;
         self.relist_folder_sizes();
         self.deselect_collapsed();
         self.check_focused_group();
@@ -1490,8 +1578,145 @@ impl Tab {
             && matches!(&self.location, Location::Search(_, term, ..) if !term.trim().is_empty())
     }
 
-    pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
-        self.change_location_with_history(location, history_i_opt, true);
+    /// Sets out for `target`, instead of where the tab was going before.
+    pub(crate) fn visit(&mut self, target: Target, purpose: Purpose) -> Vec<Command> {
+        self.visit_from(self.trail(), target, purpose)
+    }
+
+    /// Goes back or forward to the entry `history_i` of the history of `from`.
+    fn visit_history(&mut self, from: Trail, history_i: usize) -> Vec<Command> {
+        let target = Target::Location(from.history[history_i].clone());
+        let history_i = Some(history_i);
+        self.visit_from(from, target, Purpose::Go { history_i })
+    }
+
+    /// Drops the pending visit. Returns whether it was begun by a click in the sidebar.
+    fn give_up_visit(&mut self) -> bool {
+        self.visiting
+            .take()
+            .is_some_and(|visit| matches!(visit.purpose, Purpose::Sidebar))
+    }
+
+    fn visit_from(&mut self, from: Trail, target: Target, purpose: Purpose) -> Vec<Command> {
+        // A newer click in the sidebar takes the place of the older one
+        let click_given_up = self.give_up_visit() && !matches!(purpose, Purpose::Sidebar);
+        self.visits += 1;
+        let visit = Visit {
+            id: self.visits,
+            from,
+            target,
+            purpose,
+            filter: self.type_filter.clone(),
+        };
+        self.visiting = Some(visit.clone());
+        let ask = Command::Iced(ask::ask(move || visit.look_up(), Message::Arrived).into());
+        std::iter::once(ask)
+            .chain(click_given_up.then_some(Command::SidebarClickGivenUp))
+            .collect()
+    }
+
+    fn take_arrival(&mut self, arrival: Arrival) -> Vec<Command> {
+        let Some(Visit { from, .. }) = self.visiting.take_if(|visit| visit.id == arrival.id) else {
+            return Vec::new();
+        };
+        let Some(place) = arrival.place else {
+            return Vec::new();
+        };
+        let selected = place.file.map(|file| vec![file]);
+        let (location, history_i_opt, selected) = match (arrival.purpose, place.folder) {
+            (Purpose::Open, _) if !place.kind.is_folder() => {
+                let file = place.asked.into_path_opt().into_iter().collect();
+                return vec![Command::OpenFile(file)];
+            }
+            (Purpose::Sidebar, _)
+                if place.kind == PathKind::Missing
+                    && !matches!(place.asked, Location::Search(..))
+                    || place.kind == PathKind::File && matches!(place.asked, Location::Path(_)) =>
+            {
+                return vec![Command::SidebarFile {
+                    location: place.asked,
+                    kind: place.kind,
+                    admitted: arrival.admitted,
+                }];
+            }
+            (Purpose::ShowFiles { .. }, None) => return Vec::new(),
+            (Purpose::ShowFiles { .. }, _) if !place.kind.is_folder() => return Vec::new(),
+            (
+                Purpose::ShowFiles {
+                    files,
+                    compact_history,
+                },
+                Some(folder),
+            ) => {
+                let listed = |file: &PathBuf| Some(folder.path_opt()?.join(file.file_name()?));
+                let files: Vec<_> = files.iter().filter_map(listed).collect();
+                let picked = files.first().filter(|_| arrival.pick).cloned();
+                self.folder_names = place.names;
+                self.change_location_with_history(&folder, None, compact_history);
+                let shown = Command::ChangeLocation(self.title(), folder, Some(files));
+                return std::iter::once(shown)
+                    .chain(picked.map(Command::PickFile))
+                    .collect();
+            }
+            (Purpose::NewTab { select, .. }, folder) => {
+                self.history.clear();
+                self.history_i = 0;
+                match folder {
+                    Some(folder) if place.kind != PathKind::Missing => {
+                        // Listed as every rescan will list them, so that the files keep their paths
+                        let select = select.map(|paths| {
+                            let listed = |path: PathBuf| {
+                                let name = path.strip_prefix(place.asked.path_opt()?).ok()?;
+                                Some(folder.path_opt()?.join(name))
+                            };
+                            paths
+                                .into_iter()
+                                .map(|path| listed(path.clone()).unwrap_or(path))
+                                .collect()
+                        });
+                        (folder, None, selected.or(select))
+                    }
+                    _ => (place.asked, None, select),
+                }
+            }
+            (_, None) => {
+                log::warn!("tried to cd to {:?} which is not a directory", place.asked);
+                return Vec::new();
+            }
+            (purpose, Some(folder)) => {
+                let history_i_opt = match purpose {
+                    Purpose::Go { history_i } => history_i,
+                    _ => None,
+                };
+                let stays = self.location_known && folder == self.location && selected.is_none();
+                if stays && from.at == self.location {
+                    return Vec::new();
+                }
+                self.history = from.history;
+                self.history_i = from.history_i;
+                if stays {
+                    self.move_in_history(&folder, history_i_opt, true);
+                    return Vec::new();
+                }
+                let left = || from.at.path_opt().map(|path| vec![path.clone()]);
+                let selected = selected.or_else(left);
+                (folder, history_i_opt, selected)
+            }
+        };
+        self.folder_names = place.names;
+        self.change_location(&location, history_i_opt);
+        vec![Command::ChangeLocation(self.title(), location, selected)]
+    }
+
+    /// The folder to watch for changes, once its drive has answered.
+    pub(crate) fn watched_folder(&self) -> Option<&PathBuf> {
+        self.location.path_opt().filter(|_| self.location_known)
+    }
+
+    /// Changes to a location that was looked up, or to a search in the folder shown. Returns
+    /// whether this gave up a click in the sidebar that was still waiting for its drive.
+    pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) -> bool {
+        self.change_location_with_history(location, history_i_opt, true)
     }
 
     /// Changes location, optionally keeping consecutive entries for the same folder.
@@ -1500,8 +1725,12 @@ impl Tab {
         location: &Location,
         history_i_opt: Option<usize>,
         compact_history: bool,
-    ) {
-        let normalized = location.normalize_beside(&self.location);
+    ) -> bool {
+        let normalized = location.as_folder();
+        // A search also starts again because files changed, which nobody chose
+        let click_given_up = !self.location.is_same_view(&normalized) && self.give_up_visit();
+        self.location_known = true;
+        self.changed_files = dir_sizes::ChangedFiles::default();
         let same_folder = self.location.is_same_folder(&normalized);
         let refined = self.location.is_refined_by(&normalized);
         // Arriving files run a search again, and typing changes its term: neither is a new visit.
@@ -1521,7 +1750,7 @@ impl Tab {
             self.reset_groups();
         }
         self.location = normalized;
-        // Their names are asked from the disk, so not again for each letter of a search.
+        // The mounts need not be read again for each letter of a search.
         self.location_ancestors = if same_folder {
             std::mem::take(&mut self.location_ancestors)
                 .into_iter()
@@ -1530,7 +1759,7 @@ impl Tab {
                 })
                 .collect()
         } else {
-            self.places.crumbs(&self.location)
+            self.places.crumbs(&self.location, &self.folder_names)
         };
         self.location_title = title_among(&self.location, &self.location_ancestors);
         self.edit_location = None;
@@ -1539,41 +1768,29 @@ impl Tab {
         self.select_focus = None;
         self.begin_search(earlier.filter(|_| refined));
         self.folder_sizes.get_mut().stop();
-        if let Some(history_i) = history_i_opt {
-            // Navigating in history
-            self.history_i = history_i;
-        } else {
-            self.history.truncate(self.history_i + 1);
+        self.move_in_history(location, history_i_opt, compact_history);
+        click_given_up
+    }
 
-            // Compact consecutive matching paths
-            if compact_history {
-                let mut remove = false;
-                if let Some(last_location) = self.history.last() {
-                    if let Location::Network(last_uri, ..) = last_location
-                        && let Location::Network(uri, ..) = location
-                    {
-                        remove = last_uri == uri;
-                    } else if let Some(last_path) = last_location.path_opt()
-                        && let Some(path) = location.path_opt()
-                    {
-                        remove = last_path == path;
-                    }
-                }
-                if remove {
-                    self.history.pop();
-                }
+    /// Moves to the entry `history_i_opt` of the history, or enters `location` as a new one.
+    fn move_in_history(
+        &mut self,
+        location: &Location,
+        history_i_opt: Option<usize>,
+        compact: bool,
+    ) {
+        match history_i_opt {
+            Some(history_i) => self.history_i = history_i,
+            None => {
+                enter_in_history(&mut self.history, &mut self.history_i, location, compact);
             }
-
-            // Append to the history and make the new entry current
-            self.history_i = self.history.len();
-            self.history.push(location.clone());
         }
     }
 
     pub fn update(&mut self, message: Message, modifiers: Modifiers) -> Vec<Command> {
         let mut commands = Vec::new();
         let mut cd = None;
-        let mut history_i_opt = None;
+        let mut arrival_opt = None;
         let mod_ctrl = modifiers.contains(Modifiers::CTRL) && self.mode.multiple();
         let mod_shift = modifiers.contains(Modifiers::SHIFT) && self.mode.multiple();
         // The keys for these reach the tab behind an open gallery and change its picture
@@ -1587,6 +1804,9 @@ impl Tab {
         match message {
             Message::AddNetworkDrive => {
                 commands.push(Command::AddNetworkDrive);
+            }
+            Message::Arrived(arrival) => {
+                arrival_opt = Some(arrival);
             }
             Message::AutoScroll(auto_scroll) => {
                 commands.push(Command::AutoScroll(auto_scroll));
@@ -1797,7 +2017,7 @@ impl Tab {
                     self.sort_name = HeadingOptions::Name;
                     self.sort_direction = true;
                     commands.push(Command::SetSort(
-                        self.location.normalize().to_string(),
+                        self.location.to_string(),
                         self.sort_name,
                         self.sort_direction,
                     ));
@@ -1865,21 +2085,7 @@ impl Tab {
                     }
                     LocationMenuAction::Preview(ancestor_index) => {
                         if let Some(path) = path_for_index(ancestor_index) {
-                            //TODO: blocking code, run in command
-                            match item_from_path(&path, IconSizes::default()) {
-                                Ok(item) => {
-                                    commands.push(Command::Preview(PreviewKind::Custom(
-                                        PreviewItem(Box::new(item)),
-                                    )));
-                                }
-                                Err(err) => {
-                                    log::warn!(
-                                        "failed to get item from path {}: {}",
-                                        path.display(),
-                                        err
-                                    );
-                                }
-                            }
+                            commands.push(Command::Iced(look_up_preview(path).into()));
                         }
                     }
                     LocationMenuAction::AddToSidebar(ancestor_index) => {
@@ -1931,47 +2137,9 @@ impl Tab {
                 self.edit_location = Some(self.location.clone().into());
             }
             Message::EditLocationSubmit => {
-                if let Some(mut edit_location) = self.edit_location.take() {
-                    let typed_opt = match &edit_location.location {
-                        Location::Path(path) => path.to_str().map(str::to_string),
-                        Location::Network(uri, ..) => Some(uri.clone()),
-                        _ => None,
-                    };
-                    let mut typed_uri = false;
-                    if let Some(typed) = typed_opt {
-                        match typed.trim().parse::<url::Url>() {
-                            Ok(url) if url.scheme() != "file" && url.has_host() => {
-                                let uri = url.as_str().to_string();
-                                edit_location =
-                                    Location::Network(uri.clone(), uri, None).normalize().into();
-                                typed_uri = true;
-                            }
-                            Err(_) if matches!(edit_location.location, Location::Network(..)) => {
-                                edit_location =
-                                    Location::Path(PathBuf::from(typed)).normalize().into();
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // Select first completion if current location does not exist
-                    if edit_location.selected.is_none()
-                        && edit_location
-                            .completions
-                            .as_ref()
-                            .is_some_and(|completions| !completions.is_empty())
-                        && edit_location
-                            .location
-                            .path_opt()
-                            .is_some_and(|path| !path.exists())
-                    {
-                        edit_location.selected = Some(0);
-                    }
-
-                    cd = edit_location.resolve();
-                    if cd.is_none() && typed_uri {
-                        cd = Some(edit_location.location);
-                    }
+                if let Some(edit_location) = self.edit_location.take() {
+                    let typed = Target::Typed(edit_location);
+                    commands.extend(self.visit(typed, Purpose::Go { history_i: None }));
                 }
             }
             Message::EditLocationTab => {
@@ -2071,19 +2239,15 @@ impl Tab {
                 }
             }
             Message::GoNext => {
-                if let Some(history_i) = self.history_i.checked_add(1)
-                    && let Some(location) = self.history.get(history_i)
-                {
-                    cd = Some(location.clone());
-                    history_i_opt = Some(history_i);
+                let heading = self.heading();
+                if let Some(history_i) = heading.forward() {
+                    commands.extend(self.visit_history(heading, history_i));
                 }
             }
             Message::GoPrevious => {
-                if let Some(history_i) = self.history_i.checked_sub(1)
-                    && let Some(location) = self.history.get(history_i)
-                {
-                    cd = Some(location.clone());
-                    history_i_opt = Some(history_i);
+                let heading = self.heading();
+                if let Some(history_i) = heading.back() {
+                    commands.extend(self.visit_history(heading, history_i));
                 }
             }
             Message::ItemDown => {
@@ -2372,22 +2536,32 @@ impl Tab {
                 }
             }
             Message::Location(location) => {
-                // Workaround to support favorited files
-                match &location {
-                    Location::Path(path) => {
-                        if path.is_dir() {
-                            cd = Some(location);
-                        } else {
-                            commands.push(Command::OpenFile(vec![path.clone()]));
-                        }
-                    }
-                    _ => {
-                        cd = Some(location);
-                    }
-                }
+                let purpose = match &location {
+                    Location::Path(_) => Purpose::Open,
+                    _ => Purpose::Go { history_i: None },
+                };
+                commands.extend(self.visit(Target::Location(location), purpose));
+            }
+            Message::Go(location) => {
+                cd = Some(location);
+            }
+            Message::ShowInNewTab {
+                location,
+                select,
+                fallback,
+            } => {
+                let purpose = Purpose::NewTab { select, fallback };
+                commands.extend(self.visit(Target::Location(location), purpose));
+            }
+            Message::SidebarLocation(location) => {
+                commands.extend(self.visit(Target::Location(location), Purpose::Sidebar));
             }
             Message::LocationUp => {
-                cd = self.location_up();
+                let heading = self.heading();
+                if let Some(folder) = heading.up() {
+                    let up = Target::Location(folder);
+                    commands.extend(self.visit_from(heading, up, Purpose::Go { history_i: None }));
+                }
             }
             // Enter on a section header
             Message::Open(None) if self.focused_group.is_some() => {
@@ -2398,11 +2572,8 @@ impl Tab {
             Message::Open(path_opt) => {
                 match path_opt {
                     Some(path) => {
-                        if path.is_dir() {
-                            cd = Some(Location::Path(path));
-                        } else {
-                            commands.push(Command::OpenFile(vec![path]));
-                        }
+                        let target = Target::Location(Location::Path(path));
+                        commands.extend(self.visit(target, Purpose::Open));
                     }
                     // Open selected items
                     None => {
@@ -2503,6 +2674,8 @@ impl Tab {
                 }
                 //TODO: hack for clearing selecting when right clicking empty space
                 self.last_right_click = click_i_opt;
+                let offers = self.look_up_offers();
+                commands.extend(offers.map(|task| Command::Iced(task.into())));
             }
             Message::MiddleClick(click_i) => {
                 self.focused_group = None;
@@ -2675,7 +2848,8 @@ impl Tab {
                     }) {
                         if let (Some(path), Some(mode)) = (
                             item.path_opt(),
-                            item.file_metadata().map(|metadata| metadata.mode()),
+                            Properties::metadata_of(item, self.properties(item))
+                                .map(|metadata| metadata.mode()),
                         ) {
                             permissions.push((path.clone(), set_mode_part(mode, shift, bits)));
                         }
@@ -2688,10 +2862,7 @@ impl Tab {
                     self.group_by_opt = Some(group_by);
                     self.reset_groups();
                     let _ = self.arrange_list();
-                    commands.push(Command::SetGroupBy(
-                        self.location.normalize().to_string(),
-                        group_by,
-                    ));
+                    commands.push(Command::SetGroupBy(self.location.to_string(), group_by));
                     commands.append(&mut self.update(Message::ScrollToFocused, modifiers));
                 }
             }
@@ -2714,7 +2885,7 @@ impl Tab {
                     self.sort_name = heading_option;
                     self.sort_direction = dir;
                     commands.push(Command::SetSort(
-                        self.location.normalize().to_string(),
+                        self.location.to_string(),
                         heading_option,
                         self.sort_direction,
                     ));
@@ -2767,7 +2938,7 @@ impl Tab {
                     };
 
                     commands.push(Command::SetSort(
-                        self.location.normalize().to_string(),
+                        self.location.to_string(),
                         heading_option,
                         heading_sort,
                     ));
@@ -2891,6 +3062,29 @@ impl Tab {
             Message::FolderSizeCounted(id, size) => {
                 self.folder_sizes.get_mut().counted(id, size);
             }
+            Message::ChangedFiles(location, files) => {
+                if location == self.location {
+                    self.refresh_changed_files(files);
+                    // A new date or size may move a selected item into a collapsed section
+                    self.deselect_collapsed();
+                    commands.extend(self.look_up_changed_files());
+                }
+            }
+            Message::ContextMenuOpened => {
+                if self.offers().is_none() {
+                    let offers = self.look_up_offers();
+                    commands.extend(offers.map(|task| Command::Iced(task.into())));
+                }
+            }
+            Message::Offers(offers) => {
+                self.offers = *offers;
+            }
+            Message::Preview(item) => {
+                commands.push(Command::Preview(PreviewKind::Custom(item)));
+            }
+            Message::Properties(listing, files) => {
+                self.keep_properties(listing, files);
+            }
             Message::UserName(uid, name) => {
                 self.user_names.insert(uid, name);
             }
@@ -2982,32 +3176,12 @@ impl Tab {
         }
 
         // Change directory if requested
-        if let Some(mut location) = cd {
-            location = location.normalize();
-            // Select parent if location is not directory
-            let mut selected_paths = None;
-            if let Some(path) = location.path_opt()
-                && !path.is_dir()
-                && let Some(parent) = path.parent()
-            {
-                selected_paths = Some(vec![path.clone()]);
-                location = location.with_path(parent.to_path_buf());
-            }
-            if location != self.location || selected_paths.is_some() {
-                if location.path_opt().is_none_or(|path| path.is_dir()) {
-                    if selected_paths.is_none() {
-                        selected_paths = self.location.path_opt().map(|path| vec![path.clone()]);
-                    }
-                    self.change_location(&location, history_i_opt);
-                    commands.push(Command::ChangeLocation(
-                        self.title(),
-                        location,
-                        selected_paths,
-                    ));
-                } else {
-                    log::warn!("tried to cd to {location:?} which is not a directory");
-                }
-            }
+        if let Some(location) = cd {
+            let purpose = Purpose::Go { history_i: None };
+            commands.extend(self.visit(Target::Location(location), purpose));
+        }
+        if let Some(arrival) = arrival_opt {
+            commands.extend(self.take_arrival(arrival));
         }
 
         commands
@@ -3738,11 +3912,12 @@ impl Tab {
             .padding([space_xxxs, 0]);
         let mut w = 0.0;
 
+        let heading = self.heading();
         let mut prev_button =
             widget::button::custom(widget::icon::from_name("go-previous-symbolic").size(16))
                 .padding(space_xxs)
                 .class(theme::Button::Icon);
-        if self.history_i > 0 && !self.history.is_empty() {
+        if heading.back().is_some() {
             prev_button = prev_button.on_press(Message::GoPrevious);
         }
         row = row.push(prev_button);
@@ -3752,7 +3927,7 @@ impl Tab {
             widget::button::custom(widget::icon::from_name("go-next-symbolic").size(16))
                 .padding(space_xxs)
                 .class(theme::Button::Icon);
-        if self.history_i + 1 < self.history.len() {
+        if heading.forward().is_some() {
             next_button = next_button.on_press(Message::GoNext);
         }
         row = row.push(next_button);
@@ -3761,7 +3936,7 @@ impl Tab {
         let up_button = widget::button::custom(widget::icon::from_name("go-up-symbolic").size(16))
             .padding(space_xxs)
             .class(theme::Button::Icon)
-            .on_press_maybe(self.location_up().map(|_| Message::LocationUp));
+            .on_press_maybe(heading.up().map(|_| Message::LocationUp));
         row = row.push(widget::tooltip(
             up_button,
             widget::text::body(fl!("parent-folder")),
@@ -5046,6 +5221,7 @@ impl Tab {
             )),
         )
         .item_width(cosmic::widget::menu::ItemWidth::Uniform(360))
+        .on_open(Message::ContextMenuOpened)
         .on_surface_action(Message::Surface);
         if let Some(window_id) = self.window_id {
             context_menu = context_menu.window_id(window_id);
@@ -5240,7 +5416,8 @@ impl Tab {
         for item in selected_items.iter() {
             *mime_type_counts.entry(item.mime.to_string()).or_insert(0) += 1;
 
-            if let Some(metadata) = item.file_metadata() {
+            let properties = self.properties(item);
+            if let Some(metadata) = Properties::metadata_of(item, properties) {
                 if metadata.is_dir() {
                     if let Some(path) = item.path_opt().filter(|_| item.countable) {
                         folders.push(path.clone());
@@ -5269,17 +5446,11 @@ impl Tab {
                     });
                 }
                 let mode = metadata.mode();
-                user_name.insert(
-                    uzers::get_user_by_uid(metadata.uid())
-                        .and_then(|user| user.name().to_str().map(ToOwned::to_owned))
-                        .unwrap_or_default(),
-                );
+                let names = properties.map(|names| (names.owner.clone(), names.group.clone()));
+                let (owner, group) = names.unwrap_or_default();
+                user_name.insert(owner);
                 mode_user.insert(get_mode_part(mode, MODE_SHIFT_USER));
-                group_name.insert(
-                    uzers::get_group_by_gid(metadata.gid())
-                        .and_then(|group| group.name().to_str().map(ToOwned::to_owned))
-                        .unwrap_or_default(),
-                );
+                group_name.insert(group);
                 mode_group.insert(get_mode_part(mode, MODE_SHIFT_GROUP));
                 mode_other.insert(get_mode_part(mode, MODE_SHIFT_OTHER));
             }

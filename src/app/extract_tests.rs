@@ -776,15 +776,17 @@ fn next_question(asked: &mut mpsc::Receiver<Message>) -> Message {
     }
 }
 
-fn menu_offers_extract(app: &App, render: Option<&str>) -> bool {
+fn menu_offers_extract(app: &mut App, render: Option<&str>) -> bool {
     menu_offers(app, Action::ExtractHere, render)
 }
 
 /// Whether the context menu of the selection has an entry for `action`. The tab is
 /// right-clicked below its items. Menu labels cannot be searched for, so each height is
 /// then clicked in turn.
-pub(super) fn menu_offers(app: &App, action: Action, render: Option<&str>) -> bool {
-    let tab = app.tab_model.active_data::<Tab>().unwrap();
+pub(super) fn menu_offers(app: &mut App, action: Action, render: Option<&str>) -> bool {
+    let active = app.tab_model.active();
+    let tab = app.tab_model.data_mut::<Tab>(active).unwrap();
+    tab.read_offers();
     let key_binds = HashMap::new();
     let modifiers = Modifiers::empty();
     let moved = |position| Event::Mouse(MouseEvent::CursorMoved { position });
@@ -908,7 +910,7 @@ fn testing_from_the_menu_gives_each_selection_a_verdict_and_creates_nothing() {
         select_all(&mut app, dir, names);
         let render = (names == ["good.zip"]).then_some("test-archive-menu.png");
         assert_eq!(
-            menu_offers(&app, Action::VerifyArchive, render),
+            menu_offers(&mut app, Action::VerifyArchive, render),
             offered,
             "{names:?}"
         );
@@ -974,8 +976,8 @@ fn testing_rar_archives_reports_what_libarchive_cannot_check() {
     }
     let mut app = app_in(dir);
     select_all(&mut app, dir, &["compressed.rar"]);
-    assert!(menu_offers(&app, Action::ExtractHere, None));
-    assert!(menu_offers(&app, Action::VerifyArchive, None));
+    assert!(menu_offers(&mut app, Action::ExtractHere, None));
+    assert!(menu_offers(&mut app, Action::VerifyArchive, None));
 
     select_all(
         &mut app,
@@ -2155,7 +2157,7 @@ fn fixtures_extract_whatever_their_name_says() {
 
             let render = (name == "report.pdf").then(|| format!("extract-menu-{kind}.png"));
             assert!(
-                menu_offers_extract(&app, render.as_deref()),
+                menu_offers_extract(&mut app, render.as_deref()),
                 "{kind} as {name}"
             );
             assert_eq!(extract_here(&mut app), Ok(()), "{kind} as {name}");
@@ -2281,7 +2283,7 @@ fn documents_and_plain_files_are_not_offered_for_extraction() {
         select(&mut app, dir, name);
         let render = (!offered).then(|| format!("extract-menu-{name}.png"));
         assert_eq!(
-            menu_offers_extract(&app, render.as_deref()),
+            menu_offers_extract(&mut app, render.as_deref()),
             offered,
             "{name}"
         );

@@ -98,7 +98,8 @@ fn clicking_a_linked_favorite_keeps_that_row_active() {
                     app.nav_model.data::<Location>(entity) == Some(&Location::Path(link.clone()))
                 })
                 .unwrap();
-            let _ = app.on_nav_select(linked);
+            let task = app.on_nav_select(linked);
+            app.settle(task);
             assert_eq!(app.tab.location, Location::Path(target.clone()).normalize());
             assert_eq!(app.nav_model.active(), linked);
         }

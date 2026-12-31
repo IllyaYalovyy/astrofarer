@@ -6,7 +6,13 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Wait for the chooser's actual asynchronous folder scan.
-async fn scan_message(task: Task<Message>) -> Message {
+async fn scan_message(app: &mut App, task: Task<Message>) -> Message {
+    let visit = app.tab.visiting.clone();
+    let arrived = visit.map(|visit| {
+        let arrived = tab::Message::Arrived(visit.look_up());
+        app.update(Message::TabMessage(arrived))
+    });
+    let task = Task::batch(arrived.into_iter().chain([task]));
     let mut stream = cosmic::iced::runtime::task::into_stream(task).expect("scan task");
     tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(action) = stream.next().await {
@@ -25,7 +31,7 @@ async fn scan_message(task: Task<Message>) -> Message {
 
 /// Apply the chooser's folder scan.
 pub(super) async fn deliver_scan(app: &mut App, task: Task<Message>) {
-    let message = scan_message(task).await;
+    let message = scan_message(app, task).await;
     let _ = app.update(message);
 }
 
@@ -54,7 +60,7 @@ pub(super) fn chooser(root: &Path, kind: DialogKind) -> App {
         show_recents: false,
         ..Config::default()
     };
-    App::init(
+    let (mut app, start) = App::init(
         Core::default(),
         Flags {
             kind,
@@ -65,8 +71,9 @@ pub(super) fn chooser(root: &Path, kind: DialogKind) -> App {
             state_handler: None,
             state: State::default(),
         },
-    )
-    .0
+    );
+    app.settle(start);
+    app
 }
 
 pub(super) fn selected(app: &App) -> Vec<PathBuf> {
@@ -171,7 +178,7 @@ fn item_location_search_menu_and_shortcut_return_full_paths() {
         runtime.block_on(deliver_scan(&mut app, task));
         assert_eq!(selected(&app), std::slice::from_ref(&second));
         if kind.save() {
-            let _ = app.update(Message::Save);
+            app.update_and_settle(Message::Save);
             assert!(matches!(
                 app.dialog_pages.front(),
                 Some(DialogPage::Replace { .. })
@@ -364,7 +371,7 @@ fn item_location_from_recents_uses_the_selected_files_folder() {
         assert_eq!(selected(&app), std::slice::from_ref(&report));
 
         // History navigation requests a fresh Recents scan.
-        let _ = app.update(Message::Key(
+        app.update_and_settle(Message::Key(
             Modifiers::ALT,
             Key::Named(Named::ArrowLeft),
             Physical::Code(Code::ArrowLeft),
@@ -415,7 +422,7 @@ fn item_location_scrolls_the_selected_result_into_view_after_layout() {
         draw(&app);
 
         let task = app.update(shortcut());
-        let message = runtime.block_on(scan_message(task));
+        let message = runtime.block_on(scan_message(&mut app, task));
         let after_scan = app.update(message);
         // The search and destination have cleared and laid out at the same size.
         draw(&app);
@@ -572,6 +579,8 @@ fn details_search_results_can_be_recounted_in_open_and_save_choosers() {
         let _ = app.update(Message::NotifyWatcher(WatcherWrapper {
             watcher_opt: Some(watcher),
         }));
+        let watched = app.watcher_opt.as_ref().unwrap().ready();
+        runtime.block_on(watched);
 
         let task = app.update(Message::SearchInput("album".into()));
         runtime.block_on(deliver_scan(&mut app, task));
@@ -610,8 +619,9 @@ fn details_search_results_can_be_recounted_in_open_and_save_choosers() {
                 .collect();
             let noticed = events.iter().any(|event| event.paths.contains(&external));
             let task = app.update(Message::NotifyEvents(events));
-            // A rescan task would replace this completed search with an empty list.
-            assert!(cosmic::iced::runtime::task::into_stream(task).is_none());
+            // A rescan would replace this completed search with an empty list.
+            app.settle(task);
+            assert_eq!(app.tab.items_opt().unwrap().len(), 2);
             if noticed {
                 break;
             }
@@ -712,7 +722,7 @@ fn details_current_folder_count_survives_chooser_filters() {
     runtime.block_on(deliver_scan(&mut app, task));
     let notes = temp.path().join("notes.txt");
     fs::write(&notes, [0; 4000]).unwrap();
-    let _ = app.update(Message::NotifyEvents(vec![
+    app.update_and_settle(Message::NotifyEvents(vec![
         notify_debouncer_full::DebouncedEvent::new(
             notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
                 notify::event::DataChange::Content,

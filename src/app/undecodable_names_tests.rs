@@ -5,6 +5,7 @@ use super::compress_dialog_tests::app_in;
 use super::*;
 use crate::archive;
 use crate::config::ContextActionPreset;
+use crate::config::IconSizes;
 use crate::operation::Controller;
 use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -51,7 +52,7 @@ impl Window {
 
     fn send(&mut self, message: Message) -> usize {
         let _runtime = self.runtime.enter();
-        self.app.update(message).units()
+        self.app.update_and_answer(message).units()
     }
 
     fn tab(&mut self) -> &mut Tab {

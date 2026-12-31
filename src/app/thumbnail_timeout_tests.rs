@@ -3,6 +3,7 @@
 //! A helper that ran out of time is not held against the file for good.
 
 use super::*;
+use crate::config::IconSizes;
 use crate::config::ThumbCfg;
 use crate::item::{ItemThumbnail, TEST_HELPER_TIMEOUT};
 use crate::tab::tests::Subscriptions;

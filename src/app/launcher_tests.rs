@@ -1,6 +1,8 @@
 use super::compress_dialog_tests::app_in;
 use super::extract_tests::{extract_here, menu_offers, select};
 use super::*;
+use crate::config::IconSizes;
+use crate::item::item_from_path;
 use crate::mime_app::test_support::Sandbox;
 use cosmic::iced::core::widget::operation::focusable;
 use cosmic::iced::keyboard;
@@ -471,13 +473,13 @@ fn sandboxed_child_only_a_launcher_in_an_applications_folder_presents_itself() {
             assert_eq!(item.display_name, Item::display_name("Invoice.pdf"));
             assert_ne!(icon(item), format!("{generic:?}"));
             assert!(app.dialog_pages.front().is_none());
-            assert!(menu_offers(&app, more, None));
+            assert!(menu_offers(&mut app, more, None));
             wait_for(&marker(marker_name));
         } else {
             assert_eq!(item.display_name, Item::display_name(name));
             assert_eq!(icon(item), format!("{generic:?}"));
             assert_eq!(asked(&app).file_name(), name);
-            assert!(!menu_offers(&app, more, None));
+            assert!(!menu_offers(&mut app, more, None));
         }
     }
     assert_not_started(&marker("bad"));

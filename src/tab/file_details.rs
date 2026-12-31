@@ -105,6 +105,7 @@ impl Tab {
                 military_time,
                 self.dir_size(item),
                 item.path_opt().and_then(|path| self.file_details(path)),
+                self.properties(item),
             ));
         }
         let several = matches!(kind, PreviewKind::Selected)
@@ -132,9 +133,8 @@ impl Tab {
         self.file_details.insert(path, (version, details));
     }
 
-    /// Reads the file that a preview of `kind` shows, unless that was done. Must only run while
-    /// the preview is visible.
-    pub(crate) fn file_details_subscription(
+    /// Reads the file that a preview of `kind` shows, unless that was done.
+    pub(super) fn file_details_subscription(
         &self,
         kind: &PreviewKind,
     ) -> Option<Subscription<Message>> {

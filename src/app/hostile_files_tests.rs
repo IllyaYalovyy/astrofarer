@@ -1,6 +1,7 @@
 //! A folder with files made to block or flood whoever reads them opens like any other.
 
 use super::*;
+use crate::config::IconSizes;
 use crate::config::ThumbCfg;
 use crate::item::ItemThumbnail;
 use crate::mime_icon::mime_icon;

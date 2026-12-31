@@ -10,22 +10,17 @@ use cosmic::widget::menu::{self, ItemHeight, ItemWidth, MenuBar};
 use cosmic::widget::tooltip::Position;
 use cosmic::widget::{self, responsive_menu_bar};
 use cosmic::{Element, theme};
-use i18n_embed::LanguageLoader;
-use mime_guess::Mime;
 use std::collections::HashMap;
-use std::fs::Metadata;
-use std::path::Path;
 
 use crate::app::{Action, Message};
 use crate::columns::{ColumnConfig, OPTIONAL_COLUMNS};
 use crate::config::{Config, ContextActionPreset};
 use crate::fl;
 use crate::grouping::GroupBy;
-use crate::item::{FsKind, ItemMetadata};
+use crate::item::ItemMetadata;
 use crate::location::{Location, SearchLocation};
 use crate::tab::{self, HeadingOptions, LocationMenuAction, Tab};
 use crate::templates::Templates;
-use crate::trash::{Trash, TrashExt};
 
 /// A new id for the menu bar, to be taken whenever its tools change and kept in between.
 ///
@@ -230,8 +225,6 @@ pub fn context_menu(
 
     let mut selected_dir = 0;
     let mut selected = 0;
-    let mut selected_trash_only = false;
-    let mut selected_desktop_entry = None;
     let mut selected_mount_point = 0;
     let mut any_trash_item = false;
     if let Some(items) = tab.items_opt() {
@@ -242,25 +235,12 @@ pub fn context_menu(
                     selected_mount_point += i32::from(item.is_mount_point);
                     selected_dir += 1;
                 }
-                match &item.location_opt {
-                    Some(Location::Trash) | Some(Location::Search(SearchLocation::Trash, ..)) => {
-                        selected_trash_only = true
-                    }
-                    Some(Location::Path(path))
-                        if selected == 1
-                            && path.extension().and_then(|s| s.to_str()) == Some("desktop") =>
-                    {
-                        selected_desktop_entry = Some(&**path);
-                    }
-                    _ => (),
-                }
                 if matches!(&item.metadata, ItemMetadata::Trash { .. }) {
                     any_trash_item = true;
                 }
             }
         }
     }
-    selected_trash_only = selected_trash_only && selected == 1;
     let in_folder = tab.location.path_opt().is_some();
     let context_action_items = |selected: usize, selected_dir: usize| {
         context_actions
@@ -270,17 +250,8 @@ pub fn context_menu(
             .map(|(i, action)| menu_item(action.name.clone(), Action::RunContextAction(i)))
             .collect::<Vec<_>>()
     };
-    #[cfg(feature = "desktop")]
-    let selected_desktop_entry = selected_desktop_entry.and_then(|path| {
-        // The names and commands of an untrusted launcher's actions come from the file
-        if selected == 1 && crate::launcher::is_trusted(path) {
-            let lang_id = crate::localize::LANGUAGE_LOADER.current_language();
-            let language = lang_id.language.as_str();
-            cosmic::desktop::load_desktop_file(&[language.into()], path.into())
-        } else {
-            None
-        }
-    });
+    let offers = tab.offers();
+    let launcher = offers.and_then(|offers| offers.launcher.as_ref());
 
     let mut children: Vec<menu::Item<TabAction, String>> = Vec::new();
     match (&tab.mode, &tab.location) {
@@ -292,23 +263,20 @@ pub fn context_menu(
             | Location::Recents
             | Location::Network(_, _, Some(_)),
         ) => {
-            if selected_trash_only {
-                children.push(menu_item(fl!("open"), Action::Open));
-                if !Trash::is_empty() {
-                    children.push(menu_item(fl!("empty-trash"), Action::EmptyTrash));
-                }
-            } else if let Some(entry) = selected_desktop_entry {
+            if let Some(launcher) = launcher {
                 children.push(menu_item(fl!("open"), Action::Open));
                 #[cfg(feature = "desktop")]
-                {
-                    children.extend(
-                        entry
-                            .desktop_actions
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, action)| menu_item(action.name, Action::ExecEntryAction(i))),
-                    );
-                }
+                children.extend(
+                    launcher
+                        .desktop_actions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, action)| {
+                            menu_item(action.name.clone(), Action::ExecEntryAction(i))
+                        }),
+                );
+                #[cfg(not(feature = "desktop"))]
+                let () = launcher;
                 children.push(menu::Item::Divider);
                 children.push(menu_item(fl!("rename"), Action::Rename));
                 children.push(menu_item(fl!("cut"), Action::Cut));
@@ -375,33 +343,12 @@ pub fn context_menu(
                 children.push(menu_item(fl!("copy-to"), Action::CopyTo));
 
                 children.push(menu::Item::Divider);
-                // What `offer` says about each selected item
-                let offered = |offer: fn(&Mime, Option<(&Path, &Metadata)>) -> bool| {
-                    tab.items_opt()
-                        .into_iter()
-                        .flatten()
-                        .filter(|item| item.state.selected)
-                        .map(move |item| {
-                            // Reading a remote file here could stall the window
-                            let file = match &item.metadata {
-                                ItemMetadata::Path { metadata, .. }
-                                    if FsKind::new(metadata) == FsKind::Local =>
-                                {
-                                    item.path_opt().map(|path| (path.as_path(), metadata))
-                                }
-                                _ => None,
-                            };
-                            offer(&item.mime, file)
-                        })
-                };
-                if offered(crate::archive::can_extract).all(|yes| yes) {
+                if offers.is_some_and(|offers| offers.extract) {
                     children.push(menu_item(fl!("extract-here"), Action::ExtractHere));
                     children.push(menu_item(fl!("extract-to"), Action::ExtractTo));
-                    // Archives that cannot be tested are reported as incomplete next to those
-                    // that can
-                    if offered(crate::archive::can_verify).any(|yes| yes) {
-                        children.push(menu_item(fl!("verify-archive"), Action::VerifyArchive));
-                    }
+                }
+                if offers.is_some_and(|offers| offers.verify) {
+                    children.push(menu_item(fl!("verify-archive"), Action::VerifyArchive));
                 }
                 children.push(menu_item(fl!("compress"), Action::Compress));
                 children.push(menu::Item::Divider);

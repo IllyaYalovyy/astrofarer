@@ -33,6 +33,16 @@ use crate::git_status::GitBadge;
 use crate::scan::scan_path;
 use crate::templates::Templates;
 
+impl Tab {
+    /// Asks the drive where the tab is going, if it is, and goes there.
+    pub(crate) fn arrive(&mut self) -> Vec<Command> {
+        let Some(visit) = self.visiting.clone() else {
+            return Vec::new();
+        };
+        self.update(Message::Arrived(visit.look_up()), Modifiers::empty())
+    }
+}
+
 mod path_bar;
 mod search;
 
@@ -111,6 +121,7 @@ fn tab_history() -> io::Result<(TempDir, Tab, Vec<PathBuf>)> {
             Message::Location(Location::Path(dir.clone())),
             Modifiers::empty(),
         );
+        tab.arrive();
     }
     trace!("Tab history: {:?}", tab.history);
 
@@ -200,6 +211,7 @@ fn tab_location_changes_location() -> io::Result<()> {
         Message::Location(Location::Path(next_dir.clone())),
         Modifiers::empty(),
     );
+    tab.arrive();
 
     // Validate that the tab's path updated
     // NOTE: `items_opt` is set to None with Message::Location so this ONLY checks for equal paths
@@ -227,6 +239,7 @@ fn tab_click_double_opens_folder() -> io::Result<()> {
     // Simulate double clicking second directory
     debug!("Emitting double click Message::DoubleClick(Some(1))");
     tab.update(Message::DoubleClick(Some(1)), Modifiers::empty());
+    tab.arrive();
 
     // Path to second directory
     let second_dir = read_dir_sorted(path)?
@@ -257,12 +270,14 @@ fn tab_gonext_moves_forward_in_history() -> io::Result<()> {
         debug!("Emitting Message::GoPrevious to rewind to the start",);
         tab.update(Message::GoPrevious, Modifiers::empty());
     }
+    tab.arrive();
     assert_eq_tab_path(&tab, path);
 
     // Back to the future. Directories should be in the order they were opened.
     for dir in dirs {
         debug!("Emitting Message::GoNext",);
         tab.update(Message::GoNext, Modifiers::empty());
+        tab.arrive();
         assert_eq_tab_path(&tab, &dir);
     }
 
@@ -278,6 +293,7 @@ fn tab_goprev_moves_backward_in_history() -> io::Result<()> {
         assert_eq_tab_path(&tab, &dir);
         debug!("Emitting Message::GoPrevious",);
         tab.update(Message::GoPrevious, Modifiers::empty());
+        tab.arrive();
     }
     assert_eq_tab_path(&tab, path);
 
@@ -333,10 +349,12 @@ fn tab_empty_history_does_nothing_on_prev_next() -> io::Result<()> {
     // Tab's location shouldn't change if GoPrev or GoNext is triggered
     debug!("Emitting Message::GoPrevious",);
     tab.update(Message::GoPrevious, Modifiers::empty());
+    tab.arrive();
     assert_eq_tab_path(&tab, path);
 
     debug!("Emitting Message::GoNext",);
     tab.update(Message::GoNext, Modifiers::empty());
+    tab.arrive();
     assert_eq_tab_path(&tab, path);
 
     Ok(())
@@ -362,9 +380,58 @@ fn tab_locationup_moves_up_hierarchy() -> io::Result<()> {
     while next_dir.pop() {
         debug!("Emitting Message::LocationUp",);
         tab.update(Message::LocationUp, Modifiers::empty());
+        tab.arrive();
         assert_eq_tab_path(&tab, &next_dir);
     }
 
+    Ok(())
+}
+
+#[test]
+fn presses_before_the_drive_answers_each_lead_one_folder_away() -> io::Result<()> {
+    use Message::{GoNext, GoPrevious, LocationUp};
+    let dir = TempDir::new()?;
+    let a = dir.path().canonicalize()?.join("a");
+    let [b, c, d] = ["b", "b/c", "b/c/d"].map(|below| a.join(below));
+    fs::create_dir_all(&d)?;
+    let mut tab = Tab::new(
+        Location::Path(d.clone()),
+        TabConfig::default(),
+        ThumbCfg::default(),
+        None,
+        widget::Id::unique(),
+        None,
+    );
+    tab.change_location(&Location::Path(d.clone()), None);
+    let mut press = |presses: &[Message], expected: &Path, left: Option<&Path>| {
+        let shown = tab.location.clone();
+        for press in presses {
+            tab.update(press.clone(), Modifiers::empty());
+            assert_eq!(tab.location, shown, "waited for the drive");
+        }
+        let commands = tab.arrive();
+        assert_eq_tab_path(&tab, expected);
+        // The folder that the last press left is selected, as if each had been answered
+        let selected = commands.iter().find_map(|command| match command {
+            Command::ChangeLocation(_, _, selected) => selected.as_ref()?.first(),
+            _ => None,
+        });
+        assert_eq!(selected.map(PathBuf::as_path), left, "{presses:?}");
+    };
+    press(&[LocationUp, LocationUp, LocationUp], &a, Some(&b));
+    press(&[GoPrevious, GoPrevious], &c, Some(&b));
+    press(
+        &[GoNext, GoNext, GoPrevious, GoPrevious, GoPrevious],
+        &d,
+        Some(&c),
+    );
+    press(&[GoNext, GoNext, LocationUp], &a, Some(&b));
+
+    // A chosen folder that does not answer is left again by one press
+    let chosen = Message::Location(Location::Path(d.clone()));
+    press(&[chosen, GoPrevious], &a, None);
+    press(&[GoNext], &d, Some(&a));
+    press(&[GoPrevious, GoPrevious], &b, Some(&a));
     Ok(())
 }
 
@@ -847,6 +914,7 @@ fn symbolic_links_are_marked_in_every_view_and_open_their_targets() -> io::Resul
         Message::DoubleClick(index(&tab, "to-folder")),
         Modifiers::empty(),
     );
+    tab.arrive();
     assert_eq!(
         tab.location.path_opt().map(fs::canonicalize).transpose()?,
         Some(fs::canonicalize(path("folder"))?)
@@ -2459,7 +2527,7 @@ fn press_in_details(tab: &Tab, button: &str, shown: &[String], render: &str) -> 
         .filter(|item| item.state.selected)
         .collect();
     let element = match selected[..] {
-        [item] => item.preview_view(None, false, tab.dir_size(item), None),
+        [item] => item.preview_view(None, false, tab.dir_size(item), None, None),
         _ => tab.multi_preview_view(None),
     };
     let mut ui = iced_test::Simulator::with_size(
@@ -3405,6 +3473,7 @@ async fn stopping_one_search_keeps_its_results_labelled_and_the_other_running() 
         Message::Location(content_search_tab(stopped_dir.path(), "content:budget").location),
         Modifiers::empty(),
     );
+    stopped.arrive();
     assert!(!stopped.search_stopped());
     assert!(!tab_shows(&stopped, &partial, None));
     Ok(())
@@ -3491,10 +3560,12 @@ async fn leaving_and_closing_cancel_all_walks_and_returning_starts_none() -> io:
                     Message::Location(Location::Path(elsewhere.to_owned())),
                     Modifiers::empty(),
                 );
+                tab.arrive();
                 rescan(tab);
             },
             |tab, _| {
                 tab.update(Message::GoPrevious, Modifiers::empty());
+                tab.arrive();
                 rescan(tab);
             },
         ),

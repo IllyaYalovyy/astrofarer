@@ -2,7 +2,7 @@
 
 use std::any::TypeId;
 use std::num::NonZeroU16;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cosmic::cosmic_config::cosmic_config_derive::CosmicConfigEntry;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
@@ -162,8 +162,16 @@ impl SavedSearch {
         )
     }
 
-    /// Whether `location` is a run of this search.
-    pub fn matches(&self, location: &Location) -> bool {
+    /// The folder it searches, as it was saved.
+    pub(crate) fn folder(&self) -> Option<&PathBuf> {
+        match &self.scope {
+            SearchLocation::Path(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Whether `location` is a run of this search, whose folder without links is `real_folder`.
+    pub fn matches(&self, location: &Location, real_folder: Option<&Path>) -> bool {
         let Location::Search(scope, query, ..) = location else {
             return false;
         };
@@ -172,7 +180,7 @@ impl SavedSearch {
         }
         match (&self.scope, scope) {
             (SearchLocation::Path(saved), SearchLocation::Path(path)) => {
-                saved == path || Location::Path(saved.clone()).normalize().path_opt() == Some(path)
+                saved == path || real_folder == Some(path)
             }
             (saved, scope) => saved == scope,
         }

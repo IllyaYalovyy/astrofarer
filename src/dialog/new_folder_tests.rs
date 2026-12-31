@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 fn chooser(kind: DialogKind, path: &Path) -> App {
-    App::init(
+    let (mut app, start) = App::init(
         Core::default(),
         Flags {
             kind,
@@ -14,8 +14,9 @@ fn chooser(kind: DialogKind, path: &Path) -> App {
             state_handler: None,
             state: State::default(),
         },
-    )
-    .0
+    );
+    app.settle(start);
+    app
 }
 
 fn create_folder(app: &mut App, name: &str) {
@@ -23,11 +24,11 @@ fn create_folder(app: &mut App, name: &str) {
     let Some(DialogPage::NewFolder { parent, .. }) = app.dialog_pages.front().cloned() else {
         panic!("New Folder prompt not shown: {:?}", app.dialog_pages);
     };
-    let _ = app.update(Message::DialogUpdate(DialogPage::NewFolder {
+    app.update_and_settle(Message::DialogUpdate(DialogPage::NewFolder {
         parent,
         name: name.to_string(),
     }));
-    let _ = app.update(Message::DialogComplete);
+    app.update_and_settle(Message::DialogComplete);
 }
 
 #[test]
@@ -88,4 +89,20 @@ fn read_only_folder_offers_no_new_folder() {
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(fs::read_dir(&locked).unwrap().count(), 0);
+}
+
+#[test]
+fn a_late_answer_about_a_folder_that_was_left_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let [slow, shown] = ["slow", "shown"].map(|name| dir.path().join(name));
+    fs::create_dir(&shown).unwrap();
+    fs::create_dir(&slow).unwrap();
+    let mut app = chooser(DialogKind::OpenFile, &slow);
+    let go_to = Message::TabMessage(tab::Message::Location(Location::Path(shown.clone())));
+
+    let late = app.rescan_tab(None);
+    app.update_and_settle(go_to);
+    assert_eq!(app.new_folder_parent(), Some(&shown));
+    app.settle(late);
+    assert_eq!(app.new_folder_parent(), Some(&shown));
 }

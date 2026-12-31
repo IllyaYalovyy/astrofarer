@@ -106,8 +106,9 @@ fn a_menu_taking_the_focus_leaves_its_templates_alone() {
     let mut app = app_in(tmp.path());
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
-    // Not the user's Templates folder, so reading that one again loses this template
     app.templates = Templates::from_dir(tmp.path());
+    // The templates are read as gone while the menu shows them
+    app.waiting_templates = Some(TemplateList::default());
 
     let _ = app.update(Message::Focused(window::Id::unique()));
     assert!(app.templates.action_for(&template).is_some());

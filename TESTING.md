@@ -302,6 +302,11 @@ take a screenshot or recording of the panel and the footer for each case.
 
 ### External filesystems
 
+- [ ] Mount a folder with `sshfs`, add it to the sidebar, open it and start copying a large file out of it. Stop its
+      server with `kill -STOP`. Click files, open the context, sidebar and menu bar menus, type in the New folder dialog,
+      cancel the copy and go to a local folder: each reacts at once. Click the share: the tab stays where it is until
+      `kill -CONT`, and then shows the share. `unshare -rm cargo test --lib -- --ignored silent_drive` checks the
+      window's own thread against a drive that never answers.
 - [ ] Add a network drive (e.g. SFTP) and navigate into it.
 - [ ] Plug in a USB drive; able to mount, browse, and eject.
 - [ ] Mount a drive (rclone, sshfs) on a folder below home that is in the sidebar: the sidebar and file dialogs show it

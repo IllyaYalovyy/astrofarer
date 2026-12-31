@@ -53,6 +53,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A network share or drive that has stopped answering no longer freezes the window. While the
+  share is silent you can click, go to other folders, open menus and name dialogs, and cancel a
+  copy that is stuck on it. A folder opens once its drive has answered; going elsewhere
+  meanwhile gives up on it, and each further press of Back, Forward or Up leads one folder on.
 - A RAR5 archive whose download or copy stopped exactly between two files is now
   reported as damaged by Extract and Test archive; before, the files that had
   arrived were extracted as if they were all. An archive in the older RAR4

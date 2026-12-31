@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Favorite;
 use crate::fl;
-use crate::item::folder_name;
+use crate::item::plain_folder_name;
 use crate::location::Location;
 use crate::mounter::MounterItem;
+use crate::visit::FolderNames;
 
 /// The mounts and bookmarks that the sidebar knows.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -49,7 +50,7 @@ impl Places {
     }
 
     /// The name of the place at `start`: that of its bookmark, or else of its mount.
-    fn start_name(&self, start: &Path, home: &Path) -> String {
+    fn start_name(&self, start: &Path, home: &Path, names: &FolderNames) -> String {
         let name_in = |places: &[(PathBuf, String)]| {
             places
                 .iter()
@@ -59,17 +60,23 @@ impl Places {
         name_in(&self.bookmarks)
             .or_else(|| (start == home).then(|| fl!("home")))
             .or_else(|| name_in(&self.mounts))
-            .unwrap_or_else(|| folder_name(start).0)
+            .unwrap_or_else(|| name_of(start, names))
     }
 
-    /// The folders of `location` with their names, innermost first. Trash and Recents have none.
-    pub(crate) fn crumbs(&self, location: &Location) -> Vec<(Location, String)> {
-        self.crumbs_among(location, &crate::home_dir(), &system_mounts())
+    /// The folders of `location`, innermost first, with their names: those in `names`, or else
+    /// what their paths say. Trash and Recents have none.
+    pub(crate) fn crumbs(
+        &self,
+        location: &Location,
+        names: &FolderNames,
+    ) -> Vec<(Location, String)> {
+        self.crumbs_among(location, names, &crate::home_dir(), &system_mounts())
     }
 
     fn crumbs_among(
         &self,
         location: &Location,
+        names: &FolderNames,
         home: &Path,
         system_mounts: &[PathBuf],
     ) -> Vec<(Location, String)> {
@@ -81,8 +88,8 @@ impl Places {
         while let Some(current) = next {
             let is_start = start.is_some() && current.path_opt() == start.as_ref();
             let name = match (&current, current.path_opt()) {
-                (_, Some(path)) if is_start => self.start_name(path, home),
-                (_, Some(path)) => folder_name(path).0,
+                (_, Some(path)) if is_start => self.start_name(path, home, names),
+                (_, Some(path)) => name_of(path, names),
                 (Location::Network(_, name, None), None) => name.clone(),
                 _ => break,
             };
@@ -91,6 +98,11 @@ impl Places {
         }
         crumbs
     }
+}
+
+fn name_of(folder: &Path, names: &FolderNames) -> String {
+    let known = names.get(folder).cloned();
+    known.unwrap_or_else(|| plain_folder_name(folder))
 }
 
 /// Mount points of storage. Temporary and kernel filesystems are parts of the system tree to
@@ -151,7 +163,7 @@ mod tests {
     fn names(places: &Places, location: &Location) -> Vec<String> {
         let system = ["/", "/home", "/mnt/disk", "/home/user/mnt/photos"].map(PathBuf::from);
         let mut names: Vec<_> = places
-            .crumbs_among(location, Path::new(HOME), &system)
+            .crumbs_among(location, &FolderNames::default(), Path::new(HOME), &system)
             .into_iter()
             .map(|(_, name)| name)
             .collect();
@@ -221,7 +233,7 @@ mod tests {
             Some(format!("{SFTP}/srv/My Books").into()),
         );
         assert_eq!(names(&places, &location), ["nas", "srv", "My Books"]);
-        let crumbs = places.crumbs_among(&location, Path::new(HOME), &[]);
+        let crumbs = places.crumbs_among(&location, &FolderNames::default(), Path::new(HOME), &[]);
         assert_eq!(
             crumbs[2].0,
             Location::Network("sftp://nas/".into(), "nas".into(), Some(SFTP.into()))

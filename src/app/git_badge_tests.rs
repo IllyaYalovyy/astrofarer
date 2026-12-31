@@ -1,5 +1,6 @@
 use super::compress_dialog_tests::app_in;
 use super::*;
+use crate::config::IconSizes;
 use crate::git_status::GitBadge::{self, Modified, Untracked};
 use crate::git_status::tests::{git, repository};
 use cosmic::iced::futures::StreamExt as _;
@@ -30,7 +31,9 @@ fn settle(
             };
             match &message {
                 Message::TabRescan(..) => drop(app.update(message)),
-                Message::ReadGitBadges => tasks.push(app.update(message)),
+                Message::ReadGitBadges | Message::TabMessage(_, tab::Message::Arrived(_)) => {
+                    tasks.push(app.update(message));
+                }
                 Message::GitBadges(folders, _) => {
                     let mut folders = folders.clone();
                     folders.sort();

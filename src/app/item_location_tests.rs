@@ -1,7 +1,7 @@
 use super::compress_dialog_tests::app_in;
 use super::*;
 use crate::config::IconSizes;
-use crate::item::item_from_path;
+use crate::item::{item_from_entry, item_from_path};
 use cosmic::iced::futures::StreamExt;
 use cosmic::iced::keyboard::key::Code;
 
@@ -49,7 +49,7 @@ fn selected(tab: &Tab) -> Vec<PathBuf> {
 fn press_open_item_location(app: &mut App, runtime: &tokio::runtime::Runtime) {
     let window_id = window::Id::unique();
     app.core.set_main_window_id(Some(window_id));
-    let task = app.update(Message::Key(
+    let task = app.update_and_answer(Message::Key(
         window_id,
         Modifiers::CTRL | Modifiers::ALT,
         Key::Character("o".into()),
@@ -303,4 +303,92 @@ fn same_named_results_go_to_the_trash_from_their_own_folders() {
         panic!("unexpected operation {queued:?}");
     };
     assert_eq!(paths, &[first, second]);
+}
+
+/// Runs what a task asks and handles the answers.
+fn settle(app: &mut App, task: Task<Message>) {
+    for message in crate::ask::messages_of(task) {
+        let _ = app.update_and_answer(message);
+    }
+}
+
+#[test]
+fn a_link_to_a_folder_found_by_search_is_treated_as_the_folder() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (target, link, file_link) = (
+        root.join("target.d"),
+        root.join("report.v2"),
+        root.join("report.txt"),
+    );
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("text"), "text").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    std::os::unix::fs::symlink(target.join("text"), &file_link).unwrap();
+    let found = || {
+        let mut app = app_in(&root);
+        show_search(&mut app, &root, &[], &[]);
+        let tab = app.tab_model.active_data_mut::<Tab>().unwrap();
+        tab.set_items(
+            [&link, &file_link]
+                .map(|path| {
+                    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                    // What a search lists
+                    let metadata = fs::symlink_metadata(path).unwrap();
+                    item_from_entry(path.clone(), name, metadata, IconSizes::default())
+                })
+                .into(),
+        );
+        tab.select_all();
+        app
+    };
+
+    let mut app = found();
+    let search = app.tab_model.active();
+    let ask = app.update(Message::OpenInNewTab(None));
+    assert_eq!(app.tab_model.iter().count(), 1, "waited for the drive");
+    settle(&mut app, ask);
+    let opened: Vec<_> = app.tab_model.iter().filter(|tab| *tab != search).collect();
+    assert_eq!(opened.len(), 1, "the link to a file is no folder");
+    let tab = app.tab_model.data::<Tab>(opened[0]).unwrap();
+    assert_eq!(tab.location, Location::Path(target.clone()));
+
+    let mut app = found();
+    let ask = app.update(Message::SplitOpenOpposite(None));
+    settle(&mut app, ask);
+    let panes = app.split_panes().expect("split").panes;
+    let shown = panes.map(|pane| app.tab_model.data::<Tab>(pane).unwrap().location.clone());
+    assert!(shown.contains(&Location::Path(target.clone())), "{shown:?}");
+
+    let mut app = found();
+    let ask = app.update(Message::Rename(None));
+    settle(&mut app, ask);
+    let mut folders = Vec::new();
+    while let Some((page, _)) = app.dialog_pages.pop_front() {
+        if let DialogPage::RenameItem { from, dir, .. } = page {
+            folders.push((from, dir));
+        }
+    }
+    assert_eq!(folders, [(link.clone(), true), (file_link.clone(), false)]);
+
+    let mut app = found();
+    let ask = app.update(Message::Compress(None));
+    settle(&mut app, ask);
+    assert!(matches!(
+        app.dialog_pages.front(),
+        Some(DialogPage::Compress { name, .. }) if name == "report.v2"
+    ));
+
+    // What a new window is opened for
+    let app = found();
+    let chosen = app.tab_model.active_data::<Tab>().unwrap().chosen();
+    let asked = crate::ask::messages_of(
+        chosen
+            .known_or_ask(cosmic::action::app)
+            .expect_err("only the drive can tell"),
+    );
+    let folders: Vec<_> = asked[0].folders().collect();
+    assert_eq!(folders, [&link]);
 }

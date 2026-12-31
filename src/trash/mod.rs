@@ -27,17 +27,6 @@ pub enum TrashItemSize {
 }
 
 pub trait TrashExt {
-    fn is_empty() -> bool {
-        Self::entries() == 0
-    }
-
-    fn entries() -> usize {
-        Self::try_entries().unwrap_or_else(|err| {
-            log::error!("failed to get trash item count: {err}");
-            0
-        })
-    }
-
     fn try_entries() -> Result<usize, String>;
 
     fn list() -> Result<Vec<TrashItem>, String>;

@@ -6,16 +6,18 @@
 use cosmic::iced::futures::{self, SinkExt};
 use cosmic::iced::{Subscription, stream};
 use notify_debouncer_full::DebouncedEvent;
-use rustc_hash::FxHashMap;
-use std::ffi::OsString;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use super::{Message, Tab};
+use super::{Command, Message, Tab};
+use crate::ask;
 use crate::dir_size::calculate_dir_size;
-use crate::item::{DirProgress, DirSize, Item, ItemMetadata};
+use crate::item::{DirProgress, DirSize, Item, ItemMetadata, item_from_path};
+use crate::location::Location;
 use crate::operation::Controller;
 
 /// Longest a partial directory size is withheld from the UI.
@@ -73,6 +75,15 @@ fn run_walk((id, path): &(u64, PathBuf)) -> impl futures::Stream<Item = Message>
             std::future::pending().await
         },
     )
+}
+
+/// Files of the listing that changed. A stalled drive answers none, so only one question at a time
+/// is asked for a location.
+#[derive(Debug, Default)]
+pub(super) struct ChangedFiles {
+    waiting: FxHashSet<PathBuf>,
+    /// The location asked about, until the answer comes
+    asking: Option<Location>,
 }
 
 /// The information already read for the immediate contents of the open folder.
@@ -156,51 +167,107 @@ impl Tab {
             .filter(|item| item.metadata.is_dir())
             .filter_map(|item| Some((item.path_opt()?.as_path(), item.metadata.modified())))
             .collect();
-        let current =
-            matches!(self.location, super::Location::Path(_)).then(|| Arc::new(listing(items)));
+        let current = matches!(self.location, Location::Path(_)).then(|| Arc::new(listing(items)));
         relist(&mut self.dir_sizes, &listed, current.as_ref());
         self.dir_size_listing = current;
     }
 
-    /// Refreshes metadata noticed by the watcher in both the scan and the visible rows.
-    /// A file hidden by a chooser filter is still part of the scan.
-    pub(crate) fn refresh_notified_item(&mut self, path: &Path) {
-        let name = path.file_name().filter(|_| {
-            matches!(&self.location, super::Location::Path(location) if path.parent() == Some(location.as_path()))
-        });
-        let listed = name.is_some_and(|name| {
+    /// Notes a change of the file at `path`, for [`Self::look_up_changed_files`]. A file hidden
+    /// by a chooser filter is still part of the scan.
+    pub(crate) fn notice_changed_file(&mut self, path: &Path) {
+        let listed = self.listed_name(path).is_some_and(|name| {
             self.dir_size_listing
                 .as_ref()
                 .is_some_and(|listing| listing.contains_key(name))
         });
-        let shown = self
-            .items_opt
-            .iter_mut()
-            .flatten()
-            .find(|item| item.path_opt().is_some_and(|item| item == path));
-        if !listed && shown.is_none() {
-            return;
-        }
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                log::warn!("failed to reload metadata for {}: {err}", path.display());
-                return;
-            }
+        let shown = || {
+            let mut items = self.items_opt.iter().flatten();
+            items.any(|item| item.path_opt().is_some_and(|item| item == path))
         };
-        if let Some(name) = name
-            && let Some(listing) = &mut self.dir_size_listing
-            && let Some(entry) = Arc::make_mut(listing).get_mut(name)
-        {
-            entry.modified = metadata.modified().ok();
-            entry.bytes = (!metadata.is_dir()).then_some(metadata.len());
+        if listed || shown() {
+            self.changed_files.waiting.insert(path.to_owned());
         }
-        if let Some(item) = shown
-            && let ItemMetadata::Path {
-                metadata: previous, ..
-            } = &mut item.metadata
+    }
+
+    /// The name of the file at `path` if it is in the open folder.
+    fn listed_name<'a>(&self, path: &'a Path) -> Option<&'a OsStr> {
+        match &self.location {
+            Location::Path(folder) if path.parent() == Some(folder.as_path()) => path.file_name(),
+            _ => None,
+        }
+    }
+
+    /// Asks for the metadata of the files that changed.
+    pub(crate) fn look_up_changed_files(&mut self) -> Option<Command> {
+        if self.changed_files.asking.as_ref() == Some(&self.location)
+            || self.changed_files.waiting.is_empty()
         {
-            *previous = metadata;
+            return None;
+        }
+        self.changed_files.asking = Some(self.location.clone());
+        let changed = std::mem::take(&mut self.changed_files.waiting);
+        let location = self.location.clone();
+        let in_search = matches!(location, Location::Search(..));
+        let sizes = self.config.icon_sizes;
+        let files = move || {
+            let metadata = |path: PathBuf| {
+                // Only in a search do changes inside a folder of the listing arrive here
+                let read = if in_search {
+                    item_from_path(&path, sizes).map(|item| item.metadata)
+                } else {
+                    let metadata = std::fs::metadata(&path).map_err(|err| err.to_string());
+                    metadata.map(|metadata| ItemMetadata::Path {
+                        metadata,
+                        children_opt: None,
+                    })
+                };
+                match read {
+                    Ok(metadata) => Some((path, metadata)),
+                    Err(err) => {
+                        log::warn!("failed to reload metadata for {}: {err}", path.display());
+                        None
+                    }
+                }
+            };
+            changed.into_iter().filter_map(metadata).collect()
+        };
+        let files = cosmic::Task::future(ask::away(files))
+            .map(move |files| Message::ChangedFiles(location.clone(), files.unwrap_or_default()));
+        Some(Command::Iced(files.into()))
+    }
+
+    /// Refreshes the metadata of files that changed in both the scan and the visible rows.
+    pub(super) fn refresh_changed_files(&mut self, files: Vec<(PathBuf, ItemMetadata)>) {
+        self.changed_files.asking = None;
+        self.outdate_properties();
+        for (path, read) in files {
+            let ItemMetadata::Path {
+                metadata,
+                children_opt: children,
+            } = read
+            else {
+                continue;
+            };
+            if let Some(name) = self.listed_name(&path)
+                && let Some(listing) = &mut self.dir_size_listing
+                && let Some(entry) = Arc::make_mut(listing).get_mut(name)
+            {
+                entry.modified = metadata.modified().ok();
+                entry.bytes = (!metadata.is_dir()).then_some(metadata.len());
+            }
+            if let Some(item) = self
+                .items_opt
+                .iter_mut()
+                .flatten()
+                .find(|item| item.path_opt().is_some_and(|item| *item == path))
+                && let ItemMetadata::Path {
+                    metadata: previous,
+                    children_opt,
+                } = &mut item.metadata
+            {
+                *previous = metadata;
+                *children_opt = children.or(*children_opt);
+            }
         }
     }
 
@@ -222,30 +289,23 @@ impl Tab {
     /// Applies filesystem notifications, refreshing affected search result rows
     /// without throwing away their selection or restarting the search.
     pub(crate) fn invalidate_dir_size_events(&mut self, events: &[DebouncedEvent]) {
-        if matches!(self.location, super::Location::Search(..))
-            && let Some(items) = &mut self.items_opt
-        {
-            for item in items {
-                let Some(path) = item.path_opt() else {
-                    continue;
-                };
-                let Some(count) = self.dir_sizes.get(path) else {
-                    continue;
-                };
-                if events
-                    .iter()
-                    .filter(|event| !event.kind.is_access())
-                    .flat_map(|event| &event.paths)
-                    .any(|changed| {
-                        changed.parent() == Some(count.path.as_path())
-                            || changed.parent() == Some(path.as_path())
+        if matches!(self.location, Location::Search(..)) {
+            let changed: Vec<_> = events
+                .iter()
+                .filter(|event| !event.kind.is_access())
+                .flat_map(|event| &event.paths)
+                .filter_map(|path| path.parent())
+                .collect();
+            let counted = self.items_opt.iter().flatten().filter_map(Item::path_opt);
+            let changed: Vec<_> = counted
+                .filter(|path| {
+                    self.dir_sizes.get(*path).is_some_and(|count| {
+                        changed.contains(&count.path.as_path()) || changed.contains(&path.as_path())
                     })
-                    && let Ok(refreshed) =
-                        crate::item::item_from_path(path.clone(), self.config.icon_sizes)
-                {
-                    item.metadata = refreshed.metadata;
-                }
-            }
+                })
+                .cloned()
+                .collect();
+            self.changed_files.waiting.extend(changed);
         }
         for event in events {
             if event.need_rescan() {
@@ -274,7 +334,7 @@ impl Tab {
             .as_ref()
             .and_then(|item| item.path_opt())
             .is_some_and(|parent| parent == path)
-            && let super::Location::Path(location) = &self.location
+            && let Location::Path(location) = &self.location
         {
             location
         } else {
@@ -302,7 +362,7 @@ impl Tab {
                 let watched = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 let listed_path = if requested != path {
                     Some(requested)
-                } else if let super::Location::Path(location) = &self.location
+                } else if let Location::Path(location) = &self.location
                     && path.parent() != Some(location.as_path())
                     && self
                         .parent_item_opt
@@ -317,7 +377,7 @@ impl Tab {
                 let modified = std::fs::metadata(&path)
                     .and_then(|metadata| metadata.modified())
                     .ok();
-                let listing = if matches!(&self.location, super::Location::Path(location) if location == &watched)
+                let listing = if matches!(&self.location, Location::Path(location) if location == &watched)
                 {
                     self.dir_size_listing.clone()
                 } else {

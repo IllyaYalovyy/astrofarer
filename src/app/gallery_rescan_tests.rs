@@ -43,6 +43,7 @@ impl Window {
         let selected = selected.map(|name| vec![link.join(name)]);
         let _runtime = self.runtime.enter();
         let task = self.app.open_tab(Location::Path(link), true, selected);
+        let task = Task::batch([task, self.app.answer()]);
         drop(_runtime);
         self.deliver(task);
         links
@@ -70,7 +71,7 @@ impl Window {
     /// Sends `message` and delivers the folder scan it starts.
     fn rescan(&mut self, message: Message) {
         let _runtime = self.runtime.enter();
-        let task = self.app.update(message);
+        let task = self.app.update_and_answer(message);
         drop(_runtime);
         self.deliver(task);
     }

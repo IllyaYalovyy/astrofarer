@@ -270,6 +270,24 @@ pub struct MimeApp {
 }
 
 impl MimeApp {
+    /// Launches it for `path`, a file of type `mime`, using `spawn`. Returns the type that it is
+    /// then to be made the default for, see [`MimeAppCache::save_default`], if `make_default` is
+    /// set.
+    pub fn open(
+        &self,
+        mime: &Mime,
+        path: &Path,
+        make_default: bool,
+        spawn: impl FnOnce(&mut process::Command) -> io::Result<()>,
+    ) -> io::Result<Option<Mime>> {
+        let mut command = self
+            .command(&[path])
+            .and_then(|commands| commands.into_iter().next())
+            .ok_or_else(|| io::Error::other("failed to get command"))?;
+        spawn(&mut command)?;
+        Ok(make_default.then(|| mime.clone()))
+    }
+
     pub fn command<O: AsRef<OsStr>>(&self, path_opt: &[O]) -> Option<Vec<process::Command>> {
         exec_to_command(
             self.exec.as_deref()?,
@@ -351,6 +369,7 @@ impl AsRef<str> for MimeApp {
     }
 }
 
+#[derive(Debug)]
 pub struct MimeAppCache {
     apps: Vec<Arc<MimeApp>>,
     cache: FxHashMap<Mime, Vec<Arc<MimeApp>>>,
@@ -702,7 +721,7 @@ impl MimeAppCache {
             .map_or_else(Vec::new, |apps| apps.iter().map(|app| app.icon()).collect())
     }
 
-    fn get_default_terminal(&self) -> Option<String> {
+    fn get_default_terminal() -> Option<String> {
         let output = process::Command::new("xdg-mime")
             .args(["query", "default", "x-scheme-handler/terminal"])
             .output()
@@ -717,58 +736,43 @@ impl MimeAppCache {
             .map(|string| string.trim().replace(".desktop", ""))
     }
 
-    pub fn terminal(&self) -> Option<&Arc<MimeApp>> {
+    pub fn terminals(&self) -> &[Arc<MimeApp>] {
+        &self.terminals
+    }
+
+    /// The preferred one of `terminals`. Runs `xdg-mime`.
+    pub fn preferred_terminal(terminals: &[Arc<MimeApp>]) -> Option<&Arc<MimeApp>> {
         // Look for and return preferred terminals
         //TODO: fallback order beyond cosmic-term?
 
         let mut preference_order = vec!["com.system76.CosmicTerm".to_string()];
 
-        if let Some(id) = self.get_default_terminal() {
+        if let Some(id) = Self::get_default_terminal() {
             preference_order.insert(0, id);
         }
 
         for id in &preference_order {
-            for terminal in &self.terminals {
+            for terminal in terminals {
                 if &terminal.id == id {
                     return Some(terminal);
                 }
             }
         }
 
-        self.terminals.first()
-    }
-
-    /// Launches `app` for `path` using `spawn` and, only if that succeeded and `make_default` is
-    /// set, makes `app` the default for `mime` through [`Self::set_default`].
-    pub fn open_with(
-        &mut self,
-        app: &MimeApp,
-        mime: &Mime,
-        path: &Path,
-        make_default: bool,
-        spawn: impl FnOnce(&mut process::Command) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let mut command = app
-            .command(&[path])
-            .and_then(|commands| commands.into_iter().next())
-            .ok_or_else(|| io::Error::other("failed to get command"))?;
-        spawn(&mut command)?;
-        if make_default {
-            //TODO: this will block for a few ms, run in background?
-            self.set_default(mime.clone(), app.id.clone());
-        }
-        Ok(())
+        terminals.first()
     }
 
     #[cfg(not(feature = "desktop"))]
-    pub fn set_default(&mut self, mime: Mime, id: String) {
+    pub fn save_default(mime: &Mime, id: &str) {
         log::warn!(
             "failed to set default handler for {mime:?} to {id:?}: desktop feature not enabled"
         );
     }
 
+    /// Makes the application `id` the default for `mime` in the user's `mimeapps.list`. Caches
+    /// read before that do not know it.
     #[cfg(feature = "desktop")]
-    pub fn set_default(&mut self, mime: Mime, mut id: String) {
+    pub fn save_default(mime: &Mime, id: &str) {
         let Some(path) = cosmic_mime_apps::local_list_path() else {
             log::warn!("failed to find mimeapps.list path");
             return;
@@ -785,18 +789,9 @@ impl MimeAppCache {
             }
         };
 
-        let suffix = ".desktop";
-        if !id.ends_with(suffix) {
-            id.push_str(suffix);
-        }
-        let string = with_default_app(&text, &mime, &id);
-        match fs::write(&path, string) {
-            Ok(()) => {
-                self.reload();
-            }
-            Err(err) => {
-                log::warn!("failed to write {}: {}", path.display(), err);
-            }
+        let id = format!("{}.desktop", id.strip_suffix(".desktop").unwrap_or(id));
+        if let Err(err) = fs::write(&path, with_default_app(&text, mime, &id)) {
+            log::warn!("failed to write {}: {}", path.display(), err);
         }
     }
 }

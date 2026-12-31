@@ -182,7 +182,9 @@ fn sandboxed_child_a_package_without_an_installer_asks_for_an_application() {
     select(&mut app, &["one.rpm"]);
     let _ = app.update(Message::OpenWithDialog(None));
     let _ = app.update(Message::OpenWithAlways(true));
-    let _ = app.update(Message::DialogComplete);
+    for message in ask::messages_of(app.update(Message::DialogComplete)) {
+        let _ = app.update(message);
+    }
     let chosen = |name: &str| format!("archive-tool {}", dir.join(name).display());
     assert_eq!(launches(&sandbox, 1), [chosen("one.rpm")]);
 

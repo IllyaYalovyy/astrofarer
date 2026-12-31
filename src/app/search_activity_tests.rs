@@ -1,5 +1,6 @@
 use super::compress_dialog_tests::app_in;
 use super::*;
+use crate::config::IconSizes;
 use crate::operation::ControllerState;
 use crate::scan::SearchProgress;
 use cosmic::iced::mouse::Event as MouseEvent;

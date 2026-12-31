@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::clipboard;
 use crate::config::IconSizes;
 use crate::fl;
-use crate::item::{Item, folder_name, item_from_path};
+use crate::item::{Item, item_from_path, plain_folder_name};
 use crate::mounter::MOUNTERS;
 use crate::scan::{scan_network, scan_path, scan_recents};
 use crate::trash::{Trash, TrashExt};
@@ -22,20 +22,55 @@ pub struct EditLocation {
 }
 
 impl EditLocation {
+    /// The location typed or the completion selected.
     pub fn resolve(&self) -> Option<Location> {
-        if let Location::Network(uri, ..) = &self.location {
-            MOUNTERS
-                .values()
-                .find_map(|mounter| mounter.dir_info(uri))
-                .map(|(uri, display_name, path_opt)| Location::Network(uri, display_name, path_opt))
-        } else {
-            let Some(selected) = self.selected else {
-                return Some(self.location.clone());
-            };
-            let completions = self.completions.as_ref()?;
-            let completion = completions.get(selected)?;
-            Some(self.location.with_path(completion.1.clone()).normalize())
+        let Some(selected) = self.selected else {
+            return Some(self.location.clone());
+        };
+        let (_, path) = self.completions.as_ref()?.get(selected)?;
+        Some(self.location.with_path(path.clone()))
+    }
+
+    /// Where Enter leads. Asks the drive or the server.
+    pub(crate) fn submit(mut self) -> Option<Location> {
+        let typed_opt = match &self.location {
+            Location::Path(path) => path.to_str().map(str::to_string),
+            Location::Network(uri, ..) => Some(uri.clone()),
+            _ => None,
+        };
+        let mut typed_uri = false;
+        if let Some(typed) = typed_opt {
+            match typed.trim().parse::<url::Url>() {
+                Ok(url) if url.scheme() != "file" && url.has_host() => {
+                    let uri = url.as_str().to_string();
+                    self = Location::Network(uri.clone(), uri, None).normalize().into();
+                    typed_uri = true;
+                }
+                Err(_) if matches!(self.location, Location::Network(..)) => {
+                    self = Location::Path(PathBuf::from(typed)).normalize().into();
+                }
+                _ => {}
+            }
         }
+
+        let Location::Network(uri, ..) = &self.location else {
+            // Select first completion if current location does not exist
+            if self.selected.is_none()
+                && self
+                    .completions
+                    .as_ref()
+                    .is_some_and(|list| !list.is_empty())
+                && self.location.path_opt().is_some_and(|path| !path.exists())
+            {
+                self.selected = Some(0);
+            }
+            return self.resolve();
+        };
+        let known = MOUNTERS
+            .values()
+            .find_map(|mounter| mounter.dir_info(uri))
+            .map(|(uri, display_name, path_opt)| Location::Network(uri, display_name, path_opt));
+        known.or_else(|| typed_uri.then_some(self.location))
     }
 
     pub fn select(&mut self, forwards: bool) {
@@ -102,15 +137,11 @@ impl std::fmt::Display for Location {
 }
 
 impl Location {
+    /// The one spelling of this location: links resolved, and folders with a trailing slash. Asks
+    /// the drive.
     pub fn normalize(&self) -> Self {
-        if let Location::Network(uri, ..) = self {
-            if !uri.ends_with('/') {
-                let mut uri = uri.clone();
-                uri.push('/');
-                self.with_uri(uri)
-            } else {
-                self.clone()
-            }
+        if let Location::Network(..) = self {
+            self.as_folder()
         } else if let Some(mut path) = self.path_opt().cloned() {
             if let Ok(canonical) = fs::canonicalize(&path) {
                 path = canonical;
@@ -138,12 +169,15 @@ impl Location {
         self.folder().is_some() && self.folder() == other.folder()
     }
 
-    /// Like [`Self::normalize`], but without asking the disk about the folder that the
-    /// normalized location `known` is at already.
-    pub(crate) fn normalize_beside(&self, known: &Self) -> Self {
-        match known.folder() {
-            Some(folder) if self.is_same_folder(known) => self.with_path(folder.clone()),
-            _ => self.normalize(),
+    /// This location with the trailing slash of a folder. Unlike [`Self::normalize`] it asks
+    /// nothing from the drive.
+    pub(crate) fn as_folder(&self) -> Self {
+        match self {
+            Self::Network(uri, ..) if !uri.ends_with('/') => self.with_uri(format!("{uri}/")),
+            Self::Path(path) | Self::Search(SearchLocation::Path(path), ..) => {
+                self.with_path(path.join(""))
+            }
+            _ => self.clone(),
         }
     }
 
@@ -156,6 +190,17 @@ impl Location {
     /// Whether both are searches in the same place, whatever their terms.
     pub(crate) fn is_same_search_scope(&self, other: &Self) -> bool {
         matches!((self, other), (Self::Search(a, ..), Self::Search(b, ..)) if a == b)
+    }
+
+    /// Whether both show the same: one place, searched for one term if at all. A search that is
+    /// run again is a new location, but the same view.
+    pub(crate) fn is_same_view(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Search(a, term, ..), Self::Search(b, other_term, ..)) => {
+                a == b && term == other_term
+            }
+            _ => self == other,
+        }
     }
 
     /// The folder that holds this one, or the same search in it. Asks nothing from the disk.
@@ -281,7 +326,9 @@ impl Location {
 
     pub fn title(&self) -> String {
         let folder = match self {
-            Self::Path(path) | Self::Search(SearchLocation::Path(path), ..) => folder_name(path).0,
+            Self::Path(path) | Self::Search(SearchLocation::Path(path), ..) => {
+                plain_folder_name(path)
+            }
             Self::Network(_, name, _) => name.clone(),
             _ => String::new(),
         };

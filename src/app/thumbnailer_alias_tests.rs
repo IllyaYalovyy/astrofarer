@@ -1,6 +1,7 @@
 //! A video gets its helper's frame whichever name of its type the helper registered.
 
 use super::*;
+use crate::config::IconSizes;
 use crate::config::ThumbCfg;
 use crate::item::ItemThumbnail;
 use crate::tab::tests::Subscriptions;

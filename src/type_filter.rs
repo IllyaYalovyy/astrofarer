@@ -1,9 +1,11 @@
 //! The file types a file dialog was asked for.
 
 use mime_guess::{Mime, mime};
+use std::fs;
+use std::path::Path;
 
 use crate::dialog::DialogFilterPattern;
-use crate::item::Item;
+use crate::item::{Item, entry_mime};
 use crate::mime_icon;
 
 /// The patterns of a dialog's active filter, ready to match.
@@ -34,6 +36,16 @@ impl TypeFilter {
 
     pub(crate) fn admits_item(&self, item: &Item) -> bool {
         self.admits(item.metadata.is_dir(), &item.name, || item.mime.clone())
+    }
+
+    /// Whether the dialog offers the file at `path`. Asks the drive.
+    pub(crate) fn admits_file(&self, path: &Path) -> bool {
+        let (Some(name), Ok(metadata)) = (path.file_name(), fs::metadata(path)) else {
+            return false;
+        };
+        self.admits(metadata.is_dir(), &name.to_string_lossy(), || {
+            entry_mime(path, &metadata)
+        })
     }
 
     /// Whether the dialog offers this entry. Folders always are, to be browsed. `mime` is

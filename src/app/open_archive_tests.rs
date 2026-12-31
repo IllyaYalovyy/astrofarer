@@ -27,9 +27,8 @@ fn install_astrofarer(sandbox: &Sandbox) {
     let _ = fs::remove_file(&program);
     std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
     install(sandbox, "my-files", &program, "renamed", TYPES);
-    let mut cache = MimeAppCache::new();
     for mime in TYPES.split_terminator(';') {
-        cache.set_default(mime.parse().unwrap(), App::APP_ID.to_string());
+        MimeAppCache::save_default(&mime.parse().unwrap(), App::APP_ID);
     }
 }
 
