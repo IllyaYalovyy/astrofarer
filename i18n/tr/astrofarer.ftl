@@ -145,7 +145,6 @@ username = Kullanıcı adı
 ## Operations
 
 cancelled = İptal edildi
-edit-history = Geçmişi düzenle
 history = Geçmiş
 no-history = Geçmişte öge bulunmuyor.
 pending = Devam ediyor
@@ -288,12 +287,14 @@ list-view = Liste görünümü
 show-hidden-files = Gizli dosyaları göster
 list-directories-first = Önce dizinleri listele
 gallery-preview = Galeri ön izlemesi
-menu-settings = Ayarlar...
-menu-about = Astrofarer hakkında…
+menu-settings = Ayarlar
+menu-about = Astrofarer hakkında
 
 ## Sort
 
 sort = Sırala
+tools = Araçlar
+help = Yardım
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Önce en yeni

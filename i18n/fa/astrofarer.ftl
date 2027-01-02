@@ -196,7 +196,6 @@ username = نام کاربری
 ## Operations
 
 cancelled = لغو شد
-edit-history = ویرایش تاریخچه
 history = تاریخچه
 no-history = هیچ موردی در تاریخچه وجود ندارد.
 pending = در حال انتظار
@@ -318,12 +317,14 @@ list-view = نمایش فهرستی
 show-hidden-files = نمایش فایل‌های مخفی
 list-directories-first = نمایش پوشه‌ها در ابتدا
 gallery-preview = پیش‌نمایش گالری
-menu-settings = تنظیمات...
-menu-about = درباره Astrofarer…
+menu-settings = تنظیمات
+menu-about = درباره Astrofarer
 
 ## Sort
 
 sort = مرتب‌سازی
+tools = ابزارها
+help = راهنما
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = جدیدترین در ابتدا

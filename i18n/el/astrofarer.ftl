@@ -40,7 +40,7 @@ eject = Εξαγωγή
 group = Ομάδα
 skip = Παράλειψη
 paste = Επικόλληση
-menu-settings = Ρυθμίσεις...
+menu-settings = Ρυθμίσεις
 view = Προβολή
 undo = Αναίρεση
 details = Λεπτομέρειες
@@ -49,9 +49,11 @@ extract-here = Αποσυμπίεση
 cancel = Ακύρωση
 sort-z-a = Ω-Α
 open = Άνοιγμα
-history = Ιστορικό...
+history = Ιστορικό
 domain = Τομέας
 sort = Ταξινόμηση
+tools = Εργαλεία
+help = Βοήθεια
 settings = Ρυθμίσεις
 pending = Σε εκκρεμότητα
 open-folder = Άνοιγμα φακέλου
@@ -125,7 +127,7 @@ compressing =
        *[other] στοιχείων
     } από τον φάκελο «{ $from }» στο αρχείο «{ $to }» ({ $progress })...
 move-to-trash = Μετακίνηση στα απορρίμματα
-menu-about = Σχετικά με το Astrofarer…
+menu-about = Σχετικά με το Astrofarer
 setting-executable-and-launching = Ορισμός του «{ $name }» ως εκτελέσιμου και εκκίνηση
 open-multiple-files = Άνοιγμα πολλαπλών αρχείων
 menu-open-with = Άνοιγμα με...
@@ -241,7 +243,6 @@ operations-running-finished =
        *[other] διεργασιών
     } ({ $percent }%), { $finished } ολοκληρωμένες...
 sort-by-name = Ταξινόμηση κατά όνομα
-edit-history = Ιστορικό επεξεργασιών
 show-hidden-files = Εμφάνιση κρυφών αρχείων
 progress-failed = { $percent }%, απέτυχε
 item-accessed = Ημερομηνία πρόσβασης: { $accessed }

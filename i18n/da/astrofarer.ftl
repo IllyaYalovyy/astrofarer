@@ -145,7 +145,6 @@ username = Brugernavn
 ## Operations
 
 cancelled = Annulleret
-edit-history = Redigér historie
 history = Historie
 no-history = Ingen historik.
 pending = Afventer
@@ -288,12 +287,14 @@ list-view = Liste-visning
 show-hidden-files = Vis skjulte filer
 list-directories-first = List mapper først
 gallery-preview = Galleri-forhåndsvisning
-menu-settings = Indstillinger...
-menu-about = Om Astrofarer…
+menu-settings = Indstillinger
+menu-about = Om Astrofarer
 
 ## Sort
 
 sort = Sortér
+tools = Værktøjer
+help = Hjælp
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Nyeste først

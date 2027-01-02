@@ -35,7 +35,7 @@ compressing =
        *[other] hêman
     } tê guvaştin ji "{ $from }" bo "{ $to }" ({ $progress })...
 move-to-trash = Bilivîne bo jêbirdankê
-menu-about = Derbarê Astrofarer…
+menu-about = Derbarê Astrofarer
 file-already-exists = Pelek bi heman navî jixwe heye
 setting-executable-and-launching = "{ $name }" wekî pelê xebitandinê tê sazkirin û xebitandin
 open-multiple-files = Gelek pelan veke
@@ -119,7 +119,7 @@ browse-store = { $store } bigere
 remove-from-recents = Ji dawiyê rake
 paste = Pê ve bike
 empty-trash-title = Jêbirdankê vala bike?
-menu-settings = Sazkarî...
+menu-settings = Sazkarî
 moving =
     { $items } { $items ->
         [one] hêman
@@ -151,7 +151,7 @@ notification-in-progress = Pêvajoyên pelê didome
 home = Rûpela sereke
 sort-z-a = Z-A
 type-to-search-recursive = Di peldank û binpeldankên heyî de digere
-history = Dîrok...
+history = Dîrok
 progress-paused = { $percent }%, hate rawestandin
 cancelled = Têkbirî
 new-folder = Peldanka nû...
@@ -163,7 +163,6 @@ operations-running-finished =
        *[other] pêvajo
     } dixebite ({ $percent }%), { $finished } qediya...
 sort-by-name = Li gorî navê rêz bike
-edit-history = Dîrokê biguhêrînê
 show-hidden-files = Pelên veşartî nîşan bide
 progress-failed = { $percent }%, têk çû
 extract-to-title = Derxîne bo peldankê
@@ -299,6 +298,8 @@ restored =
     } ji { trash }
 domain = Navper
 sort = Rêz bike
+tools = Amûr
+help = Alîkarî
 item-accessed = Gihîştin: { $accessed }
 open-with = Veke bi riya
 keep-both = Herduyan bihêle

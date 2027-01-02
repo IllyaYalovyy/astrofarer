@@ -48,9 +48,11 @@ select-all = Изабери све
 ## View
 
 view = Приказ
+tools = Алатке
+help = Помоћ
 grid-view = Прикажи мрежу
 list-view = Прикажи списак
-menu-settings = Подешавања...
+menu-settings = Подешавања
 app-name = Astrofarer
 open-file = Отвори фајл
 cancel = Прекини

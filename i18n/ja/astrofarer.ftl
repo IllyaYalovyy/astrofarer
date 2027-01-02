@@ -104,7 +104,6 @@ username = ユーザー名
 
 ## Operations
 
-edit-history = 履歴を編集
 history = 履歴
 no-history = 履歴はありません。
 pending = 保留中
@@ -222,12 +221,14 @@ grid-view = グリッドの表示
 list-view = リストの表示
 show-hidden-files = 隠しファイルを表示
 list-directories-first = フォルダを最初に表示
-menu-settings = 設定...
-menu-about = Astrofarerについて…
+menu-settings = 設定
+menu-about = Astrofarerについて
 
 ## Sort
 
 sort = 並べ替え
+tools = ツール
+help = ヘルプ
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = 新しい順

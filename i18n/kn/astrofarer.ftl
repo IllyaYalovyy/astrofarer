@@ -125,7 +125,6 @@ username = ಬಳಕೆಹೆಸರು
 
 ## Operations
 
-edit-history = ಸಂಪಾದನೆ ಇತಿಹಾಸ
 history = ಇತಿಹಾಸ
 no-history = ಇತಿಹಾಸದಲ್ಲಿ ಐಟಂಗಳಿಲ್ಲ
 pending = ಬಾಕಿ
@@ -257,12 +256,14 @@ grid-view = ಗ್ರೀಡ್ ವೀಕ್ಷಣೆ
 list-view = ಪಟ್ಟಿಯ ವೀಕ್ಷಣೆ
 show-hidden-files = ಮರೆಮಾಡಿದ ಫೈಲ್‌ಗಳನ್ನು ತೋರಿಸಿ
 list-directories-first = ಡೈರೆಕ್ಟರಿಗಳನ್ನು ಮೊದಲು ತೋರಿಸಿ
-menu-settings = ಸೆಟ್ಟಿಂಗ್‌ಗಳು...
-menu-about = Astrofarer ಬಗ್ಗೆ…
+menu-settings = ಸೆಟ್ಟಿಂಗ್‌ಗಳು
+menu-about = Astrofarer ಬಗ್ಗೆ
 
 ## Sort
 
 sort = ವಿಂಗಡಿಸಿ
+tools = ಪರಿಕರಗಳು
+help = ಸಹಾಯ
 sort-a-z = ಅ-ಆ ಕ್ರಮದಲ್ಲಿ ವಿಂಗಡಿಸಿ
 sort-z-a = ಆ-ಅ ಕ್ರಮದಲ್ಲಿ ವಿಂಗಡಿಸಿ
 sort-newest-first = ಹೊಸದರಿಂದ ಹಳೆಯದು

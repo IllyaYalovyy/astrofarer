@@ -110,8 +110,7 @@ username = 使用者名稱
 
 ## Operations
 
-edit-history = 編輯歷史
-history = 歷史紀錄…
+history = 歷史紀錄
 no-history = 無歷史記錄項目。
 pending = 待處理
 failed = 失敗
@@ -239,12 +238,14 @@ grid-view = 網格檢視
 list-view = 列表檢視
 show-hidden-files = 顯示隱藏檔案
 list-directories-first = 目錄優先列出
-menu-settings = 設定...
-menu-about = 關於 Astrofarer…
+menu-settings = 設定
+menu-about = 關於 Astrofarer
 
 ## Sort
 
 sort = 排序
+tools = 工具
+help = 說明
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = 最新優先

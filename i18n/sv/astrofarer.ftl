@@ -151,8 +151,7 @@ remember-password = Kom ihåg lösenord
 ## Operationer
 
 cancelled = Avbruten
-edit-history = Redigera historik
-history = Historik...
+history = Historik
 no-history = Inga objekt i historiken.
 pending = Väntar
 progress = { $percent }%
@@ -307,12 +306,14 @@ list-view = Listvy
 show-hidden-files = Visa dolda filer
 list-directories-first = Lista mappar först
 gallery-preview = Galleriförhandsvisning
-menu-settings = Inställningar...
-menu-about = Om Astrofarer…
+menu-settings = Inställningar
+menu-about = Om Astrofarer
 
 ## Sortera
 
 sort = Sortera
+tools = Verktyg
+help = Hjälp
 sort-a-z = A-Ö
 sort-z-a = Ö-A
 sort-newest-first = Nyaste först

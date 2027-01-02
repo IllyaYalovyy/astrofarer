@@ -198,7 +198,6 @@ username = Імя карыстальніка
 ## Operations
 
 cancelled = Скасавана
-edit-history = Гісторыя рэдагавання
 history = Гісторыя
 no-history = У гісторыі няма запісаў.
 pending = У чаканні
@@ -387,12 +386,14 @@ list-view = Рэжым спіса
 show-hidden-files = Паказваць схаваныя файлы
 list-directories-first = Размяшчаць папкі перад файламі
 gallery-preview = Папярэдні прагляд
-menu-settings = Налады...
-menu-about = Пра Astrofarer…
+menu-settings = Налады
+menu-about = Пра Astrofarer
 
 ## Sort
 
 sort = Сартаванне
+tools = Інструменты
+help = Даведка
 sort-a-z = А-Я
 sort-z-a = Я-А
 sort-newest-first = Спачатку новыя

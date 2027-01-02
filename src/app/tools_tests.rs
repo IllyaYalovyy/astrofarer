@@ -58,7 +58,7 @@ fn save(ui: &mut Ui<'_>, name: &str) {
 fn click_tool(app: &mut App, row: u8, render: &str) -> Option<Task<Message>> {
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
-        Size::new(900.0, 400.0),
+        Size::new(900.0, 900.0),
         widget::row::with_children(app.header_start()),
     );
     click(&mut ui, TOOLS);
@@ -224,7 +224,7 @@ fn a_tool_that_crashes_or_cannot_start_leaves_the_app_running() {
     if std::env::var_os("KTASK_ARTIFACT_DIR").is_some() {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
-            Size::new(900.0, 400.0),
+            Size::new(900.0, 900.0),
             app.view(),
         );
         save(&mut ui, "tools-cannot-start");
@@ -332,7 +332,7 @@ async fn a_failure_is_told_while_other_commands_go_on() {
     if std::env::var_os("KTASK_ARTIFACT_DIR").is_some() {
         let mut ui = iced_test::Simulator::with_size(
             iced_test::core::Settings::default(),
-            Size::new(900.0, 400.0),
+            Size::new(900.0, 900.0),
             app.view(),
         );
         save(&mut ui, "tools-ended-with-error");
@@ -401,7 +401,7 @@ fn a_placeholder_that_will_not_be_filled_in_is_named_and_nothing_runs() {
     }
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
-        Size::new(900.0, 400.0),
+        Size::new(900.0, 900.0),
         {
             set_tools(&mut app, vec![tool("Year", &["date +%Y"])]);
             let _ = app.update(Message::TabMessage(None, tab::Message::RunContextAction(0)));
@@ -602,7 +602,7 @@ impl Bar {
         let bar = widget::row::with_children(self.window.app.header_start());
         let ui = UserInterface::build(
             widget::container(bar).max_width(self.width),
-            Size::new(900.0, 400.0),
+            Size::new(900.0, 900.0),
             self.cache.take().unwrap(),
             &mut self.renderer,
         );
@@ -730,7 +730,7 @@ fn a_narrow_menu_bar_stays_folded_when_tools_change() {
     let tmp = tempfile::tempdir().unwrap();
     let (narrow, wide) = (150.0, 900.0);
     let button = Point::new(20.0, 14.0);
-    let away = Point::new(800.0, 390.0);
+    let away = Point::new(800.0, 890.0);
     // File, Edit, View, Sort and Tools stand below each other
     let row = |x, row: usize| Point::new(x, 42.0 + 36.0 * row as f32);
     let tools_row = 4;

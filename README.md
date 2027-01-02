@@ -38,7 +38,7 @@ pinned, replace that pin with Astrofarer.
 ## Add your own tools
 
 The **Tools** menu runs your scripts and command-line programs on the selected files or the
-open folder. It appears once a tool is configured; the context menu lists tools as well.
+open folder. Configured tools appear at the top of the menu and in the context menu.
 Write them to `~/.config/cosmic/io.github.IllyaYalovyy.Astrofarer/v1/context_actions`, in
 the [RON](https://github.com/ron-rs/ron) format of all COSMIC settings. A running window
 takes up changes when the file is saved, and closes a menu of the menu bar that is open then.

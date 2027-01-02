@@ -301,9 +301,8 @@ username = Username
 
 ## Operations
 cancelled = Cancelled
-edit-history = Edit history
-history = History...
-no-history = No items in history.
+history = History
+no-history = Nothing here yet. File operations and searches are listed here.
 pending = Pending
 searches = Searches
 search-activity = Searching contents for "{$term}" in {$scope}
@@ -716,7 +715,7 @@ view = View
 grid-view = Grid view
 list-view = List view
 show-hidden-files = Show hidden files
-list-directories-first = List directories first
+list-directories-first = List folders first
 calculate-selected-folder-sizes = Calculate selected folder sizes
 calculate-all-folder-sizes = Calculate all folder sizes
 folder-size-waiting = Waiting…
@@ -756,8 +755,8 @@ sync-file-in-the-way = Not copied: a file of this name is in the destination
 sync-nothing = None of the selected entries differ from the other pane
 open-in-split-view = Open in split view
 gallery-preview = Gallery preview
-menu-settings = Settings...
-menu-about = About Astrofarer…
+menu-settings = Settings
+menu-about = About Astrofarer
 
 ## Sort
 sort = Sort
@@ -780,6 +779,9 @@ sort-extension-z-a = Extension Z-A
 
 ## Tools
 tools = Tools
+
+## Help
+help = Help
 
 ## Group by (list view)
 group-by = Group by

@@ -210,7 +210,6 @@ username = Používateľské meno
 ## Operations
 
 cancelled = Zrušené
-edit-history = Upraviť históriu
 history = História
 no-history = Žiadne položky v histórii.
 pending = Čakajúce
@@ -428,12 +427,14 @@ list-view = Zobrazenie zoznamu
 show-hidden-files = Zobraziť skryté súbory
 list-directories-first = Najskôr priečinky
 gallery-preview = Náhľad galérie
-menu-settings = Nastavenia...
-menu-about = O aplikácii Astrofarer…
+menu-settings = Nastavenia
+menu-about = O aplikácii Astrofarer
 
 ## Sort
 
 sort = Zoradiť
+tools = Nástroje
+help = Pomocník
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Najnovšie najskôr

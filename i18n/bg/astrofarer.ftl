@@ -206,7 +206,6 @@ username = Потребителско име
 ## Operations
 
 cancelled = Отменена
-edit-history = Редактиране на историята
 history = История
 no-history = Няма елементи в историята.
 pending = Чакащи
@@ -393,12 +392,14 @@ list-view = Изглед като списък
 show-hidden-files = Показване на скритите файлове
 list-directories-first = Изброяване първо на папките
 gallery-preview = Изглед като галерия
-menu-settings = Настройки...
-menu-about = Относно „Astrofarer“…
+menu-settings = Настройки
+menu-about = Относно „Astrofarer“
 
 ## Sort
 
 sort = Подреждане
+tools = Инструменти
+help = Помощ
 sort-a-z = А→Я
 sort-z-a = Я→А
 sort-newest-first = Най-новите първи

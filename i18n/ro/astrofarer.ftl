@@ -187,7 +187,6 @@ username = Nume utilizator
 ## Operations
 
 cancelled = Anulat
-edit-history = Editează istoricul
 history = Istoric
 no-history = Nicio intrare în istoric.
 pending = În așteptare
@@ -348,12 +347,14 @@ list-view = Vizualizare listă
 show-hidden-files = Afișează fișiere ascunse
 list-directories-first = Listează directoarele primele
 gallery-preview = Previzualizare galerie
-menu-settings = Setări...
-menu-about = Despre Astrofarer…
+menu-settings = Setări
+menu-about = Despre Astrofarer
 
 ## Sort
 
 sort = Sortare
+tools = Unelte
+help = Ajutor
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Cele mai noi primele

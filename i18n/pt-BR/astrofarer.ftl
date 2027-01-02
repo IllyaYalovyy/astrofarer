@@ -211,8 +211,7 @@ username = Usuário
 ## Operations
 
 cancelled = Cancelado
-edit-history = Editar histórico
-history = Histórico...
+history = Histórico
 no-history = Nenhum item no histórico.
 pending = Pendente
 progress = { $percent }%
@@ -399,12 +398,14 @@ list-view = Exibição em lista
 show-hidden-files = Mostrar arquivos ocultos
 list-directories-first = Listar pastas primeiro
 gallery-preview = Pré-visualizar
-menu-settings = Configurações...
-menu-about = Sobre o Astrofarer…
+menu-settings = Configurações
+menu-about = Sobre o Astrofarer
 
 ## Sort
 
 sort = Ordenar
+tools = Ferramentas
+help = Ajuda
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Mais novos primeiro

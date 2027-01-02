@@ -48,9 +48,11 @@ select-all = Izaberi sve
 ## View
 
 view = Prikaz
+tools = Alatke
+help = Pomoć
 grid-view = Prikaži mrežu
 list-view = Prikaži spisak
-menu-settings = Podešavanja...
+menu-settings = Podešavanja
 repository = Repozitorijum
 support = Podrška
 cancel = Poništi

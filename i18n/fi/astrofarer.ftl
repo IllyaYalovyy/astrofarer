@@ -131,8 +131,7 @@ username = Käyttäjätunnus
 
 ## Operations
 
-edit-history = Muokkaa historiaa
-history = Historia…
+history = Historia
 no-history = Historia on tyhjä.
 pending = Jonossa
 failed = Epäonnistuneet
@@ -266,12 +265,14 @@ list-view = Listanäkymä
 show-hidden-files = Näytä piilotetut tiedostot
 list-directories-first = Näytä kansiot ensin
 gallery-preview = Gallerian esikatselu
-menu-settings = Asetukset…
-menu-about = Tietoa Astrofarerista…
+menu-settings = Asetukset
+menu-about = Tietoa Astrofarerista
 
 ## Sort
 
 sort = Järjestä
+tools = Työkalut
+help = Ohje
 sort-a-z = A-Ö
 sort-z-a = Ö-A
 sort-newest-first = Uusin ensin

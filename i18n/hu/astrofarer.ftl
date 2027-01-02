@@ -206,8 +206,7 @@ username = Felhasználónév
 ## Operations
 
 cancelled = Megszakítva
-edit-history = Fájlműveleti előzmények
-history = Előzmények…
+history = Előzmények
 no-history = Nem találhatók elemek az előzményekben.
 pending = Függőben
 progress = { $percent }%
@@ -392,12 +391,14 @@ list-view = Listanézet
 show-hidden-files = Rejtett fájlok megjelenítése
 list-directories-first = Könyvtárak listázása először
 gallery-preview = Galéria-előnézet
-menu-settings = Beállítások…
-menu-about = Az Astrofarer névjegye…
+menu-settings = Beállítások
+menu-about = Az Astrofarer névjegye
 
 ## Sort
 
 sort = Rendezés
+tools = Eszközök
+help = Súgó
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Legújabb elöl

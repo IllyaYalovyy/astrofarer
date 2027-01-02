@@ -137,7 +137,6 @@ username = ชื่อผู้ใช้
 ## Operations
 
 cancelled = ยกเลิกแล้ว
-edit-history = แก้ไขประวัติ
 history = ประวัติ
 no-history = ไม่มีไฟล์ในประวัติ
 pending = รอดำเนินการ
@@ -272,12 +271,14 @@ list-view = มุมมองแบบรายการ
 show-hidden-files = แสดงไฟล์ที่ซ่อนอยู่
 list-directories-first = แสดงแฟ้มก่อนเสมอ
 gallery-preview = ตัวอย่างแบบแกลเลอรี่
-menu-settings = การตั้งค่า...
-menu-about = เกี่ยวกับ Astrofarer…
+menu-settings = การตั้งค่า
+menu-about = เกี่ยวกับ Astrofarer
 
 ## Sort
 
 sort = เรียง
+tools = เครื่องมือ
+help = วิธีใช้
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = ไฟล์ใหม่ก่อน

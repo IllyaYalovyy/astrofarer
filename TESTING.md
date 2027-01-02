@@ -27,19 +27,19 @@ This document provides a regression testing checklist for Astrofarer.
       it opens one. The outline does not move.
 - [ ] In split view with a local folder on the left and an SFTP folder or Trash on the right, open View and click
       the other pane: the menu closes, the outline moves and nothing crashes. Repeat with Sort, and from right to left.
-- [ ] In split view, show two disposable folders and press Shift+F2 (View -> Compare folders): names in one pane
+- [ ] In split view, show two disposable folders and press Shift+F2 (Tools -> Compare folders): names in one pane
       only are bold and green, a file of the same name and kind is marked by a bold date where it is newer and a bold
       size where sizes differ, and a file facing a folder of its name counts as one-sided. Selected files keep their
       highlight, and grid view tooltips say why. Add a file to one folder: it is compared at once. No file's contents
       or times change (`stat`). Shift+F2 again, or closing the split, removes the marks.
 - [ ] In split view, show two disposable folders holding a file of the same name, size and time but other bytes, and
-      choose View -> Compare contents: a dialog counts the compared pairs, then both files get a bold name and grid
+      choose Tools -> Compare contents: a dialog counts the compared pairs, then both files get a bold name and grid
       tooltips say the contents differ. With a large pair, Cancel closes the dialog at once and marks nothing more.
-      View -> Select changed files selects, in both panes, the one-sided, newer and differing entries. No file's
+      Tools -> Select changed files selects, in both panes, the one-sided, newer and differing entries. No file's
       contents or modification times change (`stat`).
 - [ ] Right-click a folder, a favorite, a saved search, Trash and a mounted drive and choose Open in split view: it
       shows beside the current folder, or in the other pane when already split, and the focus stays.
-- [ ] In split view of two disposable folders, select changed files and choose View -> Copy differences to other
+- [ ] In split view of two disposable folders, select changed files and choose Tools -> Copy differences to other
       pane: the preview names the focused pane's folder as the source, the other as the destination, and lists each
       selected difference as new or replacing. Cancel: no file changes (`stat`). Again and Copy: the replace question
       appears for each existing entry, and entries found only in the destination are still there.
@@ -239,7 +239,7 @@ take a screenshot or recording of the panel and the footer for each case.
       Edit a text file to add the phrase and search at once: it is found. Stop it with
       `systemctl --user stop localsearch-3`: the same search still finds the text files and does not start LocalSearch.
 - [ ] In two tabs, start `content:"quarterly budget"` searches of two large disposable folders while a copy runs,
-      and open Edit -> History: **Searches** lists both with folder, text and rising counts. Stop one: disk reading for
+      and open Tools -> History: **Searches** lists both with folder, text and rising counts. Stop one: disk reading for
       it ends, its tab keeps its results with a note that they are partial, and the other search and the copy go on.
 - [ ] In a disposable folder, search `report type:txt` and choose File -> Save search...: name it, and it appears
       below the favorites, also in a second window and after a restart. Add a matching file in a subfolder, rename
@@ -250,7 +250,8 @@ take a screenshot or recording of the panel and the footer for each case.
       the same and empties `a` and `b` of them only; Move to trash removes just those two, and Undo restores each to
       its folder. In grid view their tooltips show the two paths.
 - [ ] With the [README](README.md#add-your-own-tools)'s example in `context_actions`, start Astrofarer: the Tools menu
-      lists the three tools. With nothing selected only Disk usage can be chosen; with a disposable file selected all
+      lists the three configured tools above the built-in commands. With nothing selected, only Disk usage
+      can be chosen among the custom tools; with a disposable file selected all
       can, and the chosen one gets that file. In split view the outlined pane's selection counts. Add a tool that
       crashes (`sh -c 'kill -SEGV $$'`) and one whose program does not exist while the window is open: both appear in
       the menu, each shows a message, and the window goes on in both cases. In Trash all are grey.
@@ -290,18 +291,18 @@ take a screenshot or recording of the panel and the footer for each case.
 - [ ] Trash and search results show Trashed/Modified and Size only, without dividers or a header menu, and the
       entries of View -> Columns are disabled.
 - [ ] Folder sizes: opening a folder counts nothing. **Calculate selected folder sizes** and
-      **Calculate all folder sizes** (View and right-click menus) count the chosen or all folders, including
+      **Calculate all folder sizes** (Tools and right-click menus) count the chosen or all folders, including
       those scrolled out of view: running totals with a spinner and then the size, unreadable ones `≥ size`
       or `Unknown`. Sorting by Size orders them by bytes without counting again. Leaving the folder, grid
       view or hiding the Size column stops the disk activity, and returning starts none. In network shares,
-      Trash, Recents and search results both actions are disabled in View and absent from the right-click menu.
-- [ ] Stop folder sizes: while large folders are counted, **Stop calculating folder sizes** (View and
+      Trash, Recents and search results both actions are disabled in Tools and absent from the right-click menu.
+- [ ] Stop folder sizes: while large folders are counted, **Stop calculating folder sizes** (Tools and
       right-click menus) ends the disk activity at once. Finished sizes stay, running and waiting folders
       show `Stopped`, and calculating them again counts them. With nothing being counted the action is
-      disabled in View and absent from the right-click menu.
+      disabled in Tools and absent from the right-click menu.
 - [ ] View -> Show sizes in bytes: list view shows all digits of file and folder sizes, also in a narrow
       window; the choice survives a restart and turning it off restores the short sizes.
-- [ ] List view: View -> Group by and the right-click menu offer None, Date modified, Kind and Size. The choice
+- [ ] List view: Sort -> Group by and the right-click menu offer None, Date modified, Kind and Size. The choice
       is remembered per folder across restarts; other folders follow Settings -> Group list view by. Grid view,
       search results and file dialogs are not grouped; Trash offers Date deleted.
 - [ ] Grouped list: click a header to collapse and expand it. With the keyboard, Left goes from a file to its
@@ -350,7 +351,7 @@ take a screenshot or recording of the panel and the footer for each case.
 
 ### About page
 
-- [ ] Open the menu -> About. The page shows the name Astrofarer, the version as `<package version> (astrofarer <hash>, <date>)`
+- [ ] Open Help -> About Astrofarer. The page shows the name Astrofarer, the version as `<package version> (astrofarer <hash>, <date>)`
       (with `-dirty` after the hash for a build from uncommitted changes), and `astrofarer --version` prints the same text.
 - [ ] The developers are Illya Yalovyy (Astrofarer) and System76 (COSMIC Files); the page shows a copyright line for both,
       the licence GPL-3.0-only, and the comment that Astrofarer is a community fork not affiliated with or supported by System76.

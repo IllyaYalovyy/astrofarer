@@ -204,8 +204,7 @@ username = Gebruikersnaam
 ## Operations
 
 cancelled = Geannuleerd
-edit-history = Geschiedenis bewerken
-history = Geschiedenis…
+history = Geschiedenis
 no-history = Geen items in de geschiedenis.
 pending = In afwachting
 progress = { $percent }%
@@ -378,12 +377,14 @@ list-view = Lijstweergave
 show-hidden-files = Verborgen bestanden tonen
 list-directories-first = Mappen bovenaan weergeven
 gallery-preview = Galerijweergave
-menu-settings = Instellingen…
-menu-about = Over Astrofarer…
+menu-settings = Instellingen
+menu-about = Over Astrofarer
 
 ## Sort
 
 sort = Sorteren
+tools = Extra
+help = Help
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Nieuwste bovenaan

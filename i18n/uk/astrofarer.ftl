@@ -69,8 +69,7 @@ skip = Пропустити
 
 ## Operations
 
-edit-history = Історія дій
-history = Історія...
+history = Історія
 no-history = Історія порожня.
 pending = Очікується
 failed = Не виконано
@@ -178,8 +177,8 @@ grid-view = Перегляд таблицею
 list-view = Перегляд списком
 show-hidden-files = Показати приховані файли
 list-directories-first = Теки спочатку
-menu-settings = Налаштування...
-menu-about = Про Astrofarer…
+menu-settings = Налаштування
+menu-about = Про Astrofarer
 repository = Сховище
 support = Підтримка
 details = Подробиці
@@ -324,6 +323,8 @@ remove-from-recents = Вилучити з нещодавніх
 reload-folder = Оновити теку
 gallery-preview = Попередній перегляд галереї
 sort = Упорядкувати
+tools = Інструменти
+help = Довідка
 sort-a-z = А-Я
 sort-z-a = Я-А
 sort-newest-first = Спочатку найновіші

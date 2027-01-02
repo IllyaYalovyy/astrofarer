@@ -4319,8 +4319,8 @@ impl Application for App {
                     items.extend(action_items);
                 }
             }
-            items.push(cosmic::widget::menu::Item::Divider);
             if matches!(location_opt, Some(Location::Path(..))) {
+                items.push(cosmic::widget::menu::Item::Divider);
                 items.push(cosmic::widget::menu::Item::Button(
                     fl!("show-details"),
                     None,
@@ -4383,6 +4383,9 @@ impl Application for App {
                     None,
                     NavMenuAction::EmptyTrash,
                 ));
+            }
+            if matches!(items.last(), Some(cosmic::widget::menu::Item::Divider)) {
+                items.pop();
             }
             items
         });
@@ -6977,7 +6980,7 @@ impl Application for App {
                 self.edit_history(),
                 Message::ToggleContextPage(ContextPage::EditHistory),
             )
-            .title(fl!("edit-history")),
+            .title(fl!("history")),
             ContextPage::NetworkDrive => {
                 let mut text_input =
                     widget::text_input(fl!("enter-server-address"), &self.network_drive_input);

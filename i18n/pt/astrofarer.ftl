@@ -71,7 +71,6 @@ other = Outro
 
 ## Operations
 
-edit-history = Editar histórico
 history = Histórico
 no-history = Nenhum item no histórico.
 pending = Pendentes
@@ -189,8 +188,8 @@ grid-view = Visualização em grelha
 list-view = Visualização em lista
 show-hidden-files = Mostrar ficheiros ocultos
 list-directories-first = Listar primeiro os diretórios
-menu-settings = Definições...
-menu-about = Acerca do Astrofarer…
+menu-settings = Definições
+menu-about = Acerca do Astrofarer
 repository = Repositório
 support = Suporte
 details = Detalhes
@@ -335,6 +334,8 @@ remove-from-recents = Remover dos itens recentes
 reload-folder = Recarregar pasta
 gallery-preview = Pré-visualizar
 sort = Ordenar
+tools = Ferramentas
+help = Ajuda
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Mais recentes primeiro

@@ -520,7 +520,7 @@ pub fn dialog_menu(
     show_details: bool,
 ) -> Element<'static, Message> {
     let (sort_name, sort_direction, _) = tab.sort_options();
-    let sort_items = sort_menu_entries(Some(tab))
+    let mut sort_items: Vec<_> = sort_menu_entries(Some(tab))
         .filter_map(|(label, sort, dir, enabled)| {
             enabled.then_some(menu::Item::CheckBox(
                 label,
@@ -530,6 +530,7 @@ pub fn dialog_menu(
             ))
         })
         .collect();
+    sort_items.extend([menu::Item::Divider, folders_first_item(Some(tab))]);
     let mut selected_gallery = 0;
     if let Some(items) = tab.items_opt() {
         for item in items {
@@ -597,12 +598,6 @@ pub fn dialog_menu(
                         tab.config.show_hidden,
                         Action::ToggleShowHidden,
                     ),
-                    menu::Item::CheckBox(
-                        fl!("list-directories-first"),
-                        None,
-                        tab.config.folders_first,
-                        Action::ToggleFoldersFirst,
-                    ),
                     menu::Item::CheckBox(fl!("show-details"), None, show_details, Action::Preview),
                     menu::Item::Divider,
                     menu_button_optional(
@@ -620,6 +615,25 @@ pub fn dialog_menu(
     .into()
 }
 
+/// Whether folders precede files in the current sort order.
+fn folders_first_item(tab_opt: Option<&Tab>) -> menu::Item<Action, String> {
+    menu::Item::CheckBox(
+        fl!("list-directories-first"),
+        None,
+        tab_opt.is_some_and(|tab| tab.config.folders_first),
+        Action::ToggleFoldersFirst,
+    )
+}
+
+/// The end of every sort menu: what arranges the items besides their order.
+fn arrange_items(tab_opt: Option<&Tab>) -> [menu::Item<Action, String>; 3] {
+    [
+        menu::Item::Divider,
+        menu::Item::Folder(fl!("group-by"), group_by_items(tab_opt, |action| action)),
+        folders_first_item(tab_opt),
+    ]
+}
+
 /// Sort entries stay in the same slots even when the focused tab cannot use them.
 fn sort_menu_items(tab_opt: Option<&Tab>) -> Vec<menu::Item<Action, String>> {
     let sort_options = tab_opt.map(Tab::sort_options);
@@ -633,6 +647,7 @@ fn sort_menu_items(tab_opt: Option<&Tab>) -> Vec<menu::Item<Action, String>> {
                     .enabled(enabled),
             )
         })
+        .chain(arrange_items(tab_opt))
         .collect()
 }
 
@@ -642,15 +657,10 @@ fn view_menu_items(
     tab_opt: Option<&Tab>,
     config: &Config,
     split_view: bool,
-    split_compare: bool,
     has_gallery_selection: bool,
 ) -> Vec<menu::Item<Action, String>> {
     let list_view = tab_opt.is_some_and(|tab| matches!(tab.config.view, tab::View::List));
     vec![
-        menu::Item::Button(fl!("zoom-in"), None, Action::ZoomIn),
-        menu::Item::Button(fl!("default-size"), None, Action::ZoomDefault),
-        menu::Item::Button(fl!("zoom-out"), None, Action::ZoomOut),
-        menu::Item::Divider,
         menu::Item::CheckBox(
             fl!("grid-view"),
             None,
@@ -666,8 +676,54 @@ fn view_menu_items(
                 |action| action,
             ),
         ),
-        menu::Item::Folder(fl!("group-by"), group_by_items(tab_opt, |action| action)),
         menu::Item::Divider,
+        menu::Item::CheckBox(
+            fl!("show-hidden-files"),
+            None,
+            tab_opt.is_some_and(|tab| tab.config.show_hidden),
+            Action::ToggleShowHidden,
+        ),
+        menu::Item::Entry(
+            menu::Entry::new(fl!("exact-sizes"), Action::ToggleExactSizes)
+                .checked(tab_opt.is_some_and(|tab| tab.config.exact_sizes))
+                .enabled(list_view),
+        ),
+        menu::Item::CheckBox(
+            fl!("show-details"),
+            None,
+            config.show_details,
+            Action::Preview,
+        ),
+        menu_button_optional(
+            fl!("gallery-preview"),
+            Action::Gallery,
+            has_gallery_selection,
+        ),
+        menu::Item::Divider,
+        menu::Item::CheckBox(fl!("split-view"), None, split_view, Action::SplitView),
+        menu_button_optional(fl!("switch-pane"), Action::SplitFocusOther, split_view),
+        menu_button_optional(fl!("swap-panes"), Action::SplitSwap, split_view),
+        menu::Item::Divider,
+        menu::Item::Button(fl!("zoom-in"), None, Action::ZoomIn),
+        menu::Item::Button(fl!("default-size"), None, Action::ZoomDefault),
+        menu::Item::Button(fl!("zoom-out"), None, Action::ZoomOut),
+        menu::Item::Divider,
+        menu::Item::Button(fl!("reload-folder"), None, Action::Reload),
+    ]
+}
+
+/// Like the View menu, this keeps its rows in place when the tab changes.
+fn tools_menu_items(
+    tab_opt: Option<&Tab>,
+    split_view: bool,
+    split_compare: bool,
+    tools: &[ContextActionPreset],
+) -> Vec<menu::Item<Action, String>> {
+    let mut items = custom_tool_items(tab_opt, tools);
+    if !items.is_empty() {
+        items.push(menu::Item::Divider);
+    }
+    items.extend([
         menu_button_optional(
             fl!("calculate-selected-folder-sizes"),
             Action::CalculateSelectedFolderSizes,
@@ -683,33 +739,7 @@ fn view_menu_items(
             Action::StopFolderSizes,
             tab_opt.is_some_and(Tab::can_stop_folder_sizes),
         ),
-        menu::Item::Entry(
-            menu::Entry::new(fl!("exact-sizes"), Action::ToggleExactSizes)
-                .checked(tab_opt.is_some_and(|tab| tab.config.exact_sizes))
-                .enabled(list_view),
-        ),
         menu::Item::Divider,
-        menu::Item::CheckBox(
-            fl!("show-hidden-files"),
-            None,
-            tab_opt.is_some_and(|tab| tab.config.show_hidden),
-            Action::ToggleShowHidden,
-        ),
-        menu::Item::CheckBox(
-            fl!("list-directories-first"),
-            None,
-            tab_opt.is_some_and(|tab| tab.config.folders_first),
-            Action::ToggleFoldersFirst,
-        ),
-        menu::Item::CheckBox(
-            fl!("show-details"),
-            None,
-            config.show_details,
-            Action::Preview,
-        ),
-        menu::Item::CheckBox(fl!("split-view"), None, split_view, Action::SplitView),
-        menu_button_optional(fl!("switch-pane"), Action::SplitFocusOther, split_view),
-        menu_button_optional(fl!("swap-panes"), Action::SplitSwap, split_view),
         menu::Item::Entry(
             menu::Entry::new(fl!("compare-folders"), Action::SplitCompare)
                 .checked(split_compare)
@@ -730,18 +760,11 @@ fn view_menu_items(
             Action::SplitSyncPreview,
             split_view,
         ),
-        menu::Item::Button(fl!("open-in-split-view"), None, Action::SplitOpenOpposite),
         menu::Item::Divider,
-        menu_button_optional(
-            fl!("gallery-preview"),
-            Action::Gallery,
-            has_gallery_selection,
-        ),
-        menu::Item::Divider,
+        menu::Item::Button(fl!("history"), None, Action::EditHistory),
         menu::Item::Button(fl!("menu-settings"), None, Action::Settings),
-        menu::Item::Divider,
-        menu::Item::Button(fl!("menu-about"), None, Action::About),
-    ]
+    ]);
+    items
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -779,8 +802,10 @@ pub fn menu_bar<'a>(
     let can_paste =
         clipboard_paste_available && tab_opt.is_some_and(|tab| tab.location.supports_paste());
 
-    let (delete_item, delete_item_action) = if in_trash || modifiers.shift() {
+    let (delete_item, delete_item_action) = if in_trash {
         (fl!("delete-permanently"), Action::Delete)
+    } else if modifiers.shift() {
+        (fl!("delete-permanently"), Action::PermanentlyDelete)
     } else {
         (fl!("move-to-trash"), Action::Delete)
     };
@@ -800,12 +825,14 @@ pub fn menu_bar<'a>(
                     [
                         menu::Item::Button(fl!("new-tab"), None, Action::TabNew),
                         menu::Item::Button(fl!("new-window"), None, Action::WindowNew),
+                        menu::Item::Divider,
                         menu::Item::Button(fl!("new-folder"), None, Action::NewFolder),
                         menu::Item::Button(fl!("new-file"), None, Action::NewFile),
                     ]
                     .into_iter()
                     .chain(templates.menu_item(|action| action))
                     .chain([
+                        menu::Item::Divider,
                         menu_button_optional(
                             fl!("open"),
                             Action::Open,
@@ -817,6 +844,11 @@ pub fn menu_bar<'a>(
                             Action::OpenWith,
                             selected == 1,
                         ),
+                        menu::Item::Button(
+                            fl!("open-in-split-view"),
+                            None,
+                            Action::SplitOpenOpposite,
+                        ),
                         menu_button_optional(
                             fl!("open-item-location"),
                             Action::OpenItemLocation,
@@ -824,8 +856,6 @@ pub fn menu_bar<'a>(
                         ),
                         menu::Item::Divider,
                         menu_button_optional(fl!("rename"), Action::Rename, selected > 0),
-                        menu::Item::Divider,
-                        menu::Item::Button(fl!("reload-folder"), None, Action::Reload),
                         menu::Item::Divider,
                         menu_button_optional(
                             fl!("add-to-sidebar"),
@@ -855,39 +885,34 @@ pub fn menu_bar<'a>(
                     vec![
                         menu_button_optional(fl!("cut"), Action::Cut, selected > 0),
                         menu_button_optional(fl!("copy"), Action::Copy, selected > 0),
+                        menu_button_optional(fl!("copy-path"), Action::CopyPath, selected > 0),
+                        menu_button_optional(fl!("paste"), Action::Paste, can_paste),
+                        menu::Item::Divider,
                         menu_button_optional(fl!("move-to"), Action::MoveTo, selected > 0),
                         menu_button_optional(fl!("copy-to"), Action::CopyTo, selected > 0),
-                        menu_button_optional(fl!("paste"), Action::Paste, can_paste),
-                        menu::Item::Button(fl!("select-all"), None, Action::SelectAll),
                         menu::Item::Divider,
-                        menu::Item::Button(fl!("history"), None, Action::EditHistory),
+                        menu::Item::Button(fl!("select-all"), None, Action::SelectAll),
                     ],
                 ),
                 (
                     fl!("view"),
-                    view_menu_items(
-                        tab_opt,
-                        config,
-                        split_view,
-                        split_compare,
-                        selected_gallery > 0,
-                    ),
+                    view_menu_items(tab_opt, config, split_view, selected_gallery > 0),
                 ),
                 (fl!("sort"), sort_menu_items(tab_opt)),
-            ]
-            .into_iter()
-            .chain((!config.context_actions.is_empty()).then(|| {
                 (
                     fl!("tools"),
-                    tools_menu_items(tab_opt, &config.context_actions),
-                )
-            }))
-            .collect(),
+                    tools_menu_items(tab_opt, split_view, split_compare, &config.context_actions),
+                ),
+                (
+                    fl!("help"),
+                    vec![menu::Item::Button(fl!("menu-about"), None, Action::About)],
+                ),
+            ],
         )
 }
 
 /// Every configured tool in its own slot, also those that cannot run on the selection.
-fn tools_menu_items(
+fn custom_tool_items(
     tab_opt: Option<&Tab>,
     tools: &[ContextActionPreset],
 ) -> Vec<menu::Item<Action, String>> {
@@ -938,16 +963,7 @@ fn quick_sort_items(tab_opt: Option<&Tab>) -> Vec<menu::Item<Action, String>> {
             })
         })
         .collect();
-    items.extend([
-        menu::Item::Divider,
-        menu::Item::Folder(fl!("group-by"), group_by_items(tab_opt, |action| action)),
-        menu::Item::CheckBox(
-            fl!("list-directories-first"),
-            None,
-            tab_opt.is_some_and(|tab| tab.config.folders_first),
-            Action::ToggleFoldersFirst,
-        ),
-    ]);
+    items.extend(arrange_items(tab_opt));
     items
 }
 
@@ -1184,12 +1200,13 @@ mod tests {
     }
 
     #[test]
-    fn view_and_sort_keep_the_same_widget_slots_when_focus_changes() {
+    fn menus_keep_the_same_widget_slots_when_focus_changes() {
         let config = Config::default();
         let local = menu_tab(None);
-        let view = menu_slots(view_menu_items(Some(&local), &config, true, true, true));
+        let view = menu_slots(view_menu_items(Some(&local), &config, true, true));
         let sort = menu_slots(sort_menu_items(Some(&local)));
         let quick_sort = menu_slots(quick_sort_items(Some(&local)));
+        let tools = menu_slots(tools_menu_items(Some(&local), true, true, &[]));
 
         let mut network = menu_tab(None);
         network.location = Location::Network("sftp://example.invalid/".into(), "SSH".into(), None);
@@ -1211,15 +1228,13 @@ mod tests {
             Some(&hidden_size),
             None,
         ] {
-            assert_eq!(
-                menu_slots(view_menu_items(tab, &config, true, false, false)),
-                view
-            );
+            assert_eq!(menu_slots(view_menu_items(tab, &config, true, false)), view);
             assert_eq!(menu_slots(sort_menu_items(tab)), sort);
             assert_eq!(menu_slots(quick_sort_items(tab)), quick_sort);
+            assert_eq!(menu_slots(tools_menu_items(tab, false, false, &[])), tools);
         }
         assert_eq!(
-            menu_slots(view_menu_items(Some(&local), &config, false, false, false)),
+            menu_slots(view_menu_items(Some(&local), &config, false, false)),
             view
         );
     }
@@ -1231,7 +1246,7 @@ mod tests {
             ..Default::default()
         });
         let enabled = |tab: Option<&Tab>| -> Vec<bool> {
-            tools_menu_items(tab, &tools)
+            custom_tool_items(tab, &tools)
                 .iter()
                 .map(|item| matches!(item, menu::Item::Button(..)))
                 .collect()
@@ -1288,7 +1303,7 @@ mod tests {
             let _ = ui.simulate(iced_test::simulator::click());
             let _ = ui.simulate([moved(view)]);
 
-            let columns = Point::new(160.0, 227.0);
+            let columns = Point::new(160.0, 119.0);
             ui.point_at(columns);
             let _ = ui.simulate([moved(columns)]);
             let _ = ui.simulate([moved(columns)]);
@@ -1302,9 +1317,9 @@ mod tests {
             }
 
             // Into the submenu, which opens right of the 360 px wide menu
-            let entry = Point::new(530.0, 227.0 + 36.0 * f32::from(row));
+            let entry = Point::new(530.0, 119.0 + 36.0 * f32::from(row));
             ui.point_at(entry);
-            let _ = ui.simulate([moved(Point::new(530.0, 227.0))]);
+            let _ = ui.simulate([moved(Point::new(530.0, 119.0))]);
             let _ = ui.simulate([moved(entry)]);
             let _ = ui.simulate(iced_test::simulator::click());
 
@@ -1391,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn view_menu_offers_group_by() {
+    fn sort_menu_offers_group_by() {
         use cosmic::iced::Point;
         use cosmic::iced::mouse::Event as MouseEvent;
 
@@ -1404,7 +1419,7 @@ mod tests {
         for (row, group_by) in (0u8..).zip(GroupBy::ALL) {
             let mut ui = iced_test::Simulator::with_size(
                 iced_test::core::Settings::default(),
-                cosmic::iced::Size::new(900.0, 700.0),
+                cosmic::iced::Size::new(900.0, 900.0),
                 menu_bar(
                     &core,
                     new_menu_bar_id(),
@@ -1418,15 +1433,15 @@ mod tests {
                     false,
                 ),
             );
-            let view = Point::new(130.0, 14.0);
-            ui.point_at(view);
-            let _ = ui.simulate([moved(view)]);
+            let sort = Point::new(SORT_X, 14.0);
+            ui.point_at(sort);
+            let _ = ui.simulate([moved(sort)]);
             let _ = ui.simulate(iced_test::simulator::click());
-            let _ = ui.simulate([moved(view)]);
+            let _ = ui.simulate([moved(sort)]);
 
-            // The entry below "Columns"
-            let render = (row == 0).then_some("view-menu-group-by");
-            choose_in_submenu(&mut ui, Point::new(160.0, 263.0), 530.0, row, render);
+            // The entry below the 16 orders
+            let render = (row == 0).then_some("sort-menu-group-by");
+            choose_in_submenu(&mut ui, Point::new(210.0, 623.0), 590.0, row, render);
             let chosen: Vec<_> = ui
                 .into_messages()
                 .filter_map(|message| match message {
@@ -1499,8 +1514,8 @@ mod tests {
             let _ = ui.simulate(iced_test::simulator::click());
             let _ = ui.simulate([moved(file)]);
 
-            // Below New tab, New window, New folder, New file, Open and Open with
-            let entry = Point::new(60.0, 263.0);
+            // Below New tab, New window, New folder, New file, Open, Open with and Open in split view
+            let entry = Point::new(60.0, 303.0);
             ui.point_at(entry);
             let _ = ui.simulate([moved(entry)]);
             let _ = ui.simulate([moved(entry)]);
@@ -1523,11 +1538,15 @@ mod tests {
         Ok(())
     }
 
-    const FIRST_CALCULATE_Y: f32 = 299.0;
+    const VIEW_X: f32 = 130.0;
+    const SORT_X: f32 = 180.0;
+    const TOOLS_X: f32 = 235.0;
+    const HELP_X: f32 = 290.0;
+    const FIRST_ROW_Y: f32 = 47.0;
 
     // As above, the entries are reached by position; the saved render shows them.
     #[test]
-    fn view_menu_offers_to_calculate_folder_sizes() -> std::io::Result<()> {
+    fn tools_menu_offers_to_calculate_folder_sizes() -> std::io::Result<()> {
         use cosmic::iced::Point;
         use cosmic::iced::mouse::Event as MouseEvent;
 
@@ -1570,22 +1589,24 @@ mod tests {
                     false,
                 ),
             );
-            let view = Point::new(130.0, 14.0);
-            ui.point_at(view);
-            let _ = ui.simulate([moved(view)]);
+            let tools = Point::new(TOOLS_X, 14.0);
+            ui.point_at(tools);
+            let _ = ui.simulate([moved(tools)]);
             let _ = ui.simulate(iced_test::simulator::click());
-            let _ = ui.simulate([moved(view)]);
+            let _ = ui.simulate([moved(tools)]);
 
-            let entry = Point::new(160.0, FIRST_CALCULATE_Y + 36.0 * f32::from(row));
+            let entry = Point::new(260.0, FIRST_ROW_Y + 36.0 * f32::from(row));
             ui.point_at(entry);
             let _ = ui.simulate([moved(entry)]);
             if row == 0
                 && let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR")
             {
                 ui.snapshot(&cosmic::Theme::dark())
-                    .expect("render the View menu")
-                    .matches_image(std::path::PathBuf::from(dir).join("view-menu-folder-sizes.png"))
-                    .expect("write the View menu render");
+                    .expect("render the Tools menu")
+                    .matches_image(
+                        std::path::PathBuf::from(dir).join("tools-menu-folder-sizes.png"),
+                    )
+                    .expect("write the Tools menu render");
             }
             let _ = ui.simulate(iced_test::simulator::click());
 
@@ -1599,11 +1620,11 @@ mod tests {
             assert_eq!(chosen, [format!("{expected:?}")], "row {row}");
         }
 
-        // Below them: stop, which needs something to stop, and the bytes option
-        for (row, busy, render) in [
-            (2u8, false, "view-menu-idle"),
-            (2, true, "view-menu-counting"),
-            (3, true, "view-menu-bytes"),
+        // Below them: stop, which needs something to stop; and the bytes option of View
+        for (menu_x, row, busy, render) in [
+            (TOOLS_X, 2u8, false, "tools-menu-idle"),
+            (TOOLS_X, 2, true, "tools-menu-counting"),
+            (VIEW_X, 4, true, "view-menu-bytes"),
         ] {
             if busy {
                 tab.update(tab::Message::CalculateAllFolderSizes, Modifiers::empty());
@@ -1624,20 +1645,20 @@ mod tests {
                     false,
                 ),
             );
-            let view = Point::new(130.0, 14.0);
-            ui.point_at(view);
-            let _ = ui.simulate([moved(view)]);
+            let root = Point::new(menu_x, 14.0);
+            ui.point_at(root);
+            let _ = ui.simulate([moved(root)]);
             let _ = ui.simulate(iced_test::simulator::click());
-            let _ = ui.simulate([moved(view)]);
+            let _ = ui.simulate([moved(root)]);
 
-            let entry = Point::new(160.0, FIRST_CALCULATE_Y + 36.0 * f32::from(row));
+            let entry = Point::new(menu_x + 30.0, FIRST_ROW_Y + 36.0 * f32::from(row));
             ui.point_at(entry);
             let _ = ui.simulate([moved(entry)]);
             if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
                 ui.snapshot(&cosmic::Theme::dark())
-                    .expect("render the View menu")
+                    .expect("render the menu")
                     .matches_image(std::path::PathBuf::from(dir).join(format!("{render}.png")))
-                    .expect("write the View menu render");
+                    .expect("write the menu render");
             }
             let _ = ui.simulate(iced_test::simulator::click());
 
@@ -1651,10 +1672,110 @@ mod tests {
                 .collect();
             let expected: &[&str] = match (row, busy) {
                 (2, true) => &["StopFolderSizes"],
-                (3, _) => &["ToggleExactSizes"],
+                (4, _) => &["ToggleExactSizes"],
                 _ => &[],
             };
             assert_eq!(chosen, expected, "{render}");
+        }
+        Ok(())
+    }
+
+    /// The messages of a click on the entry at `y` of the menu whose title is at `menu_x`.
+    fn choose_in_menu(
+        tab: &Tab,
+        modifiers: Modifiers,
+        menu_x: f32,
+        y: f32,
+        render: &str,
+    ) -> Vec<Message> {
+        use cosmic::iced::Point;
+        use cosmic::iced::mouse::Event as MouseEvent;
+
+        let moved = |position| cosmic::iced::Event::Mouse(MouseEvent::CursorMoved { position });
+        let key_binds = crate::key_bind::key_binds(&tab::Mode::App);
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            cosmic::iced::Size::new(900.0, 800.0),
+            menu_bar(
+                &Core::default(),
+                new_menu_bar_id(),
+                Some(tab),
+                &Config::default(),
+                &modifiers,
+                &key_binds,
+                false,
+                &crate::templates::NO_TEMPLATES,
+                true,
+                false,
+            ),
+        );
+        let root = Point::new(menu_x, 14.0);
+        ui.point_at(root);
+        let _ = ui.simulate([moved(root)]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        let _ = ui.simulate([moved(root)]);
+        let entry = Point::new(menu_x + 30.0, y);
+        ui.point_at(entry);
+        let _ = ui.simulate([moved(entry)]);
+        let _ = ui.simulate([moved(entry)]);
+        if let Some(dir) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            ui.snapshot(&cosmic::Theme::dark())
+                .expect("render the menu")
+                .matches_image(std::path::PathBuf::from(dir).join(format!("{render}.png")))
+                .expect("write the menu render");
+        }
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn tools_and_help_open_the_pages_of_the_application() {
+        use crate::app::ContextPage;
+
+        let tab = menu_tab(None);
+        for (menu_x, y, page, render) in [
+            (
+                TOOLS_X,
+                307.0,
+                ContextPage::EditHistory,
+                "tools-menu-history",
+            ),
+            (TOOLS_X, 343.0, ContextPage::Settings, "tools-menu-settings"),
+            (HELP_X, FIRST_ROW_Y, ContextPage::About, "help-menu-about"),
+        ] {
+            let opened: Vec<_> = choose_in_menu(&tab, Modifiers::empty(), menu_x, y, render)
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::ToggleContextPage(page) => Some(page),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(opened, [page], "{render}");
+        }
+    }
+
+    #[test]
+    fn file_menu_deletes_permanently_only_while_shift_is_held() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("report.txt"), "report")?;
+        let mut tab = menu_tab(None);
+        tab.location = Location::Path(dir.path().to_owned());
+        let items = tab.location.scan(crate::config::IconSizes::default()).1;
+        tab.set_items(items);
+        tab.select_name("report.txt");
+        for (modifiers, permanently, render) in [
+            (Modifiers::empty(), false, "file-menu-trash"),
+            (Modifiers::SHIFT, true, "file-menu-delete-permanently"),
+        ] {
+            let chosen: Vec<_> = choose_in_menu(&tab, modifiers, 25.0, 499.0, render)
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::Delete(None) => Some(false),
+                    Message::PermanentlyDelete(None) => Some(true),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(chosen, [permanently], "{render}");
         }
         Ok(())
     }

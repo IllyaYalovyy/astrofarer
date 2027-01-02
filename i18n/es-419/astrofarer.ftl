@@ -125,7 +125,6 @@ username = Nombre de usuario
 
 ## Operations
 
-edit-history = Historial de ediciones
 history = Historial
 no-history = No hay elementos en el historial.
 pending = Pendientes
@@ -258,12 +257,14 @@ list-view = Vista de lista
 show-hidden-files = Mostrar archivos ocultos
 list-directories-first = Mostrar directorios primero
 gallery-preview = Vista previa de la galería
-menu-settings = Configuración...
-menu-about = Acerca de Astrofarer…
+menu-settings = Configuración
+menu-about = Acerca de Astrofarer
 
 ## Sort
 
 sort = Ordenar
+tools = Herramientas
+help = Ayuda
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Más reciente primero

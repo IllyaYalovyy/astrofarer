@@ -200,8 +200,7 @@ username = Nazwa użytkownika
 ## Operations
 
 cancelled = Anulowano
-edit-history = Historia edycji
-history = Historia…
+history = Historia
 no-history = Brak pozycji w historii.
 pending = Oczekujące
 progress = { $percent }%
@@ -396,12 +395,14 @@ list-view = Widok listy
 show-hidden-files = Pokaż ukryte pliki
 list-directories-first = Najpierw wyświetlaj katalogi
 gallery-preview = Podgąd galerii
-menu-settings = Ustawienia…
-menu-about = O Astrofarerze…
+menu-settings = Ustawienia
+menu-about = O Astrofarerze
 
 ## Sort
 
 sort = Uszereguj
+tools = Narzędzia
+help = Pomoc
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Najpierw najnowsze

@@ -204,8 +204,7 @@ username = 用户名
 ## Operations
 
 cancelled = 已取消
-edit-history = 编辑历史记录
-history = 历史记录…
+history = 历史记录
 no-history = 历史记录为空。
 pending = 待处理
 progress = { $percent }%
@@ -390,12 +389,14 @@ list-view = 列表视图
 show-hidden-files = 显示隐藏文件
 list-directories-first = 优先列出目录
 gallery-preview = 图库预览
-menu-settings = 设置…
-menu-about = 关于 Astrofarer…
+menu-settings = 设置
+menu-about = 关于 Astrofarer
 
 ## Sort
 
 sort = 排序
+tools = 工具
+help = 帮助
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = 最新优先

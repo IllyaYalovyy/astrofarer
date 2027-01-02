@@ -60,7 +60,7 @@ compressing =
        *[other] ставки
     } из „{ $from }“ у „{ $to }“ ({ $progress })...
 move-to-trash = Премести у смеће
-menu-about = О програму Astrofarer…
+menu-about = О програму Astrofarer
 setting-executable-and-launching = Подешавање „{ $name }“ као извршне датотеке и покретање
 open-multiple-files = Отвори више датотека
 default-size = Подразумевана величина
@@ -149,7 +149,7 @@ group = Група
 apply-to-all = Примени на све
 skip = Прескочи
 paste = Залепи
-menu-settings = Подешавања...
+menu-settings = Подешавања
 moving =
     Премештање { $items } { $items ->
         [one] датотеке
@@ -217,8 +217,9 @@ operations-running-finished =
        *[other] радње покренуте
     } ({ $percent }%), { $finished } завршено...
 sort-by-name = Поређај по називу
-edit-history = Историјат уређивања
 sort = Поређај
+tools = Алатке
+help = Помоћ
 show-hidden-files = Прикажи скривене датотеке
 progress-failed = { $percent }%, није успело
 item-accessed = Приступљено: { $accessed }

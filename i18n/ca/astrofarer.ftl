@@ -182,7 +182,6 @@ username = Nom d'usuari
 ## Operations
 
 cancelled = Cancel·lades
-edit-history = Historial d'edicions
 history = Historial
 no-history = Cap ítem a l'historial.
 pending = Pendents
@@ -325,12 +324,14 @@ list-view = Vista de llista
 show-hidden-files = Mostra els fitxers ocults
 list-directories-first = Mostra les carpetes primer
 gallery-preview = Vista prèvia en galeria
-menu-settings = Configuració...
-menu-about = Quant a Astrofarer…
+menu-settings = Configuració
+menu-about = Quant a Astrofarer
 
 ## Sort
 
 sort = Ordena
+tools = Eines
+help = Ajuda
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Més recents primer

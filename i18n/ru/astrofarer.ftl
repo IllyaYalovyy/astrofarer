@@ -105,8 +105,7 @@ username = Имя пользователя
 
 ## Operations
 
-edit-history = История редактирования
-history = История...
+history = История
 no-history = В истории нет записей.
 pending = В процессе
 failed = Не удалась
@@ -239,12 +238,14 @@ grid-view = Сетка
 list-view = Список
 show-hidden-files = Показывать скрытые файлы
 list-directories-first = Показывать сначала папки
-menu-settings = Параметры...
-menu-about = О приложении Astrofarer…
+menu-settings = Параметры
+menu-about = О приложении Astrofarer
 
 ## Sort
 
 sort = Сортировка
+tools = Инструменты
+help = Справка
 sort-a-z = От А до Я
 sort-z-a = От Я до А
 sort-newest-first = Сначала новые

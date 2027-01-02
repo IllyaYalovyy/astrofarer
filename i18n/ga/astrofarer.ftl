@@ -195,8 +195,7 @@ username = Ainm úsáideora
 ## Operations
 
 cancelled = Cealaithe
-edit-history = Cuir stair in eagar
-history = Stair...
+history = Stair
 no-history = Gan aon mhíreanna sa stair.
 pending = Ar feitheamh
 progress = { $percent }%
@@ -356,12 +355,14 @@ list-view = Amharc liosta
 show-hidden-files = Taispeáin comhaid fholaithe
 list-directories-first = Liostaigh eolairí ar dtús
 gallery-preview = Réamhamharc gailearaí
-menu-settings = Socruithe...
-menu-about = Maidir le Astrofarer…
+menu-settings = Socruithe
+menu-about = Maidir le Astrofarer
 
 ## Sort
 
 sort = Sórtáil
+tools = Uirlisí
+help = Cabhair
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Is nuaí ar dtús

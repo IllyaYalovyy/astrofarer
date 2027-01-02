@@ -208,7 +208,6 @@ username = Nome utente
 ## Operations
 
 cancelled = Annullato
-edit-history = Modifica cronologia
 history = Cronologia
 no-history = Nessun elemento nella cronologia.
 pending = In coda
@@ -372,12 +371,14 @@ list-view = Visualizzazione a elenco
 show-hidden-files = Mostra file nascosti
 list-directories-first = Mostra prima le cartelle
 gallery-preview = Anteprima immagine
-menu-settings = Impostazioni...
-menu-about = Informazioni su Astrofarer…
+menu-settings = Impostazioni
+menu-about = Informazioni su Astrofarer
 
 ## Sort
 
 sort = Ordina
+tools = Strumenti
+help = Aiuto
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Prima i più recenti

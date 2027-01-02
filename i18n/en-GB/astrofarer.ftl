@@ -30,7 +30,7 @@ trash = Rubbish
 empty-folder-hidden = Empty folder (has hidden items)
 no-results = No results found
 empty-folder = Empty folder
-menu-settings = Settings...
+menu-settings = Settings
 recents = Recents
 filesystem = Filesystem
 home = Home
@@ -104,7 +104,7 @@ context-action-confirm-warning =
     }.
 selected-items = The { $items } selected items
 rename-confirm = Rename
-history = History...
+history = History
 show-details = Show details...
 sidebar-label = Sidebar label
 search-application = Search by app name

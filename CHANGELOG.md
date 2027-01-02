@@ -57,8 +57,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   unless renamed. **Copy path** gives a `file://` address for them, as text cannot hold such
   a path. The sidebar cannot keep them until they are renamed, and says so.
 
+### Changed
+
+- The menus are sorted by what their entries do. **View** keeps only what changes the view, and now
+  has Reload folder. **Sort** also has Group by and List folders first. The **Tools** menu also has
+  folder sizes, comparing and copying between panes, History and Settings, and the new **Help** menu
+  has About. **File** has Open in split view, and **Edit** has Copy path.
+- The panel called "Edit history" is now called "History".
+
 ### Fixed
 
+- **Delete permanently**, which the File menu shows while Shift is held, moved files to the
+  trash. It now asks and deletes them, like the same entry of the right-click menu.
 - Keys pressed while a message or question is open no longer act on the window behind it,
   whether the sidebar, the search box, the path bar or the files were used last. Enter used
   to open the selected files or the clicked sidebar entry, starting programs, and Delete

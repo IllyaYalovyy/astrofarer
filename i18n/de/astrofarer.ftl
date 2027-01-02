@@ -196,8 +196,7 @@ username = Benutzername
 ## Vorgänge
 
 cancelled = Abgebrochen
-edit-history = Verlauf bearbeiten
-history = Verlauf ...
+history = Verlauf
 no-history = Keine Einträge im Verlauf.
 pending = Ausstehend
 progress = { $percent } %
@@ -370,12 +369,14 @@ list-view = Listenansicht
 show-hidden-files = Versteckte Dateien anzeigen
 list-directories-first = Verzeichnisse zuerst auflisten
 gallery-preview = Galerie-Vorschau
-menu-settings = Einstellungen ...
-menu-about = Über Astrofarer…
+menu-settings = Einstellungen
+menu-about = Über Astrofarer
 
 ## Sortieren
 
 sort = Sortierung
+tools = Extras
+help = Hilfe
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Neueste zuerst
