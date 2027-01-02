@@ -5,8 +5,6 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [1.31.1] - 2027-01-02
-
 ### Added
 
 - Searches also look inside files, without `content:`. Files with matching names are

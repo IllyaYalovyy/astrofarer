@@ -598,6 +598,30 @@ impl Bar {
         set_tools(&mut self.window.app, tools.to_vec());
     }
 
+    /// The expanded menu roots' actual bounds, which vary with the system font.
+    fn roots(&self) -> Vec<cosmic::iced::Rectangle> {
+        use cosmic::iced::core::{Layout, layout::Limits, widget::Tree};
+
+        let mut menu = self.window.app.header_start().pop().unwrap();
+        let mut tree = Tree::new(&menu);
+        let node = menu.as_widget_mut().layout(
+            &mut tree,
+            &self.renderer,
+            &Limits::new(Size::ZERO, Size::new(self.width, 900.0)),
+        );
+        // The responsive container and its id container each wrap the menu bar.
+        Layout::new(&node)
+            .children()
+            .next()
+            .unwrap()
+            .children()
+            .next()
+            .unwrap()
+            .children()
+            .map(|layout| layout.bounds())
+            .collect()
+    }
+
     fn build(&mut self) -> (UserInterface<'_>, &mut cosmic::Renderer) {
         let bar = widget::row::with_children(self.window.app.header_start());
         let ui = UserInterface::build(
@@ -703,21 +727,28 @@ fn tools_can_change_while_a_menu_is_open() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _runtime = runtime.enter();
     let tmp = tempfile::tempdir().unwrap();
-    let last_row = |tools: usize| Point::new(TOOLS.x + 30.0, 19.0 + 36.0 * tools as f32);
-
     let mut bar = Bar::new(app_in(tmp.path()), 900.0);
     for [before, after] in tool_changes() {
-        // File, Edit, View, Sort and Tools
-        for x in [25.0, 75.0, 130.0, 187.0, TOOLS.x] {
+        for opened in 0..6 {
             bar.set_tools(&before);
-            assert!(bar.click(Point::new(x, TOOLS.y)).is_empty());
+            let roots = bar.roots();
+            assert_eq!(roots.len(), 6);
+            assert!(bar.click(roots[opened].center()).is_empty());
             bar.set_tools(&after);
 
-            // The outdated menu is gone and the bar offers the changed tools
-            let row = last_row(after.len().max(1));
-            assert!(bar.click(row).is_empty(), "{before:?} {after:?} {x}");
-            assert!(bar.click(TOOLS).is_empty());
-            assert_eq!(bar.click(row), last(&after), "{before:?} {after:?} {x}");
+            // The outdated menu is gone and the bar offers the changed tools.
+            let tools = bar.roots()[4];
+            let row = Point::new(
+                tools.center().x + 30.0,
+                tools.y + tools.height + 18.0 + 36.0 * (after.len().max(1) - 1) as f32,
+            );
+            assert!(bar.click(row).is_empty(), "{before:?} {after:?} {opened}");
+            assert!(bar.click(tools.center()).is_empty());
+            assert_eq!(
+                bar.click(row),
+                last(&after),
+                "{before:?} {after:?} {opened}"
+            );
         }
     }
 }
